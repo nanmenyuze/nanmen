@@ -6,6 +6,7 @@ import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.os.Build
 import android.os.Debug
+import com.namu.dns.core.repository.HitSnapshotParser
 import com.namu.dns.ui.formatBytes
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -65,12 +66,20 @@ object Diagnostics {
         sb.appendLine("当前配置：${cfg.mode} / ${cfg.selected?.ifBlank { "未选择节点" } ?: "未选择节点"}")
         sb.appendLine("最近一次启动耗时：${runtime.lastStartupMs} ms（点击连接到内核就绪）")
         sb.appendLine(
-            "规则：配置 ${cfg.rules.size} 条，手动拦截 ${cfg.customAds.size} 条，" +
-                "内核已加载 ${snapshot.filterRules} 条（跳过 ${snapshot.filterSkipped} 条）",
+            "规则：分流配置 ${cfg.rules.size} 条，手动拦截 ${cfg.customAds.size} 条；" +
+                "内核广告规则 ${snapshot.filterRules} 条（跳过 ${snapshot.filterSkipped} 条）。" +
+                "分流规则加载数见上方「内核实际状态」",
         )
         sb.appendLine("模式：${cfg.mode}，final=${cfg.finalPolicy}")
         val routing = if (tunnelSpec(cfg).fullRoute) "接管 DNS 和连接" else "仅接管系统 DNS"
-        sb.appendLine("隧道路由配置：$routing，MITM=${cfg.mitm.enabled}")
+        // 4.2.6：MITM 总开关的真实来源是 GlobalRuleStore.scope.enabled。
+        // cfg.mitm.enabled 是方案导入/导出的字段，从不被总开关更新，读它会永远显示 false。
+        val mitmScope = GlobalRuleStore.state.scope
+        sb.appendLine(
+            "隧道路由配置：$routing，MITM=${if (mitmScope.enabled) "on" else "off"}" +
+                "（手动解密域名 ${mitmScope.hostnames.size} 个，跳过 ${mitmScope.skipHostnames.size} 个，" +
+                "按 App=${mitmScope.appMode}）",
+        )
         sb.appendLine(
             "DNS：上游 ${SystemDns.display(cfg.dnsUpstream, context)}，回落 " +
                 "${SystemDns.display(cfg.dnsFallback, context)}，查询日志=" + cfg.dnsQueryLog,
@@ -189,6 +198,13 @@ object Diagnostics {
             val bypassHosts = statsJson.optString("mitmBypassHosts")
             if (bypassHosts.isNotEmpty()) {
                 sb.appendLine("MITM 临时放行域名（此间完全不解密）：$bypassHosts")
+            } else {
+                sb.appendLine("MITM 临时放行域名：无（当前无域名处于放行窗口）")
+            }
+            // 窗口结束后 bypass 表会整条删掉，只靠上面这行会变成空串；历史环补上最近 1h。
+            val bypassHistory = statsJson.optString("mitmBypassHistory")
+            if (bypassHistory.isNotEmpty()) {
+                sb.appendLine("MITM 放行历史（最近 1h，含次数）：$bypassHistory")
             }
             val scopeDropped = statsJson.optString("mitmScopeDroppedHosts")
             if (scopeDropped.isNotEmpty()) {
@@ -332,6 +348,10 @@ object Diagnostics {
         }
         sb.appendLine()
 
+        sb.appendLine("===== 规则命中 =====")
+        appendHits(sb)
+        sb.appendLine()
+
         sb.appendLine("===== 运行日志（最近 ${logs.runtime.size} 条）=====")
         if (logs.runtime.isEmpty()) {
             sb.appendLine("（无）")
@@ -356,6 +376,48 @@ object Diagnostics {
             }
         }
         return sb.toString()
+    }
+
+    /**
+     * 命中数据内核早已落盘（内存 200 / 落盘 50，含 ruleId/sourceName/hitsToday 与最近环），
+     * 但报告此前只打印统计计数器，用户看到的永远是「命中 0」。这里直接读同一份快照。
+     */
+    private fun appendHits(sb: StringBuilder) {
+        val snap = runCatching { HitSnapshotParser.parse(NativeCore.nativeHits(0)) }.getOrNull()
+        if (snap == null) {
+            sb.appendLine("命中快照读取失败（JNI 异常）")
+            return
+        }
+        if (!snap.available) {
+            sb.appendLine("命中快照不可用（内核未启动，或命中历史被关闭）")
+            return
+        }
+        sb.appendLine(
+            "今日命中：${snap.hitsTotal} 次；归因源 ${snap.sources.size} 个；" +
+                "最近环 ${snap.ring.size}/${snap.ringCapacity} 条（落盘 ${snap.ringPersisted}）",
+        )
+        if (snap.historyError) {
+            sb.appendLine("命中历史文件异常：${snap.historyMessage.ifBlank { "文件损坏，已停止写入" }}")
+        }
+        if (snap.sources.isEmpty()) {
+            sb.appendLine("命中来源：无")
+        } else {
+            sb.appendLine("命中来源（今日 / 累计）：")
+            snap.sources.take(20).forEach { s ->
+                val rule = s.ruleId.takeIf { it.isNotBlank() }?.let { "｜规则 $it" }.orEmpty()
+                sb.appendLine("  - ${s.sourceName}（${s.sourceType}）今日 ${s.hitsToday} / 累计 ${s.hitsTotal}$rule")
+            }
+        }
+        if (snap.ring.isEmpty()) {
+            sb.appendLine("最近命中：无")
+            return
+        }
+        val fmt = SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS", Locale.US)
+        sb.appendLine("最近命中（新→旧，最多 20 条）：")
+        snap.ring.take(20).forEach { e ->
+            val rule = e.ruleId.takeIf { it.isNotBlank() }?.let { "｜规则 $it" }.orEmpty()
+            sb.appendLine("  ${fmt.format(Date(e.ts))} ${e.domain} → ${e.action}｜${e.sourceName}$rule")
+        }
     }
 
     private fun describeCaps(c: NetworkCapabilities): String {

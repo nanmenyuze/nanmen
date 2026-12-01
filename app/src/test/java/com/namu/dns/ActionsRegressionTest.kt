@@ -194,4 +194,38 @@ class ActionsRegressionTest {
         )
         assertEquals("订阅已刷新：可用 2 个，跳过 3 个", Actions.subscriptionRefreshMessage(result))
     }
+
+    @Test
+    fun auto_suffix_copies_collapse_to_one_node() {
+        val base = NodeInfo(
+            name = "日本JP-HY2",
+            type = "hysteria2",
+            server = "jp.example.com",
+            port = 443,
+            password = "pw",
+            source = "47.112.97.173",
+        )
+        val copy = base.copy(name = "日本JP-HY2 (2)")
+        val third = base.copy(name = "日本JP-HY2 (3)")
+        val other = base.copy(name = "日本JP-A", server = "jp2.example.com")
+        val kept = Actions.dropSidDuplicates(listOf(base, copy, third, other))
+        assertEquals(listOf("日本JP-HY2", "日本JP-A"), kept.map { it.name })
+    }
+
+    @Test
+    fun refreshed_nodes_replace_same_sid_instead_of_stacking() {
+        val old = NodeInfo(
+            name = "香港-优化",
+            type = "vmess",
+            server = "hk.example.com",
+            port = 443,
+            uuid = "u",
+            source = "47.112.97.173",
+        )
+        val oldCopy = old.copy(name = "香港-优化 (2)")
+        val fresh = old.copy(name = "香港-优化", nodeId = "")
+        val merged = Actions.assembledNodes(listOf(old, oldCopy), listOf(fresh))
+        assertEquals(1, merged.size)
+        assertEquals("香港-优化", merged.single().name)
+    }
 }

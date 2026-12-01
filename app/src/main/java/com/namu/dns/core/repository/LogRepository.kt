@@ -14,6 +14,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import org.json.JSONArray
+import java.util.Locale
 
 data class LogsUiState(
     val runtime: List<LogEntry> = emptyList(),
@@ -84,6 +85,11 @@ class DefaultLogRepository(
     private val source: LogSource = NativeLogSource,
     private val pollIntervalMs: Long = 1000L,
     private val maxEntries: Int = 300,
+    /**
+     * MITM 独立桶。内核环 600 条里 mitm 行在 400+ 连接下会只剩个位数，
+     * 再和普通日志一起 takeLast(300) 就被彻底挤掉；分桶后与普通日志合并输出。
+     */
+    private val maxMitmEntries: Int = 100,
     autoPoll: Boolean = true,
 ) : LogRepository {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -93,6 +99,11 @@ class DefaultLogRepository(
 
     private var lastRuntimeId = 0L
     private var lastDnsId = 0L
+    /** 普通日志与 mitm 日志各自成桶；`runtime` 是二者按 id 合并后的视图。 */
+    private var generalEntries: List<LogEntry> = emptyList()
+    private var mitmEntries: List<LogEntry> = emptyList()
+
+    private fun LogEntry.isMitm(): Boolean = tag.lowercase(Locale.US).startsWith("mitm")
 
     init {
         if (autoPoll) scope.launch {
@@ -105,6 +116,10 @@ class DefaultLogRepository(
 
     override fun current(): LogsUiState = _state.value
 
+    /** 合并两桶并按 id 升序；同一 id 只出现一次（mitm 行不进普通桶，天然无重叠）。 */
+    private fun mergeRuntime(): List<LogEntry> =
+        (generalEntries + mitmEntries).sortedBy { it.id }
+
     override fun poll() {
         synchronized(lock) {
             runCatching {
@@ -112,9 +127,10 @@ class DefaultLogRepository(
                     .filter { it.id > lastRuntimeId }
                 if (newRuntime.isNotEmpty()) {
                     lastRuntimeId = maxOf(lastRuntimeId, newRuntime.maxOf { it.id })
-                    _state.value = _state.value.copy(
-                        runtime = (_state.value.runtime + newRuntime).takeLast(maxEntries),
-                    )
+                    val (mitm, plain) = newRuntime.partition { it.isMitm() }
+                    if (plain.isNotEmpty()) generalEntries = (generalEntries + plain).takeLast(maxEntries)
+                    if (mitm.isNotEmpty()) mitmEntries = (mitmEntries + mitm).takeLast(maxMitmEntries)
+                    _state.value = _state.value.copy(runtime = mergeRuntime())
                 }
             }
             runCatching {
@@ -135,6 +151,8 @@ class DefaultLogRepository(
             // native clear 与游标/StateFlow 同一把锁：避免清空后立刻 poll 又把旧缓冲读回来。
             runCatching { source.clearLogs() }
             lastRuntimeId = 0L
+            generalEntries = emptyList()
+            mitmEntries = emptyList()
             _state.value = _state.value.copy(runtime = emptyList())
         }
     }

@@ -292,10 +292,11 @@ impl Stats {
         s
     }
     pub fn to_json(&self) -> String {
-        self.to_json_with("")
+        self.to_json_with("", "")
     }
     /// bypass_hosts：当前处于临时放行窗口的域名快照，供诊断直接看到「谁被停了解密」。
-    pub fn to_json_with(&self, bypass_hosts: &str) -> String {
+    /// bypass_history：最近 1h 被放行过的域名（含次数），窗口结束后仍可回溯。
+    pub fn to_json_with(&self, bypass_hosts: &str, bypass_history: &str) -> String {
         let start = self.started_at.load(Ordering::Relaxed);
         let stopped = self.stopped_at.load(Ordering::Relaxed);
         let end = if stopped > 0 {
@@ -446,6 +447,7 @@ impl Stats {
             "uptime": uptime,
         });
         v["mitmBypassHosts"] = json!(bypass_hosts);
+        v["mitmBypassHistory"] = json!(bypass_history);
         v["mitmHosts"] = crate::mitm::host_stats::HOST_STATS.snapshot_json();
         // 规则驱动 MITM：被收敛剔除的域名（无任何规则可命中，故不解密）。
         v["mitmScopeDropped"] = crate::mitm::rewrite::scope_dropped_count().into();

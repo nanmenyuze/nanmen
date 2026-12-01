@@ -491,9 +491,31 @@ pub fn is_upgrade_response(headers: &Headers) -> bool {
             .unwrap_or(false)
 }
 
-/// 日志用路径：去掉查询串，避免临时签名/token 进入运行日志和诊断报告。
+/// 日志用路径：丢掉 query 的 value（临时签名/token 不进日志），但保留 key。
+///
+/// 老做法是整个 `?query` 砍掉，于是「URL 带 query」这件事在日志里完全看不出来：
+/// 按 `$` 结尾写的 pattern 为什么不匹配，只能靠猜。诊断必须能看见 query 的存在，
+/// 又不能把 token 写进报告，折中是 `?k1=&k2=`。
 pub fn redact_path(path: &str) -> String {
-    path.split('?').next().unwrap_or(path).to_string()
+    let Some((base, query)) = path.split_once('?') else {
+        return path.to_string();
+    };
+    let mut tail = String::new();
+    for kv in query.split('&') {
+        if kv.is_empty() {
+            continue;
+        }
+        if tail.len() >= 64 {
+            tail.push_str("&…");
+            break;
+        }
+        if !tail.is_empty() {
+            tail.push('&');
+        }
+        tail.push_str(kv.split('=').next().unwrap_or(kv));
+        tail.push('=');
+    }
+    format!("{}?{}", base, tail)
 }
 
 /// 把请求正文从客户端流式搬到上游；不缓存整个请求体。
@@ -885,8 +907,17 @@ mod tests {
 
     #[test]
     fn path_log_redacts_query() {
-        assert_eq!(redact_path("/api/list?token=secret&x=1"), "/api/list");
+        // query 的 value 必须消失，key 与「有 query」这件事必须留下。
+        assert_eq!(
+            redact_path("/api/list?token=secret&x=1"),
+            "/api/list?token=&x="
+        );
         assert_eq!(redact_path("/plain"), "/plain");
+        assert_eq!(redact_path("/a?"), "/a?");
+        assert_eq!(redact_path("/a?k"), "/a?k=");
+        // 长 query 截断，不能把整串签名灌进日志。
+        let long = format!("/p?{}", "k=v&".repeat(40));
+        assert!(redact_path(&long).ends_with("&…"), "超长 query 必须截断");
     }
 
     #[tokio::test]

@@ -24,7 +24,8 @@ fn default_body_limit() -> usize {
     2 * 1024 * 1024
 }
 fn default_fail_open_ttl() -> u64 {
-    300
+    // 壳层（ConfigStore.buildMitm）必须下发同一数值，否则每次重建配置都会覆盖回旧值。
+    60
 }
 fn default_true() -> bool {
     true
@@ -644,7 +645,21 @@ pub struct MitmEngine {
     pub skipped_rules: usize,
     fail_open_ttl: Duration,
     bypass: Mutex<HashMap<String, Instant>>,
+    /// 放行历史：`bypass` 窗口一过就整条删掉，导出瞬间若窗口已结束就只剩空串。
+    /// 这里单独留一小时的历史环（域名 + 次数 + 最近时间），与「当前窗口」互补。
+    bypass_history: Mutex<HashMap<String, BypassRecord>>,
 }
+
+/// 放行历史条目；`first` 只用于判断是否还在保留期内，对外只报次数与最近时间。
+#[derive(Clone, Copy)]
+struct BypassRecord {
+    first: Instant,
+    last: Instant,
+    count: u32,
+}
+
+/// 历史环保留时长：够复现「刚才为什么不解密」，又不会无限长。
+const BYPASS_HISTORY_TTL: Duration = Duration::from_secs(3600);
 
 impl MitmEngine {
     pub fn from_config(cfg: &MitmConfig) -> Self {
@@ -797,6 +812,7 @@ impl MitmEngine {
             },
             finance: crate::finance::FinanceProtect::from_config(&cfg.finance),
             bypass: Mutex::new(HashMap::new()),
+            bypass_history: Mutex::new(HashMap::new()),
         }
     }
 
@@ -846,13 +862,59 @@ impl MitmEngine {
 
     /// TLS 握手失败（cert pinning / 只支持 h2 等）：临时放行，App 重试即恢复透明转发。
     pub fn mark_bypass(&self, host: &str) {
-        let mut g = match self.bypass.lock() {
-            Ok(g) => g,
+        let host = host.to_ascii_lowercase();
+        let now = Instant::now();
+        {
+            let mut g = match self.bypass.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            g.retain(|_, until| *until > now);
+            g.insert(host.clone(), now + self.fail_open_ttl);
+        }
+        // 历史环必须在窗口结束后仍然可用：bypass 表过期即删，这里只按 1h 保留期淘汰。
+        let mut h = match self.bypass_history.lock() {
+            Ok(h) => h,
+            Err(p) => p.into_inner(),
+        };
+        h.retain(|_, r| now.duration_since(r.last) < BYPASS_HISTORY_TTL);
+        match h.get_mut(&host) {
+            Some(r) => {
+                r.last = now;
+                r.count = r.count.saturating_add(1);
+            }
+            None => {
+                h.insert(
+                    host,
+                    BypassRecord {
+                        first: now,
+                        last: now,
+                        count: 1,
+                    },
+                );
+            }
+        }
+    }
+
+    /// 最近 1h 内被临时放行过的域名（含次数与最近时间），格式 `host(N次，最近Ns前)`。
+    /// 与 `bypass_snapshot` 互补：窗口已结束的域名在这里仍可见。
+    pub fn bypass_history_snapshot(&self) -> String {
+        let mut h = match self.bypass_history.lock() {
+            Ok(h) => h,
             Err(p) => p.into_inner(),
         };
         let now = Instant::now();
-        g.retain(|_, until| *until > now);
-        g.insert(host.to_ascii_lowercase(), now + self.fail_open_ttl);
+        h.retain(|_, r| now.duration_since(r.last) < BYPASS_HISTORY_TTL);
+        let mut items: Vec<(String, u32, u64)> = h
+            .iter()
+            .map(|(host, r)| (host.clone(), r.count, now.duration_since(r.last).as_secs()))
+            .collect();
+        items.sort();
+        items
+            .iter()
+            .map(|(host, count, ago)| format!("{}({}次，最近{}s前)", host, count, ago))
+            .collect::<Vec<_>>()
+            .join("、")
     }
 
     /// 该域名当前是否处于临时放行（fail-open）窗口；返回剩余秒数。
@@ -1780,6 +1842,12 @@ DOMAIN-SUFFIX,ads.example.com,REJECT
 mod bypass_snapshot_tests {
     use super::*;
 
+    /// 默认窗口必须是 60s：壳层 ConfigStore 也写 60，两处不同就会出现「改了没效果」。
+    #[test]
+    fn default_fail_open_ttl_is_60() {
+        assert_eq!(MitmConfig::default().fail_open_ttl, 60);
+    }
+
     /// 放行窗口必须可查询、可快照，否则诊断看不到「谁被停了解密」。
     #[test]
     fn bypass_remaining_and_snapshot() {
@@ -1800,5 +1868,29 @@ mod bypass_snapshot_tests {
         assert!(e.bypass_snapshot().contains("app.bilibili.com(剩"));
         // 放行窗口内该域名不得进入 MITM。
         assert!(!e.should_mitm("app.bilibili.com"));
+        assert_eq!(e.bypass_history_snapshot(), "app.bilibili.com(1次，最近0s前)");
+    }
+
+    /// 窗口结束后 bypass 表会整条删掉，历史环仍要能报出「谁被停过解密、几次」。
+    #[test]
+    fn bypass_history_outlives_window() {
+        let cfg = MitmConfig {
+            enabled: true,
+            hostnames: vec!["app.bilibili.com".into()],
+            // 1s 窗口：让 `bypass` 表在测试内就过期，用于验证历史环不随之清空。
+            fail_open_ttl: 1,
+            ..Default::default()
+        };
+        let e = MitmEngine::from_config(&cfg);
+        e.mark_bypass("app.bilibili.com");
+        e.mark_bypass("APP.BILIBILI.COM");
+        let history = e.bypass_history_snapshot();
+        assert!(history.contains("app.bilibili.com(2次"), "history={}", history);
+        // 等窗口过期：当前窗口消失，历史仍在（同一域名只留一行）。
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        assert_eq!(e.bypass_snapshot(), "");
+        let after = e.bypass_history_snapshot();
+        assert!(after.contains("app.bilibili.com(2次"), "after={}", after);
+        assert_eq!(after.matches("app.bilibili.com").count(), 1);
     }
 }

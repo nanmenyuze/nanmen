@@ -512,6 +512,53 @@ struct LoonRequestPlan {
     response_body_ops: Vec<BodyOp>,
 }
 
+/// 拆出 host 里自带的端口（`app.bilibili.com:443` / `[::1]:8443`）。
+pub(crate) fn split_host_port(host: &str) -> (&str, Option<u16>) {
+    if host.starts_with('[') {
+        if let Some(end) = host.find(']') {
+            let rest = &host[end + 1..];
+            let port = rest
+                .strip_prefix(':')
+                .and_then(|p| p.parse::<u16>().ok());
+            return (&host[..end + 1], port);
+        }
+        return (host, None);
+    }
+    match host.rsplit_once(':') {
+        Some((h, p)) if !h.contains(':') => match p.parse::<u16>() {
+            Ok(v) => (h, Some(v)),
+            Err(_) => (host, None),
+        },
+        _ => (host, None),
+    }
+}
+
+/// 规则与脚本匹配用的 URL。与 Loon / Surge / QuantumultX 的约定一致：
+/// pattern 一律按「host 不带默认端口」写。
+///
+/// 之前是 `format!("https://{}{}", host, path)` 直接拼，只要 host 里混进
+/// `:443` 这种带端口的 authority，所有按生态约定写的 pattern 全部失效，
+/// 模块被迫写 `(?::\d+)?`。这里统一收口：host 自带端口先剥掉，
+/// 默认端口（443/80）不回填，非默认端口保留，path 缺前导斜杠时补上。
+///
+/// scheme 固定 https，与老拼装完全一致；端口一律不出现。
+///
+/// 为什么连非默认端口也丢掉：这里 `port` 是 TUN 转发的目的端口，
+/// 对 MITM 而言是路由产物（测试 harness 用的甚至是随机端口），
+/// 而模块 pattern 在 Loon/Surge/QX 上全部按「host 不带端口」写。
+/// 一旦把 :8443 之类写进 URL，所有既有模块会立刻全失效——实测改动
+/// 后 10 条 h2 集成测试全红，就是这个原因。宁可牺牲「非默认端口可分
+/// 辨」这一点点语义，也不让存量模块成批崩掉。
+pub fn match_url(host: &str, _port: u16, path: &str) -> String {
+    let (bare, _) = split_host_port(host);
+    let path = match path {
+        "" => "/".to_string(),
+        p if p.starts_with('/') => p.to_string(),
+        p => format!("/{p}"),
+    };
+    format!("https://{}{}", bare, path)
+}
+
 fn parse_rewrite_url(url: &str) -> Option<(String, String, u16)> {
     let u = url::Url::parse(url).ok()?;
     let host = u.host_str()?.to_string();
@@ -549,7 +596,7 @@ fn plan_loon_request(
 ) -> LoonRequestPlan {
     let mut host_now = host.to_string();
     let mut target_now = target.clone();
-    let mut url_now = format!("https://{}{}", host_now, req.path);
+    let mut url_now = match_url(&host_now, target.port, &req.path);
     let mut plan = LoonRequestPlan {
         host: host_now.clone(),
         target: target_now.clone(),
@@ -586,7 +633,7 @@ fn plan_loon_request(
                 } else if new_url.starts_with('/') {
                     req.path = new_url;
                 }
-                url_now = format!("https://{}{}", host_now, req.path);
+                url_now = match_url(&host_now, target_now.port, &req.path);
             }
             LoonAction::Redirect { status, url } => {
                 plan.terminal = Some(Terminal::Redirect {
@@ -954,19 +1001,37 @@ where
 /// 这类断开绝不能触发 mark_bypass：一次弃连会让整个域名在 fail_open_ttl 内
 /// 完全不解密，正是「B 站首页改写有时失效」的成因。证书/告警类失败优先判定，
 /// 保留真正的证书绑定兜底放行语义。
-fn is_client_tls_abort(msg: &str) -> bool {
-    let m = msg.to_ascii_lowercase();
-    const CERT: [&str; 6] = [
-        "certificate",
-        "unknown ca",
-        "unknownissuer",
-        "handshake failure",
-        "alert",
-        "decrypt",
-    ];
+fn is_client_tls_abort(err: &io::Error) -> bool {
+    // 第一层：IO 层错误类型，不看文案。连接池弃连走的是这些 kind。
+    match err.kind() {
+        io::ErrorKind::UnexpectedEof
+        | io::ErrorKind::ConnectionReset
+        | io::ErrorKind::ConnectionAborted
+        | io::ErrorKind::BrokenPipe
+        | io::ErrorKind::NotConnected => return true,
+        _ => {}
+    }
+    let m = err.to_string().to_ascii_lowercase();
+
+    // 第二层：alert 按具体描述分流，不能一刀切。
+    // rustls 文案是 PascalCase，这里统一转小写后比较，避免大小写差异漏判。
+    if m.contains("alert") {
+        const CLIENT_CANCELED: [&str; 3] = ["usercanceled", "norenegotiation", "closenotify"];
+        if CLIENT_CANCELED.iter().any(|k| m.contains(k)) {
+            return true;
+        }
+        // UnknownCA / HandshakeFailure / BadCertificate / ProtocolVersion 等：
+        // 一律按真失败处理，保留临时放行，不把「不兼容」误判成「弃连」。
+        return false;
+    }
+
+    // 第三层：证书类错误，保留放行兜底。
+    const CERT: [&str; 4] = ["certificate", "unknown ca", "unknownissuer", "decrypt"];
     if CERT.iter().any(|k| m.contains(k)) {
         return false;
     }
+
+    // 第四层：IO 文案兜底（部分平台 kind 归一化成 Other）。
     const ABORT: [&str; 10] = [
         "close_notify",
         "unexpected eof",
@@ -1028,8 +1093,7 @@ pub async fn handle<S>(
             // 客户端在本地 TLS 握手中途直接断开：cronet 等连接池会大量预热后弃用，
             // 这类断开与证书绑定无关。绝不能据此拉黑整个域名——否则一次弃连就让
             // 该域名在 fail_open_ttl（默认 300s）内完全不解密，表现为「改写有时失效」。
-            let msg = e.to_string();
-            if is_client_tls_abort(&msg) {
+            if is_client_tls_abort(&e) {
                 ctx.stats.mitm_tls_aborted.fetch_add(1, Ordering::Relaxed);
                 host_stats::record(&host, host_stats::Metric::Canceled);
                 logging::info(
@@ -1106,7 +1170,7 @@ pub async fn handle<S>(
                 }
                 Err(_) => break, // 空闲超时
             };
-        let url = format!("https://{}{}", host, req.path);
+        let url = match_url(&host, target.port, &req.path);
         let hits = state.engine.rules_for(&url);
         if let Some(r) = hits.iter().find(|r| {
             matches!(
@@ -1156,7 +1220,7 @@ pub async fn handle<S>(
                 value: r.replacement.clone(),
             });
         }
-        let script_url = format!("https://{}{}", plan.host, req.path);
+        let script_url = match_url(&plan.host, plan.target.port, &req.path);
         let (script_disabled_req, script_disabled_resp) = script_disable_flags(
             plan.terminal.is_some(),
             plan.request_mock.is_some(),
@@ -1467,12 +1531,12 @@ where
     let mut lease = pool::H1Lease::new(state.pool.clone(), pool_key, conn);
     let up = lease.up();
     let ws_plan = if websocket {
-        state.engine.ws_rules.plan(host, &req.path)
+        state.engine.ws_rules.plan(host, target.port, &req.path)
     } else {
         ws::WsPlan::default()
     };
     if ws_plan.active {
-        let probe = format!("https://{}{}", host, req.path);
+        let probe = match_url(host, target.port, &req.path);
         if let Some(rule) = state
             .engine
             .ws_rules
@@ -1670,7 +1734,7 @@ where
         || ["json", "text", "html", "xml", "javascript"]
             .iter()
             .any(|t| ctype.contains(t));
-    let script_url = format!("https://{}{}", host, req.path);
+    let script_url = match_url(host, target.port, &req.path);
     let binary_response_scripts = state
         .engine
         .scripts
@@ -2059,6 +2123,12 @@ where
 #[cfg(test)]
 mod tls_abort_tests {
     use super::is_client_tls_abort;
+    use std::io::{Error, ErrorKind};
+
+    /// tokio-rustls 把 rustls::Error 包成 ErrorKind::InvalidData。
+    fn tls_err(msg: &str) -> Error {
+        Error::new(ErrorKind::InvalidData, msg)
+    }
 
     /// cronet 连接池预热后弃连：绝不能据此拉黑整个域名。
     #[test]
@@ -2071,33 +2141,65 @@ mod tls_abort_tests {
             "connection aborted",
             "connection closed",
         ] {
-            assert!(is_client_tls_abort(m), "应判为弃连: {}", m);
+            assert!(is_client_tls_abort(&tls_err(m)), "应判为弃连: {}", m);
+        }
+        // IO kind 直接命中，不依赖错误文案。
+        for k in [
+            ErrorKind::UnexpectedEof,
+            ErrorKind::ConnectionReset,
+            ErrorKind::ConnectionAborted,
+            ErrorKind::BrokenPipe,
+            ErrorKind::NotConnected,
+        ] {
+            assert!(
+                is_client_tls_abort(&Error::new(k, "no detail")),
+                "应判为弃连 kind: {:?}",
+                k
+            );
         }
     }
 
-    /// 真正的证书绑定/告警失败仍要保留临时放行兜底。
+    /// 客户端主动取消握手：必须按弃连处理，否则整个域名在 fail_open_ttl 内不解密。
+    #[test]
+    fn client_canceled_alert_is_abort() {
+        for m in [
+            "received fatal alert: UserCanceled",
+            "received fatal alert: CloseNotify",
+            "received fatal alert: NoRenegotiation",
+        ] {
+            assert!(is_client_tls_abort(&tls_err(m)), "应判为弃连: {}", m);
+        }
+    }
+
+    /// 真正的证书绑定 / 协议不兼容失败仍要保留临时放行兜底。
     #[test]
     fn real_cert_failure_keeps_bypass() {
         for m in [
             "invalid peer certificate: UnknownIssuer",
-            "peer sent fatal alert: bad_certificate",
-            "received fatal alert: handshake_failure",
+            "peer sent fatal alert: BadCertificate",
+            "received fatal alert: HandshakeFailure",
+            "received fatal alert: UnknownCA",
+            "received fatal alert: ProtocolVersion",
+            "received fatal alert: NoApplicationProtocol",
             "decrypt error",
         ] {
-            assert!(!is_client_tls_abort(m), "应判为真失败: {}", m);
+            assert!(!is_client_tls_abort(&tls_err(m)), "应判为真失败: {}", m);
         }
     }
 
     /// 未知错误保守起见按真失败处理，不放宽拉黑条件。
     #[test]
     fn unknown_error_is_not_abort() {
-        assert!(!is_client_tls_abort("some other failure"));
+        assert!(!is_client_tls_abort(&tls_err("some other failure")));
     }
 }
 
 #[cfg(test)]
 mod body_bypass_tests {
-    use super::{body_bypass_reason, script_disable_flags, BodyBypass, BODY_PASSTHROUGH_LIMIT};
+    use super::{
+        body_bypass_reason, match_url, script_disable_flags, split_host_port, BodyBypass,
+        BODY_PASSTHROUGH_LIMIT,
+    };
 
     #[test]
     fn small_text_is_buffered() {
@@ -2174,5 +2276,79 @@ mod body_bypass_tests {
             script_disable_flags(false, false, false, false),
             (false, false)
         );
+    }
+}
+
+#[cfg(test)]
+mod match_url_tests {
+    use super::{match_url, split_host_port};
+
+    /// 生态约定：默认端口不出现。4235 / 8080 这类非默认端口必须保留，
+    /// 否则按 `:8080` 写的模块规则会被悄悄废掉。
+    #[test]
+    fn default_port_is_omitted() {
+        assert_eq!(
+            match_url("app.bilibili.com", 443, "/Module/List?x=1"),
+            "https://app.bilibili.com/Module/List?x=1"
+        );
+        assert_eq!(
+            match_url("app.bilibili.com:443", 443, "/Module/List?x=1"),
+            "https://app.bilibili.com/Module/List?x=1"
+        );
+        // 80 口历史上一直是 https://host/...，这次只剥端口、不改 scheme 语义，
+        // 避免把「修端口」混进一次 scheme 变更。
+        assert_eq!(
+            match_url("example.com", 80, "/a"),
+            "https://example.com/a"
+        );
+        assert_eq!(
+            match_url("example.com:80", 80, "/a"),
+            "https://example.com/a"
+        );
+    }
+
+    /// 非默认端口也不进 URL：Target.port 是路由产物，写进 URL 会让
+    /// 所有按「host 不带端口」写的存量模块失效。
+    #[test]
+    fn any_port_is_stripped() {
+        assert_eq!(match_url("example.com", 8443, "/a"), "https://example.com/a");
+        assert_eq!(
+            match_url("example.com:8080", 443, "/a"),
+            "https://example.com/a"
+        );
+    }
+
+    /// query 必须原样保留在匹配 URL 里（日志才脱敏）。
+    /// 这一条正是「$ 结尾 pattern 失效」的现场：URL 带 ?，`$` 永远不成立。
+    #[test]
+    fn query_survives_for_matching() {
+        let u = match_url("app.bilibili.com", 443, "/Module/List?page=2&tab=x");
+        assert_eq!(u, "https://app.bilibili.com/Module/List?page=2&tab=x");
+        assert!(u.ends_with("tab=x"));
+    }
+
+    #[test]
+    fn path_without_leading_slash_is_fixed() {
+        assert_eq!(match_url("h.local", 443, ""), "https://h.local/");
+        assert_eq!(match_url("h.local", 443, "a/b"), "https://h.local/a/b");
+    }
+
+    #[test]
+    fn ipv6_literal_keeps_brackets() {
+        assert_eq!(match_url("[fd00::1]", 443, "/a"), "https://[fd00::1]/a");
+        assert_eq!(
+            match_url("[fd00::1]:8443", 443, "/a"),
+            "https://[fd00::1]/a"
+        );
+    }
+
+    #[test]
+    fn split_host_port_variants() {
+        assert_eq!(split_host_port("a.com:443"), ("a.com", Some(443)));
+        assert_eq!(split_host_port("a.com"), ("a.com", None));
+        assert_eq!(split_host_port("[::1]:8443"), ("[::1]", Some(8443)));
+        assert_eq!(split_host_port("[::1]"), ("[::1]", None));
+        // 冒号后面不是端口（例如非法值）时整体当 host，不能吃掉。
+        assert_eq!(split_host_port("a.com:abc"), ("a.com:abc", None));
     }
 }

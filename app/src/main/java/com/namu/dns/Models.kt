@@ -1013,6 +1013,12 @@ data class SubscriptionSource(
     val nodeFilter: String = "",
     /** 节点重命名：`s/旧/新/` 正则替换、含 `{name}` 占位或作为前缀。 */
     val nodeRename: String = "",
+    /** 上次成功抓取的原文形态：clash-yaml / base64 / uri-list / json。 */
+    val payloadFormat: String = "",
+    /** 上次成功抓取的协议分布，如 `vmess 27 / anytls 10`。 */
+    val nodeTypes: String = "",
+    /** 上次成功抓取的通道：UA 字符串或 `flag=clash`。 */
+    val fetchHint: String = "",
 ) {
     val displayName: String get() = name.ifBlank {
         runCatching { java.net.URI(url).host }.getOrNull()?.ifBlank { "订阅" } ?: "订阅"
@@ -1028,6 +1034,9 @@ data class SubscriptionSource(
         put("lastError", lastError)
         put("nodeCount", nodeCount)
         put("stale", stale)
+        if (payloadFormat.isNotBlank()) put("payloadFormat", payloadFormat)
+        if (nodeTypes.isNotBlank()) put("nodeTypes", nodeTypes)
+        if (fetchHint.isNotBlank()) put("fetchHint", fetchHint)
         if (nodeFilter.isNotBlank()) put("nodeFilter", nodeFilter)
         if (nodeRename.isNotBlank()) put("nodeRename", nodeRename)
     }
@@ -1047,6 +1056,9 @@ data class SubscriptionSource(
                 lastError = o.optString("lastError", ""),
                 nodeCount = o.optInt("nodeCount", 0),
                 stale = o.optBoolean("stale", false),
+                payloadFormat = o.optString("payloadFormat", ""),
+                nodeTypes = o.optString("nodeTypes", ""),
+                fetchHint = o.optString("fetchHint", ""),
                 nodeFilter = o.optString("nodeFilter", ""),
                 nodeRename = o.optString("nodeRename", ""),
             )

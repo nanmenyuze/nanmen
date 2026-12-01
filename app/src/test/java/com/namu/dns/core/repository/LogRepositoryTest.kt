@@ -56,6 +56,35 @@ class LogRepositoryTest {
         assertEquals(listOf(2L, 3L), repo.current().runtime.map { it.id })
     }
 
+    /** 400+ 连接时 mitm 行会被普通日志挤到看不见；分桶后必须完整保留独立配额。 */
+    @Test
+    fun `mitm bucket survives general log flood`() {
+        val runtime = DefaultRuntimeRepository()
+        runtime.markConnected(0)
+        val source = FakeSource()
+        val repo = DefaultLogRepository(
+            runtime,
+            source,
+            pollIntervalMs = 3_600_000L,
+            maxEntries = 3,
+            maxMitmEntries = 3,
+            autoPoll = false,
+        )
+        var id = 0L
+        fun next(level: String, tag: String) = LogEntry(++id, id, level, tag, "m$id")
+        source.runtimeBatch = listOf(next("W", "mitm"))
+        repo.poll()
+        repeat(10) {
+            source.runtimeBatch = listOf(next("I", "conn"), next("I", "conn"))
+            repo.poll()
+        }
+        val merged = repo.current().runtime
+        assertEquals("mitm 行不能被普通日志挤掉", 1, merged.count { it.tag == "mitm" })
+        assertEquals(3, merged.count { it.tag == "conn" })
+        // 合并视图必须按 id 升序，两条桶交错时顺序不能乱。
+        assertEquals(merged.sortedBy { it.id }, merged)
+    }
+
     @Test
     fun `clear resets cursor and calls native clear`() {
         val runtime = DefaultRuntimeRepository()

@@ -493,7 +493,7 @@ private fun liveTime(ts: Long): String =
  * - 指纹变了，或系统库和模块都没有这张证书：才提示用 Magisk 更新。
  */
 private suspend fun ensureCaAfterRestore(ctx: android.content.Context, beforeFingerprint: String?): String {
-    if (!App.container.settings.current().mitm.enabled) return ""
+    if (!com.namu.dns.GlobalRuleStore.state.scope.enabled) return ""
     val exported = MitmManager.export(ctx)
     if (!exported.ok) return "；CA 检查失败：${exported.error}"
     val afterFingerprint = MitmManager.caFingerprint(ctx)

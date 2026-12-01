@@ -17,6 +17,7 @@ import com.namu.dns.core.config.ConfigPlugin
 import com.namu.dns.core.config.REMOTE_RULE_SOURCE
 import com.namu.dns.ui.applyRouting
 import com.namu.dns.core.config.RoutingValidation
+import com.namu.dns.core.repository.NodeIdentity
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
@@ -132,6 +133,12 @@ object Actions {
         val groups: Int = 0,
         /** Clash rule-providers 的逐项状态（fresh/cached/pending/...）。 */
         val providerStatuses: List<ClashRuleSets.ProviderStatus> = emptyList(),
+        /** 收到的原文形态：clash-yaml / base64 / uri-list / json。 */
+        val payloadFormat: String = "",
+        /** 协议分布摘要，如 `vmess 27 / hysteria2 4`。 */
+        val nodeTypes: String = "",
+        /** 本次生效的抓取通道：UA 字符串或 `flag=clash`。 */
+        val fetchHint: String = "",
     )
 
     /** 解析 `subscription-userinfo: upload=...; download=...; total=...; expire=...`。 */
@@ -166,16 +173,48 @@ object Actions {
 
     data class FetchResult(val text: String, val headers: Map<String, String>, val status: Int = 200)
 
+    /**
+     * 订阅抓取用的 UA。与 Clash Verge / FlClash 一致：用 clash-verge 标识，
+     * 面板认得出才给完整 Clash YAML。单条订阅可在来源设置里覆盖。
+     */
+    internal const val UA_SUBSCRIPTION = "clash-verge/v2.4.2"
+    /** 规则/模块等非订阅抓取沿用自身 UA，避免规则源把自己当成 Clash 客户端做特殊处理。 */
+    internal const val UA_DEFAULT = "NamuDNS/1.0"
+
+    /** 判定订阅原文形态，用于把「到底收到了什么」写进导入结果，别再靠猜。 */
+    internal fun detectPayloadFormat(text: String): String {
+        val trimmed = text.trimStart()
+        return when {
+            trimmed.startsWith("{") -> "json"
+            trimmed.lineSequence().take(40).any { it.trim() == "proxies:" } -> "clash-yaml"
+            trimmed.contains("://") -> "uri-list"
+            else -> "base64"
+        }
+    }
+
+    /** 协议分布摘要，形如 `vmess 27 / hysteria2 4`；用于导入结果与诊断。 */
+    internal fun typeSummary(parseJson: String): String = runCatching {
+        val arr = JSONObject(parseJson).optJSONArray("nodes") ?: return@runCatching ""
+        val counts = linkedMapOf<String, Int>()
+        for (i in 0 until arr.length()) {
+            val t = arr.optJSONObject(i)?.optString("type")?.ifBlank { "?" } ?: "?"
+            counts[t] = (counts[t] ?: 0) + 1
+        }
+        counts.entries.sortedByDescending { it.value }.joinToString(" / ") { "${it.key} ${it.value}" }
+    }.getOrDefault("")
+
     suspend fun fetchText(
         url: String,
         maxBytes: Int = 16 * 1024 * 1024,
         headers: Map<String, String> = emptyMap(),
-    ): String = fetchTextResult(url, maxBytes, headers).text
+        userAgent: String = UA_DEFAULT,
+    ): String = fetchTextResult(url, maxBytes, headers, userAgent).text
 
     suspend fun fetchTextResult(
         url: String,
         maxBytes: Int = 16 * 1024 * 1024,
         headers: Map<String, String> = emptyMap(),
+        userAgent: String = UA_DEFAULT,
     ): FetchResult = withContext(Dispatchers.IO) {
         var current = url.trim()
         var redirects = 0
@@ -187,7 +226,10 @@ object Actions {
             // 自动带到另一个域名。
             conn.instanceFollowRedirects = false
             conn.useCaches = false
-            conn.setRequestProperty("User-Agent", "NamuDNS/1.0")
+            // 调用方显式传了 User-Agent 就尊重它（订阅抓取会传 Clash UA）。
+            if (headers.keys.none { it.equals("User-Agent", true) }) {
+                conn.setRequestProperty("User-Agent", userAgent)
+            }
             headers.forEach { (k, v) ->
                 if (k.isNotBlank() && v.isNotBlank()) conn.setRequestProperty(k, v)
             }
@@ -377,10 +419,16 @@ object Actions {
         val input = rawInput.trim()
         val profile = settings.activeConfigName()
         val isUrl = input.startsWith("http://") || input.startsWith("https://")
-        val fetched = if (isUrl) fetchTextResult(input) else null
-        val raw = fetched?.text ?: rawInput
-        val info = parseSubscriptionUserInfo(fetched?.headers?.get("subscription-userinfo"))
-        val json = NativeCore.nativeParseSubscription(raw)
+        // 与 FlClash / Clash Verge 一致：一次导入只发一次请求，URL 原样使用，
+        // 不自动追加 flag，也不因为「解析出的协议少」而换 UA 重试——那样会把
+        // 与 Clash Verge / FlClash 一致：一次请求、URL 原样、单一 UA。
+        // 面板返回什么就解析什么，不做多 UA 轮询、不擅自追加 flag 参数。
+        val fetched = if (isUrl) fetchTextResult(input, userAgent = UA_SUBSCRIPTION) else null
+        var raw = fetched?.text ?: rawInput
+        var json = NativeCore.nativeParseSubscription(raw)
+        var info = parseSubscriptionUserInfo(fetched?.headers?.get("subscription-userinfo"))
+        val payloadFormat = detectPayloadFormat(raw)
+        val fetchHint = if (isUrl) UA_SUBSCRIPTION else ""
         val obj = JSONObject(json)
         val nodesArr = obj.optJSONArray("nodes") ?: throw RuntimeException("没有解析到节点")
         val nodes = mutableListOf<NodeInfo>()
@@ -477,16 +525,26 @@ object Actions {
                 diagnosticCounts = counts,
                 totalLines = totalLines,
                 skipped = obj.optInt("unsupported", diagnostics.size),
+                payloadFormat = payloadFormat,
+                nodeTypes = typeSummary(json),
+                fetchHint = fetchHint,
             )
         }
         // Clash rule-providers：内核已把声明和 RULE-SET 引用带回来，这里下载/命中缓存后展开。
         val groupNames = groups.mapTo(HashSet()) { it.name }
-        obj.optJSONArray("groups")?.let { parsedNames ->
-            val skipped = (0 until parsedNames.length()).map { parsedNames.optString(it).trim() }
-                .filter { it.isNotEmpty() && it !in groupNames }
-            require(skipped.isEmpty()) {
-                "策略组没有有效成员，已保留原配置：${skipped.joinToString("、").take(600)}"
+        // 内核的 groups 是"声明过的组名"，包含成员只有 DIRECT/REJECT/空而被内核跳过的组；
+        // 一致性校验只针对内核真正保留的组（proxy_groups），否则一个只写了 DIRECT 的组
+        // 会把整次导入判成"组丢了"直接中止。被筛掉成员的组是壳层自己移除的，同样豁免。
+        val kernelGroups = mutableSetOf<String>()
+        obj.optJSONArray("proxy_groups")?.let { arr ->
+            for (i in 0 until arr.length()) {
+                val name = arr.optJSONObject(i)?.optString("name")?.trim()
+                if (!name.isNullOrEmpty()) kernelGroups.add(name)
             }
+        }
+        val skipped = (kernelGroups - groupNames) - emptiedGroups
+        require(skipped.isEmpty()) {
+            "策略组没有有效成员，已保留原配置：${skipped.joinToString("、").take(600)}"
         }
         warnings.firstOrNull { it.startsWith("重复策略组名 ") }?.let {
             throw IllegalArgumentException("订阅包含同名策略组，已保留原配置：${it.take(600)}")
@@ -547,9 +605,15 @@ object Actions {
                     append -> current.nodes
                     else -> emptyList()
                 }
-                val retained = nameSubscriptionNodes(kept)
-                val renamed = nameSubscriptionNodes(imported, retained.mapTo(HashSet()) { it.name })
-                val merged = retained + renamed
+                val keptClean = dropSidDuplicates(kept)
+                val retained = nameSubscriptionNodes(keptClean)
+                // 同一条线路（SID 相同）已经存在时不再追加副本：以前「追加」导入留下的
+                // `X (2)`、`X (3)` 就是这样叠出来的。刷新时也顺带把历史副本并回一条。
+                val retainedSids = retained.mapTo(HashSet()) { NodeIdentity.sid(it) }
+                val incoming = dropSidDuplicates(imported)
+                    .filterNot { NodeIdentity.sid(it) in retainedSids }
+                val renamed = nameSubscriptionNodes(incoming, retained.mapTo(HashSet()) { it.name })
+                val merged = assembledNodes(retained, renamed)
                 val memberNames = imported.zip(renamed).distinctBy { it.first.name }
                     .associate { (original, node) -> original.name to node.name }
                 val replaceRouting = isUrl || routing
@@ -593,6 +657,9 @@ object Actions {
                         lastError = "",
                         nodeCount = importedCount,
                         stale = false,
+                        payloadFormat = payloadFormat,
+                        nodeTypes = typeSummary(json),
+                        fetchHint = fetchHint,
                     )
                 } else null
                 routingMerged.copy(
@@ -627,6 +694,9 @@ object Actions {
             skipped = obj.optInt("unsupported", diagnostics.size),
             groups = groups.size,
             providerStatuses = expansion.statuses,
+            payloadFormat = payloadFormat,
+            nodeTypes = typeSummary(json),
+            fetchHint = fetchHint,
         )
     }
 
@@ -670,6 +740,40 @@ object Actions {
                 mergedGroups.any { it.name == group && member in it.members }
             },
         )
+    }
+
+    /** 我们自动加的 `X (2)` 后缀；用户自己起的名字里带括号不会被当成副本。 */
+    internal fun isAutoSuffixName(name: String): Boolean =
+        Regex(""" \(\d+\)$""").containsMatchIn(name.trim())
+
+    /**
+     * 同一个来源里 SID 相同的节点只留一条，优先留没有自动后缀的那条。
+     * 历史多次「追加」导入留下的 `X (2)` 副本靠它收敛。
+     */
+    internal fun dropSidDuplicates(nodes: List<NodeInfo>): List<NodeInfo> {
+        val chosen = HashMap<Pair<String, String>, Int>()
+        val drop = BooleanArray(nodes.size)
+        nodes.forEachIndexed { index, node ->
+            val key = node.source to NodeIdentity.sid(node)
+            val prev = chosen[key]
+            when {
+                prev == null -> chosen[key] = index
+                // 已有代表是自动后缀、当前这条是原名：换成当前这条。
+                isAutoSuffixName(nodes[prev].name) && !isAutoSuffixName(node.name) -> {
+                    drop[prev] = true
+                    chosen[key] = index
+                }
+                else -> drop[index] = true
+            }
+        }
+        return nodes.filterIndexed { index, _ -> !drop[index] }
+    }
+
+    /** 合并两段节点：同 SID 的以新导入的为准（旧副本丢弃），顺序保持旧在前、新在后。 */
+    internal fun assembledNodes(retained: List<NodeInfo>, incoming: List<NodeInfo>): List<NodeInfo> {
+        val incomingSids = incoming.mapTo(HashSet()) { NodeIdentity.sid(it) }
+        val keptOld = retained.filterNot { NodeIdentity.sid(it) in incomingSids }
+        return keptOld + incoming
     }
 
     internal fun nodesRetainedOnRefresh(nodes: List<NodeInfo>, source: String): List<NodeInfo> =

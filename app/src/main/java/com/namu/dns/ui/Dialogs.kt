@@ -37,6 +37,8 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -48,8 +50,6 @@ import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
-import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.AnnotatedString
@@ -297,6 +297,13 @@ fun SubscriptionSourceDialog(
         Text(
             buildString {
                 append("节点 ${source.nodeCount} 个")
+                // 「协议不对」时最需要的就是这两行：面板到底给了什么格式、里面有什么协议。
+                // 放进来源详情里常驻，不依赖导入时那一闪而过的 toast。
+                if (source.payloadFormat.isNotBlank()) {
+                    append("\n原文 ${source.payloadFormat}")
+                    if (source.nodeTypes.isNotBlank()) append("：${source.nodeTypes}")
+                    if (source.fetchHint.isNotBlank()) append("\nUA ${source.fetchHint}")
+                }
                 if (source.lastSuccessAt > 0) {
                     append(" · 上次成功 ")
                     append(java.text.SimpleDateFormat("MM-dd HH:mm", java.util.Locale.getDefault())
@@ -372,6 +379,46 @@ fun SubscriptionDialog(
     var report by remember { mutableStateOf<Actions.ImportResult?>(null) }
     val scope = rememberCoroutineScope()
     val clipboard = LocalClipboardManager.current
+    val context = LocalContext.current
+    // 本地文件导入：Clash 的订阅/配置文件常常几百 KB，粘进输入框既慢又容易被
+    // 输入法截断，直接从 SAF 选文件读全文再走同一条导入路径。
+    val filePicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        loading = true
+        error = null
+        scope.launch {
+            try {
+                val body = withContext(Dispatchers.IO) {
+                    val bytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+                        ?: throw RuntimeException("无法读取该文件")
+                    if (bytes.size > 16 * 1024 * 1024) throw RuntimeException("文件超过 16MB")
+                    bytes.toString(Charsets.UTF_8).removePrefix("\uFEFF")
+                }
+                if (body.isBlank()) throw RuntimeException("文件是空的")
+                val result = Actions.importSubscription(body, append = append)
+                if (result.nodes == 0) {
+                    report = result
+                    return@launch
+                }
+                val skipped = if (result.skipped > 0) "，跳过 ${result.skipped} 个节点" else ""
+                val shape = buildString {
+                    if (result.payloadFormat.isNotBlank()) append("，原文 ${result.payloadFormat}")
+                    if (result.nodeTypes.isNotBlank()) append("（${result.nodeTypes}）")
+                }
+                uiMessages.show("已导入 ${result.nodes} 个节点、${result.rules} 条规则$skipped$shape")
+                text = ""
+                if (result.diagnostics.isEmpty() && result.warnings.isEmpty()) {
+                    onDone()
+                } else {
+                    report = result
+                }
+            } catch (e: Exception) {
+                error = e.message ?: "文件导入失败"
+            } finally {
+                loading = false
+            }
+        }
+    }
 
     NamuDialog(
         title = "导入节点",
@@ -390,7 +437,14 @@ fun SubscriptionDialog(
                         return@launch
                     }
                     val skipped = if (result.skipped > 0) "，跳过 ${result.skipped} 个节点" else ""
-                    uiMessages.show("已导入 ${result.nodes} 个节点、${result.rules} 条规则$skipped")
+                    // 订阅「协议不对」时，光看节点数没法判断是面板给了别的东西还是我们丢了，
+                    // 因此把原文形态与本端协议分布一起报出来。
+                    val shape = buildString {
+                        if (result.payloadFormat.isNotBlank()) append("，原文 ${result.payloadFormat}")
+                        if (result.nodeTypes.isNotBlank()) append("（${result.nodeTypes}）")
+                        // 走 flag 兜底时明确说出来，否则用户会以为是面板自己变好了。
+                        }
+                    uiMessages.show("已导入 ${result.nodes} 个节点、${result.rules} 条规则$skipped$shape")
                     // 导入成功后输入框立刻清空：不把刚粘贴的链接/订阅正文继续挂在对话框上。
                     text = ""
                     if (result.diagnostics.isEmpty() && result.warnings.isEmpty()) {
@@ -424,10 +478,20 @@ fun SubscriptionDialog(
                 IosSwitch(checked = append, onCheckedChange = { append = it })
             }
         }
+        if (append) {
+            Text(
+                "追加已开启：本次导入不会清掉现有节点，同名节点会加 (2) 后缀。",
+                fontSize = 11.sp,
+                color = NamuColors.Red,
+            )
+        }
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
             MiniTextAction("手动填写", enabled = !loading, onClick = onManualAdd)
             if (onManageSources != null) {
                 MiniTextAction("管理订阅", enabled = !loading, onClick = onManageSources)
+            }
+            MiniTextAction("文件", enabled = !loading) {
+                filePicker.launch(arrayOf("*/*"))
             }
             MiniTextAction("粘贴", enabled = !loading) {
                 clipboard.getText()?.text?.let { text = it }
@@ -917,7 +981,8 @@ fun AddRuleDialog(
     val domainType = type.startsWith("DOMAIN") && type != "DOMAIN-SET"
     val httpType = type == "URL-REGEX" || type == "USER-AGENT"
     // 4.0.5：HTTP 类规则依赖 MITM，未开启/未装证书时静默不生效——在对话框里实时点明。
-    val mitmReady = App.container.settings.current().mitm.enabled &&
+    // 4.2.6：读真实总开关（GlobalRuleStore.scope.enabled），settings.mitm.enabled 是死字段。
+    val mitmReady = com.namu.dns.GlobalRuleStore.state.scope.enabled &&
         MitmManager.caFile(App.context).exists()
     val mitmWarn = if (mitmReady) "" else "。⚠ 当前 MITM 未开启或证书未安装，此规则添加后不会生效"
 

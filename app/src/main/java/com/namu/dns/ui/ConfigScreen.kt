@@ -550,7 +550,7 @@ private fun ConfigRuleRow(
             Text(
                 rule.type + (if (rule.extendedMatch) " · 扩展匹配" else "") + (if (rule.preMatch) " · 预匹配" else "") +
                     (if (rule.type == "URL-REGEX" || rule.type == "USER-AGENT") {
-                        if (App.container.settings.current().mitm.enabled) " · 需MITM" else " · MITM未开"
+                        if (com.namu.dns.GlobalRuleStore.state.scope.enabled) " · 需MITM" else " · MITM未开"
                     } else ""),
                 color = NamuColors.TextSub,
                 fontSize = 12.sp,

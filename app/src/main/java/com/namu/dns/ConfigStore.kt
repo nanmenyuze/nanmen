@@ -677,7 +677,9 @@ object ConfigStore {
             // CA 必须与 MitmManager.caFile 保持一致；未导出前内核会自行生成。
             put("ca_file", File(File(dir, "mitm"), "ca.pem").absolutePath)
             put("body_limit", 8 * 1024 * 1024)
-            put("fail_open_ttl", 300)
+            // 必须与内核 default_fail_open_ttl() 一致；这里每次下发都会覆盖内核默认值，
+            // 只改内核不改这里等于没改。
+            put("fail_open_ttl", 60)
             put("upstream_insecure", false)
             // 按 App MITM：配置里保留包名（可读、换机可重解析），下发前才展开成 UID。
             val (mitmUids, unresolved) = AppUidResolver.resolveUids(context, g.scope.apps)

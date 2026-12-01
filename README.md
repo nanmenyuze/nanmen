@@ -1,8 +1,14 @@
-# 南门 DNS 4.2.4（内核 1.17.19，versionCode 211）
+# 南门 DNS 4.3（内核 1.17.22，versionCode 222）
 
-> **最新版下载**：[APK](https://github.com/nanmenyuze/nanmen/releases/download/v4.2.4/NanmenDNS-4.2.4-official.apk) · [完整源码](https://github.com/nanmenyuze/nanmen/releases/download/v4.2.4/NanmenDNS-4.2.4-source.zip) · [mapping](https://github.com/nanmenyuze/nanmen/releases/download/v4.2.4/NanmenDNS-4.2.4-mapping.zip) · [Release 说明](https://github.com/nanmenyuze/nanmen/releases/tag/v4.2.4)
+> **最新版下载**：[APK](https://github.com/nanmenyuze/nanmen/releases/download/v4.3/NanmenDNS-4.3-official.apk) · [完整源码](https://github.com/nanmenyuze/nanmen/releases/download/v4.3/NanmenDNS-4.3-source.zip) · [mapping](https://github.com/nanmenyuze/nanmen/releases/download/v4.3/NanmenDNS-4.3-mapping.zip) · [Release 说明](https://github.com/nanmenyuze/nanmen/releases/tag/v4.3)
 >
-> **历史版本**：[4.2](https://github.com/nanmenyuze/nanmen/releases/tag/v4.2) · [4.1.10](https://github.com/nanmenyuze/nanmen/releases/tag/v4.1.10) · [4.1.9](https://github.com/nanmenyuze/nanmen/releases/tag/v4.1.9) · [4.1.8](https://github.com/nanmenyuze/nanmen/releases/tag/v4.1.8) · [全部 Release](https://github.com/nanmenyuze/nanmen/releases)
+> **历史版本**：[4.2.4](https://github.com/nanmenyuze/nanmen/releases/tag/v4.2.4) · [4.2](https://github.com/nanmenyuze/nanmen/releases/tag/v4.2) · [4.1.10](https://github.com/nanmenyuze/nanmen/releases/tag/v4.1.10) · [全部 Release](https://github.com/nanmenyuze/nanmen/releases)
+
+> 2026-12-02 4.3 正式版。三条主线：
+> ① **MITM 客户端弃连误判**（`mitm/mod.rs`）：`is_client_tls_abort` 原来把错误文案里出现 `alert` 一律当成证书绑定失败，于是 `received fatal alert: UserCanceled`（客户端主动取消握手）也会 `mark_bypass`，整个域名在 `fail_open_ttl`（默认 300s）内不再解密，表现为「B 站首页改写时好时坏」。现在按四层判定：先看 `io::ErrorKind`（`UnexpectedEof`/`ConnectionReset`/`ConnectionAborted`/`BrokenPipe`/`NotConnected` 直接按弃连）；再看 alert 的具体描述，只有 `UserCanceled`、`CloseNotify`、`NoRenegotiation` 属于客户端弃连，`UnknownCA`、`HandshakeFailure`、`BadCertificate`、`ProtocolVersion`、`NoApplicationProtocol` 仍是真失败并保留临时放行；证书类错误继续放行；最后才是 IO 文案兜底。**兜底没有改成「未知即弃连」**，协议不兼容不会被误判成弃连而失去透明放行。
+> ② **订阅抓取与成熟客户端对齐**（`Actions.kt`）：V2Board 系面板按 `flag` 参数或 UA 子串分流，认不出落到 `General` 分支只返回 base64 通用列表（仅 ss/vmess/trojan），这正是「机场有 41 个多协议节点、本端只拿到 27 个 VMess」的原因。现在与 Clash Verge / FlClash 一致：单次请求、URL 原样、不追加 `flag`，默认 UA `clash-verge/v2.4.2`，失败即报错不换通道。另保留本地文件导入（SAF，16MB 上限）、追加导入常驻提示、订阅来源详情显示原文形态（`payloadFormat` / `nodeTypes`）。
+> ③ **订阅导入幂等**（`Actions.kt` + `NodeIdentity`）：历史多次「追加」留下的 `X (2)` 副本按 SID 收敛——同来源同 SID 只留一条，优先保留没有自动后缀的那条；刷新时同 SID 以新导入的为准，不再叠副本。同时修正策略组校验：内核 `groups` 会把「成员全是 DIRECT 而被跳过」的组名留在列表里，壳层改用 `proxy_groups` 比对并豁免被清空的组，不再误报「策略组没有有效成员」。
+> ④ 内核升级为 nanmen_core-1.17.22；Rust 463 项、壳层 392 项全部通过。
 
 > 2026-12-01 4.2.4 正式版。这一轮把「审计 → 修法 → 验收」清单里的五处现场缺陷全部落到代码：
 > ① **停机状态残留**（`NamuVpnService.kt`）：`stopVpn()` 在 `++vpnGen` 的同一把 `lifecycleLock` 内清空 `targetNetwork`、`pendingNetworkRebuild`、`rebuilding`、`rebuildRetried`、`rebuildAfterReload` 与切网确认代际；重建线程收尾先比代际，不符时只放弃自己的写回，不再把重试意图带进新会话；切网确认回调带投递时代际再校验；`stopNetworkMonitor()` 改为先摘回调再判空（原来没有 callback 时会提前 return，把已投递的重建留到下一次会话）。只补清零仍留着竞态，所以做了代际隔离而不只是清零。
@@ -12,7 +18,7 @@
 > ⑤ **WireGuard 换址自愈**（`wg_tunnel.rs`）：触发只认隧道本身失活——连续 2 次重握手失败且仍有在用连接就摘注册并断开连接，上层重连时重新解析地址、逐个尝试下一个端点；无连接时连续 6 次（约 90 秒）退出空闲隧道。`claim_tunnel` 不再复用失活隧道，`registry_put` 同 key 重建时关闭旧隧道（否则旧 driver 继续向旧地址 rekey，服务端同一 peer 的 endpoint 被两边互顶）。单条 TCP 失败不触发换址。另清理 `netstack.rs` 的 `decide_action_uid` 死代码。
 > ⑥ 内核升级为 nanmen_core-1.17.19；Rust 557 项、壳层 389 项。
 
-## 4.2.3 及前序版本
+## 4.2.4 及前序版本
 
 - WireGuard 按公钥、隧道配置和实际 UDP 地址复用；测速跳过已有活动 peer 的冲突配置，建连和测速共享同一次握手。
 - Android VPN 在停旧隧道前冻结并校验规则快照；重建失败时释放未接管的 TUN 描述符。

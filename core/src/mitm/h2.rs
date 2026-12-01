@@ -96,14 +96,14 @@ fn sanitize_te(headers: &mut HeaderMap) {
     }
 }
 
-fn url_for(host: &str, req: &Request<RecvStream>) -> String {
+fn url_for(host: &str, port: u16, req: &Request<RecvStream>) -> String {
     let path = req
         .uri()
         .path_and_query()
         .map(|p| p.as_str())
         .filter(|p| !p.is_empty())
         .unwrap_or("/");
-    format!("https://{}{}", host, path)
+    super::match_url(host, port, path)
 }
 
 /// 按当前可用流控窗口发送 DATA：不能等窗口攒够整块再写，
@@ -372,6 +372,7 @@ where
         }
     };
 
+    let port = target.port;
     let upstream = Arc::new(UpstreamHandle::new(target, action));
 
     while let Some(next) = conn.accept().await {
@@ -402,6 +403,7 @@ where
                 req,
                 &mut responder,
                 &host,
+                port,
                 &ctx,
                 &state,
                 upstream,
@@ -447,13 +449,14 @@ async fn handle_stream(
     req: Request<RecvStream>,
     responder: &mut Responder,
     host: &str,
+    port: u16,
     ctx: &Arc<Ctx>,
     state: &Arc<MitmState>,
     upstream_handle: Arc<UpstreamHandle>,
     conn_id: u64,
     trace: Arc<ConnTrace>,
 ) -> Result<(), String> {
-    let url = url_for(host, &req);
+    let url = url_for(host, port, &req);
     let hits = state.engine.rules_for(&url);
     let is_head = req.method() == http::Method::HEAD;
     let client_accepts_gzip = accepts_gzip(req.headers());
@@ -540,7 +543,7 @@ async fn handle_stream(
             value: r.replacement.clone(),
         });
     }
-    let script_url = format!("https://{}{}", plan.host, rh.path);
+    let script_url = super::match_url(&plan.host, plan.target.port, &rh.path);
     let (script_disabled_req, script_disabled_resp) = super::script_disable_flags(
         plan.terminal.is_some(),
         plan.request_mock.is_some(),
@@ -969,6 +972,7 @@ async fn handle_stream(
         is_head,
         client_accepts_gzip,
         host,
+        port,
         &path_for_log,
         conn_id,
         ctx,
@@ -1030,6 +1034,7 @@ async fn copy_response(
     is_head: bool,
     client_accepts_gzip: bool,
     host: &str,
+    port: u16,
     path: &str,
     conn_id: u64,
     ctx: &Arc<Ctx>,
@@ -1084,7 +1089,7 @@ async fn copy_response(
                 .iter()
                 .any(|t| ctype.contains(t)));
     // gRPC 只接受 Surge 的 protobuf 字段改写；Loon 的文本/JSON 动作不碰二进制帧。
-    let script_url = format!("https://{}{}", host, path);
+    let script_url = super::match_url(host, port, path);
     let binary_response_scripts = state
         .engine
         .scripts

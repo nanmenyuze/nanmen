@@ -61,13 +61,20 @@ impl WsRules {
         self.rules.is_empty()
     }
 
-    pub fn plan(&self, host: &str, path: &str) -> WsPlan {
+    pub fn plan(&self, host: &str, port: u16, path: &str) -> WsPlan {
         if self.rules.is_empty() {
             return WsPlan::default();
         }
-        let https = format!("https://{}{}", host, path);
-        let wss = format!("wss://{}{}", host, path);
-        let ws = format!("ws://{}{}", host, path);
+        // 三种 scheme 都试：模块既可能按 https 也可能按 wss/ws 写。
+        // URL 统一经 match_url 归一化，端口只在非默认时出现。
+        let base = super::match_url(host, port, path);
+        let tail = base
+            .split_once("://")
+            .map(|(_, t)| t.to_string())
+            .unwrap_or_default();
+        let https = format!("https://{}", tail);
+        let wss = format!("wss://{}", tail);
+        let ws = format!("ws://{}", tail);
         let mut plan = WsPlan::default();
         for rule in &self.rules {
             if !rule.url.is_match(https.as_bytes())
@@ -602,7 +609,7 @@ mod tests {
     #[tokio::test]
     async fn rewrites_text_message_and_remasks_client_frames() {
         let rules = WsRules::parse(&["ws-text-replace https://example.com/ws foo bar".into()]);
-        let plan = rules.plan("example.com", "/ws");
+        let plan = rules.plan("example.com", 443, "/ws");
         assert!(plan.active);
         let mut out = VecWriter::default();
         let mut c2s = Relay::new(true, true);
@@ -619,7 +626,7 @@ mod tests {
     #[tokio::test]
     async fn binary_and_ping_pass_through_unchanged() {
         let rules = WsRules::parse(&["ws-text-replace foo bar".into()]);
-        let plan = rules.plan("example.com", "/ws");
+        let plan = rules.plan("example.com", 443, "/ws");
         let mut out = VecWriter::default();
         let mut s2c = Relay::new(false, true);
         let mut input = frame(true, 0x2, b"foo", false);
@@ -632,7 +639,7 @@ mod tests {
     #[tokio::test]
     async fn oversized_message_flushes_original_frames_then_streams() {
         let rules = WsRules::parse(&["ws-text-replace foo bar".into()]);
-        let plan = rules.plan("example.com", "/ws");
+        let plan = rules.plan("example.com", 443, "/ws");
         let mut out = VecWriter::default();
         let mut c2s = Relay::new(true, true);
         let big = vec![b'a'; WS_MESSAGE_LIMIT + 1];
@@ -645,7 +652,7 @@ mod tests {
     #[tokio::test]
     async fn rewrites_64k_text_frame_and_upstream_frame_is_unmasked() {
         let rules = WsRules::parse(&["ws-text-replace foo bar".into()]);
-        let plan = rules.plan("example.com", "/ws");
+        let plan = rules.plan("example.com", 443, "/ws");
         let mut out = VecWriter::default();
         let mut s2c = Relay::new(false, true);
         let payload = vec![b'f'; 64 * 1024];
@@ -676,7 +683,7 @@ mod tests {
     #[tokio::test]
     async fn block_sends_close_1008() {
         let rules = WsRules::parse(&["ws-block https://example.com/blocked".into()]);
-        let plan = rules.plan("example.com", "/blocked");
+        let plan = rules.plan("example.com", 443, "/blocked");
         assert!(plan.block);
         let mut out = VecWriter::default();
         send_close(&mut out, 1008, false, b"blocked").await.unwrap();
