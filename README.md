@@ -1,6 +1,27 @@
-# 南门 DNS 4.2（内核 1.17.15，versionCode 207）
+# 南门 DNS 4.2.4（内核 1.17.19，versionCode 211）
 
-> **最新版下载**：[APK](https://github.com/nanmenyuze/nanmen/releases/latest/download/NanmenDNS-4.2-official.apk) · [完整源码](https://github.com/nanmenyuze/nanmen/releases/latest/download/NanmenDNS-4.2-source.zip) · [mapping](https://github.com/nanmenyuze/nanmen/releases/latest/download/NanmenDNS-4.2-mapping.zip) · [Release 说明](https://github.com/nanmenyuze/nanmen/releases/latest)
+> **最新版下载**：[APK](https://github.com/nanmenyuze/nanmen/releases/download/v4.2.4/NanmenDNS-4.2.4-official.apk) · [完整源码](https://github.com/nanmenyuze/nanmen/releases/download/v4.2.4/NanmenDNS-4.2.4-source.zip) · [mapping](https://github.com/nanmenyuze/nanmen/releases/download/v4.2.4/NanmenDNS-4.2.4-mapping.zip) · [Release 说明](https://github.com/nanmenyuze/nanmen/releases/tag/v4.2.4)
+>
+> **历史版本**：[4.2](https://github.com/nanmenyuze/nanmen/releases/tag/v4.2) · [4.1.10](https://github.com/nanmenyuze/nanmen/releases/tag/v4.1.10) · [4.1.9](https://github.com/nanmenyuze/nanmen/releases/tag/v4.1.9) · [4.1.8](https://github.com/nanmenyuze/nanmen/releases/tag/v4.1.8) · [全部 Release](https://github.com/nanmenyuze/nanmen/releases)
+
+> 2026-12-01 4.2.4 正式版。这一轮把「审计 → 修法 → 验收」清单里的五处现场缺陷全部落到代码：
+> ① **停机状态残留**（`NamuVpnService.kt`）：`stopVpn()` 在 `++vpnGen` 的同一把 `lifecycleLock` 内清空 `targetNetwork`、`pendingNetworkRebuild`、`rebuilding`、`rebuildRetried`、`rebuildAfterReload` 与切网确认代际；重建线程收尾先比代际，不符时只放弃自己的写回，不再把重试意图带进新会话；切网确认回调带投递时代际再校验；`stopNetworkMonitor()` 改为先摘回调再判空（原来没有 callback 时会提前 return，把已投递的重建留到下一次会话）。只补清零仍留着竞态，所以做了代际隔离而不只是清零。
+> ② **VLESS 半关闭**（`vless.rs`）：残余方向改为 60 秒**无进展**上限，按每次读/写计时、成功转发即续期；`shutdown()` 自身也设上限。半关闭那一刻**已经挂起的那次读**由 watch 唤醒后重发一次带上限的读——只置标志位不够，那一轮读仍是无上限的，而 `should_reap_idle` 明确跳过 closing 连接，等于永久泄漏一对 socket。上限只作用于残余方向，活跃连接的空闲不受影响（SSH/IM 心跳不会被误杀）。
+> ③ **全量模式访问局域网**（`engine.rs`、`config.rs`、设置页）：内核内置局域网直连基线，不用壳层 `excludeRoute(IpPrefix)`（Android 13 才有，12/12L 要另写兼容路径）。判定放在「用户规则一条都没命中」之后、FINAL 之前，显式 `IP-CIDR,10.8.0.0/16,PROXY` 仍可把远端内网交给节点，`global` 模式同样执行。网段取 LAN bypass 口径（10/8、172.16/12、192.168/16、169.254/16、127/8、224/4、fc00::/7、fe80::/10、::1、ff00::/8），不含 100.64/10。新增「局域网直连」开关，默认开。
+> ④ **跨进程回滚**（`ConfigStore.kt`、`NamuVpnService.kt`）：补上冷启动恢复入口——先试用户当前配置，起不来才校验并回退到**同一方案**上次成功落盘的快照（回滚目录是全局的，按 `_profile` 隔离，换方案后不会拿别的方案的节点/规则顶），界面明确提示已回退。落盘仍是同目录原子替换，失败时保留旧文件并记录原因，不 delete 后再 rename。去重改为比较规范化后的完整配置（对象键排序、规则数组保序），键序变化不再被当成新一代把上一代挤掉。
+> ⑤ **WireGuard 换址自愈**（`wg_tunnel.rs`）：触发只认隧道本身失活——连续 2 次重握手失败且仍有在用连接就摘注册并断开连接，上层重连时重新解析地址、逐个尝试下一个端点；无连接时连续 6 次（约 90 秒）退出空闲隧道。`claim_tunnel` 不再复用失活隧道，`registry_put` 同 key 重建时关闭旧隧道（否则旧 driver 继续向旧地址 rekey，服务端同一 peer 的 endpoint 被两边互顶）。单条 TCP 失败不触发换址。另清理 `netstack.rs` 的 `decide_action_uid` 死代码。
+> ⑥ 内核升级为 nanmen_core-1.17.19；Rust 557 项、壳层 389 项。
+
+## 4.2.3 及前序版本
+
+- WireGuard 按公钥、隧道配置和实际 UDP 地址复用；测速跳过已有活动 peer 的冲突配置，建连和测速共享同一次握手。
+- Android VPN 在停旧隧道前冻结并校验规则快照；重建失败时释放未接管的 TUN 描述符。
+- 首次重建完成后重新检查已排队的后续网络，符合切换条件时继续重建。
+- 规则快照清理保留当前与上一代配置引用，重复提交同一配置时保留上一代。
+
+## 4.2.2 及前序版本
+
+> **4.2 发布页**：[APK](https://github.com/nanmenyuze/nanmen/releases/latest/download/NanmenDNS-4.2-official.apk) · [完整源码](https://github.com/nanmenyuze/nanmen/releases/latest/download/NanmenDNS-4.2-source.zip) · [mapping](https://github.com/nanmenyuze/nanmen/releases/latest/download/NanmenDNS-4.2-mapping.zip) · [Release 说明](https://github.com/nanmenyuze/nanmen/releases/latest)
 >
 > **历史版本**：[4.1.10](https://github.com/nanmenyuze/nanmen/releases/tag/v4.1.10) · [4.1.9](https://github.com/nanmenyuze/nanmen/releases/tag/v4.1.9) · [4.1.8](https://github.com/nanmenyuze/nanmen/releases/tag/v4.1.8) · [全部 Release](https://github.com/nanmenyuze/nanmen/releases)
 
@@ -10,7 +31,7 @@
 > ③ **Hysteria2 证书指纹与凭据**（`config.rs`、`hysteria2.rs`、`outbound.rs`、`subscribe.rs`、`Models.kt`）：新增 `pin_sha256`（别名 `pinSHA256`/`pin-sha256`），接受十六进制与冒号分隔两种写法，校验服务端叶证书 DER 的 SHA-256 并覆盖 TLS 握手签名；格式非法直接报错而不是静默放行。导入与分享保留完整的 `username:password`（含 URI 百分号编码字符）。**4.1.10 及更早版本导入过的指纹/用户名密码节点需要用原链接重新导入，订阅节点刷新订阅即可。**
 > ④ **WireGuard 复用与健康检查**（`wg_tunnel.rs`、`wireguard.rs`）：隧道复用前比对握手与接口参数（对端公钥、PSK、内层地址、MTU），参数变了就重握手，不再拿旧隧道硬套。健康检查的 DNS 解析、拨号与 HTTP 请求共用一个超时；`resolve_target_ip()` 让拨号与探测走同一套地址选择，allowed-ips 之外的地址直接给「旁路」诊断，不会把直连 200 当成隧道健康。
 > ⑤ **HTTP/2 与 gRPC 传输**（`h2.rs`、`grpc.rs`）：h2 用 `ResponseStream` 同时驱动上传与响应头，响应头没到也能先上行；遇到 400 时用保留的可重放前缀退回裸 Host，只重试一次。gRPC 解析响应头与 trailers 里的 `grpc-status`，Trailers-Only 响应（错误直接放在首批头）也能把 RPC 错误返回给调用方。
-> ⑥ 内核升级为 nanmen_core-1.17.15；Rust 548 项、壳层 383 项。
+> ⑥ 内核升级为 nanmen_core-1.17.17；Rust 550 项、壳层 384 项。
 
 
 - VPN 内核和状态归当前服务会话所有，旧服务停止回调不能关闭新的连接。配置应用结果按提交版本区分，失败时保留已保存的改动，供检查和重新应用。

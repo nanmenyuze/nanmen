@@ -20,6 +20,9 @@ object NativeCore {
      */
     @JvmStatic external fun nativeCountDnsRules(text: String): Int
     @JvmStatic external fun nativeValidateConfig(configJson: String): Boolean
+
+    /** 上一次启动失败的具体原因（MITM CA / 协议栈），空串表示无。 */
+    @JvmStatic external fun nativeStartError(): String
     @JvmStatic external fun nativeReloadRules(configJson: String): Int
     /** 仅替换一个策略组的运行出口；不重载规则、不重建 TUN。 */
     @JvmStatic external fun nativeSelectNode(group: String, nodeId: String): Boolean

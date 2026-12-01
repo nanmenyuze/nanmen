@@ -62,6 +62,12 @@ pub struct Config {
     pub cn_direct: bool,
     #[serde(default = "default_true")]
     pub block_when_no_node: bool,
+    /// 局域网直连基线：全量模式下 0.0.0.0/0 会把 192.168/10/172.16 一起灌进 TUN，
+    /// 交给节点后 NAS、路由器管理页、打印机、mDNS 必然不可达。
+    /// 默认开；命中位置在「用户规则一条都没命中」之后，显式 IP-CIDR 规则仍可
+    /// 把远端内网交给节点。global 模式同样执行这条基线。
+    #[serde(rename = "lanDirect", default = "default_true")]
+    pub lan_direct: bool,
     /// TUN 模式下的 Fake-IP DNS 应答；dns_only 下强制关闭。
     #[serde(default)]
     pub fake_ip: bool,
@@ -143,6 +149,7 @@ impl Default for Config {
             quic_fallback: true,
             cn_direct: true,
             block_when_no_node: true,
+            lan_direct: true,
             fake_ip: false,
             fake_ip_file: None,
             sniff: true,

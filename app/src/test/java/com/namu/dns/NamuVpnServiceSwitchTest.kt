@@ -97,4 +97,27 @@ class NamuVpnServiceSwitchTest {
             GlobalRuleStore.state = saved
         }
     }
+
+    @Test
+    fun rechecksQueuedThirdNetworkAfterFirstRebuild() {
+        assertEquals(
+            NamuVpnService.NetSwitchDecision.REBUILD_NOW,
+            NamuVpnService.decideNetworkSwitch(
+                pickedIsNull = false,
+                pickedIsCurrent = false,
+                currentUsable = true,
+                queuedTargetConfirmed = true,
+            ),
+        )
+        assertEquals(
+            NamuVpnService.NetSwitchDecision.NONE,
+            NamuVpnService.decideNetworkSwitch(
+                pickedIsNull = false,
+                pickedIsCurrent = true,
+                currentUsable = true,
+                queuedTargetConfirmed = true,
+            ),
+        )
+    }
+
 }

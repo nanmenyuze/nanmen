@@ -1024,6 +1024,8 @@ pub struct RuleEngine {
     cache_misses: AtomicU64,
     final_action: Action,
     cn_direct: bool,
+    /// 局域网/保留网段直连基线（配置开关，默认开）。
+    lan_direct: bool,
     cn_domains: DomainSet,
     skip_proxy: DomainSet,
     cn_ips: Vec<(u32, u32)>,
@@ -1306,6 +1308,7 @@ impl RuleEngine {
 
             final_action,
             cn_direct: cfg.cn_direct,
+            lan_direct: cfg.lan_direct,
             cn_domains,
             skip_proxy,
             cn_ips,
@@ -1862,6 +1865,17 @@ impl RuleEngine {
                 }
             }
         }
+        // 局域网直连基线：全量模式下 0.0.0.0/0 把 10/8、172.16/12、192.168/16 一起
+        // 灌进 TUN，交给节点发起必然超时（NAS、路由器管理页、打印机、mDNS/SSDP）。
+        // 位置在「用户规则一条都没命中」之后：显式 IP-CIDR 规则仍可把远端内网
+        // 交给节点，这条基线只兜底；global 模式同样走到这里。
+        if self.lan_direct && Self::is_lan_or_reserved(&input.ip) {
+            return (
+                Action::Direct,
+                format!("局域网直连基线：{} 属于本机链路地址", input.ip),
+                None,
+            );
+        }
         for r in &self.rules {
             if matches!(r.kind, RuleKind::Final) {
                 let label = self.decision_label(&r.action);
@@ -1883,7 +1897,26 @@ impl RuleEngine {
         (self.final_action.clone(), detail, None)
     }
 
-    fn geo_matches(&self, code: &str, ip: &IpAddr) -> bool {
+/// 局域网/保留网段：这些地址只能由本地链路直达，交给节点必然不可达。
+///
+/// 与 Clash/Surge/Loon 的 LAN bypass 同口径：RFC1918 私网、回环、链路本地、
+/// 组播，以及 IPv6 的回环/唯一本地/链路本地/组播。不含 100.64/10（运营商
+/// NAT 段）——部分蜂窝网络用它做寻址，误判直连会绕过隧道。
+fn is_lan_or_reserved(ip: &IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            v4.is_private() || v4.is_loopback() || v4.is_link_local() || v4.is_multicast()
+        }
+        IpAddr::V6(v6) => {
+            v6.is_loopback()
+                || v6.is_unique_local()
+                || v6.is_unicast_link_local()
+                || v6.is_multicast()
+        }
+    }
+}
+
+fn geo_matches(&self, code: &str, ip: &IpAddr) -> bool {
         let IpAddr::V4(v4) = ip else {
             // 当前两库都只编 IPv4；IPv6 目标不能冒充命中。
             return false;
@@ -2845,6 +2878,92 @@ mod tests {
         });
         // 对照：普通规则模式下 final=proxy 保持原样，由运行时无节点兜底处理。
         assert!(matches!(a, Action::Proxy), "实际 {:?}", a);
+    }
+
+    /// 局域网直连基线：全量模式（global）下未命中任何规则的内网地址必须直连。
+    /// 交给节点时 NAS/路由器管理页/打印机必然超时，这是全量模式最常被报的「断内网」。
+    #[test]
+    fn lan_baseline_direct_in_global_mode() {
+        let mut cfg = Config::default();
+        cfg.mode = "global".into();
+        cfg.final_policy = "proxy".into();
+        let engine = RuleEngine::from_config(&cfg);
+        for ip in [
+            "192.168.1.1",
+            "10.10.10.53",
+            "172.20.3.4",
+            "169.254.7.7",
+            "127.0.0.1",
+            "224.0.0.251",
+        ] {
+            let (action, why) = engine.decide_detail(None, ip.parse().unwrap(), 80, ConnKind::Tcp);
+            assert!(
+                matches!(action, Action::Direct),
+                "{} 在全局模式下应走局域网直连基线，实际 {:?}（{}）",
+                ip,
+                action,
+                why
+            );
+            assert!(why.contains("局域网直连基线"), "归因应写明基线：{}", why);
+        }
+        for ip in ["fc00::1", "fe80::1", "::1", "ff02::fb"] {
+            let (action, _) = engine.decide_detail(None, ip.parse().unwrap(), 80, ConnKind::Tcp);
+            assert!(
+                matches!(action, Action::Direct),
+                "{} 应直连，实际 {:?}",
+                ip,
+                action
+            );
+        }
+        // 公网地址不受基线影响。
+        let (public, _) = engine.decide_detail(None, "1.2.3.4".parse().unwrap(), 80, ConnKind::Tcp);
+        assert!(matches!(public, Action::Proxy), "公网地址应继续走节点");
+    }
+
+    /// 显式规则优先：把远端内网交给节点是合法需求（公司内网经节点回源）。
+    #[test]
+    fn explicit_rule_still_routes_lan_through_node() {
+        let cfg = Config {
+            mode: "global".into(),
+            final_policy: "proxy".into(),
+            rules: vec![crate::config::RuleConf {
+                kind: "IP-CIDR".into(),
+                value: "10.8.0.0/16".into(),
+                action: "PROXY".into(),
+                source: Some("手写".into()),
+                meta: None,
+                no_resolve: false,
+            }],
+            ..Config::default()
+        };
+        let engine = RuleEngine::from_config(&cfg);
+        let (inside, _) = engine.decide_detail(None, "10.8.1.9".parse().unwrap(), 443, ConnKind::Tcp);
+        assert!(
+            matches!(inside, Action::Proxy),
+            "显式 IP-CIDR 应把远端内网交给节点，实际 {:?}",
+            inside
+        );
+        let (outside, _) =
+            engine.decide_detail(None, "10.9.1.9".parse().unwrap(), 443, ConnKind::Tcp);
+        assert!(
+            matches!(outside, Action::Direct),
+            "未被显式规则覆盖的内网仍走基线，实际 {:?}",
+            outside
+        );
+    }
+
+    #[test]
+    fn lan_baseline_can_be_disabled() {
+        let cfg = Config {
+            mode: "global".into(),
+            final_policy: "proxy".into(),
+            lan_direct: false,
+            ..Config::default()
+        };
+        let engine = RuleEngine::from_config(&cfg);
+        let (action, _) =
+            engine.decide_detail(None, "192.168.1.1".parse().unwrap(), 80, ConnKind::Tcp);
+        assert!(matches!(action, Action::Proxy), "关闭后应回到最终策略");
     }
 
     #[test]

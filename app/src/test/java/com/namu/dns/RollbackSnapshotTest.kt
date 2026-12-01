@@ -4,6 +4,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -28,7 +29,7 @@ class RollbackSnapshotTest {
     fun frozenJsonKeepsOldRuleContentAfterFileOverwritten() {
         val live = File(tmp.root, "rules").apply { mkdirs() }.resolve("ads.rules")
         live.writeText("example.com\n")
-        val frozenJson = ConfigStore.freezeRollbackRules(File(tmp.root, "rollback"), nativeJson(live))
+        val frozenJson = ConfigStore.freezeRollbackRules(File(tmp.root, "rollback"), nativeJson(live))!!
 
         // 新版覆盖同一个规则文件路径
         live.writeText("newexample.com\n")
@@ -46,17 +47,113 @@ class RollbackSnapshotTest {
     fun freezingTwiceReusesSnapshotWithSameContent() {
         val live = File(tmp.root, "ads.rules").apply { writeText("a.com\n") }
         val dir = File(tmp.root, "rollback")
-        val first = ConfigStore.freezeRollbackRules(dir, nativeJson(live))
-        val second = ConfigStore.freezeRollbackRules(dir, nativeJson(live))
+        val first = ConfigStore.freezeRollbackRules(dir, nativeJson(live))!!
+        val second = ConfigStore.freezeRollbackRules(dir, nativeJson(live))!!
         assertEquals(first, second)
         assertEquals(1, dir.listFiles { f -> f.name.endsWith(".rule") }?.size)
     }
 
     @Test
-    fun missingRuleFileFallsBackToOriginalPath() {
+    fun commitKeepsFilesReferencedByActiveAndNewJson() {
+        val dir = File(tmp.root, "rollback").apply { mkdirs() }
+        // 造 60 份互不相同的快照文件（模拟长期使用）
+        val files = (0 until 60).map { i ->
+            File(dir, "old$i.rule").apply {
+                writeText("rule-$i\n")
+                setLastModified(1_000_000L + i)
+            }
+        }
+        val oldest = files.first().absolutePath
+        val activeJson = JSONObject().put("ads_files", JSONArray().put(oldest)).toString()
+        ConfigStore.commitRollback(dir, activeJson)
+
+        // 新配置引用最新一份；提交后 old0（当前生效）与新引用都必须还在
+        val newest = files.last().absolutePath
+        val nextJson = JSONObject().put("ads_files", JSONArray().put(newest)).toString()
+        ConfigStore.commitRollback(dir, nextJson)
+        assertTrue("当前生效的引用不能被清理", File(oldest).isFile)
+        assertTrue("新配置的引用不能被清理", File(newest).isFile)
+        assertTrue("无人引用的旧快照应被回收", files.size > dir.listFiles { f -> f.name.endsWith(".rule") }!!.size)
+    }
+
+    @Test
+    fun previousRulesSurviveFullSnapshotBudgetAndDuplicateCommit() {
+        val dir = File(tmp.root, "rollback").apply { mkdirs() }
+        val previous = File(dir, "previous.rule").apply { writeText("previous") }
+        ConfigStore.commitRollback(dir, nativeJson(previous))
+        val current = (0 until 49).map { i ->
+            File(dir, "current-$i.rule").apply { writeText("rule-$i") }
+        }
+        val currentJson = JSONObject().put("ads_files", JSONArray(current.map { it.absolutePath })).toString()
+        ConfigStore.commitRollback(dir, currentJson)
+        ConfigStore.commitRollback(dir, currentJson)
+        assertTrue(previous.isFile)
+        assertTrue(current.all { it.isFile })
+
+        val next = File(dir, "next.rule").apply { writeText("next") }
+        ConfigStore.commitRollback(dir, nativeJson(next))
+        assertFalse(previous.exists())
+        assertTrue(current.all { it.isFile })
+        assertTrue(next.isFile)
+    }
+
+    @Test
+    fun duplicateDetectionIgnoresKeyOrderButKeepsPreviousGeneration() {
+        // 键序不同、语义相同不能算新一代：否则真正的上一代会被同名配置顶掉，
+        // 更早一代的引用随之失去保护（prune 按引用名单清理）。
+        val dir = File(tmp.root, "rollback").apply { mkdirs() }
+        val previous = File(dir, "prev.rule").apply { writeText("prev") }
+        ConfigStore.commitRollback(dir, nativeJson(previous), "方案A")
+        val current = File(dir, "cur.rule").apply { writeText("cur") }
+        val a = JSONObject().apply {
+            put("ads_files", JSONArray().put(current.absolutePath))
+            put("mtu", 9000)
+        }
+        ConfigStore.commitRollback(dir, a.toString(), "方案A")
+        // 同样的内容，键序换一下再提交一次
+        val b = JSONObject().apply {
+            put("mtu", 9000)
+            put("ads_files", JSONArray().put(current.absolutePath))
+        }
+        ConfigStore.commitRollback(dir, b.toString(), "方案A")
+
+        val active = JSONObject(File(dir, "active.json").readText())
+        val keptPrevious = active.optJSONObject("_rollback_previous")
+        assertTrue("键序变化被误判成新一代，上一代丢了", keptPrevious != null)
+        val kept = keptPrevious!!.getJSONArray("ads_files").getString(0)
+        assertEquals("上一代必须是真正的上一份配置", previous.absolutePath, kept)
+    }
+
+    @Test
+    fun rollbackSnapshotRestoresOnlyForSameProfile() {
+        val dir = File(tmp.root, "rollback").apply { mkdirs() }
+        val nodes = JSONArray().put(JSONObject().put("name", "节点"))
+        val json = JSONObject().apply {
+            put("nodes", nodes)
+            put("mode", "rule")
+        }.toString()
+        ConfigStore.commitRollback(dir, json, "方案A")
+
+        val same = ConfigStore.loadRollbackSnapshot(dir, "方案A")
+        assertEquals("rule", same?.optString("mode"))
+        assertFalse("内部标记不能带进内核配置", same!!.has("_profile") || same.has("_rollback_previous"))
+        assertNull(
+            "换方案后不能把别的方案的节点/规则当成上次成功配置",
+            ConfigStore.loadRollbackSnapshot(dir, "方案B"),
+        )
+    }
+
+    @Test
+    fun rollbackSnapshotWithoutNodesIsRejected() {
+        val dir = File(tmp.root, "rollback").apply { mkdirs() }
+        ConfigStore.commitRollback(dir, JSONObject().put("mode", "rule").toString(), "方案A")
+        assertNull(ConfigStore.loadRollbackSnapshot(dir, "方案A"))
+    }
+
+    @Test
+    fun missingRuleFileAbortsFreeze() {
+        // 不能悄悄回退到原路径：后续订阅更新会改掉「回滚」实际加载的内容。
         val missing = File(tmp.root, "gone.rules")
-        val json = ConfigStore.freezeRollbackRules(File(tmp.root, "rollback"), nativeJson(missing))
-        assertEquals(missing.absolutePath, JSONObject(json).getJSONArray("ads_files").getString(0))
-        assertTrue(File(tmp.root, "rollback").isDirectory)
+        assertNull(ConfigStore.freezeRollbackRules(File(tmp.root, "rollback"), nativeJson(missing)))
     }
 }

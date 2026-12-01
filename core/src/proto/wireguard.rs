@@ -717,16 +717,29 @@ pub fn params(node: &Node) -> io::Result<WgParams> {
     let secret = StaticSecret::from(secret_bytes);
     let local_public =
         base64::engine::general_purpose::STANDARD.encode(PublicKey::from(&secret).as_bytes());
-    // allowed-ips 决定哪些目标该走隧道；缺省按 Clash 语义视为全量。
-    let allowed = node
-        .allowed_ips
-        .as_deref()
-        .map(|s| {
-            s.split(|c| c == ',' || c == ';' || c == ' ')
-                .filter_map(Cidr::parse)
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
+    // allowed-ips 决定哪些目标该走隧道。
+    // 只有「没填」才按 Clash 语义视为全量；显式填了但解析失败必须报错——
+    // 旧逻辑把非法项直接丢掉，空列表又当全量，写错 10.0.0.0/33 会把全部流量塞进隧道。
+    let allowed = match node.allowed_ips.as_deref().map(str::trim) {
+        None | Some("") => Vec::new(),
+        Some(text) => {
+            let mut out = Vec::new();
+            for part in text
+                .split(|c| c == ',' || c == ';' || c == ' ')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let cidr = Cidr::parse(part).ok_or_else(|| {
+                    io_err(format!("WireGuard allowed-ips 含非法网段：{part}"))
+                })?;
+                out.push(cidr);
+            }
+            if out.is_empty() {
+                return Err(io_err("WireGuard allowed-ips 填写后没有任何可用网段"));
+            }
+            out
+        }
+    };
     Ok(WgParams {
         peer_public: PublicKey::from(peer_bytes),
         local_secret: secret,
@@ -811,7 +824,7 @@ pub async fn connect(node: &Node, mut target: Target) -> io::Result<BoxStream> {
         // 出现「按 A 判直连、却连到 B」的错配。SNI/Host 由上层用域名提供。
         return crate::outbound::tcp_connect(&target.ip.to_string(), target.port).await;
     }
-    super::wg_tunnel::connect(node, target, epoch).await
+    super::wg_tunnel::connect_with_params(node, &p, target, epoch, false).await
 }
 
 #[cfg(test)]

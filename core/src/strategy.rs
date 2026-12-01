@@ -1236,6 +1236,14 @@ impl HealthRegistry {
         }
     }
 
+    /// 节点连接参数变了：旧健康状态作废，避免「新端口没测过却被标健康」。
+    pub fn forget(&self, node: &str) {
+        self.inner
+            .write()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(node);
+    }
+
     pub fn availability_with_defaults(&self, node: &str, transport: Transport) -> Availability {
         self.availability(node, transport, 3, 2)
     }
@@ -1331,6 +1339,9 @@ pub async fn run_health_loop(
         }
         let set = strategy.read().unwrap_or_else(|p| p.into_inner()).clone();
         let node_list = nodes.read().unwrap_or_else(|p| p.into_inner()).clone();
+        // 任务里必须重新读「当前」节点表：克隆出来的旧列表检测不到测速期间
+        // 用户改端口/密码，旧结果会把新配置标成健康。
+        let nodes_lock = Arc::clone(&nodes);
         for target in set.health_targets() {
             let due = last_run
                 .get(&target.group)
@@ -1345,6 +1356,7 @@ pub async fn run_health_loop(
                 continue;
             }
             let nodes_for_group = node_list.clone();
+            let nodes_for_write = Arc::clone(&nodes_lock);
             let health_for_group = health.clone();
             let target_for_group = target.clone();
             tokio::spawn(async move {
@@ -1353,6 +1365,9 @@ pub async fn run_health_loop(
                     else {
                         continue;
                     };
+                    // 结果绑定到「这次探测用的节点快照」：期间用户改了端口/密码，
+                    // 旧端口随后返回的成功不能写成新配置的健康状态。
+                    let snapshot = serde_json::to_string(&node).unwrap_or_default();
                     let started = Instant::now();
                     let result = outbound::probe_node(
                         &node,
@@ -1360,15 +1375,43 @@ pub async fn run_health_loop(
                         target_for_group.timeout,
                     )
                     .await;
-                    // Bypass 是「这次根本没测到隧道」（allowed-ips 之外按业务直连），
-                    // 不是节点故障：既不算健康，也不能累计失败把正常分流节点剔除。
-                    if matches!(&result, Err(e) if e.kind == outbound::ProbeFail::Bypass) {
+                    // Bypass / Skipped 都不是节点故障：前者是目标不在 allowed-ips，
+                    // 后者是与在线隧道共用 peer 但配置不同（已主动跳过）。
+                    // 既不算健康，也不能累计失败把正常分流节点剔除。
+                    if matches!(
+                        &result,
+                        Err(e) if matches!(
+                            e.kind,
+                            outbound::ProbeFail::Bypass | outbound::ProbeFail::Skipped
+                        )
+                    ) {
+                        let why = match &result {
+                            Err(e) if e.kind == outbound::ProbeFail::Bypass => {
+                                "测速目标不经隧道（Bypass）"
+                            }
+                            _ => "与在线 WireGuard 隧道共用 peer，已跳过",
+                        };
                         crate::logging::info(
                             "strategy",
                             format!(
-                                "策略组 {} 健康检查跳过：{} 的测速目标不经隧道（Bypass）",
-                                target_for_group.group, name
+                                "策略组 {} 健康检查跳过：{}，{}",
+                                target_for_group.group, name, why
                             ),
+                        );
+                        continue;
+                    }
+                    // 与写入同一个临界区：持节点表读锁做「版本核对 + record」，
+                    // 热重载替换节点表要拿写锁，无法在校验之后插进来。
+                    let guard = nodes_for_write.read().unwrap_or_else(|p| p.into_inner());
+                    let unchanged = guard
+                        .iter()
+                        .find(|n| n.name == name)
+                        .map(|n| serde_json::to_string(n).unwrap_or_default() == snapshot)
+                        .unwrap_or(false);
+                    if !unchanged {
+                        crate::logging::info(
+                            "strategy",
+                            format!("节点 {name} 配置在测速期间已变更，丢弃本次结果"),
                         );
                         continue;
                     }
@@ -1387,6 +1430,7 @@ pub async fn run_health_loop(
                         target_for_group.recovery_threshold,
                         crate::stats::now_ms(),
                     );
+                    drop(guard);
                     if !ok {
                         crate::logging::warn(
                             "strategy",

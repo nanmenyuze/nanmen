@@ -106,6 +106,43 @@ fn to_jstring(env: &mut JNIEnv, text: String) -> jstring {
 }
 
 /// Validate the same payload accepted by nativeStart without changing the running engine.
+/// 启动失败的具体原因：壳层拿不到细节时只能提示「VPN 建立失败」，
+/// MITM CA 这类可修复问题必须能把原因带到界面上。
+static LAST_START_ERROR: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+fn set_start_error(msg: impl Into<String>) {
+    *LAST_START_ERROR.lock().unwrap_or_else(|e| e.into_inner()) = Some(msg.into());
+}
+
+/// 每次 JNI 入口先清空：上一次 CA 失败的文案不能被这一次 JSON 解析失败顶出来。
+fn clear_start_error() {
+    *LAST_START_ERROR.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
+/// 预检、冷启动、热重载共用的 WireGuard 校验（拨号层另有防御性检查）。
+fn validate_wireguard_nodes(cfg: &Config) -> Result<(), String> {
+    for node in &cfg.nodes {
+        if node.kind.eq_ignore_ascii_case("wireguard") || node.kind.eq_ignore_ascii_case("wg") {
+            crate::proto::wireguard::params(node)
+                .map_err(|e| format!("WireGuard 节点 {} 配置无效：{}", node.name, e))?;
+        }
+    }
+    Ok(())
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_namu_dns_NativeCore_nativeStartError<'local>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+) -> jstring {
+    let msg = LAST_START_ERROR
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take()
+        .unwrap_or_default();
+    to_jstring(&mut env, msg)
+}
+
 #[no_mangle]
 pub extern "system" fn Java_com_namu_dns_NativeCore_nativeValidateConfig<'local>(
     mut env: JNIEnv<'local>,
@@ -113,11 +150,35 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeValidateConfig<'local>
     config_json: JString<'local>,
 ) -> jboolean {
     let result = catch_unwind(AssertUnwindSafe(|| {
+        clear_start_error();
         let Some(json) = read_string(&mut env, &config_json) else {
             return false;
         };
         match config::parse_lenient(&json) {
-            Ok(_) => true,
+            Ok(cfg) => {
+                // 冷启动/切网重建/热重载共用同一套 MITM 校验：启用 MITM 且确有
+                // 解密域名时，CA 不可用必须在这里就拒绝，而不是拆完旧 TUN 才发现。
+                let mitm = crate::mitm::MitmState::build(&cfg.mitm);
+                if mitm.ca_unavailable() {
+                    logging::error(
+                        "mitm",
+                        "配置校验失败：启用 MITM 且存在解密域名，但 CA 不可用（重新生成或导入 CA）",
+                    );
+                    set_start_error("MITM 证书加载失败：请重新生成或导入 CA");
+                    false
+                } else {
+                    // 预检 / 冷启动 / 热重载共用同一套判断：
+                    // 显式写错的 allowed-ips 必须在这里拒绝，不能等到拨号才发现。
+                    match validate_wireguard_nodes(&cfg) {
+                        Ok(()) => true,
+                        Err(e) => {
+                            logging::error("core", format!("配置校验失败: {e}"));
+                            set_start_error(e);
+                            false
+                        }
+                    }
+                }
+            }
             Err(e) => {
                 logging::error(
                     "core",
@@ -138,6 +199,7 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeStart<'local>(
     config_json: JString<'local>,
 ) -> jboolean {
     let result = catch_unwind(AssertUnwindSafe(|| -> bool {
+        clear_start_error();
         let json = match read_string(&mut env, &config_json) {
             Some(s) => s,
             None => return false,
@@ -161,6 +223,12 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeStart<'local>(
                 json.len()
             ),
         );
+        // 停止旧内核之前先校验：非法网段不能以「配置已应用」的姿态活到拨号。
+        if let Err(e) = validate_wireguard_nodes(&cfg) {
+            logging::error("core", format!("配置校验失败: {e}"));
+            set_start_error(e);
+            return false;
+        }
         if fd <= 0 {
             logging::error("core", "无效的 TUN fd");
             return false;
@@ -263,6 +331,19 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeStart<'local>(
         let mitm_state = Arc::new(std::sync::RwLock::new(Arc::new(
             mitm::MitmState::build_with_stats(&cfg.mitm, Some(stats.clone())),
         )));
+        // 冷启动不能「先报成功、再发现没解密」：与热重载同一判据。
+        if mitm_state
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .ca_unavailable()
+        {
+            logging::error(
+                "mitm",
+                "启动失败：启用 MITM 且存在解密域名，但 CA 不可用（重新生成或导入 CA）",
+            );
+            set_start_error("MITM 证书加载失败：请重新生成或导入 CA");
+            return false;
+        }
         // 壳层可能在 nativeStart 之前就下发过 UID 表（服务启动顺序不保证），
         // 这里把最后一份 pending 表应用到新会话，避免刚启动的窗口期 UID 规则失效。
         let uid_map = Arc::new(std::sync::RwLock::new(crate::uidmap::UidMap::default()));
@@ -332,7 +413,7 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeStart<'local>(
             cron::run_cron_loop(cron_shutdown, cron_mitm).await;
         });
         // 等协议栈真正就绪再返回 true，避免界面先显示「已连接」但流量还没人接。
-        // fd 无效时 `netstack::run` 会立刻返回 Err：这种情况必须判启动失败，
+        // 每轮 10ms、最多 300 轮（约 3s）；fd 无效时 `netstack::run` 会立刻返回 Err：这种情况必须判启动失败，
         // 不能靠「超时就先当成功」把控制权交回壳层（否则界面显示已连接、流量无人处理）。
         let mut waited = 0u32;
         while !netstack::STACK_READY.load(Ordering::Acquire) && waited < 300 {
@@ -343,12 +424,13 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeStart<'local>(
             waited += 10;
         }
         if !netstack::STACK_READY.load(Ordering::Acquire) {
+            set_start_error("协议栈未能启动（TUN 无效或被系统回收）");
             logging::error(
                 "core",
                 if stack_task.is_finished() {
                     "协议栈在就绪前退出（TUN 无效或注册失败），启动失败"
                 } else {
-                    "协议栈 300ms 内未就绪，启动失败"
+                    "协议栈 3s 内未就绪，启动失败"
                 },
             );
             // 不登记 ENGINE：调用方拿到 false 会走启动失败流程，runtime 随栈退出停止。
@@ -864,6 +946,7 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeReloadRules<'local>(
     config_json: JString<'local>,
 ) -> jint {
     let result = catch_unwind(AssertUnwindSafe(|| -> jint {
+        clear_start_error();
         let json = match read_string(&mut env, &config_json) {
             Some(s) => s,
             None => return 0,
@@ -882,6 +965,11 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeReloadRules<'local>(
                 return -2;
             }
         };
+        if let Err(e) = validate_wireguard_nodes(&cfg) {
+            logging::error("core", format!("热重载配置校验失败: {e}"));
+            set_start_error(e);
+            return -2;
+        }
         let guard = match ENGINE.lock() {
             Ok(g) => g,
             Err(p) => p.into_inner(),
@@ -992,6 +1080,21 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeReloadRules<'local>(
         // 运行配置/节点/选中线路一并热更：sniff、无节点策略、节点参数修改
         // 都走热重载路径，只换 DNS/规则引擎会让这些改动静默失效。
         if let Ok(mut n) = engine.ctx.nodes.write() {
+            // 连接参数（地址/端口/密码/UUID/传输）变了的节点，旧健康记录作废：
+            // 否则新配置从没测过，却继承旧端口的「健康」结论。
+            for old in n.iter() {
+                let changed = cfg
+                    .nodes
+                    .iter()
+                    .find(|x| x.name == old.name)
+                    .map(|x| {
+                        serde_json::to_string(old).ok() != serde_json::to_string(x).ok()
+                    })
+                    .unwrap_or(true);
+                if changed {
+                    engine.ctx.health.forget(&old.name);
+                }
+            }
             *n = Arc::new(cfg.nodes.clone());
         }
         if let Ok(mut s) = engine.ctx.selected.write() {
@@ -1356,13 +1459,13 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeVersion<'local>(
     mut env: JNIEnv<'local>,
     _class: JClass<'local>,
 ) -> jstring {
-    to_jstring(&mut env, "1.17.15".into())
+    to_jstring(&mut env, "1.17.19".into())
 }
 
 /// 给发布产物做独立校验用：即使 JNI 入口被裁剪，`llvm-strings` 仍能在
-/// libnanmen_core.so 里读到 `nanmen_core-1.17.15`，不必只信清单文件。
+/// libnanmen_core.so 里读到 `nanmen_core-1.17.19`，不必只信清单文件。
 #[no_mangle]
-pub static NAMU_CORE_VERSION: [u8; 19] = *b"nanmen_core-1.17.15";
+pub static NAMU_CORE_VERSION: [u8; 19] = *b"nanmen_core-1.17.19";
 
 #[cfg(test)]
 mod rule_test_transport_tests {

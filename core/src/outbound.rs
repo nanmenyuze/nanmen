@@ -648,6 +648,8 @@ pub enum ProbeFail {
     Parse,
     /// 目标不在 WireGuard 的 allowed-ips 内：流量按规则直连，测速结果不能代表隧道。
     Bypass,
+    /// 与在线隧道共用 peer 但配置不同：按约定跳过，不计入节点失败率。
+    Skipped,
 }
 
 impl ProbeFail {
@@ -660,6 +662,7 @@ impl ProbeFail {
             ProbeFail::Proxy => "proxy",
             ProbeFail::Parse => "parse",
             ProbeFail::Bypass => "bypass",
+            ProbeFail::Skipped => "skipped",
         }
     }
 }
@@ -696,7 +699,9 @@ impl std::fmt::Display for ProbeError {
 /// 把代理/拨号层的 io::Error 归类：超时→timeout，节点/策略配置→proxy，其余→connect。
 fn classify_proxy_err(e: io::Error) -> ProbeError {
     let m = e.to_string();
-    let kind = if m.contains("超时") {
+    let kind = if e.get_ref().is_some_and(|cause| cause.is::<crate::proto::wg_tunnel::ProbeConflict>()) {
+        ProbeFail::Skipped
+    } else if m.contains("超时") {
         ProbeFail::Timeout
     } else if m.contains("节点") || m.contains("策略") || m.contains("订阅") {
         ProbeFail::Proxy
@@ -747,7 +752,8 @@ pub async fn probe_node(node: &Node, url: &str, timeout: Duration) -> Result<u16
             port,
             domain: Some(host.clone()),
         };
-        if node.kind.eq_ignore_ascii_case("wireguard") || node.kind.eq_ignore_ascii_case("wg") {
+        let stream = if node.kind.eq_ignore_ascii_case("wireguard") || node.kind.eq_ignore_ascii_case("wg") {
+            let epoch = crate::proto::wg_tunnel::epoch_now();
             let params = crate::proto::wireguard::params(node).map_err(classify_proxy_err)?;
             // DNS 也计入探测时限。任何解析错误都结束探测，禁止回到普通拨号的直连路径。
             let ip = crate::proto::wireguard::resolve_target_ip(&params, &target)
@@ -760,8 +766,10 @@ pub async fn probe_node(node: &Node, url: &str, timeout: Duration) -> Result<u16
                 ));
             }
             target.ip = ip;
-        }
-        let stream = proxy(node, target).await.map_err(classify_proxy_err)?;
+            crate::proto::wg_tunnel::connect_with_params(node, &params, target, epoch, true).await
+        } else {
+            proxy(node, target).await
+        }.map_err(classify_proxy_err)?;
         let mut stream: BoxStream = if https {
             wrap_tls(stream, &host, false)
                 .await

@@ -214,7 +214,7 @@ pub async fn connect(node: &Node, target: Target) -> io::Result<BoxStream> {
     // 官方 anytls-go：cmdSYN 不携带 data，目标地址是 Stream 的第一份数据（PSH）。
     // 把地址塞进 SYN 会被服务端忽略，随后的应用数据会被当成 SOCKS5 地址解析，
     // 服务端报 `ReadAddrPort: unknown address family` 后断流（本机互操作实测复现）。
-    let settings = format!("v=2\nclient=南门DNS/4.2\npadding-md5={}", padding_md5());
+    let settings = format!("v=2\nclient=南门DNS/4.2.3\npadding-md5={}", padding_md5());
     let addr = encode_socks_addr(&target)?;
     let mut first = Vec::with_capacity(7 + settings.len() + 7 + 7 + addr.len());
     put_frame(&mut first, CMD_SETTINGS, 0, settings.as_bytes())?;

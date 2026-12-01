@@ -98,6 +98,51 @@ async fn vless_half_close_reaches_h2_end_stream() {
     server.abort();
 }
 
+/// 服务端先结束下行（响应方向 EOF）时，客户端的上行不能被一起关掉。
+/// 用普通 TLS TCP 的 VLESS：这条路径正是 4.2 只修了反方向的现场。
+#[tokio::test]
+async fn vless_keeps_upload_after_downstream_eof() {
+    let (node, listener, acceptor) = local_h2().await;
+    let mut node = node;
+    node.transport = None;
+
+    let server = tokio::spawn(async move {
+        let (socket, _) = listener.accept().await.unwrap();
+        let stream = acceptor.accept(socket).await.unwrap();
+        let (mut rd, mut wr) = tokio::io::split(stream);
+        // 先结束下行方向，再继续收上行。
+        wr.write_all(b"\0\0WORLD").await.unwrap();
+        wr.shutdown().await.unwrap();
+        let mut uploaded = 0usize;
+        let mut buf = [0u8; 4096];
+        loop {
+            let n = rd.read(&mut buf).await.unwrap_or(0);
+            if n == 0 {
+                break;
+            }
+            uploaded += n;
+        }
+        assert!(uploaded > 32 * 1024, "服务端应能继续收到上行数据: {uploaded}");
+    });
+
+    timeout(Duration::from_secs(5), async {
+        let mut stream = vless::connect(&node, target()).await.unwrap();
+        stream.write_all(b"hello").await.unwrap();
+        let mut reply = [0u8; 5];
+        stream.read_exact(&mut reply).await.unwrap();
+        assert_eq!(&reply, b"WORLD");
+        // 下行已 EOF：此时继续上传必须被接受，不能报 BrokenPipe。
+        stream
+            .write_all(&vec![b'x'; 64 * 1024])
+            .await
+            .expect("下行结束后上行仍应可用");
+        stream.shutdown().await.unwrap();
+    })
+    .await
+    .expect("下行 EOF 后上行应保留");
+    server.abort();
+}
+
 /// gRPC 拒绝要沿着桥接层回到调用方，不能变成「正常 EOF、零字节」。
 #[tokio::test]
 async fn vless_propagates_grpc_rejection() {

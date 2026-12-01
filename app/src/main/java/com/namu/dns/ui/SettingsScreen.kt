@@ -265,9 +265,18 @@ fun AdvancedSettingsScreen(onRestart: () -> Unit) {
                 title = "QUIC 自动回落",
                 subtitle = "UDP 443 持续无响应时，由应用尝试回退 TCP",
                 checked = cfg.quicFallback,
-                showDivider = false,
+                showDivider = true,
             ) {
                 container.settings.update { current -> current.copy(quicFallback = it) }
+                if (container.runtime.current().connected) onRestart()
+            }
+            SwitchRow(
+                title = "局域网直连",
+                subtitle = "内网地址（10/172.16/192.168/链路本地）不进节点；显式规则仍可覆盖",
+                checked = cfg.lanDirect,
+                showDivider = false,
+            ) {
+                container.settings.update { current -> current.copy(lanDirect = it) }
                 if (container.runtime.current().connected) onRestart()
             }
         }

@@ -338,6 +338,8 @@ object ConfigStore {
         root.put("bbr", cfg.bbr)
         root.put("tun_rx_checksum_verify", cfg.tunRxChecksumVerify)
         root.put("quicFallback", cfg.quicFallback)
+        // 局域网直连基线：内核在「用户规则全都没命中」之后判定，显式规则仍优先。
+        root.put("lanDirect", cfg.lanDirect)
         root.put("block_dot", true)
         // 「system」表示手机当前底层网络的 DNS；下发前转成内核可用的 UDP 地址。
         val sysDns = SystemDns.selection(context)
@@ -718,63 +720,164 @@ object ConfigStore {
      * 二进制段表（geoip/asn/cnip）与 cn_domains 不进快照：它们由规则同步
      * 整体替换、体积大，回滚语义在验收说明里单独标注。
      */
-    fun freezeRollbackRules(context: Context, json: String): String =
+    fun freezeRollbackRules(context: Context, json: String): String? =
         freezeRollbackRules(File(context.filesDir, "rollback"), json)
 
-    /** 纯文件版本：便于单测覆盖「旧 JSON 不能指向被覆盖后的规则文件」。 */
-    internal fun freezeRollbackRules(snapshotDir: File, json: String): String {
+    /**
+     * 纯文件版本：便于单测覆盖「旧 JSON 不能指向被覆盖后的规则文件」。
+     * 任何一步失败（目录不可写、读不到规则、临时文件写不成）都返回 null，
+     * 由调用方中止本次应用——绝不能悄悄回退到原路径，否则后续订阅更新
+     * 会改掉「回滚」实际加载的内容。
+     */
+    internal fun freezeRollbackRules(snapshotDir: File, json: String): String? {
         return try {
             val root = JSONObject(json)
             val files = root.optJSONArray("ads_files") ?: return json
             val labels = root.optJSONObject("ads_file_labels")
-            val dir = snapshotDir.apply { mkdirs() }
+            if (!snapshotDir.isDirectory && !snapshotDir.mkdirs()) return null
             val frozen = JSONArray()
             val frozenLabels = JSONObject()
             for (i in 0 until files.length()) {
                 val path = files.optString(i, "")
+                if (path.isEmpty()) {
+                    frozen.put(path)
+                    continue
+                }
                 val src = File(path)
-                if (path.isEmpty() || !src.isFile) {
-                    frozen.put(path)
-                    continue
-                }
-                val digest = runCatching {
-                    java.security.MessageDigest.getInstance("SHA-256")
-                        .digest(src.readBytes())
-                        .joinToString("") { "%02x".format(it) }
-                }.getOrNull()
-                if (digest == null) {
-                    frozen.put(path)
-                    continue
-                }
-                val dst = File(dir, "$digest.rule")
-                if (!dst.isFile || dst.length() != src.length()) {
-                    val tmp = File(dir, "$digest.tmp")
-                    runCatching {
-                        src.copyTo(tmp, overwrite = true)
-                        if (!tmp.renameTo(dst)) {
-                            tmp.delete()
-                        }
+                if (!src.isFile) return null
+                // 只读一次：同一批字节同时用于哈希与写临时文件。
+                val bytes = src.readBytes()
+                val digest = java.security.MessageDigest.getInstance("SHA-256")
+                    .digest(bytes)
+                    .joinToString("") { "%02x".format(it) }
+                val dst = File(snapshotDir, "$digest.rule")
+                if (!dst.isFile || dst.length() != bytes.size.toLong()) {
+                    val tmp = File.createTempFile("rule-", ".tmp", snapshotDir)
+                    try {
+                        tmp.writeBytes(bytes)
+                        if (!tmp.renameTo(dst)) return null
+                    } finally {
+                        tmp.delete()
                     }
                 }
-                val target = if (dst.isFile) dst.absolutePath else path
+                val target = dst.absolutePath
                 frozen.put(target)
                 labels?.optString(path, null)?.let { frozenLabels.put(target, it) }
             }
             root.put("ads_files", frozen)
             if (frozenLabels.length() > 0) root.put("ads_file_labels", frozenLabels)
-            pruneRollbackSnapshots(dir, 48)
+            // 冻结只负责产出快照，不清理：清理统一放在内核确认后的 commitRollback。
             root.toString()
         } catch (_: Throwable) {
-            json
+            null
         }
     }
 
-    /** 只保留最近若干份规则快照；旧文件按最后修改时间清理，避免无限增长。 */
-    private fun pruneRollbackSnapshots(dir: File, keep: Int) {
+    /**
+     * 内核确认应用成功后才调用：把当前可回滚 JSON 落盘，并按引用做清理。
+     * 清理必须保护「正在应用」「当前生效」「上一版可回滚」三处的文件引用，
+     * 只删无人引用的旧快照。
+     */
+    fun commitRollback(context: Context, json: String, profile: String = "") {
+        commitRollback(File(context.filesDir, "rollback"), json, profile)
+    }
+
+    @Synchronized
+    internal fun commitRollback(dir: File, json: String, profile: String = "") {
+        runCatching {
+            dir.mkdirs()
+            val active = File(dir, "active.json")
+            val current = JSONObject(json)
+            val old = if (active.isFile) {
+                val raw = active.readText()
+                runCatching { JSONObject(raw) }.getOrNull()
+            } else null
+            val oldPrevious = old?.remove("_rollback_previous") as? JSONObject
+            // 去重必须比较「规范化后的完整配置」：JSON 文本相等依赖键的插入顺序，
+            // 同一次连接里 mtu 被回退改写、或壳层换了字段顺序，都会被当成新一代，
+            // 把真正的上一代从保护名单里挤掉（更早一代的快照随之被清理）。
+            // 规范化只对对象键排序，规则数组保持原序——顺序就是优先级。
+            val sameConfig = old != null && canonicalConfig(old) == canonicalConfig(current)
+            val previous = if (old == null || sameConfig) oldPrevious else old
+            // 一次原子替换提交两代配置。重复提交当前配置时保留原来的上一代。
+            val protected = referencedSnapshots(current) + referencedSnapshots(previous)
+            if (previous != null) current.put("_rollback_previous", previous)
+            // 回滚目录是全局的：标上所属方案，冷启动恢复时不能把别的方案的
+            // 规则/节点当成「上次成功配置」套用。
+            if (profile.isNotBlank()) current.put("_profile", profile)
+            val tmp = File.createTempFile("active-", ".tmp", dir)
+            try {
+                tmp.writeText(current.toString())
+                if (!tmp.renameTo(active)) {
+                    // 同目录 rename 就是原子替换。失败时**不能** delete 后再 rename：
+                    // 中间失败会把现存的回滚点一起丢掉。保留旧文件并记录原因。
+                    android.util.Log.e(
+                        "NamuVpn",
+                        "回滚快照写入失败，保留旧文件：" + active.absolutePath,
+                    )
+                    return@runCatching
+                }
+            } finally {
+                tmp.delete()
+            }
+            pruneRollbackSnapshots(dir, 48, protected)
+        }
+    }
+
+    /**
+     * 冷启动恢复入口：读回上次成功提交的配置。
+     *
+     * 调用方必须先试「用户当前配置」，失败后才用这里的结果——顺序反了等于
+     * 每次启动都回滚，新配置永远不生效。快照只有在 `_profile` 与当前方案
+     * 一致时可用；全局目录里存着上一次连接用的方案，换方案后直接套用
+     * 会把别的方案的节点/规则加载进来。
+     */
+    fun loadRollbackSnapshot(context: Context, profile: String): JSONObject? =
+        loadRollbackSnapshot(File(context.filesDir, "rollback"), profile)
+
+    internal fun loadRollbackSnapshot(dir: File, profile: String): JSONObject? {
+        val active = File(dir, "active.json")
+        if (!active.isFile) return null
+        val root = runCatching { JSONObject(active.readText()) }.getOrNull() ?: return null
+        root.remove("_rollback_previous")
+        val owner = root.optString("_profile", "")
+        root.remove("_profile")
+        if (owner.isNotEmpty() && profile.isNotEmpty() && owner != profile) return null
+        // 必须有可执行的最小骨架，残缺文件不能拿去当回滚配置。
+        if (root.optJSONArray("nodes") == null) return null
+        return root
+    }
+
+    /** 规范化：对象键排序，数组保持原序；内部标记键不参与比较。 */
+    private fun canonicalConfig(value: Any?): String = when (value) {
+        is JSONObject -> value.keys().asSequence().sorted()
+            .filter { it != "_rollback_previous" && it != "_profile" }
+            .joinToString(prefix = "{", postfix = "}") { key ->
+                JSONObject.quote(key) + ":" + canonicalConfig(value.opt(key))
+            }
+        is JSONArray -> (0 until value.length()).joinToString(prefix = "[", postfix = "]") {
+            canonicalConfig(value.opt(it))
+        }
+        is String -> JSONObject.quote(value)
+        is Number, is Boolean -> value.toString()
+        JSONObject.NULL, null -> "null"
+        else -> JSONObject.quote(value.toString())
+    }
+
+    private fun referencedSnapshots(json: JSONObject?): Set<String> {
+        val arr = json?.optJSONArray("ads_files") ?: return emptySet()
+        return (0 until arr.length()).map { arr.optString(it, "") }.filter { it.isNotEmpty() }.toSet()
+    }
+
+    /** 只保留最近若干份**无人引用**的规则快照；被引用的文件永不删除。 */
+    private fun pruneRollbackSnapshots(dir: File, keep: Int, protected: Set<String>) {
         runCatching {
             val files = dir.listFiles { f -> f.isFile && f.name.endsWith(".rule") } ?: return
-            if (files.size <= keep) return
-            files.sortedByDescending { it.lastModified() }.drop(keep).forEach { it.delete() }
+            val pinned = files.filter { it.absolutePath in protected }
+            val budget = (keep - pinned.size).coerceAtLeast(0)
+            val free = files.filterNot { it.absolutePath in protected }
+                .sortedByDescending { it.lastModified() }
+            free.drop(budget).forEach { it.delete() }
         }
     }
 

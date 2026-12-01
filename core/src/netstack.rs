@@ -1664,19 +1664,6 @@ fn udp_mode(ctx: &Ctx, action: &Action) -> UdpMode {
     }
 }
 
-/// 带 App 归属的判定：`uid` 为 None 表示归属未知，UID 规则不参与匹配。
-fn decide_action_uid(
-    ctx: &Ctx,
-    domain: Option<&str>,
-    ip: IpAddr,
-    port: u16,
-    source_port: Option<u16>,
-    kind: ConnKind,
-    uid: Option<u32>,
-) -> Action {
-    decide_detail_for(ctx, domain, ip, port, source_port, kind, uid, false, None).0
-}
-
 fn connection_filter_overlay(
     action: Action,
     detail: String,

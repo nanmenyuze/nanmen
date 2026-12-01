@@ -1119,6 +1119,12 @@ data class AppConfig(
     var dnsOnlyFullRoute: Boolean = true,
     /** 蜂窝 UDP 假活（QUIC 黑洞）自动回落 TCP：长时间无回包即对同一目标丢弃 QUIC。 */
     var quicFallback: Boolean = true,
+    /**
+     * 局域网直连基线：全量模式把 0.0.0.0/0 灌进 TUN 后，10/8、172.16/12、192.168/16
+     * 会一并交给节点，NAS、路由器管理页、打印机必然不可达。默认开；
+     * 内核在「用户规则全都没命中」之后判定，显式 IP-CIDR 仍可把远端内网交给节点。
+     */
+    var lanDirect: Boolean = true,
     /** TUN MTU：巨帧把本机腿包数降约 6 倍；壳与内核取同一值，establish 失败自动回退 1500。 */
     var mtu: Int = 9000,
     /** 上游 per-socket BBR（WAN 腿）；内核不支持时静默回退 cubic。 */
@@ -1207,6 +1213,7 @@ data class AppConfig(
         put("alwaysRealIp", JSONArray(alwaysRealIp))
         put("dnsOnlyFullRoute", dnsOnlyFullRoute)
         put("quicFallback", quicFallback)
+        put("lanDirect", lanDirect)
         put("mtu", mtu)
         put("bbr", bbr)
         put("tunRxChecksumVerify", tunRxChecksumVerify)
@@ -1260,6 +1267,7 @@ data class AppConfig(
             "hitHistoryEnabled", "ssidTriggerEnabled", "ssidTriggerNames", "ssidLocationOptIn",
             "caLastRemovalAt", "caLastRemovalCleared", "caLastRemovalFailed", "caLastRemovalFailedNs",
             "rules", "proxyGroups", "groupSelections", "mitm", "mtu", "bbr", "quicFallback",
+            "lanDirect",
             "dnsOnlyFullRoute",
         )
 
@@ -1386,6 +1394,7 @@ data class AppConfig(
                     } ?: def.alwaysRealIp,
                     dnsOnlyFullRoute = o.optBoolean("dnsOnlyFullRoute", true),
                     quicFallback = o.optBoolean("quicFallback", true),
+                    lanDirect = o.optBoolean("lanDirect", true),
                     mtu = o.optInt("mtu", 9000).coerceIn(1280, 9000),
                     bbr = o.optBoolean("bbr", true),
                     tunRxChecksumVerify = o.optBoolean("tunRxChecksumVerify", false),
