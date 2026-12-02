@@ -31,9 +31,10 @@ use crate::outbound;
 use ca::MitmCa;
 use http1::{Buffered, Framing, Headers, RequestHead, TINY_GIF};
 use loon::{BodyOp, HeaderOp, MockSpec, RejectKind};
+use std::collections::HashMap;
 use std::io;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 
@@ -1020,9 +1021,24 @@ fn is_client_tls_abort(err: &io::Error) -> bool {
         if CLIENT_CANCELED.iter().any(|k| m.contains(k)) {
             return true;
         }
-        // UnknownCA / HandshakeFailure / BadCertificate / ProtocolVersion 等：
-        // 一律按真失败处理，保留临时放行，不把「不兼容」误判成「弃连」。
-        return false;
+        // 只有「对端判定我们的证书不可信」才值得停止解密整个域名。
+        const CERT_UNTRUSTED: [&str; 6] = [
+            "unknownca",
+            "badcertificate",
+            "certificateunknown",
+            "unsupportedcertificate",
+            "certificateexpired",
+            "certificaterevoked",
+        ];
+        if CERT_UNTRUSTED.iter().any(|k| m.contains(k)) {
+            return false;
+        }
+        // 其余 alert（HandshakeFailure / ProtocolVersion / NoApplicationProtocol /
+        // 未识别描述）：属于单条连接的参数或版本不兼容，客户端会换参数重试并成功。
+        // 若据此拉黑整个域名，该域名会在 fail_open_ttl（默认 300s）内完全不解密，
+        // 表现为「冷启动一阵不生效、过一阵又好了」——这是实测到的现象。
+        // 因此按单连接回收处理，不做域名级放行。
+        return true;
     }
 
     // 第三层：证书类错误，保留放行兜底。
@@ -1046,6 +1062,47 @@ fn is_client_tls_abort(err: &io::Error) -> bool {
     ];
     ABORT.iter().any(|k| m.contains(k))
 }
+
+/// 连续握手失败才封域名。
+///
+/// 单次失败只跳过当前连接；同一域名在 120 秒窗口内连续达到 3 次失败，才进入
+/// fail-open 放行。实测 api.bilibili.com 在 73 个连接里只有 5 次
+/// `CertificateUnknown`，分散出现，并不连续——若一次就封 300 秒，其后所有连接
+/// 都不解密，表现就是「改写一阵失效、过一阵又好了」。
+///
+/// 「连续」必须靠成功握手清零来保证：一旦该域名有一次握手成功，说明它本来就能
+/// 解密，之前那几次失败只能是偶发参数不兼容，累计计数立刻作废，否则零散的失败
+/// 会在窗口内攒到阈值，反而比单次封禁更容易误封。
+fn should_bypass_host(host: &str) -> bool {
+    const WINDOW: Duration = Duration::from_secs(120);
+    const THRESHOLD: u32 = 3;
+
+    let table = STREAK.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut g = match table.lock() {
+        Ok(g) => g,
+        Err(p) => p.into_inner(),
+    };
+    let now = Instant::now();
+    g.retain(|_, (_, t)| now.saturating_duration_since(*t) < WINDOW);
+    let e = g.entry(host.to_ascii_lowercase()).or_insert((0, now));
+    e.0 = e.0.saturating_add(1);
+    e.1 = now;
+    e.0 >= THRESHOLD
+}
+
+/// 握手成功即清零该域名的失败计数：连续的判定只能由「中间没成功过」保证。
+fn clear_host_streak(host: &str) {
+    let Some(table) = STREAK.get() else {
+        return;
+    };
+    let mut g = match table.lock() {
+        Ok(g) => g,
+        Err(p) => p.into_inner(),
+    };
+    g.remove(&host.to_ascii_lowercase());
+}
+
+static STREAK: OnceLock<Mutex<HashMap<String, (u32, Instant)>>> = OnceLock::new();
 
 fn log_conn_summary(conn_id: u64, host: &str, trace: &ConnTrace, t0: Instant) {
     let reqs = trace.reqs.load(Ordering::Relaxed);
@@ -1105,9 +1162,23 @@ pub async fn handle<S>(
                 );
                 return;
             }
-            state.engine.mark_bypass(&host);
             ctx.stats.mitm_failed.fetch_add(1, Ordering::Relaxed);
             host_stats::record(&host, host_stats::Metric::Failed);
+            // 单条握手失败不直接封域名：实测 api.bilibili.com 在 73 个连接里只失败 5 次
+            // （CertificateUnknown），一次失败就放行 300s，会让其后 41 个连接全部不解密，
+            // 表现为「改写一阵失效、过一阵又好了」。只有短时间连续失败才认定该域名
+            // 确实无法解密。
+            if !should_bypass_host(&host) {
+                logging::info(
+                    "mitm",
+                    format!(
+                        "#{} {} 本地 TLS 握手失败（单条跳过，不封域名）: {}",
+                        conn_id, host, e
+                    ),
+                );
+                return;
+            }
+            state.engine.mark_bypass(&host);
             logging::warn(
                 "mitm",
                 format!(
@@ -1131,6 +1202,8 @@ pub async fn handle<S>(
     };
     ctx.stats.mitm_conns.fetch_add(1, Ordering::Relaxed);
     host_stats::record(&host, host_stats::Metric::Conn);
+    // 握手成功说明该域名本来就能解密，之前零散的失败计数立即作废。
+    clear_host_streak(&host);
     let t0 = Instant::now();
     let trace = Arc::new(ConnTrace::default());
     // ALPN 协商到 h2 时走 HTTP/2 分流；HTTP/1.1 继续走原有解析/改写路径。
@@ -2122,7 +2195,7 @@ where
 
 #[cfg(test)]
 mod tls_abort_tests {
-    use super::is_client_tls_abort;
+    use super::{clear_host_streak, is_client_tls_abort, should_bypass_host};
     use std::io::{Error, ErrorKind};
 
     /// tokio-rustls 把 rustls::Error 包成 ErrorKind::InvalidData。
@@ -2171,19 +2244,31 @@ mod tls_abort_tests {
         }
     }
 
-    /// 真正的证书绑定 / 协议不兼容失败仍要保留临时放行兜底。
+    /// 真正的证书不受信：仍保留临时放行兜底，避免反复解密失败。
     #[test]
     fn real_cert_failure_keeps_bypass() {
         for m in [
             "invalid peer certificate: UnknownIssuer",
             "peer sent fatal alert: BadCertificate",
-            "received fatal alert: HandshakeFailure",
             "received fatal alert: UnknownCA",
-            "received fatal alert: ProtocolVersion",
-            "received fatal alert: NoApplicationProtocol",
+            "received fatal alert: CertificateUnknown",
+            "received fatal alert: UnsupportedCertificate",
+            "received fatal alert: CertificateExpired",
             "decrypt error",
         ] {
             assert!(!is_client_tls_abort(&tls_err(m)), "应判为真失败: {}", m);
+        }
+    }
+
+    /// 单条连接的协议/版本不兼容：客户端会换参数重试并成功，不能封整个域名。
+    #[test]
+    fn protocol_mismatch_is_abort() {
+        for m in [
+            "received fatal alert: HandshakeFailure",
+            "received fatal alert: ProtocolVersion",
+            "received fatal alert: NoApplicationProtocol",
+        ] {
+            assert!(is_client_tls_abort(&tls_err(m)), "应判为弃连: {}", m);
         }
     }
 
@@ -2193,6 +2278,33 @@ mod tls_abort_tests {
         assert!(!is_client_tls_abort(&tls_err("some other failure")));
     }
 }
+
+    /// 连续失败才封域名：单次失败跳过当前连接即可。
+    #[test]
+    fn bypass_needs_three_consecutive_failures() {
+        let host = "streak-consecutive.test";
+        clear_host_streak(host);
+        assert!(!should_bypass_host(host), "第 1 次失败不应封域名");
+        assert!(!should_bypass_host(host), "第 2 次失败不应封域名");
+        assert!(should_bypass_host(host), "第 3 次连续失败应封域名");
+        clear_host_streak(host);
+    }
+
+    /// 中间成功过一次就说明该域名本来能解密，累计计数必须作废；
+    /// 否则零散失败会在窗口内攒到阈值，反而比单次封禁更容易误封。
+    #[test]
+    fn success_resets_failure_streak() {
+        let host = "streak-reset.test";
+        clear_host_streak(host);
+        assert!(!should_bypass_host(host));
+        assert!(!should_bypass_host(host));
+        // 握手成功
+        clear_host_streak(host);
+        assert!(!should_bypass_host(host), "成功清零后重新计数");
+        assert!(!should_bypass_host(host));
+        assert!(should_bypass_host(host), "清零后要重新攒满 3 次");
+        clear_host_streak(host);
+    }
 
 #[cfg(test)]
 mod body_bypass_tests {

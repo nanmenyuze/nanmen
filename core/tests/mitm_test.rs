@@ -661,6 +661,7 @@ async fn mitm_scripts_mutate_request_response_and_short_circuit() {
 
 #[tokio::test]
 async fn mitm_handshake_failure_marks_bypass() {
+    // 单次握手失败只跳过当前连接；同一域名连续 3 次失败才临时放行。
     let ca_path = tmp_ca("e2e_bypass.pem");
     let cfg = MitmConfig {
         enabled: true,
@@ -673,27 +674,12 @@ async fn mitm_handshake_failure_marks_bypass() {
     assert!(state.should_mitm("pinned.test.local"));
     let stats = Arc::new(nanmen_core::stats::Stats::new());
     let ctx = test_ctx(state.clone(), stats.clone());
-    let (client_side, server_side) = tokio::io::duplex(64 * 1024);
     let target = Target {
         ip: "127.0.0.1".parse().unwrap(),
         port: 443,
         domain: Some("pinned.test.local".into()),
     };
-    let ctx2 = ctx.clone();
-    let st2 = state.clone();
-    tokio::spawn(async move {
-        nanmen_core::mitm::handle(
-            server_side,
-            "pinned.test.local".into(),
-            target,
-            Action::Direct,
-            ctx2,
-            st2,
-            2,
-        )
-        .await;
-    });
-    // 客户端不信任 MITM CA（模拟 cert pinning）：握手必须失败
+
     let mut roots = rustls::RootCertStore::empty();
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
     let ccfg = Arc::new(
@@ -703,12 +689,59 @@ async fn mitm_handshake_failure_marks_bypass() {
     );
     let connector = tokio_rustls::TlsConnector::from(ccfg);
     let name = rustls::pki_types::ServerName::try_from("pinned.test.local").unwrap();
-    let result = connector.connect(name, client_side).await;
+
+    // 前两次失败：域名仍继续解密，不能因为一次偶发失败就封 300 秒。
+    for i in 1..=2u64 {
+        let (client_side, server_side) = tokio::io::duplex(64 * 1024);
+        let ctx2 = ctx.clone();
+        let st2 = state.clone();
+        let tg = target.clone();
+        tokio::spawn(async move {
+            nanmen_core::mitm::handle(
+                server_side,
+                "pinned.test.local".into(),
+                tg,
+                Action::Direct,
+                ctx2,
+                st2,
+                i,
+            )
+            .await;
+        });
+        // 客户端不信任 MITM CA（模拟 cert pinning）：握手必须失败
+        let result = connector.connect(name.clone(), client_side).await;
+        assert!(result.is_err());
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert!(
+            state.should_mitm("pinned.test.local"),
+            "第 {} 次失败不应封域名",
+            i
+        );
+        assert_eq!(stats.mitm_failed.load(Ordering::Relaxed), i);
+    }
+
+    // 第三次连续失败：判定该域名确实无法解密，进入临时放行。
+    let (client_side, server_side) = tokio::io::duplex(64 * 1024);
+    let ctx2 = ctx.clone();
+    let st2 = state.clone();
+    let tg = target.clone();
+    tokio::spawn(async move {
+        nanmen_core::mitm::handle(
+            server_side,
+            "pinned.test.local".into(),
+            tg,
+            Action::Direct,
+            ctx2,
+            st2,
+            3,
+        )
+        .await;
+    });
+    let result = connector.connect(name.clone(), client_side).await;
     assert!(result.is_err());
-    // 失败后域名进入临时放行名单，后续连接恢复透明转发
     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     assert!(!state.should_mitm("pinned.test.local"));
-    assert_eq!(stats.mitm_failed.load(Ordering::Relaxed), 1);
+    assert_eq!(stats.mitm_failed.load(Ordering::Relaxed), 3);
     let _ = std::fs::remove_file(&ca_path);
 }
 

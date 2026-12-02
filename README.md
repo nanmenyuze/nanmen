@@ -1,8 +1,14 @@
-# 南门 DNS 4.3.1（内核 1.17.23，versionCode 223）
+# 南门 DNS 4.3.2（内核 1.17.24，versionCode 224）
 
-> **最新版下载**：[APK](https://github.com/nanmenyuze/nanmen/releases/download/v4.3.1/NanmenDNS-4.3.1-official.apk) · [完整源码](https://github.com/nanmenyuze/nanmen/releases/download/v4.3.1/NanmenDNS-4.3.1-source.zip) · [mapping](https://github.com/nanmenyuze/nanmen/releases/download/v4.3.1/NanmenDNS-4.3.1-mapping.zip) · [Release 说明](https://github.com/nanmenyuze/nanmen/releases/tag/v4.3.1)
+> **最新版下载**：[APK](https://github.com/nanmenyuze/nanmen/releases/download/v4.3.2/NanmenDNS-4.3.2-official.apk) · [完整源码](https://github.com/nanmenyuze/nanmen/releases/download/v4.3.2/NanmenDNS-4.3.2-source.zip) · [mapping](https://github.com/nanmenyuze/nanmen/releases/download/v4.3.2/NanmenDNS-4.3.2-mapping.zip) · [Release 说明](https://github.com/nanmenyuze/nanmen/releases/tag/v4.3.2)
 >
-> **历史版本**：[4.3](https://github.com/nanmenyuze/nanmen/releases/tag/v4.3) · [4.2.4](https://github.com/nanmenyuze/nanmen/releases/tag/v4.2.4) · [4.2](https://github.com/nanmenyuze/nanmen/releases/tag/v4.2) · [4.1.10](https://github.com/nanmenyuze/nanmen/releases/tag/v4.1.10) · [全部 Release](https://github.com/nanmenyuze/nanmen/releases)
+> **历史版本**：[4.3.1](https://github.com/nanmenyuze/nanmen/releases/tag/v4.3.1) · [4.3](https://github.com/nanmenyuze/nanmen/releases/tag/v4.3) · [4.2.4](https://github.com/nanmenyuze/nanmen/releases/tag/v4.2.4) · [4.2](https://github.com/nanmenyuze/nanmen/releases/tag/v4.2) · [全部 Release](https://github.com/nanmenyuze/nanmen/releases)
+
+> 2026-12-02 4.3.2 正式版。MITM 临时放行的触发条件收紧，处理「改写一阵失效、过一阵又好了」：
+> ① **TLS alert 不再一票否决**：`is_client_tls_abort` 原来把 `HandshakeFailure`、`ProtocolVersion`、`NoApplicationProtocol` 都算证书失败，一次参数不兼容就 `mark_bypass`，域名在 `fail_open_ttl`（默认 300s）内完全不解密。现在只把「对端判定我们的证书不可信」当放行理由（`UnknownCA`、`BadCertificate`、`CertificateUnknown`、`UnsupportedCertificate`、`CertificateExpired`），协议或版本不兼容按单连接回收——客户端会换参数重试并成功。
+> ② **连续失败才封域名**：单次握手失败只跳过当前连接；同一域名 120 秒内连续 3 次真失败才放行。实测 `api.bilibili.com` 在 73 个连接里只有 5 次 `CertificateUnknown` 且分散出现，一次失败封 300 秒会让其后 41 个连接全部不解密。
+> ③ **成功握手清零**：社区补丁只加了计数、握手成功从不重置，会出现「失败 2 次 → 成功 50 次 → 再失败 1 次」照样封禁，把偶发失败攒成封禁。本版新增 `clear_host_streak`，握手成功即删除该域名的失败计数，让「连续」名副其实。
+> 内核 1.17.24；Rust 467 项、壳层 393 项全部通过。
 
 > 2026-12-02 4.3.1 正式版。合并社区 PR（BIGGGJerry）并做了两处修正：
 > ① **Hysteria2 分享链接丢掉端口跳跃**：`shareLink()` 原来不写 `mport`，导出再导入会丢 `20000-30000`。原 PR 的写法是「authority 保留范围 + 追加 mport」，会让链接里端口范围出现两次，而且 `host:20000-20005,30000` 这段标准客户端的 `url.Parse` 直接失败。本版改为标准写法：authority 只放单端口，范围走 `?mport=`。解析端本来就同时支持 authority 与 mport，自解析不受影响。
