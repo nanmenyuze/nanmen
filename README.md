@@ -1,8 +1,15 @@
-# 南门 DNS 4.3（内核 1.17.22，versionCode 222）
+# 南门 DNS 4.3.1（内核 1.17.23，versionCode 223）
 
-> **最新版下载**：[APK](https://github.com/nanmenyuze/nanmen/releases/download/v4.3/NanmenDNS-4.3-official.apk) · [完整源码](https://github.com/nanmenyuze/nanmen/releases/download/v4.3/NanmenDNS-4.3-source.zip) · [mapping](https://github.com/nanmenyuze/nanmen/releases/download/v4.3/NanmenDNS-4.3-mapping.zip) · [Release 说明](https://github.com/nanmenyuze/nanmen/releases/tag/v4.3)
+> **最新版下载**：[APK](https://github.com/nanmenyuze/nanmen/releases/download/v4.3.1/NanmenDNS-4.3.1-official.apk) · [完整源码](https://github.com/nanmenyuze/nanmen/releases/download/v4.3.1/NanmenDNS-4.3.1-source.zip) · [mapping](https://github.com/nanmenyuze/nanmen/releases/download/v4.3.1/NanmenDNS-4.3.1-mapping.zip) · [Release 说明](https://github.com/nanmenyuze/nanmen/releases/tag/v4.3.1)
 >
-> **历史版本**：[4.2.4](https://github.com/nanmenyuze/nanmen/releases/tag/v4.2.4) · [4.2](https://github.com/nanmenyuze/nanmen/releases/tag/v4.2) · [4.1.10](https://github.com/nanmenyuze/nanmen/releases/tag/v4.1.10) · [全部 Release](https://github.com/nanmenyuze/nanmen/releases)
+> **历史版本**：[4.3](https://github.com/nanmenyuze/nanmen/releases/tag/v4.3) · [4.2.4](https://github.com/nanmenyuze/nanmen/releases/tag/v4.2.4) · [4.2](https://github.com/nanmenyuze/nanmen/releases/tag/v4.2) · [4.1.10](https://github.com/nanmenyuze/nanmen/releases/tag/v4.1.10) · [全部 Release](https://github.com/nanmenyuze/nanmen/releases)
+
+> 2026-12-02 4.3.1 正式版。合并社区 PR（BIGGGJerry）并做了两处修正：
+> ① **Hysteria2 分享链接丢掉端口跳跃**：`shareLink()` 原来不写 `mport`，导出再导入会丢 `20000-30000`。原 PR 的写法是「authority 保留范围 + 追加 mport」，会让链接里端口范围出现两次，而且 `host:20000-20005,30000` 这段标准客户端的 `url.Parse` 直接失败。本版改为标准写法：authority 只放单端口，范围走 `?mport=`。解析端本来就同时支持 authority 与 mport，自解析不受影响。
+> ② **测速把 TLS 失败混成连接失败**：`ProbeFail::Tls` 枚举一直存在，但 `classify_proxy_err` 从不返回它，证书错误和端口没人听在列表里长得一样。现在 TLS/证书/`TimedOut` 分别归入 `Tls`、`Timeout`。
+> ③ **AnyTLS 首包拆成两次 TLS 写**：认证与 Settings/SYN/PSH 是同一次逻辑握手，分开写会在移动网络（TCP_NODELAY）下拆成多个 TCP 段，首包多等一个 RTT。合并为一次写。
+> ④ **HTTPS 测速只给 2/3 预算**：只有 http 目标才有 https 回退，HTTPS 目标给 2/3 等于凭空砍掉 1/3，冷启动 QUIC/TLS 握不完就误判超时。现在 HTTPS 拿全预算。
+> 内核 1.17.23；Rust 464 项、壳层 393 项全部通过。
 
 > 2026-12-02 4.3 正式版。三条主线：
 > ① **MITM 客户端弃连误判**（`mitm/mod.rs`）：`is_client_tls_abort` 原来把错误文案里出现 `alert` 一律当成证书绑定失败，于是 `received fatal alert: UserCanceled`（客户端主动取消握手）也会 `mark_bypass`，整个域名在 `fail_open_ttl`（默认 300s）内不再解密，表现为「B 站首页改写时好时坏」。现在按四层判定：先看 `io::ErrorKind`（`UnexpectedEof`/`ConnectionReset`/`ConnectionAborted`/`BrokenPipe`/`NotConnected` 直接按弃连）；再看 alert 的具体描述，只有 `UserCanceled`、`CloseNotify`、`NoRenegotiation` 属于客户端弃连，`UnknownCA`、`HandshakeFailure`、`BadCertificate`、`ProtocolVersion`、`NoApplicationProtocol` 仍是真失败并保留临时放行；证书类错误继续放行；最后才是 IO 文案兜底。**兜底没有改成「未知即弃连」**，协议不兼容不会被误判成弃连而失去透明放行。

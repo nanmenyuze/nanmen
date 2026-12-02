@@ -690,7 +690,14 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeProbeNodes<'local>(
                         let mut via = "direct";
                         // 只计「最后一段」耗时：回退节点不再把第一轮死等算进显示延迟。
                         let mut attempt_start = std::time::Instant::now();
-                        let mut r = outbound::probe_node(&node, &url, total * 2 / 3).await;
+                        // 只有 http 才有 https 回退，HTTPS 目标没有第二轮可跑——
+                        // 给它 2/3 预算等于凭空砍掉 1/3，冷启动 QUIC/TLS 握不完就误判超时。
+                        let first_budget = if url.starts_with("http://") {
+                            total * 2 / 3
+                        } else {
+                            total
+                        };
+                        let mut r = outbound::probe_node(&node, &url, first_budget).await;
                         if let Err(e) = &r {
                             // 仅连接层错误才回退；4xx/解析失败直接出结果，不白跑第二轮。
                             if e.connect_layer() && url.starts_with("http://") {
@@ -1460,13 +1467,13 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeVersion<'local>(
     mut env: JNIEnv<'local>,
     _class: JClass<'local>,
 ) -> jstring {
-    to_jstring(&mut env, "1.17.22".into())
+    to_jstring(&mut env, "1.17.23".into())
 }
 
 /// 给发布产物做独立校验用：即使 JNI 入口被裁剪，`llvm-strings` 仍能在
-/// libnanmen_core.so 里读到 `nanmen_core-1.17.22`，不必只信清单文件。
+/// libnanmen_core.so 里读到 `nanmen_core-1.17.23`，不必只信清单文件。
 #[no_mangle]
-pub static NAMU_CORE_VERSION: [u8; 19] = *b"nanmen_core-1.17.22";
+pub static NAMU_CORE_VERSION: [u8; 19] = *b"nanmen_core-1.17.23";
 
 #[cfg(test)]
 mod rule_test_transport_tests {

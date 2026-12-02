@@ -180,20 +180,10 @@ data class NodeInfo(
                 "vmess://" + Base64.encodeToString(json.toString().toByteArray(), Base64.NO_WRAP)
             }
             "hysteria2" -> buildString {
-                val ports = portHop.orEmpty().split(',').mapNotNull { segment ->
-                    val bounds = segment.split('-', limit = 2)
-                    val first = bounds[0].trim().toIntOrNull()?.takeIf { it in 1..65535 }
-                        ?: return@mapNotNull null
-                    if (bounds.size == 1) {
-                        first.toString()
-                    } else {
-                        bounds[1].trim().toIntOrNull()
-                            ?.takeIf { it in first..65535 }
-                            ?.let { "$first-$it" }
-                    }
-                }.joinToString(",")
-                val address = if (ports.isBlank()) hostPort else "${hostPort.substringBeforeLast(':')}:$ports"
-                append("hysteria2://${enc(password ?: "").replaceFirst("%3A", ":")}@$address")
+                // authority 只放单个端口：`host:20000-20005,30000` 这种写法
+                // 标准客户端用 url.Parse 会直接失败（端口不是整数）。
+                // 端口跳跃走官方的 mport 参数，解析端 authority 与 mport 两种都认。
+                append("hysteria2://${enc(password ?: "").replaceFirst("%3A", ":")}@$hostPort")
                 val q = mutableListOf<String>()
                 pinSha256?.let { q.add("pinSHA256=${enc(it)}") }
                 if ((method.equals("salamander", true) || method.equals("gecko", true)) && !flow.isNullOrBlank()) {
@@ -202,6 +192,7 @@ data class NodeInfo(
                 }
                 if (!sni.isNullOrBlank()) q.add("sni=${enc(sni)}")
                 if (insecure) q.add("insecure=1")
+                portHop?.takeIf { it.isNotBlank() }?.let { q.add("mport=${enc(it)}") }
                 if (q.isNotEmpty()) append("?").append(q.joinToString("&"))
                 append("#$n")
             }

@@ -699,10 +699,14 @@ impl std::fmt::Display for ProbeError {
 /// 把代理/拨号层的 io::Error 归类：超时→timeout，节点/策略配置→proxy，其余→connect。
 fn classify_proxy_err(e: io::Error) -> ProbeError {
     let m = e.to_string();
+    let lower = m.to_ascii_lowercase();
     let kind = if e.get_ref().is_some_and(|cause| cause.is::<crate::proto::wg_tunnel::ProbeConflict>()) {
         ProbeFail::Skipped
-    } else if m.contains("超时") {
+    } else if e.kind() == io::ErrorKind::TimedOut || m.contains("超时") || lower.contains("timed out") {
         ProbeFail::Timeout
+    } else if lower.contains("tls") || lower.contains("certificate") || m.contains("证书") {
+        // TLS/证书失败要和「TCP 连不上」分开，否则节点看起来都像连接失败。
+        ProbeFail::Tls
     } else if m.contains("节点") || m.contains("策略") || m.contains("订阅") {
         ProbeFail::Proxy
     } else {
@@ -1338,6 +1342,42 @@ mod keepalive_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn probe_classifies_tls_and_timeouts_apart_from_refused() {
+        // TLS/证书失败必须落到 Tls，不能混成 Connect，否则「节点证书错」和
+        // 「端口没人听」在测速列表里长得一模一样。
+        assert_eq!(
+            classify_proxy_err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid peer certificate: UnknownIssuer"
+            ))
+            .kind,
+            ProbeFail::Tls,
+        );
+        assert_eq!(
+            classify_proxy_err(io::Error::new(io::ErrorKind::InvalidData, "TLS 握手失败"))
+                .kind,
+            ProbeFail::Tls,
+        );
+        assert_eq!(
+            classify_proxy_err(io::Error::new(io::ErrorKind::TimedOut, "operation timed out"))
+                .kind,
+            ProbeFail::Timeout,
+        );
+        assert_eq!(
+            classify_proxy_err(io::Error::new(io::ErrorKind::TimedOut, "代理连接超时")).kind,
+            ProbeFail::Timeout,
+        );
+        assert_eq!(
+            classify_proxy_err(io::Error::new(
+                io::ErrorKind::ConnectionRefused,
+                "Connection refused"
+            ))
+            .kind,
+            ProbeFail::Connect,
+        );
+    }
 
     #[test]
     fn probe_host_strips_ipv6_brackets_for_dialing() {

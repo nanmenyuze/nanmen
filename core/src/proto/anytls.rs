@@ -202,27 +202,26 @@ pub async fn connect(node: &Node, target: Target) -> io::Result<BoxStream> {
     let insecure = node.insecure.unwrap_or(false);
     let mut tls = tls_connect(&node.server, node.port, sni, insecure).await?;
 
-    let mut auth = Sha256::digest(password.as_bytes()).to_vec();
+    // 认证和 Settings/SYN/PSH 属于同一次逻辑握手，合成一次 TLS 写。
+    // 分开写会在移动网络（TCP_NODELAY）下拆成多个 TCP 段，首包多等一个 RTT。
+    let mut first = Sha256::digest(password.as_bytes()).to_vec();
     let mut padding = vec![0u8; AUTH_PADDING];
     rand::thread_rng().fill_bytes(&mut padding);
-    auth.extend_from_slice(&(padding.len() as u16).to_be_bytes());
-    auth.extend_from_slice(&padding);
-    tls.write_all(&auth)
-        .await
-        .map_err(|e| io_err(format!("AnyTLS 发送认证失败: {}", e)))?;
+    first.extend_from_slice(&(padding.len() as u16).to_be_bytes());
+    first.extend_from_slice(&padding);
 
     // 官方 anytls-go：cmdSYN 不携带 data，目标地址是 Stream 的第一份数据（PSH）。
     // 把地址塞进 SYN 会被服务端忽略，随后的应用数据会被当成 SOCKS5 地址解析，
     // 服务端报 `ReadAddrPort: unknown address family` 后断流（本机互操作实测复现）。
-    let settings = format!("v=2\nclient=南门DNS/4.2.3\npadding-md5={}", padding_md5());
+    let settings = format!("v=2\nclient=南门DNS/4.3.1\npadding-md5={}", padding_md5());
     let addr = encode_socks_addr(&target)?;
-    let mut first = Vec::with_capacity(7 + settings.len() + 7 + 7 + addr.len());
+    first.reserve(7 + settings.len() + 7 + 7 + addr.len());
     put_frame(&mut first, CMD_SETTINGS, 0, settings.as_bytes())?;
     put_frame(&mut first, CMD_SYN, 1, &[])?;
     put_frame(&mut first, CMD_PSH, 1, &addr)?;
     tls.write_all(&first)
         .await
-        .map_err(|e| io_err(format!("AnyTLS 发送 Settings/SYN 失败: {}", e)))?;
+        .map_err(|e| io_err(format!("AnyTLS 发送认证/Settings/SYN 失败: {}", e)))?;
 
     let (app, worker) = duplex(64 * 1024);
     let (app_read, app_write) = tokio::io::split(worker);

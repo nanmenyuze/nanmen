@@ -15,7 +15,27 @@ class Hysteria2ShareLinkTest {
             password = "test pass",
             portHop = "20000-20005, 30000",
         )
-        assertEquals("hysteria2://test%20pass@[2001:db8::1]:20000-20005,30000#HY2", node.shareLink())
+        // authority 必须是单端口：范围塞进 host:port 会让标准客户端的
+        // url.Parse 在端口上失败。范围只走 mport。
+        assertEquals(
+            "hysteria2://test%20pass@[2001:db8::1]:443?mport=20000-20005%2C%2030000#HY2",
+            node.shareLink(),
+        )
+    }
+
+    @Test
+    fun `hysteria2 port hop round trips through mport`() {
+        val node = NodeInfo(
+            name = "HY2",
+            type = "hysteria2",
+            server = "hy.example.com",
+            port = 8443,
+            password = "pw",
+            portHop = "20000-30000",
+        )
+        val link = node.shareLink()
+        assertTrue(link.startsWith("hysteria2://pw@hy.example.com:8443?"))
+        assertTrue(link.contains("mport=20000-30000"))
     }
 
     @Test
