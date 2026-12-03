@@ -339,6 +339,12 @@ async fn spawn_h2_origin_with_body(
                                 .and_then(|v| v.to_str().ok())
                                 .unwrap_or("")
                                 .to_string();
+                            let digest = req
+                                .headers()
+                                .get("content-digest")
+                                .and_then(|v| v.to_str().ok())
+                                .unwrap_or("")
+                                .to_string();
                             let mut req_body = req.into_body();
                             let mut got = Vec::new();
                             while let Some(Ok(chunk)) = req_body.data().await {
@@ -349,6 +355,7 @@ async fn spawn_h2_origin_with_body(
                             let value = serde_json::json!({
                                 "content-type": ctype,
                                 "content-length": clen,
+                                "content-digest": digest,
                                 "body": String::from_utf8_lossy(&got),
                             });
                             let body = serde_json::to_vec(&value).unwrap();
@@ -468,6 +475,96 @@ async fn spawn_h2_origin_with_body(
                             let tail = grpc_frame(&proto_string_field(1, "tail ad"));
                             let _ = send.send_data(bytes::Bytes::from(tail), false);
                             let _ = send.send_data(bytes::Bytes::new(), true);
+                        });
+                        continue;
+                    }
+                    // /etag：带 if-none-match 直接 304（无正文），否则 200 + ETag。
+                    // 用来验证「请求脚本改址后缓存预判必须看最终 URL」。
+                    if path == "/etag" {
+                        tokio::spawn(async move {
+                            let inm = req.headers().contains_key("if-none-match");
+                            let mut req_body = req.into_body();
+                            while let Some(Ok(chunk)) = req_body.data().await {
+                                let len = chunk.len();
+                                let _ = req_body.flow_control().release_capacity(len);
+                            }
+                            if inm {
+                                let response = http::Response::builder()
+                                    .status(304)
+                                    .header("etag", "\"v1\"")
+                                    .body(())
+                                    .unwrap();
+                                let _ = respond.send_response(response, true);
+                                return;
+                            }
+                            let response = http::Response::builder()
+                                .status(200)
+                                .header("etag", "\"v1\"")
+                                .header("content-type", "text/plain")
+                                .header("content-length", "5")
+                                .body(())
+                                .unwrap();
+                            let Ok(mut send) = respond.send_response(response, false) else {
+                                return;
+                            };
+                            let _ = send.send_data(bytes::Bytes::from_static(b"hello"), true);
+                        });
+                        continue;
+                    }
+                    // /echo-encoding：回显请求的 Accept-Encoding，用于验证编码协商。
+                    if path == "/echo-encoding" {
+                        tokio::spawn(async move {
+                            let enc = req
+                                .headers()
+                                .get("accept-encoding")
+                                .and_then(|v| v.to_str().ok())
+                                .unwrap_or("")
+                                .to_string();
+                            let mut req_body = req.into_body();
+                            while let Some(Ok(chunk)) = req_body.data().await {
+                                let len = chunk.len();
+                                let _ = req_body.flow_control().release_capacity(len);
+                            }
+                            let body = enc.into_bytes();
+                            let response = http::Response::builder()
+                                .status(200)
+                                .header("content-type", "text/plain")
+                                .header("content-length", body.len().to_string())
+                                .body(())
+                                .unwrap();
+                            let Ok(mut send) = respond.send_response(response, false) else {
+                                return;
+                            };
+                            let _ = send.send_data(bytes::Bytes::from(body), true);
+                        });
+                        continue;
+                    }
+                    // /digest-trailer：正文以 trailer 结束，尾部带摘要字段。
+                    // 用来验证正文改写后旧摘要不能原样转发。
+                    if path == "/digest-trailer" {
+                        tokio::spawn(async move {
+                            let mut req_body = req.into_body();
+                            while let Some(Ok(chunk)) = req_body.data().await {
+                                let len = chunk.len();
+                                let _ = req_body.flow_control().release_capacity(len);
+                            }
+                            let response = http::Response::builder()
+                                .status(200)
+                                .header("content-type", "text/plain")
+                                .header("trailer", "content-digest, x-keep")
+                                .body(())
+                                .unwrap();
+                            let Ok(mut send) = respond.send_response(response, false) else {
+                                return;
+                            };
+                            let _ = send.send_data(bytes::Bytes::from_static(b"hello"), false);
+                            let mut trailers = http::HeaderMap::new();
+                            trailers.insert(
+                                "content-digest",
+                                http::HeaderValue::from_static("sha-256=:AAAA:"),
+                            );
+                            trailers.insert("x-keep", http::HeaderValue::from_static("1"));
+                            let _ = send.send_trailers(trailers);
                         });
                         continue;
                     }
@@ -3149,6 +3246,198 @@ async fn loon_response_body_predicates_wait_for_the_decoded_body() {
     .unwrap();
 }
 
+/// 收完整 h2 响应：状态、正文、尾部。
+async fn h2_response_with_trailers(
+    send: &mut h2::client::SendRequest<bytes::Bytes>,
+    path: &str,
+) -> (http::StatusCode, Vec<u8>, Option<http::HeaderMap>) {
+    let url = format!("https://grpc.test.local{path}");
+    let req = http::Request::get(url).body(()).unwrap();
+    let (response, _) = send.send_request(req, true).unwrap();
+    let wait = std::time::Duration::from_secs(4);
+    let response = tokio::time::timeout(wait, response).await.unwrap().unwrap();
+    let status = response.status();
+    let mut stream = response.into_body();
+    let mut body = Vec::new();
+    while let Some(data) = tokio::time::timeout(wait, stream.data()).await.unwrap() {
+        let data = data.unwrap();
+        body.extend_from_slice(&data);
+        stream.flow_control().release_capacity(data.len()).unwrap();
+    }
+    let trailers = tokio::time::timeout(wait, stream.trailers())
+        .await
+        .unwrap()
+        .unwrap();
+    (status, body, trailers)
+}
+
+#[tokio::test]
+async fn h2_response_script_runs_when_body_rule_misses() {
+    let ca = tmp_ca("h2_script_on_body_rule_miss.pem");
+    let (port, _, _) = spawn_h2_origin().await;
+    let cfg = MitmConfig {
+        loon_rewrites: vec![
+            r#"response if ${url} ~= /^https:\/\/grpc\.test\.local\/plain$/ && ${response.body} ~= /nope/ then response.body.replace("nope", "x")"#.into(),
+        ],
+        scripts: vec![ScriptRuleConf {
+            name: "header script on miss".into(),
+            phase: "response".into(),
+            pattern: r"/plain$".into(),
+            source: r#"$done({headers:{"x-audit":"1"}, body:$response.body});"#.into(),
+            ..Default::default()
+        }],
+        ..rule_context_config(&ca, "grpc.test.local")
+    };
+    let (_, _, tls) = start_h2_mitm(&ca, port, cfg).await;
+    let (mut send, connection) = h2::client::handshake(tls).await.unwrap();
+    tokio::spawn(connection);
+    let req = http::Request::get("https://grpc.test.local/plain")
+        .body(())
+        .unwrap();
+    let (response, _) = send.send_request(req, true).unwrap();
+    let wait = std::time::Duration::from_secs(4);
+    let response = tokio::time::timeout(wait, response).await.unwrap().unwrap();
+    assert_eq!(response.status(), 200);
+    // 正文规则存在但正则没匹配：脚本必须接手（H1 同口径）。
+    assert_eq!(
+        response.headers().get("x-audit").map(|v| v.to_str().unwrap()),
+        Some("1"),
+        "正文规则未命中时不能连累脚本"
+    );
+    assert_eq!(collect_h2_payload(response.into_body()).await, b"hello");
+    let _ = std::fs::remove_file(&ca);
+}
+
+#[tokio::test]
+async fn h2_request_script_url_change_keeps_cache_probe_on_new_url() {
+    let ca = tmp_ca("h2_script_url_cache_probe.pem");
+    let (port, _, _) = spawn_h2_origin().await;
+    let cfg = MitmConfig {
+        scripts: vec![
+            ScriptRuleConf {
+                name: "rewrite url".into(),
+                phase: "request".into(),
+                pattern: r"/from-script$".into(),
+                source: "$done({url:'https://grpc.test.local/etag'});".into(),
+                ..Default::default()
+            },
+            ScriptRuleConf {
+                name: "rewrite etag body".into(),
+                phase: "response".into(),
+                pattern: r"/etag$".into(),
+                // 脚本读 $response.body：真实配置由端上标记 requires_body。
+                requires_body: true,
+                source: "$done({body:'script:'+$response.body});".into(),
+                ..Default::default()
+            },
+        ],
+        ..rule_context_config(&ca, "grpc.test.local")
+    };
+    let (_, _, tls) = start_h2_mitm(&ca, port, cfg).await;
+    let (mut send, connection) = h2::client::handshake(tls).await.unwrap();
+    tokio::spawn(connection);
+    let req = http::Request::get("https://grpc.test.local/from-script")
+        .header("if-none-match", "\"v1\"")
+        .body(())
+        .unwrap();
+    let (response, _) = send.send_request(req, true).unwrap();
+    let wait = std::time::Duration::from_secs(4);
+    let response = tokio::time::timeout(wait, response).await.unwrap().unwrap();
+    // 改址后的 URL 有响应脚本：缓存预判必须按新 URL 删掉校验头，
+    // 否则源站回 304，脚本只能拿到空正文。
+    assert_eq!(response.status(), 200);
+    assert_eq!(collect_h2_payload(response.into_body()).await, b"script:hello");
+    let _ = std::fs::remove_file(&ca);
+}
+
+#[tokio::test]
+async fn h2_cache_probe_sees_buffered_request_body() {
+    let ca = tmp_ca("h2_cache_probe_request_body.pem");
+    let (port, _, _) = spawn_h2_origin().await;
+    let cfg = MitmConfig {
+        scripts: vec![ScriptRuleConf {
+            name: "response on request body".into(),
+            phase: "response".into(),
+            condition:
+                r#"${url} ~= /^https:\/\/grpc\.test\.local\/etag$/ && ${request.body} ~= /ad/"#
+                    .into(),
+            requires_body: true,
+            source: "$done({body:'seen'});".into(),
+            ..Default::default()
+        }],
+        ..rule_context_config(&ca, "grpc.test.local")
+    };
+    let (_, _, tls) = start_h2_mitm(&ca, port, cfg).await;
+    let (mut send, connection) = h2::client::handshake(tls).await.unwrap();
+    tokio::spawn(connection);
+    let req = http::Request::post("https://grpc.test.local/etag")
+        .header("content-length", "2")
+        .header("if-none-match", "\"v1\"")
+        .body(())
+        .unwrap();
+    let (response, mut upload) = send.send_request(req, false).unwrap();
+    upload.send_data(bytes::Bytes::from_static(b"ad"), true).unwrap();
+    let wait = std::time::Duration::from_secs(4);
+    let response = tokio::time::timeout(wait, response).await.unwrap().unwrap();
+    // 已缓冲的请求正文必须传给缓存预判：条件可能看 $request.body，
+    // 传空字节会让预判误判成「不可能改正文」而保留校验头，源站回 304。
+    assert_eq!(response.status(), 200);
+    assert_eq!(collect_h2_payload(response.into_body()).await, b"seen");
+    let _ = std::fs::remove_file(&ca);
+}
+
+#[tokio::test]
+async fn h2_rewritten_body_clears_digest_trailer() {
+    let ca = tmp_ca("h2_digest_trailer.pem");
+    let (port, _, _) = spawn_h2_origin().await;
+    let cfg = MitmConfig {
+        loon_rewrites: vec![
+            r#"response if ${url} ~= /^https:\/\/grpc\.test\.local\/digest-trailer$/ then response.body.replace("hello", "seen")"#.into(),
+        ],
+        ..rule_context_config(&ca, "grpc.test.local")
+    };
+    let (_, _, tls) = start_h2_mitm(&ca, port, cfg).await;
+    let (mut send, connection) = h2::client::handshake(tls).await.unwrap();
+    tokio::spawn(connection);
+    let (status, body, trailers) = h2_response_with_trailers(&mut send, "/digest-trailer").await;
+    assert_eq!(status, 200);
+    assert_eq!(body, b"seen");
+    let trailers = trailers.expect("源站尾部必须转发");
+    // 正文已改，旧摘要描述的是源站原始字节，必须清掉；其他尾字段保留。
+    assert!(
+        trailers.get("content-digest").is_none(),
+        "改写后不能保留旧 content-digest"
+    );
+    assert_eq!(trailers.get("x-keep").unwrap(), "1");
+    let _ = std::fs::remove_file(&ca);
+}
+
+#[tokio::test]
+async fn h1_overflow_fallback_still_runs_header_script() {
+    let ca = tmp_ca("h1_overflow_header_script.pem");
+    let (port, _) = spawn_origin().await;
+    // body_limit 有 4096 下限：原文 5 字节、改写后 5000 字节才会进「改写后超限」。
+    let grown = "y".repeat(5000);
+    let cfg = MitmConfig {
+        loon_rewrites: vec![
+            format!(
+                r#"response if ${{url}} ~= /^https:\/\/api\.test\.local\/plain$/ then response.body.replace("hello", "{grown}")"#
+            ),
+            r#"response if ${url} ~= /^https:\/\/api\.test\.local\/plain$/ then response.header.add("X-Audit", "1")"#.into(),
+        ],
+        body_limit: 4096,
+        ..rule_context_config(&ca, "api.test.local")
+    };
+    let mut tls = start_h1_mitm(&ca, port, cfg).await;
+    let (status, body, headers) =
+        client_request_headers(&mut tls, "GET", "/plain", &[], None).await;
+    assert_eq!(status, 200);
+    // 改写后超限：正文回退原文，但只改头的脚本必须生效。
+    assert_eq!(body, b"hello");
+    assert_eq!(http1::get_header(&headers, "X-Audit"), Some("1"));
+    let _ = std::fs::remove_file(&ca);
+}
+
 #[tokio::test]
 async fn gzip_post_runs_header_script_with_an_unrelated_body_rule() {
     let (port, _, _) = spawn_h2_origin().await;
@@ -3639,4 +3928,267 @@ async fn loon_request_body_preview_preserves_oversized_uploads_and_h2_trailers()
     })
     .await
     .unwrap();
+}
+
+/// 原始 H1 源站：不做 HTTP 解析，把收到的全部请求字节留档，
+/// 用于断言 chunked 0-chunk 之后的尾部字段确实转发到了源站。
+async fn spawn_raw_h1_origin() -> (u16, Arc<std::sync::Mutex<Vec<u8>>>) {
+    let key = rcgen::KeyPair::generate().unwrap();
+    let mut params = rcgen::CertificateParams::new(vec!["api.test.local".to_string()]).unwrap();
+    params.not_before = rcgen::date_time_ymd(2024, 1, 1);
+    params.not_after = rcgen::date_time_ymd(2040, 1, 1);
+    let cert = params.self_signed(&key).unwrap();
+    let key_der = rustls::pki_types::PrivatePkcs8KeyDer::from(key.serialize_der());
+    let mut scfg = rustls::ServerConfig::builder()
+        .with_no_client_auth()
+        .with_single_cert(vec![cert.der().clone()], key_der.into())
+        .unwrap();
+    scfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(scfg));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen_task = seen.clone();
+    tokio::spawn(async move {
+        loop {
+            let Ok((sock, _)) = listener.accept().await else {
+                break;
+            };
+            let acceptor = acceptor.clone();
+            let seen = seen_task.clone();
+            tokio::spawn(async move {
+                let Ok(tls) = acceptor.accept(sock).await else {
+                    return;
+                };
+                let mut io = tokio::io::BufReader::new(tls);
+                let mut buf = Vec::new();
+                loop {
+                    let mut line = Vec::new();
+                    let read = tokio::time::timeout(
+                        std::time::Duration::from_millis(300),
+                        tokio::io::AsyncBufReadExt::read_until(&mut io, b'\n', &mut line),
+                    )
+                    .await;
+                    match read {
+                        Ok(Ok(0)) | Ok(Err(_)) | Err(_) => break,
+                        Ok(Ok(_)) => buf.extend_from_slice(&line),
+                    }
+                    // 0-chunk 之后读到空行：请求（含 trailer）结束。
+                    if line == b"\r\n" && buf.windows(5).any(|w| w == b"\r\n0\r\n") {
+                        break;
+                    }
+                }
+                *seen.lock().unwrap() = buf;
+                let _ = tokio::io::AsyncWriteExt::write_all(
+                    &mut io,
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                )
+                .await;
+            });
+        }
+    });
+    (port, seen)
+}
+
+async fn h1_send_raw(
+    tls: &mut tokio_rustls::client::TlsStream<tokio::io::DuplexStream>,
+    raw: &[u8],
+) -> (u16, Vec<u8>) {
+    tls.write_all(raw).await.unwrap();
+    tls.flush().await.unwrap();
+    let mut io = Buffered::new(tls);
+    let head = http1::read_response_head(&mut io).await.unwrap();
+    let framing = http1::response_framing(&head, "POST");
+    let body = match framing {
+        http1::Framing::Length(n) => io.read_n(n as usize).await.unwrap(),
+        http1::Framing::None => Vec::new(),
+        http1::Framing::Eof => io.read_to_end_limit(1 << 20).await.unwrap().0,
+        http1::Framing::Chunked => {
+            let raw = io.read_to_end_limit(1 << 20).await.unwrap().0;
+            http1::decode_chunked(&raw).unwrap()
+        }
+    };
+    (head.status, body)
+}
+
+#[tokio::test]
+async fn h2_accept_encoding_passthrough_without_body_rewrite() {
+    let ca = tmp_ca("h2_accept_encoding_passthrough.pem");
+    let (port, _, _) = spawn_h2_origin().await;
+    let cfg = MitmConfig {
+        ..rule_context_config(&ca, "grpc.test.local")
+    };
+    let (_, _, tls) = start_h2_mitm(&ca, port, cfg).await;
+    let (mut send, connection) = h2::client::handshake(tls).await.unwrap();
+    tokio::spawn(connection);
+    let req = http::Request::get("https://grpc.test.local/echo-encoding")
+        .header("accept-encoding", "br, identity;q=0")
+        .body(())
+        .unwrap();
+    let (response, _) = send.send_request(req, true).unwrap();
+    let response = response.await.unwrap();
+    // 没有正文改写时不能替客户端重协商：`identity;q=0` 只接受 br，
+    // 改成 identity 会让源站回 406。
+    assert_eq!(collect_h2_payload(response.into_body()).await, b"br, identity;q=0");
+    let _ = std::fs::remove_file(&ca);
+}
+
+#[tokio::test]
+async fn h2_accept_encoding_rewrite_negotiates_supported_coding() {
+    let ca = tmp_ca("h2_accept_encoding_rewrite.pem");
+    let (port, _, _) = spawn_h2_origin().await;
+    let rule_for_probe = |ca: &str| MitmConfig {
+        loon_rewrites: vec![
+            r#"response if ${url} ~= /^https:\/\/grpc\.test\.local\/echo-encoding$/ && ${response.body} ~= /nope/ then response.body.replace("nope", "x")"#.into(),
+        ],
+        ..rule_context_config(ca, "grpc.test.local")
+    };
+    let (_, _, tls) = start_h2_mitm(&ca, port, rule_for_probe(&ca)).await;
+    let (mut send, connection) = h2::client::handshake(tls).await.unwrap();
+    tokio::spawn(connection);
+    let req = http::Request::get("https://grpc.test.local/echo-encoding")
+        .header("accept-encoding", "br, gzip")
+        .body(())
+        .unwrap();
+    let (response, _) = send.send_request(req, true).unwrap();
+    let response = response.await.unwrap();
+    // 需要改写时只协商内核解得了的编码：br 被去掉，gzip 保留。
+    assert_eq!(collect_h2_payload(response.into_body()).await, b"gzip");
+    let _ = std::fs::remove_file(&ca);
+}
+
+#[tokio::test]
+async fn h2_accept_encoding_without_intersection_skips_rewrite() {
+    let ca = tmp_ca("h2_accept_encoding_no_intersection.pem");
+    let (port, _, _) = spawn_h2_origin().await;
+    let cfg = MitmConfig {
+        loon_rewrites: vec![
+            r#"response if ${url} ~= /^https:\/\/grpc\.test\.local\/echo-encoding$/ && ${response.body} ~= /nope/ then response.body.replace("nope", "x")"#.into(),
+        ],
+        ..rule_context_config(&ca, "grpc.test.local")
+    };
+    let (_, _, tls) = start_h2_mitm(&ca, port, cfg).await;
+    let (mut send, connection) = h2::client::handshake(tls).await.unwrap();
+    tokio::spawn(connection);
+    let req = http::Request::get("https://grpc.test.local/echo-encoding")
+        .header("accept-encoding", "br, identity;q=0")
+        .body(())
+        .unwrap();
+    let (response, _) = send.send_request(req, true).unwrap();
+    let response = response.await.unwrap();
+    // 只接受 br 且拒绝 identity：没有交集，保留原协商并跳过正文改写。
+    assert_eq!(collect_h2_payload(response.into_body()).await, b"br, identity;q=0");
+    let _ = std::fs::remove_file(&ca);
+}
+
+#[tokio::test]
+async fn h2_rewritten_request_body_drops_content_digest() {
+    let ca = tmp_ca("h2_request_digest_strip.pem");
+    let (port, _, _) = spawn_h2_origin().await;
+    let cfg = MitmConfig {
+        loon_rewrites: vec![
+            r#"^https://grpc\.test\.local/echo-headers$ mock-request-body data-type=text data="mock-body""#.into(),
+        ],
+        ..rule_context_config(&ca, "grpc.test.local")
+    };
+    let (_, _, tls) = start_h2_mitm(&ca, port, cfg).await;
+    let (mut send, connection) = h2::client::handshake(tls).await.unwrap();
+    tokio::spawn(connection);
+    let req = http::Request::post("https://grpc.test.local/echo-headers")
+        .header("content-type", "text/plain")
+        .header("content-length", "5")
+        .header("content-digest", "sha-256=:AAAA:")
+        .body(())
+        .unwrap();
+    let (response, mut upload) = send.send_request(req, false).unwrap();
+    upload
+        .send_data(bytes::Bytes::from_static(b"plain"), true)
+        .unwrap();
+    let wait = std::time::Duration::from_secs(4);
+    let response = tokio::time::timeout(wait, response).await.unwrap().unwrap();
+    let body = collect_h2_payload(response.into_body()).await;
+    let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(value["body"], "mock-body");
+    // 上传字节已变，旧摘要必须清掉，不能再发给源站。
+    assert_eq!(value["content-digest"], "", "改写请求体后不能带旧摘要");
+    let _ = std::fs::remove_file(&ca);
+}
+
+#[tokio::test]
+async fn h2_response_body_rule_applies_to_201() {
+    let ca = tmp_ca("h2_201_body_rule.pem");
+    let (port, _, _) = spawn_h2_origin().await;
+    let cfg = MitmConfig {
+        loon_rewrites: vec![
+            r#"response if ${url} ~= /^https:\/\/grpc\.test\.local\/created$/ then response.body.replace("hello", "created")"#.into(),
+        ],
+        ..rule_context_config(&ca, "grpc.test.local")
+    };
+    let (_, _, tls) = start_h2_mitm(&ca, port, cfg).await;
+    let (mut send, connection) = h2::client::handshake(tls).await.unwrap();
+    tokio::spawn(connection);
+    let (status, body, _) = h2_response_with_trailers(&mut send, "/created").await;
+    // 201 与 H1 同口径参与正文规则；204/205/304/HEAD/206 仍受保护。
+    assert_eq!(status, 201);
+    assert_eq!(body, b"created");
+    let _ = std::fs::remove_file(&ca);
+}
+
+#[tokio::test]
+async fn h1_gzip_upload_mock_body_matches_for_length_and_chunked() {
+    let ca = tmp_ca("h1_gzip_mock_body.pem");
+    let (port, _) = spawn_origin().await;
+    let cfg = || MitmConfig {
+        loon_rewrites: vec![
+            r#"^https://api\.test\.local/echo$ mock-request-body data-type=text data="mock-body""#.into(),
+        ],
+        ..rule_context_config(&ca, "api.test.local")
+    };
+    let gz = http1::gzip_encode(b"plain").unwrap();
+
+    let mut tls = start_h1_mitm(&ca, port, cfg()).await;
+    let mut raw = format!(
+        "POST /echo HTTP/1.1\r\nHost: api.test.local\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\n\r\n",
+        gz.len()
+    )
+    .into_bytes();
+    raw.extend_from_slice(&gz);
+    let (status, body) = h1_send_raw(&mut tls, &raw).await;
+    assert_eq!(status, 200);
+    // 固定长度与 chunked 必须走同一条判断：整段替换两种组帧都生效。
+    assert_eq!(body, b"mock-body", "Content-Length 组帧也必须替换");
+
+    let mut tls = start_h1_mitm(&ca, port, cfg()).await;
+    let mut raw = b"POST /echo HTTP/1.1\r\nHost: api.test.local\r\nContent-Encoding: gzip\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec();
+    raw.extend_from_slice(format!("{:x}\r\n", gz.len()).as_bytes());
+    raw.extend_from_slice(&gz);
+    raw.extend_from_slice(b"\r\n0\r\n\r\n");
+    let (status, body) = h1_send_raw(&mut tls, &raw).await;
+    assert_eq!(status, 200);
+    assert_eq!(body, b"mock-body", "chunked 组帧必须与固定长度一致");
+    let _ = std::fs::remove_file(&ca);
+}
+
+#[tokio::test]
+async fn h1_unchanged_chunked_body_keeps_trailer() {
+    let ca = tmp_ca("h1_chunked_trailer_keep.pem");
+    let (port, seen) = spawn_raw_h1_origin().await;
+    let cfg = MitmConfig {
+        loon_rewrites: vec![
+            r#"request if ${url} ~= /^https:\/\/api\.test\.local\/echo$/ && ${request.body} ~= /nope/ then request.body.replace("nope", "x")"#.into(),
+        ],
+        ..rule_context_config(&ca, "api.test.local")
+    };
+    let mut tls = start_h1_mitm(&ca, port, cfg).await;
+    let raw = b"POST /echo HTTP/1.1\r\nHost: api.test.local\r\nTransfer-Encoding: chunked\r\nTrailer: X-Checksum\r\n\r\n5\r\nhello\r\n0\r\nX-Checksum: verified\r\n\r\n";
+    let (status, _) = h1_send_raw(&mut tls, raw).await;
+    assert_eq!(status, 200);
+    let got = seen.lock().unwrap().clone();
+    let text = String::from_utf8_lossy(&got);
+    // 正文没变：必须按原始分块组帧转发，0-chunk 后的尾部字段不能丢。
+    assert!(
+        text.contains("X-Checksum: verified"),
+        "未改写的 chunked 上传必须保留尾部字段，源站实际收到: {text}"
+    );
+    let _ = std::fs::remove_file(&ca);
 }

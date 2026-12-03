@@ -846,6 +846,49 @@ pub fn strip_unsupported_accept_encoding(value: &str) -> String {
     }
 }
 
+/// 需要改写正文时重算 Accept-Encoding：只保留客户端接受且内核能处理的编码。
+/// 返回 None 表示没有交集（客户端只接受 br/zstd 且显式 `identity;q=0`）——
+/// 此时不能替换协商，必须保留原始头并跳过正文改写，让源站按原协商回包。
+pub fn rewrite_accept_encoding(value: &str) -> Option<String> {
+    let mut kept: Vec<String> = Vec::new();
+    let mut identity_ok = true;
+    for part in value.split(',') {
+        let part = part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        let mut fields = part.split(';');
+        let name = fields.next().unwrap_or("").trim().to_ascii_lowercase();
+        let q = fields
+            .filter_map(|field| field.split_once('='))
+            .find(|(key, _)| key.trim().eq_ignore_ascii_case("q"))
+            .and_then(|(_, v)| v.trim().parse::<f32>().ok())
+            .unwrap_or(1.0);
+        match name.as_str() {
+            "gzip" | "deflate" => {
+                if q > 0.0 {
+                    kept.push(part.to_string());
+                }
+            }
+            "identity" => {
+                if q <= 0.0 {
+                    identity_ok = false;
+                }
+            }
+            // br/zstd 等内核解不了的编码：改写路径上不向上游协商。
+            _ => {}
+        }
+    }
+    if !kept.is_empty() {
+        return Some(kept.join(", "));
+    }
+    if identity_ok {
+        Some("identity".to_string())
+    } else {
+        None
+    }
+}
+
 /// 标准 base64（带 `=` 补位）：gRPC-Web-Text 的正文就是 base64 后的帧流。
 pub fn base64_encode(data: &[u8]) -> Vec<u8> {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";

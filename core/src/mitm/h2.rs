@@ -954,6 +954,10 @@ async fn handle_stream(
                 http::header::CONTENT_LENGTH,
                 HeaderValue::from_str(&body.len().to_string()).map_err(|e| e.to_string())?,
             );
+            // 上传字节已变：旧摘要失效，源站按摘要校验会判定不一致。
+            for name in ["content-digest", "digest", "content-md5"] {
+                headers.remove(name);
+            }
         }
         Some(body)
         }
@@ -1038,8 +1042,10 @@ async fn handle_stream(
             Ok(changed) => {
                 rh = rh_try;
                 if changed {
+                    let body_replaced =
+                        body_available && batch.message.body_bytes() != body_now;
                     if body_available {
-                        if batch.message.body_bytes() != body_now {
+                        if body_replaced {
                             request_trailers = None;
                         }
                         pre_body = Some(batch.message.body_bytes().to_vec());
@@ -1067,6 +1073,13 @@ async fn handle_stream(
                         headers.remove(name);
                     }
                     sanitize_te(&mut headers);
+                    if body_replaced {
+                        // 上传字节已变：源站摘要描述的是旧正文，必须清掉，
+                        // 否则源站按 Content-Digest 校验会判定不一致。
+                        for name in ["content-digest", "digest", "content-md5"] {
+                            headers.remove(name);
+                        }
+                    }
                     ctx.stats.mitm_rewritten.fetch_add(1, Ordering::Relaxed);
                     super::host_stats::record(host, super::host_stats::Metric::Rewritten);
                     logging::info(
@@ -1085,6 +1098,9 @@ async fn handle_stream(
             }
         }
     }
+    // 请求脚本可能改了 URL：此后所有「响应侧」判定（缓存预判、响应脚本匹配）
+    // 必须共用这份最终 URL，否则改写请求打到新路径、规则仍按旧 URL 求值。
+    let script_url = super::match_url(&plan.host, plan.target.port, &rh.path);
     // 空的缓冲正文已经读完，可在请求头上直接发送 END_STREAM。
     let wire_end = pre_body
         .as_ref()
@@ -1110,15 +1126,42 @@ async fn handle_stream(
                 .map(|value| (name.as_str().to_string(), value.to_string()))
         })
         .collect();
-    let has_body_rewrite = !body_rules.is_empty()
+    // 已缓冲的请求正文要真实带给预判：脚本条件可能看 $request.body 决定是否改响应。
+    // 未读到正文时第 5 参标记为「未知」，不能把「没读到」当成「确认空」。
+    let cache_probe_body = pre_body.as_deref().unwrap_or(&[]);
+    let cache_probe_known = pre_body.is_some() || rh.body == super::http1::BodyKind::None;
+    let mut has_body_rewrite = !body_rules.is_empty()
         || plan.has_response_body_rules()
         || state.engine.scripts.response_body_possible(
             &script_url,
             &rh.method,
             &final_request_headers,
-            &[],
-            pre_body.is_some() || rh.body == super::http1::BodyKind::None,
+            cache_probe_body,
+            cache_probe_known,
         );
+    // 正文改写要解压：只协商内核能处理的编码。客户端只接受 br/zstd 且
+    // `identity;q=0` 时没有交集——保留原协商、跳过正文改写，避免源站 406。
+    let client_accept_encoding = headers
+        .get(http::header::ACCEPT_ENCODING)
+        .and_then(|value| value.to_str().ok())
+        .map(|value| value.to_string());
+    let mut body_encoding_skip = false;
+    let accept_override = if has_body_rewrite {
+        match client_accept_encoding.as_deref() {
+            Some(raw) => match super::http1::rewrite_accept_encoding(raw) {
+                Some(value) => Some(value),
+                None => {
+                    has_body_rewrite = false;
+                    body_encoding_skip = true;
+                    None
+                }
+            },
+            // 客户端没声明压缩：保持不带 Accept-Encoding（identity 默认）。
+            None => None,
+        }
+    } else {
+        None
+    };
     if has_body_rewrite {
         headers.remove("if-none-match");
         headers.remove("if-modified-since");
@@ -1135,11 +1178,17 @@ async fn handle_stream(
             continue;
         }
         if name == http::header::ACCEPT_ENCODING {
-            // 剥掉解不了的 br/zstd，让上游回 gzip/deflate，正文可进改写。
-            let stripped = super::http1::strip_unsupported_accept_encoding(
-                value.to_str().unwrap_or(""),
-            );
-            builder = builder.header(name, stripped);
+            // 无正文改写时透传原始协商（br/identity;q=0 的语义不能被改）；
+            // 需要改写时只保留客户端接受且内核解得了的编码。
+            match &accept_override {
+                Some(text) if text.is_empty() => {}
+                Some(text) => {
+                    builder = builder.header(name, text.as_str());
+                }
+                None => {
+                    builder = builder.header(name, value);
+                }
+            }
             continue;
         }
         builder = builder.header(name, value);
@@ -1203,7 +1252,6 @@ async fn handle_stream(
     // 请求上传与上游响应必须并发：半双工客户端/双向 gRPC 可能先发一条消息，
     // 等服务端回话后才继续发送；若先等上传结束再读响应，两边会互相等待。
     // 请求体已被 Loon 改写时正文已在内存里，直接写完再读响应即可。
-    let response_script_url = super::match_url(&plan.host, plan.target.port, &rh.path);
     // 请求正文是否完整已知：客户端已 END_STREAM，或已整体缓冲（含改写后）。
     // 不能用「正文非空」判：真的收到 0 字节空正文也是已知。
     let request_body_known = end || pre_body.is_some();
@@ -1298,7 +1346,7 @@ async fn handle_stream(
         client_accepts_gzip,
         host,
         &path_for_log,
-        &response_script_url,
+        &script_url,
         conn_id,
         ctx,
         &trace,
@@ -1306,6 +1354,7 @@ async fn handle_stream(
         // 用 is_some() 会把「源站已收齐上传才响应」的普通 POST 误判成双向流，
         // 二进制响应脚本因此被跳过。
         !upload_done,
+        body_encoding_skip,
     )
     .await;
     // 响应已结束（客户端可能还在上传）：停止继续向已结束的请求流写数据。
@@ -1378,6 +1427,8 @@ async fn copy_response(
     ctx: &Arc<Ctx>,
     trace: &Arc<ConnTrace>,
     request_still_uploading: bool,
+    // 编码无交集：正文不能解码，所有正文改写与读正文的脚本都必须跳过。
+    body_encoding_skip: bool,
 ) -> Result<(), String> {
     let (mut parts, mut body) = response.into_parts();
     let input_headers = header_values(&parts.headers);
@@ -1434,21 +1485,22 @@ async fn copy_response(
     // 但 204/205/304 连正文都没有，二进制脚本同样必须跳过——正文允许在前，
     // 脚本能不能读在后，两级判断不能合并成一条。
     let script_body_known = body_permitted && (allow_loon_body || binary_response_scripts);
-    let body_rules = if parts.status == http::StatusCode::OK {
-        body_rules
-    } else {
+    let body_rules = if body_encoding_skip || super::h1_bodyless(parts.status.as_u16()) {
         &[]
+    } else {
+        body_rules
     };
-    if !allow_loon_body {
+    if !allow_loon_body || body_encoding_skip {
         response_body_ops.clear();
     }
     let response_body_rewrite = !body_rules.is_empty() || !response_body_ops.is_empty();
     // 头脚本只看「这个 URL 有没有响应脚本」；能不能读正文是另一回事：
     // gRPC 只有 binary-body-mode 脚本能读二进制帧，文本脚本读不了。
-    let scripts_for_url = state
-        .engine
-        .scripts
-        .has_phase(script_url, ScriptPhase::Response);
+    let scripts_for_url = !body_encoding_skip
+        && state
+            .engine
+            .scripts
+            .has_phase(script_url, ScriptPhase::Response);
     let script_can_read_body = if grpc_body {
         binary_response_scripts
     } else {
@@ -1670,7 +1722,7 @@ async fn copy_response(
         return Ok(());
     }
 
-    let trailers = body
+    let mut trailers = body
         .trailers()
         .await
         .map_err(|e| format!("{}h2 响应 trailers 读取失败: {}", UPSTREAM_ERROR, e))?;
@@ -1811,7 +1863,10 @@ async fn copy_response(
     // 正文是否真的变过：只有变过才需要丢掉原 ETag/Last-Modified。
     let mut body_changed = changed;
     let mut script_headers = parts.headers.clone();
-    if scripts_for_url && body_rules.is_empty() && response_body_ops.is_empty() {
+    // 与 H1 对齐：互斥只看「正文是否真的变了」，不看「有没有正文规则」。
+    // 正文正则没匹配到内容时 changed=false，此时纯改头/改状态的脚本必须接手；
+    // 反过来正文已改时不再让脚本二次覆盖。
+    if scripts_for_url && !body_changed {
         let msg_in = super::response_script_message(
             script_url,
             &req.method,
@@ -1951,6 +2006,15 @@ async fn copy_response(
     }
 
     let mut headers = script_headers;
+    // 正文字节已变：尾部里的摘要描述的是源站原始字节，原样转发会被做完整性
+    // 校验的客户端拒收；只清摘要字段，其余尾部保留。
+    if body_changed {
+        if let Some(t) = trailers.as_mut() {
+            for name in ["content-digest", "digest", "content-md5"] {
+                t.remove(name);
+            }
+        }
+    }
     // 脚本把状态改成 204/304 时按 RFC 不得带正文，长度与校验头一并清掉；
     // 与 h1 共用同一条判断，避免两种协议一边清一边发。
     let bodyless = super::h1_bodyless(status_out.as_u16());

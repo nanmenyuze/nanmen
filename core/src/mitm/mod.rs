@@ -1331,17 +1331,37 @@ where
         return Ok(None);
     }
     send_continue(cio, req).await?;
-    // 压缩请求体不猜测语义，保留原样。
     let encoded = request_body_is_encoded(&req.headers);
+    let has_mock = plan.request_mock.is_some();
+    // 压缩正文只有「整段替换」可用：它不读原文，消费掉原上传即可；
+    // 按原文查找替换必须先解压，编码请求直接跳过。
+    // 固定长度与 chunked 用同一条判断，不能一边跳过、一边把压缩字节当明文改写。
+    if encoded && !has_mock {
+        logging::info(
+            "mitm",
+            "请求体带压缩编码，跳过 Loon 请求体改写".to_string(),
+        );
+        return Ok(None);
+    }
     let original_kind = req.body;
+    let mut raw_chunked: Option<Vec<u8>> = None;
     let original = match original_kind {
         http1::BodyKind::None => Vec::new(),
-        http1::BodyKind::Length(n) if n > limit as u64 || encoded => {
+        http1::BodyKind::Length(n) if n > limit as u64 => {
             logging::info(
                 "mitm",
-                format!("请求体 {} 字节超过上限或带编码，跳过 Loon 请求体改写", n),
+                format!("请求体 {} 字节超过上限，跳过 Loon 请求体改写", n),
             );
             return Ok(None);
+        }
+        http1::BodyKind::Length(n) => {
+            let wire = cio.read_n(n as usize).await?;
+            // 整段替换不需要原文：压缩字节丢弃，别把压缩流当明文喂给规则。
+            if encoded {
+                Vec::new()
+            } else {
+                wire
+            }
         }
         http1::BodyKind::Chunked => {
             // chunked 不能用「读到超限就报错」：先把原始字节读进缓冲再判断，
@@ -1355,7 +1375,15 @@ where
             match body {
                 // 改写成功：正文已整体消费，绝不能再把原始组帧回填缓冲。
                 // 回填会被下一条请求当成请求行解析，表现为「上一条的正文串进下一条」。
-                Some(b) => b,
+                // 原始组帧（含尾部字段）先留着：字节没变时要原样转发。
+                Some(b) => {
+                    raw_chunked = Some(wire);
+                    if encoded {
+                        Vec::new()
+                    } else {
+                        b
+                    }
+                }
                 None => {
                     // 只跳过改写：原始组帧原样回填，交给流式转发继续上传。
                     let mut wire = wire;
@@ -1381,9 +1409,26 @@ where
             None => (original.clone(), false),
         }
     };
+    if !changed {
+        // 字节完全没变：chunked 原始组帧（含 0-chunk 后的尾部字段）原样回填，
+        // 交给流式转发；重新组帧会丢掉 trailer。
+        if let Some(mut wire) = raw_chunked {
+            wire.append(&mut cio.buf);
+            cio.buf = wire;
+            logging::info(
+                "mitm",
+                "请求正文未变，按原始分块转发保留尾部字段".to_string(),
+            );
+            return Ok(None);
+        }
+    }
     http1::remove_header(&mut req.headers, "transfer-encoding");
     if changed {
         http1::remove_header(&mut req.headers, "content-encoding");
+        // 上传字节已变：旧摘要失效，源站按摘要校验会判定不一致。
+        http1::remove_header(&mut req.headers, "content-digest");
+        http1::remove_header(&mut req.headers, "digest");
+        http1::remove_header(&mut req.headers, "content-md5");
     }
     http1::set_header(&mut req.headers, "Content-Length", &body.len().to_string());
     req.body = http1::BodyKind::Length(body.len() as u64);
@@ -1993,7 +2038,15 @@ pub async fn handle<S>(
                     req = req_try;
                     if changed {
                         if body_available {
-                            buffered_body = Some(batch.message.body_bytes().to_vec());
+                            let body_replaced = batch.message.body_bytes() != body_now;
+                            let next_body = batch.message.body_bytes().to_vec();
+                            if body_replaced {
+                                // 上传字节已变：旧摘要失效，清掉再转发。
+                                for name in ["content-digest", "digest", "content-md5"] {
+                                    http1::remove_header(&mut req.headers, name);
+                                }
+                            }
+                            buffered_body = Some(next_body);
                         }
                         ctx.stats.mitm_rewritten.fetch_add(1, Ordering::Relaxed);
                         host_stats::record(&host, host_stats::Metric::Rewritten);
@@ -2658,6 +2711,23 @@ where
                 else {
                     // 改写后超过上限：不能把放大后的正文发给客户端，回退原始响应。
                     ctx.stats.mitm_body_bypassed.fetch_add(1, Ordering::Relaxed);
+                    // 正文回退不影响「只改头」的响应脚本：它不读正文，跳过会让整条
+                    // 规则在大响应上失效（此前脚本加的响应头会整个消失）。
+                    if scripts_for_url && !script_disabled_resp {
+                        if let Some(status) = state
+                            .run_response_header_scripts(
+                                &script_url,
+                                &req.method,
+                                head.status,
+                                &mut resp_headers,
+                                req,
+                                known_body,
+                            )
+                            .await
+                        {
+                            head.status = status;
+                        }
+                    }
                     let mut h = resp_headers.clone();
                     let keep = framing != Framing::Eof;
                     http1::set_header(
@@ -2669,6 +2739,20 @@ where
                             "close"
                         },
                     );
+                    if h1_bodyless(head.status) {
+                        // 脚本把状态改成 204/205/304：按 RFC 不发正文，连接不复用。
+                        http1::set_header(&mut h, "Connection", "close");
+                        cio.stream
+                            .write_all(&http1::serialize_response(
+                                head.status,
+                                &head.reason,
+                                &h,
+                                &[],
+                            ))
+                            .await?;
+                        cio.stream.flush().await?;
+                        return Ok(false);
+                    }
                     cio.stream
                         .write_all(&http1::serialize_response(
                             head.status,

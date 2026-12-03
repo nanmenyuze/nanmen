@@ -1,8 +1,28 @@
-# 南门 DNS 4.4.4（内核 1.18.4，versionCode 236）
+# 南门 DNS 4.5.1（内核 1.19.1，versionCode 243）
+
+> **最新版下载**：[APK](https://github.com/nanmenyuze/nanmen/releases/download/v4.5.1/NanmenDNS-4.5.1-official.apk) · [完整源码](https://github.com/nanmenyuze/nanmen/releases/download/v4.5.1/NanmenDNS-4.5.1-source.zip) · [mapping](https://github.com/nanmenyuze/nanmen/releases/download/v4.5.1/NanmenDNS-4.5.1-mapping.zip) · [Release 说明](https://github.com/nanmenyuze/nanmen/releases/tag/v4.5.1)
+>
+> **历史版本**：[4.5](https://github.com/nanmenyuze/nanmen/releases/tag/v4.5) · [4.4.8](https://github.com/nanmenyuze/nanmen/releases/tag/v4.4.8) · [4.4.4](https://github.com/nanmenyuze/nanmen/releases/tag/v4.4.4) · [4.4.3](https://github.com/nanmenyuze/nanmen/releases/tag/v4.4.3) · [全部 Release](https://github.com/nanmenyuze/nanmen/releases)
 
 > **最新版下载**：[APK](https://github.com/nanmenyuze/nanmen/releases/download/v4.4.4/NanmenDNS-4.4.4-official.apk) · [完整源码](https://github.com/nanmenyuze/nanmen/releases/download/v4.4.4/NanmenDNS-4.4.4-source.zip) · [mapping](https://github.com/nanmenyuze/nanmen/releases/download/v4.4.4/NanmenDNS-4.4.4-mapping.zip) · [Release 说明](https://github.com/nanmenyuze/nanmen/releases/tag/v4.4.4)
 >
 > **历史版本**：[4.4.3](https://github.com/nanmenyuze/nanmen/releases/tag/v4.4.3) · [4.4.2](https://github.com/nanmenyuze/nanmen/releases/tag/v4.4.2) · [4.4](https://github.com/nanmenyuze/nanmen/releases/tag/v4.4) · [4.3.9](https://github.com/nanmenyuze/nanmen/releases/tag/v4.3.9) · [4.3.2](https://github.com/nanmenyuze/nanmen/releases/tag/v4.3.2) · [全部 Release](https://github.com/nanmenyuze/nanmen/releases)
+
+> 2026-12-03 4.5.1 正式版。MITM 的 H2 缓存/脚本判定、编码协商与 H1 组帧 10 项实测问题：
+> ① **H2 正文正则未命中仍跳过响应脚本**（`mitm/h2.rs`）：脚本互斥条件改为 `scripts_for_url && !body_changed`，与 H1 对齐——未真正改正文时响应脚本照常执行。
+> ② **请求脚本改 URL 后缓存预判仍用旧 URL**（`mitm/h2.rs`）：请求脚本执行完重新生成最终 URL，缓存预判与响应脚本匹配共用它；改址后不再拿着旧路径的 ETag 回 304。
+> ③ **H2 已缓冲请求正文却传空字节给缓存预判**：改为传缓冲后的实际正文，并区分「未读到正文（未知）」与「已确认空正文」；带缓存校验也能按正文规则改写。
+> ④ **H2 改了正文仍带旧 Content-Digest 尾字段**：正文字节变化时清掉尾部 `content-digest`/`digest`/`content-md5`，其余尾部字段保留。
+> ⑤ **HTTP/1.1 正文替换超限时只改头的脚本也被跳过**：超限回退先执行响应头脚本并应用其状态码，再原样转发原正文。
+> ⑥ **未命中正文规则 H2 仍重算压缩协商**：无正文改写时原样透传 `Accept-Encoding`；需改写时只选客户端接受且内核能处理的编码，无交集则保留原协商并跳过改写（不再把 `br, identity;q=0` 改成 `identity` 引 406）。
+> ⑦ **H1/H2 改了上传正文仍发旧 Content-Digest**：四处改写分支统一清除失效的 `content-digest`/`digest`/`content-md5`。
+> ⑧ **H2 正文正则只在 200 生效**：改为「非无正文状态都参与匹配」，201 等正常响应与 H1 同口径；206/HEAD/204/304 保护不变。
+> ⑨ **同一 gzip 上传 mock-request-body 随组帧方式变结果**：定长与 chunked 走同一判断，改写时同步移除 `content-encoding` 并重写长度。
+> ⑩ **H1 正文未命中却丢掉 chunked 尾部字段**：保留原始分块组帧（含 0-chunk 后的 trailer），未改写时原样转发，改写时才重新组帧。
+> 内核 1.19.1；Rust 521 项、集成测试 64 项全过。
+
+> 2026-12-03 4.5 正式版。省电 10 项（保活 15s、cron/health 空表挂起、无连接兜底 1s、后台统计 15s、状态通知 30s、日志与命中后台挂起、池回收 15s）+ 脚本通知交接串行化 + gRPC 三项（逐帧预算、双向流改写、仅改头脚本不缓冲）+ DNS 三项（规则集在引用处展开、后缀 DIRECT 不屏蔽广告、DNS 层按配置顺序取最小序号）。
+> 内核 1.19.0；Rust 521 项、集成测试 52 项全过。
 
 > 2026-12-03 4.4.4 正式版。MITM 本地响应与流式路径 5 项实测问题：
 > ① **gRPC 响应脚本卡住双向流**（`mitm/h2.rs`）：请求体还在上传时不再为执行「依赖完整正文」的脚本而等待整个响应，先放行响应头与首帧，正文脚本退化为只改头；trailers（grpc-status）照常透传。
