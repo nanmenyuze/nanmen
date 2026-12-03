@@ -280,6 +280,24 @@ impl LoonCond {
         }
     }
 
+    /// 条件是否依赖「尚未收到的响应侧信息」（状态码 / 响应头 / 响应正文）。
+    ///
+    /// 缓存策略预判发生在响应到达之前，此时 `status` 还是默认值、响应头为空。
+    /// 直接求值会把 `$status == 200` 判成不命中，进而误判「这条规则不用拿正文」，
+    /// 把 If-None-Match 摘掉、304 变 200 全量重传。这类条件必须当作未知。
+    pub(crate) fn depends_on_response(&self) -> bool {
+        match self {
+            Self::StatusEq(_)
+            | Self::StatusNe(_)
+            | Self::ResponseHeaderEq { .. }
+            | Self::ResponseHeaderRegex { .. } => true,
+            Self::BodyRegex { response, .. } => *response,
+            Self::And(v) | Self::Or(v) => v.iter().any(Self::depends_on_response),
+            Self::Not(c) => c.depends_on_response(),
+            _ => false,
+        }
+    }
+
     pub(crate) fn needs_response_body(&self) -> bool {
         match self {
             Self::BodyRegex { response, .. } => *response,

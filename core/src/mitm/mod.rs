@@ -32,7 +32,7 @@ use http1::{Buffered, Framing, Headers, RequestHead, TINY_GIF};
 use loon::{BodyOp, HeaderOp, MockSpec, RejectKind};
 use std::collections::HashMap;
 use std::io;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
@@ -102,13 +102,30 @@ fn rewrite_response_body(
     Some((body, changed))
 }
 
-/// 单条 MITM 连接的观测计数：请求数 / 无规则命中数 / 是否已记录过首条无规则请求。
+/// 单条 MITM 连接的观测计数：请求数 / 无规则命中数 / 已记录过诊断的路径。
 /// h2 与 h1 共用同一份，连接结束时汇总一条日志，避免逐请求刷屏。
 #[derive(Default)]
 pub struct ConnTrace {
     pub reqs: AtomicU64,
     pub no_rule: AtomicU64,
-    pub noted: AtomicBool,
+    /// 已留痕的请求路径（上限 8 条）。旧实现只有一个 bool，只能记连接里的第一条
+    /// 未改写请求，同连接后续接口全部静默；按路径去重才能既覆盖不同接口又不刷屏。
+    pub noted_paths: std::sync::Mutex<Vec<String>>,
+}
+
+impl ConnTrace {
+    /// 该路径第一次出现时返回 true；超过上限或重复路径返回 false。
+    pub fn note_path(&self, path: &str) -> bool {
+        let mut paths = self.noted_paths.lock().unwrap_or_else(|p| p.into_inner());
+        if paths.iter().any(|p| p == path) {
+            return false;
+        }
+        if paths.len() >= 8 {
+            return false;
+        }
+        paths.push(path.to_string());
+        true
+    }
 }
 
 pub struct RewriteBudget {
@@ -1292,12 +1309,15 @@ where
             } else {
                 None
             };
-            let mut wire = wire;
-            wire.append(&mut cio.buf);
-            cio.buf = wire;
             match body {
+                // 改写成功：正文已整体消费，绝不能再把原始组帧回填缓冲。
+                // 回填会被下一条请求当成请求行解析，表现为「上一条的正文串进下一条」。
                 Some(b) => b,
                 None => {
+                    // 只跳过改写：原始组帧原样回填，交给流式转发继续上传。
+                    let mut wire = wire;
+                    wire.append(&mut cio.buf);
+                    cio.buf = wire;
                     logging::info(
                         "mitm",
                         format!("请求体超过改写上限 {} 字节（chunked），按原始上传转发", limit),
@@ -1694,14 +1714,28 @@ pub async fn handle<S>(
             trace.no_rule.fetch_add(1, Ordering::Relaxed);
             ctx.stats.mitm_no_rule.fetch_add(1, Ordering::Relaxed);
             host_stats::record(&host, host_stats::Metric::NoRule);
-            if !trace.noted.swap(true, Ordering::Relaxed) {
+            let path_for_log = http1::redact_path(&req.path);
+            if trace.note_path(&path_for_log) {
+                let has_candidate = state
+                    .engine
+                    .scripts
+                    .has_phase(&script_url, ScriptPhase::Request)
+                    || state
+                        .engine
+                        .scripts
+                        .has_phase(&script_url, ScriptPhase::Response);
                 logging::info(
                     "mitm",
                     format!(
-                        "#{} {} 请求与响应均未命中规则: {}",
+                        "#{} {} {}: {}",
                         conn_id,
                         host,
-                        http1::redact_path(&req.path)
+                        if has_candidate {
+                            "有候选脚本但条件未满足，未改写"
+                        } else {
+                            "无候选规则，未改写"
+                        },
+                        path_for_log
                     ),
                 );
             }
@@ -1771,7 +1805,10 @@ pub async fn handle<S>(
         let must_rewrite = plan.request_mock.is_some() || !plan.request_body_ops.is_empty();
         let mut preview_body: Option<Vec<u8>> = None;
         let mut buffered_body = if !must_rewrite {
+            // chunked 同样做有界采集：预览函数内部按上限读原始组帧，
+            // 收齐才复用、超限则回填后按原样流式转发。
             let peekable = req.body == http1::BodyKind::None
+                || req.body == http1::BodyKind::Chunked
                 || matches!(req.body, http1::BodyKind::Length(n) if n as usize <= state.engine.body_limit);
             if peekable && (script_needs_body || response_needs_request_body) {
                 preview_body = preview_h1_request_body(
@@ -2079,12 +2116,18 @@ where
             ),
         );
     }
+    // 与 h2 同口径：只按 URL 静态判断「脚本可能要正文」会把规则明确不命中
+    // （例如只在 $status==200 时才改）的 GET 也剥掉缓存校验，304 变 200 全量重传。
+    // 先按已知请求条件排除确定不命中的规则，未知仍按需要正文处理。
     let has_body_rewrite = !body_rules.is_empty()
         || plan.has_response_body_rules()
-        || state
-            .engine
-            .scripts
-            .needs_response_body(&match_url(host, target.port, &req.path));
+        || state.engine.scripts.response_body_possible(
+            &match_url(host, target.port, &req.path),
+            &req.method,
+            &req.headers,
+            buffered_body.unwrap_or(&[]),
+            buffered_body.is_some() || req.body == http1::BodyKind::None,
+        );
     if has_body_rewrite && !websocket {
         // 正文要改写时绕开源站缓存校验：带 If-None-Match/If-Modified-Since 时
         // 源站回 304，正文规则就拿不到数据，客户端只会继续用旧正文。

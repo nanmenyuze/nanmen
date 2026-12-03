@@ -592,6 +592,10 @@ impl ScriptEngine {
             let Some(cond) = rule.cond.as_ref() else {
                 return true;
             };
+            // 响应还没到：依赖状态码/响应头的条件一律未知，不能按默认值判成不命中。
+            if cond.depends_on_response() {
+                return true;
+            }
             let ctx = crate::mitm::loon::LoonMatch {
                 url,
                 method,
@@ -3322,6 +3326,85 @@ mod multi_value_header_tests {
                 .collect();
             assert_eq!(cookies, vec!["a=1; Path=/", "b=2; Path=/"]);
         });
+    }
+}
+
+mod cache_precheck_tests {
+    use super::*;
+
+    fn engine(condition: &str) -> ScriptEngine {
+        let conf = ScriptRuleConf {
+            name: "cache-precheck".into(),
+            phase: "response".into(),
+            pattern: r"^https://api\.example\.com/".into(),
+            condition: condition.into(),
+            source: "$done({ body: $response.body + '!' });".into(),
+            requires_body: true,
+            ..Default::default()
+        };
+        ScriptEngine::from_config(&[conf], "")
+    }
+
+    /// 响应还没到：`$status == 200` 必须按未知处理，不能因为默认 status=0
+    /// 就判成「不会命中」，把 304 的缓存校验头摘掉。
+    #[test]
+    fn status_dependent_rule_is_not_excluded_before_response() {
+        let engine = engine("${status} == 200");
+        assert!(
+            engine.response_body_possible(
+                "https://api.example.com/v1",
+                "GET",
+                &[],
+                &[],
+                false,
+            ),
+            "状态未知时不能判定为不命中"
+        );
+    }
+
+    /// 响应头条件同理：头还没收到时不能按空表求值。
+    #[test]
+    fn response_header_rule_is_not_excluded_before_response() {
+        let engine = engine("${response.header['X-Kind']} == promo");
+        assert!(engine.response_body_possible(
+            "https://api.example.com/v1",
+            "GET",
+            &[],
+            &[],
+            false,
+        ));
+    }
+
+    /// 已知的请求侧条件仍要能排除：只在 POST 下命中的脚本不该影响 GET 的 304。
+    #[test]
+    fn request_side_condition_still_excludes() {
+        let engine = engine("${method} == POST");
+        assert!(!engine.response_body_possible(
+            "https://api.example.com/v1",
+            "GET",
+            &[],
+            &[],
+            false,
+        ));
+        assert!(engine.response_body_possible(
+            "https://api.example.com/v1",
+            "POST",
+            &[],
+            &[],
+            false,
+        ));
+    }
+
+    #[test]
+    fn depends_on_response_covers_status_and_headers() {
+        assert!(crate::mitm::loon::LoonCond::StatusEq(200).depends_on_response());
+        assert!(crate::mitm::loon::LoonCond::StatusNe(304).depends_on_response());
+        assert!(crate::mitm::loon::LoonCond::ResponseHeaderEq {
+            name: "X".into(),
+            value: None
+        }
+        .depends_on_response());
+        assert!(!crate::mitm::loon::LoonCond::MethodEq("GET".into()).depends_on_response());
     }
 }
 

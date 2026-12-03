@@ -3068,6 +3068,59 @@ async fn h2_rewrite_budget_waits_for_short_pressure_and_bypasses_sustained_press
 }
 
 #[tokio::test]
+async fn h1_chunked_body_rewrite_does_not_leak_into_next_request() {
+    // 回归：chunked 改写成功后若把原始组帧回填读取缓冲，下一条请求会把
+    // 「5\r\nhello\r\n0\r\n\r\n」当成请求行解析，表现为上一条的正文串进下一条。
+    fn config(ca: &str, host: &str) -> MitmConfig {
+        let host_pattern = regex::escape(host);
+        MitmConfig {
+            body_limit: 4096,
+            loon_rewrites: vec![format!(
+                r#"request if ${{url}} ~= /^https:\/\/{host_pattern}\/echo$/ then request.body.replace("hello", "world")"#
+            )],
+            ..rule_context_config(ca, host)
+        }
+    }
+
+    let (p1, _) = spawn_origin().await;
+    let ca = tmp_ca("h1_chunked_no_leak.pem");
+    let h1 = start_h1_mitm(&ca, p1, config(&ca, "api.test.local")).await;
+    let mut io = Buffered::new(h1);
+    tokio::time::timeout(std::time::Duration::from_secs(4), async {
+        io.stream
+            .write_all(
+                b"POST /echo HTTP/1.1\r\nHost: api.test.local\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        io.stream.flush().await.unwrap();
+        let head = http1::read_response_head(&mut io).await.unwrap();
+        assert_eq!(head.status, 200);
+        let len: usize = http1::get_header(&head.headers, "content-length")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
+        let body = io.read_n(len).await.unwrap();
+        assert_eq!(body, b"world", "改写后的正文应到源站");
+
+        // 同一条连接紧接着发 GET：缓冲必须是干净的，正文长度 0。
+        io.stream
+            .write_all(b"GET /echo HTTP/1.1\r\nHost: api.test.local\r\n\r\n")
+            .await
+            .unwrap();
+        io.stream.flush().await.unwrap();
+        let head2 = http1::read_response_head(&mut io).await.unwrap();
+        assert_eq!(head2.status, 200, "第二条请求必须正常解析");
+        let len2: usize = http1::get_header(&head2.headers, "content-length")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
+        assert_eq!(len2, 0, "GET 不该带回上一条的正文");
+        assert_eq!(io.read_n(len2).await.unwrap(), b"");
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn loon_request_body_preview_preserves_oversized_uploads_and_h2_trailers() {
     fn config(ca: &str, host: &str) -> MitmConfig {
         let host_pattern = regex::escape(host);

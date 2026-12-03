@@ -228,6 +228,10 @@ pub struct H2Entry {
     pub send: ::h2::client::SendRequest<Bytes>,
     max_streams: usize,
     state: Mutex<H2State>,
+    /// 空闲回收信号：上游连接任务 select 它。只把条目从池里摘掉时，
+    /// 本地连接槽还持有同一个 Arc，引用计数不会归零，连接会一直挂到下游断开；
+    /// 有了这个信号，确认空闲的条目可以立刻关掉真正的上游连接。
+    close: Arc<tokio::sync::Notify>,
 }
 
 impl H2Entry {
@@ -240,11 +244,26 @@ impl H2Entry {
                 closed: false,
                 idle_since: Instant::now(),
             }),
+            close: Arc::new(tokio::sync::Notify::new()),
         }
+    }
+
+    /// 上游连接任务用它与条目同一生命周期地等待关闭信号。
+    pub fn close_signal(&self) -> Arc<tokio::sync::Notify> {
+        self.close.clone()
+    }
+
+    fn signal_close(&self) {
+        self.close.notify_waiters();
     }
 
     pub fn mark_closed(&self) {
         self.state.lock().unwrap_or_else(|p| p.into_inner()).closed = true;
+        self.signal_close();
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.state.lock().unwrap_or_else(|p| p.into_inner()).closed
     }
 
     pub fn reserve_unbounded(self: &Arc<Self>) -> Option<H2Lease> {
@@ -267,15 +286,22 @@ impl H2Entry {
     }
 
     fn evict_if_expired(&self, idle: Duration) -> Option<H2Eviction> {
-        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        if state.closed {
-            return Some(H2Eviction::Closed);
+        let eviction = {
+            let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            if state.closed {
+                Some(H2Eviction::Closed)
+            } else if state.active == 0 && state.idle_since.elapsed() > idle {
+                state.closed = true;
+                Some(H2Eviction::Idle)
+            } else {
+                None
+            }
+        };
+        // 确认空闲（active==0）才发关闭信号，不打断正在服务的流。
+        if eviction.is_some() {
+            self.signal_close();
         }
-        if state.active == 0 && state.idle_since.elapsed() > idle {
-            state.closed = true;
-            return Some(H2Eviction::Idle);
-        }
-        None
+        eviction
     }
 
     fn eviction_priority(&self) -> (bool, Instant) {
@@ -284,9 +310,17 @@ impl H2Entry {
     }
 
     fn close_if_idle(&self) {
-        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        if state.active == 0 {
-            state.closed = true;
+        let closed = {
+            let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            if state.active == 0 {
+                state.closed = true;
+                true
+            } else {
+                false
+            }
+        };
+        if closed {
+            self.signal_close();
         }
     }
 }

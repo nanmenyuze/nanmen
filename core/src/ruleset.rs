@@ -435,22 +435,31 @@ pub fn load_shared(
             .map(|m| format!("{}:{}", m.source_name, m.order))
             .unwrap_or_default()
     );
-    if let Ok(cache) = CACHE.lock() {
-        if let Some((_, hit)) = cache.iter().find(|(k, _)| k == &key) {
+    if let Ok(cache) = cache().lock() {
+        if let Some(hit) = cache.get(&key) {
             return hit.clone();
         }
     }
     let report = load(path, domain_set, action, source, base_meta, slot, no_resolve);
-    if let Ok(mut cache) = CACHE.lock() {
-        if cache.len() >= 8 {
-            cache.remove(0);
+    if let Ok(mut cache) = cache().lock() {
+        // 一次热重载会读 10 个规则集，两次相邻重载（保存/回滚）解析的是同一批文件。
+        // 旧实现容量 8 且按插入顺序淘汰，10 个规则集会互相挤出，第二次全部重读重解析。
+        // 规则集数量有限，留 64 条足以覆盖多套配置并存。
+        if cache.len() >= 64 {
+            cache.clear();
         }
-        cache.push((key, report.clone()));
+        cache.insert(key, report.clone());
     }
     report
 }
 
-static CACHE: std::sync::Mutex<Vec<(String, LoadReport)>> = std::sync::Mutex::new(Vec::new());
+static CACHE: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<String, LoadReport>>,
+> = std::sync::OnceLock::new();
+
+fn cache() -> &'static std::sync::Mutex<std::collections::HashMap<String, LoadReport>> {
+    CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
 
 /// 读文件并展开成可下发的规则行。
 pub fn load(    path: &str,

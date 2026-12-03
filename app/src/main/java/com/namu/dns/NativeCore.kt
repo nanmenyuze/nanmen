@@ -34,6 +34,8 @@ object NativeCore {
     @JvmStatic external fun nativeSetUidMap(tableJson: String): Int
     @JvmStatic external fun nativeStop()
     @JvmStatic external fun nativeStats(): String
+    /** 轻量统计：不生成策略组健康表（一次约 119 KiB）。常驻轮询用它。 */
+    @JvmStatic external fun nativeStatsLight(): String
     /** D1-D3 命中摘要快照；`since` 为 ring 增量游标，首次传 0。 */
     @JvmStatic external fun nativeHits(since: Long): String
     /** 历史文件损坏后重建（保留可读部分，失败时返回 false）。 */

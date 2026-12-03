@@ -387,7 +387,26 @@ pub async fn resolve_all(host: &str, port: u16) -> io::Result<Vec<SocketAddr>> {
 /// 单地址连接：2s 超时，成功后关 Nagle（交互式代理流量不能被 Nagle 拖延迟）。
 /// 4s 对「不可达备选服务器」判死太慢：测速类 App 会串行试多个服务器，
 /// 每个白等 4s 把出数时间越拖越长；国内正常服务器 TCP 握手极少超过 1s。
+/// 目的地址是否落在「永远连不通」的保留段。
+///
+/// `0.0.0.0/8` 按 RFC 1122 表示「本网络」，不能作为目的地址；`240.0.0.0/4` 是
+/// 保留段；`255.255.255.255` 是广播；IPv6 未指定地址 `::` 同理。这些地址拨号
+/// 一定失败，但走运营商网络时 SYN 无人应答，要等满 2 秒单拨超时——每小时一次的
+/// 后台探测就会白白占掉一次拨号名额并拖慢同批次其他连接。
+pub fn is_unroutable(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let o = v4.octets();
+            o[0] == 0 || o[0] >= 224
+        }
+        IpAddr::V6(v6) => v6.is_unspecified(),
+    }
+}
+
 async fn connect_one(addr: SocketAddr) -> io::Result<TcpStream> {
+    if is_unroutable(addr.ip()) {
+        return Err(io_err(format!("目的地址不可路由 {}", addr)));
+    }
     match tokio::time::timeout(Duration::from_secs(2), TcpStream::connect(addr)).await {
         Ok(Ok(s)) => {
             s.set_nodelay(true).ok();
@@ -590,8 +609,19 @@ const DIAL_HEAD_START: Duration = Duration::from_millis(250);
 
 pub async fn connect_any_with_pref(addrs: &[SocketAddr], prefer_v6: bool) -> io::Result<TcpStream> {
     let ordered = order_candidates(addrs, prefer_v6);
+    // 保留段地址直接剔除：不参与竞速、不占 2 秒单拨超时，也不计入"候选全部未通"。
+    let ordered: Vec<SocketAddr> = ordered
+        .into_iter()
+        .filter(|a| !is_unroutable(a.ip()))
+        .collect();
     if ordered.is_empty() {
-        return Err(io_err("没有可用地址"));
+        return Err(io_err(format!(
+            "目的地址不可路由 {}",
+            addrs
+                .first()
+                .map(|a| a.to_string())
+                .unwrap_or_else(|| "-".into())
+        )));
     }
     let race = async {
         let mut it = ordered.iter().copied();
@@ -731,6 +761,56 @@ fn probe_host(parsed: &url::Url) -> Option<(String, String, Option<IpAddr>)> {
 
 /// 通过真实节点探测一个测速 URL。只测 TCP/HTTP 路径；调用方必须把结果写入 TCP 健康状态，
 /// 不能据此宣称同一节点的 UDP 可用。
+/// 在途探测表：同一「节点名 + 测速目标」只真正拨号一次。
+///
+/// 后台健康检查按策略组各自调度，一个节点同时属于多个组时（980 个成员里很常见）
+/// 会并发对同一节点发起多次拨号；加上组内上一轮还没跑完就被下一次定时触发，
+/// 实测会看到 5 秒内对同一节点重复拨号。这里让后来者共享先到者的结果。
+static PROBE_SHARED: std::sync::OnceLock<
+    tokio::sync::Mutex<
+        std::collections::HashMap<
+            String,
+            std::sync::Arc<tokio::sync::OnceCell<Result<u16, ProbeError>>>,
+        >,
+    >,
+> = std::sync::OnceLock::new();
+
+fn probe_shared() -> &'static tokio::sync::Mutex<
+    std::collections::HashMap<String, std::sync::Arc<tokio::sync::OnceCell<Result<u16, ProbeError>>>>,
+> {
+    PROBE_SHARED.get_or_init(|| tokio::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+pub async fn probe_node_shared(
+    node: &Node,
+    url: &str,
+    timeout: Duration,
+) -> Result<u16, ProbeError> {
+    let key = format!("{}\u{1}{}", node.name, url);
+    let (cell, leader) = {
+        let mut map = probe_shared().lock().await;
+        match map.get(&key) {
+            Some(cell) => (cell.clone(), false),
+            None => {
+                let cell = std::sync::Arc::new(tokio::sync::OnceCell::new());
+                map.insert(key.clone(), cell.clone());
+                (cell, true)
+            }
+        }
+    };
+    if leader {
+        let result = probe_node(node, url, timeout).await;
+        let _ = cell.set(result.clone());
+        probe_shared().lock().await.remove(&key);
+        return result;
+    }
+    match cell.get() {
+        Some(result) => result.clone(),
+        // leader 在写入结果前被取消：自己补一次，避免等待永远不会完成。
+        None => probe_node(node, url, timeout).await,
+    }
+}
+
 pub async fn probe_node(node: &Node, url: &str, timeout: Duration) -> Result<u16, ProbeError> {
     let parsed =
         url::Url::parse(url).map_err(|e| ProbeError::new(ProbeFail::Parse, format!("测速 URL 无效: {}", e)))?;
@@ -1024,8 +1104,10 @@ pub async fn tls_connect(
     insecure: bool,
 ) -> io::Result<tokio_rustls::client::TlsStream<BoxStream>> {
     let started = std::time::Instant::now();
+    // 拨号与握手分开记：拨号失败已经计入 tcp_fail，再记一次 tls_fail 会让
+    // 「TLS 成功率」被同一批拨号失败压低（诊断里表现为 tcp_fail 与 tls_fail 恒等）。
+    let tcp = tcp_connect(host, port).await?;
     let result = async {
-        let tcp = tcp_connect(host, port).await?;
         let config = if insecure {
             TLS_INSECURE.clone()
         } else {
@@ -1342,6 +1424,36 @@ mod keepalive_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unroutable_destinations_fail_without_dialing() {
+        // 诊断里 0.0.0.1:xxxxx 每小时一次、每次白等 2 秒单拨超时。
+        assert!(is_unroutable("0.0.0.1".parse().unwrap()));
+        assert!(is_unroutable("0.0.0.0".parse().unwrap()));
+        assert!(is_unroutable("255.255.255.255".parse().unwrap()));
+        assert!(is_unroutable("240.0.0.1".parse().unwrap()));
+        assert!(is_unroutable("224.0.0.1".parse().unwrap()));
+        assert!(is_unroutable("::".parse().unwrap()));
+        // 正常目的地址、回环、内网地址都不能被误伤。
+        assert!(!is_unroutable("127.0.0.1".parse().unwrap()));
+        assert!(!is_unroutable("10.10.10.1".parse().unwrap()));
+        assert!(!is_unroutable("202.102.213.68".parse().unwrap()));
+        assert!(!is_unroutable("::1".parse().unwrap()));
+        assert!(!is_unroutable("2408:8720:1:c01:8000::10f".parse().unwrap()));
+    }
+
+    #[tokio::test]
+    async fn connect_any_rejects_unroutable_candidates_immediately() {
+        let started = std::time::Instant::now();
+        let err = connect_any(&[SocketAddr::from(([0, 0, 0, 1], 13861))])
+            .await
+            .expect_err("0.0.0.1 必须直接失败");
+        assert!(err.to_string().contains("不可路由"), "错误文案: {}", err);
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(50),
+            "不可路由地址不该等到拨号超时"
+        );
+    }
 
     #[test]
     fn probe_classifies_tls_and_timeouts_apart_from_refused() {

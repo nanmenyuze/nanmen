@@ -162,9 +162,22 @@ async fn connect_upstream(
         usize::MAX
     };
     let entry = Arc::new(super::pool::H2Entry::new(send, max));
+    let close = entry.close_signal();
     tokio::spawn(async move {
-        if let Err(e) = conn.await {
-            logging::warn("mitm", format!("#{} h2 上游连接结束: {}", conn_id, e));
+        // 空闲回收时直接丢掉连接任务（socket 随之关闭），不等所有 Arc 归零：
+        // 本地连接槽还持有条目时，仅靠引用计数会挂到下游断开才释放。
+        tokio::select! {
+            result = conn => {
+                if let Err(e) = result {
+                    logging::warn("mitm", format!("#{} h2 上游连接结束: {}", conn_id, e));
+                }
+            }
+            _ = close.notified() => {
+                logging::info(
+                    "mitm",
+                    format!("#{} h2 上游连接按空闲回收关闭", conn_id),
+                );
+            }
         }
     });
     Ok(entry)
@@ -676,14 +689,28 @@ async fn handle_stream(
         trace.no_rule.fetch_add(1, Ordering::Relaxed);
         ctx.stats.mitm_no_rule.fetch_add(1, Ordering::Relaxed);
         super::host_stats::record(host, super::host_stats::Metric::NoRule);
-        if !trace.noted.swap(true, Ordering::Relaxed) {
+        let logged_path = http1_redact(&path_for_log);
+        if trace.note_path(&logged_path) {
+            let has_candidate = state
+                .engine
+                .scripts
+                .has_phase(&script_url, ScriptPhase::Request)
+                || state
+                    .engine
+                    .scripts
+                    .has_phase(&script_url, ScriptPhase::Response);
             logging::info(
                 "mitm",
                 format!(
-                    "#{} {} 请求与响应均未命中规则: {}",
+                    "#{} {} {}: {}",
                     conn_id,
                     host,
-                    http1_redact(&path_for_log)
+                    if has_candidate {
+                        "有候选脚本但条件未满足，未改写"
+                    } else {
+                        "无候选规则，未改写"
+                    },
+                    logged_path
                 ),
             );
         }
@@ -731,26 +758,9 @@ async fn handle_stream(
         headers.remove(name);
     }
     sanitize_te(&mut headers);
-    // 与 h1 一致：正文要改写时绕开源站缓存校验，否则源站回 304，
-    // 正文规则拿不到数据，客户端继续用旧正文。
-    // 正文要改写时才需要绕开缓存校验；脚本这条先按「已知请求条件是否可能命中」判定，
-    // 避免一条条件不满足的正文脚本把所有 GET 的 If-None-Match 都摘掉。
-    let has_body_rewrite = !body_rules.is_empty()
-        || plan.has_response_body_rules()
-        || {
-            let request_headers = rh.headers.clone();
-            state.engine.scripts.response_body_possible(
-                &script_url,
-                &rh.method,
-                &request_headers,
-                &[],
-                rh.body == super::http1::BodyKind::None,
-            )
-        };
-    if has_body_rewrite {
-        headers.remove("if-none-match");
-        headers.remove("if-modified-since");
-    }
+    // 缓存策略不在这里判定：请求脚本稍后会用脚本视图整体覆盖请求头，
+    // 提前剥掉的 If-None-Match 会被脚本原样带回来（304 又变 200 全量重传）。
+    // 统一放到最终上游请求形成之后，见下方「缓存校验头」段。
 
     let encoded_request = super::request_body_is_encoded(&rh.headers);
     // 响应阶段的条件若要读请求正文，转发这趟就得把正文留下（与 h1 同口径）。
@@ -1035,6 +1045,31 @@ async fn handle_stream(
         }
         builder = builder.header(name, value);
     }
+    // 缓存校验头：在最终上游请求（含脚本改头结果）上统一判定。
+    // 规则/脚本明确不可能改写正文时保留 304；只要可能拿正文，才绕开缓存校验。
+    let final_request_headers: Vec<(String, String)> = headers
+        .iter()
+        .filter_map(|(name, value)| {
+            value
+                .to_str()
+                .ok()
+                .map(|value| (name.as_str().to_string(), value.to_string()))
+        })
+        .collect();
+    let has_body_rewrite = !body_rules.is_empty()
+        || plan.has_response_body_rules()
+        || state.engine.scripts.response_body_possible(
+            &script_url,
+            &rh.method,
+            &final_request_headers,
+            &[],
+            pre_body.is_some() || rh.body == super::http1::BodyKind::None,
+        );
+    if has_body_rewrite {
+        headers.remove("if-none-match");
+        headers.remove("if-modified-since");
+    }
+
     let out_req = builder
         .body(())
         .map_err(|e| format!("h2 上游请求构造失败: {}", e))?;
@@ -1191,6 +1226,7 @@ async fn handle_stream(
         &response_script_url,
         conn_id,
         ctx,
+        &trace,
     )
     .await;
     // 响应已结束（客户端可能还在上传）：停止继续向已结束的请求流写数据。
@@ -1261,6 +1297,7 @@ async fn copy_response(
     script_url: &str,
     conn_id: u64,
     ctx: &Arc<Ctx>,
+    trace: &Arc<ConnTrace>,
 ) -> Result<(), String> {
     let (mut parts, mut body) = response.into_parts();
     let input_headers = header_values(&parts.headers);
@@ -1307,11 +1344,14 @@ async fn copy_response(
         .engine
         .scripts
         .has_binary_phase(script_url, ScriptPhase::Response);
-    let allow_loon_body = !grpc_body && !matches!(parts.status.as_u16(), 204 | 205 | 304);
+    // 响应是否允许带正文：204/205/304 没有正文，任何依赖正文的处理都必须跳过。
+    let body_permitted = !matches!(parts.status.as_u16(), 204 | 205 | 304);
+    let allow_loon_body = !grpc_body && body_permitted;
     // 脚本正文可用性 ≠ Loon 文本规则资格：gRPC 下文本规则不读正文，但
     // binary-body-mode 脚本本身就是处理 protobuf 帧的，不能被一并跳过。
-    // 204/205/304 仍然一律跳过依赖正文的脚本。
-    let script_body_known = allow_loon_body || binary_response_scripts;
+    // 但 204/205/304 连正文都没有，二进制脚本同样必须跳过——正文允许在前，
+    // 脚本能不能读在后，两级判断不能合并成一条。
+    let script_body_known = body_permitted && (allow_loon_body || binary_response_scripts);
     let body_rules = if parts.status == http::StatusCode::OK {
         body_rules
     } else {
@@ -1618,16 +1658,19 @@ async fn copy_response(
         }
         if batch.matched > 0 && batch.message.body_len() <= limit {
             let body_bytes = batch.message.body_bytes().to_vec();
-            if body_bytes != new_body {
+            let body_same = body_bytes == new_body;
+            if !body_same {
                 new_body = body_bytes;
                 changed = true;
                 body_changed = true;
             }
+            let mut status_same = true;
             if batch.message.status >= 100 && batch.message.status <= 599 {
                 if let Ok(st) = http::StatusCode::from_u16(batch.message.status) {
                     if st != status_out {
                         status_out = st;
                         changed = true;
+                        status_same = false;
                     }
                 }
             }
@@ -1646,9 +1689,22 @@ async fn copy_response(
                 };
                 hm.append(n, v);
             }
-            if hm != script_headers {
+            let headers_same = hm == script_headers;
+            if !headers_same {
                 script_headers = hm;
                 changed = true;
+            }
+            // 诊断第三类：脚本确实执行了，但正文/状态/头都没变。
+            // 这类接口以前既不计 no_rule 也不留日志，看起来像「什么也没发生」。
+            let logged_path = http1_redact(path);
+            if body_same && status_same && headers_same && trace.note_path(&logged_path) {
+                logging::info(
+                    "mitm",
+                    format!(
+                        "#{} {} 响应脚本已执行但内容未变: {}",
+                        conn_id, host, logged_path
+                    ),
+                );
             }
         } else if batch.matched > 0 {
             logging::warn(
@@ -1659,6 +1715,24 @@ async fn copy_response(
                     batch.message.body_len()
                 ),
             );
+        } else {
+            // 诊断第二类：URL 有候选脚本，但运行时条件（method/status/header/body）
+            // 不满足，脚本没有执行。旧口径把它算成「命中」，日志里完全看不到。
+            let logged_path = http1_redact(path);
+            if state
+                .engine
+                .scripts
+                .has_phase(&script_url, ScriptPhase::Response)
+                && trace.note_path(&logged_path)
+            {
+                logging::info(
+                    "mitm",
+                    format!(
+                        "#{} {} 有候选脚本但条件未满足，未改写: {}",
+                        conn_id, host, logged_path
+                    ),
+                );
+            }
         }
     }
     if !changed {

@@ -45,7 +45,8 @@ object AppForeground {
 }
 
 object NativeStatsSource : StatsSource {
-    override fun read(): StatsData = StatsData.fromJson(NativeCore.nativeStats())
+    // 常驻轮询只取流量与运行计数；策略组健康表由组页面/诊断单独取全量。
+    override fun read(): StatsData = StatsData.fromJson(NativeCore.nativeStatsLight())
 }
 
 class DefaultStatsRepository(

@@ -506,52 +506,66 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeStop<'local>(
     let _ = catch_unwind(AssertUnwindSafe(|| stop_engine()));
 }
 
+/// 统计快照。`include_groups=false` 时跳过策略组健康表：那部分一次约 119 KiB
+/// （980 个成员条目），后台每 5 秒轮询只需要流量与运行计数，不该反复序列化它。
+fn engine_stats_json(include_groups: bool) -> String {
+    let guard = match ENGINE.lock() {
+        Ok(g) => g,
+        Err(p) => p.into_inner(),
+    };
+    match guard.as_ref() {
+        Some(engine) => {
+            let snapshot = engine.ctx.mitm().engine.bypass_snapshot();
+            let history = engine.ctx.mitm().engine.bypass_history_snapshot();
+            let stats_json = engine.stats.to_json_with(&snapshot, &history);
+            let groups = if include_groups {
+                engine.ctx.strategy_snapshot().health_json(&engine.ctx.health)
+            } else {
+                serde_json::Value::Array(Vec::new())
+            };
+            let (cache_hits, cache_misses, cache_len) = engine
+                .ctx
+                .rules
+                .read()
+                .unwrap_or_else(|p| p.into_inner())
+                .decision_cache_snapshot();
+            match serde_json::from_str::<serde_json::Value>(&stats_json) {
+                Ok(mut value) => {
+                    if let Some(obj) = value.as_object_mut() {
+                        obj.insert("groups".to_string(), groups);
+                        obj.insert(
+                            "decisionCache".to_string(),
+                            serde_json::json!({"hits": cache_hits, "misses": cache_misses, "entries": cache_len}),
+                        );
+                    }
+                    serde_json::to_string(&value).unwrap_or(stats_json)
+                }
+                Err(_) => stats_json,
+            }
+        }
+        // 停止后返回本次会话的最终统计（uptime 已冻结），不再清空。
+        None => ENGINE_STATS
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .to_json(),
+    }
+}
+
 #[no_mangle]
 pub extern "system" fn Java_com_namu_dns_NativeCore_nativeStats<'local>(
     mut env: JNIEnv<'local>,
     _class: JClass<'local>,
 ) -> jstring {
-    let json = {
-        let guard = match ENGINE.lock() {
-            Ok(g) => g,
-            Err(p) => p.into_inner(),
-        };
-        match guard.as_ref() {
-            Some(engine) => {
-                let snapshot = engine.ctx.mitm().engine.bypass_snapshot();
-                let history = engine.ctx.mitm().engine.bypass_history_snapshot();
-                let stats_json = engine.stats.to_json_with(&snapshot, &history);
-                let groups = engine
-                    .ctx
-                    .strategy_snapshot()
-                    .health_json(&engine.ctx.health);
-                let (cache_hits, cache_misses, cache_len) = engine
-                    .ctx
-                    .rules
-                    .read()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .decision_cache_snapshot();
-                match serde_json::from_str::<serde_json::Value>(&stats_json) {
-                    Ok(mut value) => {
-                        if let Some(obj) = value.as_object_mut() {
-                            obj.insert("groups".to_string(), groups);
-                            obj.insert(
-                                "decisionCache".to_string(),
-                                serde_json::json!({"hits": cache_hits, "misses": cache_misses, "entries": cache_len}),
-                            );
-                        }
-                        serde_json::to_string(&value).unwrap_or(stats_json)
-                    }
-                    Err(_) => stats_json,
-                }
-            }
-            // 停止后返回本次会话的最终统计（uptime 已冻结），不再清空。
-            None => ENGINE_STATS
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .to_json(),
-        }
-    };
+    let json = engine_stats_json(true);
+    to_jstring(&mut env, json)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_namu_dns_NativeCore_nativeStatsLight<'local>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+) -> jstring {
+    let json = engine_stats_json(false);
     to_jstring(&mut env, json)
 }
 
@@ -1016,6 +1030,11 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeSelectNode<'local>(
 }
 
 /// 规则热重载（sing-box serviceReload 同款）：只换过滤/分流引擎，TUN 与连接不中断。
+/// 同一份配置在短时间内的重复应用（保存动作触发的两次热重载）只解析一次。
+/// 规则集内容未变时还会命中 `ruleset::load_shared` 的进程内缓存。
+static LAST_RELOAD: std::sync::Mutex<Option<(u64, std::time::Instant)>> =
+    std::sync::Mutex::new(None);
+
 #[no_mangle]
 pub extern "system" fn Java_com_namu_dns_NativeCore_nativeReloadRules<'local>(
     mut env: JNIEnv<'local>,
@@ -1028,6 +1047,23 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeReloadRules<'local>(
             Some(s) => s,
             None => return 0,
         };
+        let digest = {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            json.hash(&mut h);
+            h.finish()
+        };
+        if let Ok(last) = LAST_RELOAD.lock() {
+            if let Some((d, at)) = last.as_ref() {
+                if *d == digest && at.elapsed() < std::time::Duration::from_millis(2000) {
+                    logging::info(
+                        "core",
+                        "热重载合并：同一配置在 2 秒内重复提交，复用上次应用结果",
+                    );
+                    return 1;
+                }
+            }
+        }
         let cfg: Config = match config::parse_lenient(&json) {
             Ok(c) => c,
             Err(e) => {
@@ -1190,6 +1226,9 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeReloadRules<'local>(
         engine.ctx.replace_mitm(new_mitm);
         if let Ok(mut c) = engine.ctx.cfg.write() {
             *c = cfg;
+        }
+        if let Ok(mut last) = LAST_RELOAD.lock() {
+            *last = Some((digest, std::time::Instant::now()));
         }
         logging::info("core", "配置热重载完成，TUN 保持运行");
         1
@@ -1553,13 +1592,13 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeVersion<'local>(
     mut env: JNIEnv<'local>,
     _class: JClass<'local>,
 ) -> jstring {
-    to_jstring(&mut env, "1.18.2".into())
+    to_jstring(&mut env, "1.18.3".into())
 }
 
 /// 给发布产物做独立校验用：即使 JNI 入口被裁剪，`llvm-strings` 仍能在
 /// libnanmen_core.so 里读到 `nanmen_core-1.18.2`，不必只信清单文件。
 #[no_mangle]
-pub static NAMU_CORE_VERSION: [u8; 18] = *b"nanmen_core-1.18.2";
+pub static NAMU_CORE_VERSION: [u8; 18] = *b"nanmen_core-1.18.3";
 
 #[cfg(test)]
 mod rule_test_transport_tests {

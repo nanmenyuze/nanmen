@@ -1333,6 +1333,10 @@ pub async fn run_health_loop(
     health: Arc<HealthRegistry>,
 ) {
     let mut last_run: HashMap<String, Instant> = HashMap::new();
+    // 每组同一时刻只跑一轮：上一轮没结束（节点多、超时长）时不能被下一次定时
+    // 触发叠上去，否则同组会对同一节点重复拨号。
+    let running: Arc<std::sync::Mutex<std::collections::HashSet<String>>> =
+        Arc::new(std::sync::Mutex::new(std::collections::HashSet::new()));
     loop {
         if shutdown.load(Ordering::Relaxed) {
             break;
@@ -1350,6 +1354,14 @@ pub async fn run_health_loop(
             if !due {
                 continue;
             }
+            {
+                let mut running = running.lock().unwrap_or_else(|p| p.into_inner());
+                if running.contains(&target.group) {
+                    // 上一轮还在探测：本轮直接跳过，等它结束后再按间隔调度。
+                    continue;
+                }
+                running.insert(target.group.clone());
+            }
             last_run.insert(target.group.clone(), Instant::now());
             let leaves = set.leaf_nodes(&target.group);
             if leaves.is_empty() {
@@ -1359,6 +1371,7 @@ pub async fn run_health_loop(
             let nodes_for_write = Arc::clone(&nodes_lock);
             let health_for_group = health.clone();
             let target_for_group = target.clone();
+            let running_for_group = Arc::clone(&running);
             tokio::spawn(async move {
                 for name in leaves {
                     let Some(node) = nodes_for_group.iter().find(|n| n.name == name).cloned()
@@ -1369,7 +1382,9 @@ pub async fn run_health_loop(
                     // 旧端口随后返回的成功不能写成新配置的健康状态。
                     let snapshot = serde_json::to_string(&node).unwrap_or_default();
                     let started = Instant::now();
-                    let result = outbound::probe_node(
+                    // 共享在途结果：同一节点 + 同一测速目标在别的组已经探过时，
+                    // 直接复用那次拨号的结果，不重复建连。
+                    let result = outbound::probe_node_shared(
                         &node,
                         &target_for_group.test_url,
                         target_for_group.timeout,
@@ -1441,6 +1456,10 @@ pub async fn run_health_loop(
                         );
                     }
                 }
+                running_for_group
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .remove(&target_for_group.group);
             });
         }
         tokio::time::sleep(Duration::from_secs(1)).await;

@@ -2492,6 +2492,12 @@ pub async fn run(fd: RawFd, ctx: Arc<Ctx>) -> io::Result<()> {
         // UDP / DNS）各自按 pending_cap 封顶，读取本身不会让队列无界增长。
         // 只在极端失控（4 倍上限）时兜底停读。
         let read_starved = pending_out.len() >= device.pending_cap.saturating_mul(4);
+        // 嗅探窗口的截止时间必须在分支之前算：空闲分支原来固定 250ms，
+        // 「只有一条正在等 SNI 的连接」时会被误判成空闲，首包白等约 250ms。
+        let app_deadline = app_deadline_in(
+            &pending_accept.iter().map(|(_, _, _, at)| *at).collect::<Vec<_>>(),
+            Instant::now(),
+        );
         let wait = if write_blocked
             || !pending_out.is_empty()
             || !dns_pending.is_empty()
@@ -2499,7 +2505,11 @@ pub async fn run(fd: RawFd, ctx: Arc<Ctx>) -> io::Result<()> {
         {
             Duration::from_millis(1)
         } else if idle {
-            Duration::from_millis(250)
+            // 空闲兜底 250ms，但嗅探窗口更近时按窗口醒。
+            match app_deadline {
+                Some(d) => Duration::from_millis(d.as_millis().clamp(1, 250) as u64),
+                None => Duration::from_millis(250),
+            }
         } else {
             // 空闲长连接不再每 20ms 空转：按 smoltcp 给出的最近截止时间醒，
             // 重传、握手、keepalive 仍按各自时间点处理。
@@ -2508,11 +2518,7 @@ pub async fn run(fd: RawFd, ctx: Arc<Ctx>) -> io::Result<()> {
                 .map(|d| d.total_millis() as u64)
                 .unwrap_or(MAX_PROTO_WAIT_MS)
                 .clamp(1, MAX_PROTO_WAIT_MS);
-            let app = app_deadline_in(
-                &pending_accept.iter().map(|(_, _, _, at)| *at).collect::<Vec<_>>(),
-                Instant::now(),
-            );
-            let ms = match app {
+            let ms = match app_deadline {
                 Some(d) => proto_ms.min(d.as_millis().clamp(1, MAX_PROTO_WAIT_MS as u128) as u64),
                 None => proto_ms,
             };

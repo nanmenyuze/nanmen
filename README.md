@@ -1,36 +1,25 @@
-# 南门 DNS 4.4.2（内核 1.18.2，versionCode 234）
+# 南门 DNS 4.4.3（内核 1.18.3，versionCode 235）
 
-> **最新版下载**：[APK](https://github.com/nanmenyuze/nanmen/releases/download/v4.4.2/NanmenDNS-4.4.2-official.apk) · [完整源码](https://github.com/nanmenyuze/nanmen/releases/download/v4.4.2/NanmenDNS-4.4.2-source.zip) · [mapping](https://github.com/nanmenyuze/nanmen/releases/download/v4.4.2/NanmenDNS-4.4.2-mapping.zip) · [Release 说明](https://github.com/nanmenyuze/nanmen/releases/tag/v4.4.2)
+> **最新版下载**：[APK](https://github.com/nanmenyuze/nanmen/releases/download/v4.4.3/NanmenDNS-4.4.3-official.apk) · [完整源码](https://github.com/nanmenyuze/nanmen/releases/download/v4.4.3/NanmenDNS-4.4.3-source.zip) · [mapping](https://github.com/nanmenyuze/nanmen/releases/download/v4.4.3/NanmenDNS-4.4.3-mapping.zip) · [Release 说明](https://github.com/nanmenyuze/nanmen/releases/tag/v4.4.3)
 >
-> **历史版本**：[4.4](https://github.com/nanmenyuze/nanmen/releases/tag/v4.4) · [4.3.9](https://github.com/nanmenyuze/nanmen/releases/tag/v4.3.9) · [4.3.2](https://github.com/nanmenyuze/nanmen/releases/tag/v4.3.2) · [4.3.1](https://github.com/nanmenyuze/nanmen/releases/tag/v4.3.1) · [4.3](https://github.com/nanmenyuze/nanmen/releases/tag/v4.3) · [4.2.4](https://github.com/nanmenyuze/nanmen/releases/tag/v4.2.4) · [全部 Release](https://github.com/nanmenyuze/nanmen/releases)
+> **历史版本**：[4.4.2](https://github.com/nanmenyuze/nanmen/releases/tag/v4.4.2) · [4.4](https://github.com/nanmenyuze/nanmen/releases/tag/v4.4) · [4.3.9](https://github.com/nanmenyuze/nanmen/releases/tag/v4.3.9) · [4.3.2](https://github.com/nanmenyuze/nanmen/releases/tag/v4.3.2) · [4.3.1](https://github.com/nanmenyuze/nanmen/releases/tag/v4.3.1) · [全部 Release](https://github.com/nanmenyuze/nanmen/releases)
 
-> 2026-12-03 4.4.2 正式版。两批实测回归共 11 项，全部改完：
-> ① **首包等约 2 秒**：4.4.1 的等待只看了 smoltcp 协议截止时间，漏掉应用层 60 ms 嗅探窗口，`ESTABLISHED` 且对端未发数据时兜底 2 s 才醒。现在等待取协议与嗅探窗口两者最早的截止时间。
-> ② **节点测速 JNI 入口丢失**：helper 块插到了 `#[no_mangle]` 与函数之间，符号落到静态变量上，两 ABI 的 .so 都查不到 `nativeProbeNodes`，App 测速返回空结果。已重排，并给 `build-android.sh` 加导出符号校验，缺失即构建失败。
-> ③ **一条 H2 响应规则就卡住或拒绝上传**：读请求正文时双向流互等，超 4 KB 的正常上传被 413，空正文也被判未知。响应侧条件不再算「必须完整正文」，超限改为已读前缀按序继续转发；正文为空与未读取显式区分。
-> ④ **gRPC 二进制响应脚本回归**：Loon 文本规则的限制被误用于判断二进制脚本能否读正文。已把「文本规则资格」与「脚本正文可用性」分开判断。
-> ⑤ **改头仍丢 Set-Cookie**：脚本头对象同名多值被折叠成一条。现在多值注入为数组、回写时展开，单值头行为不变。
-> ⑥ **空闲池回收没挂上**：原来在 `MitmState::new` 同步取 runtime，失败会静默不挂。已挪到内核 runtime 的 spawn 区，5 s 一轮 `sweep_idle`。
-> ⑦ **H1 分块上传误拒 413**：chunked 超限不再报错，原始字节回填缓冲后按原样转发，规则只跳过本次改写。
-> ⑧ **H1 SSE 首条被攒到连接结束**：`text/event-stream` 单列直通，先跑响应头脚本，再逐块转发。
-> ⑨ **206 范围被改坏**：206 正文一律不进改写，头脚本照常执行，范围与字节数保持一致。
-> ⑩ **条件没命中却取消缓存验证**：新增 `response_body_possible()`，先按 URL 与条件筛，只有确定不命中才排除，304 不再变 200 全量重传。
-> ⑪ **前后台标志默认 true**：开机自启、一直没开主界面时统计/日志/命中历史/通知仍按前台频率。默认改为后台档，由界面生命周期切换。
-> 另外自测发现 H2 预读对同一块数据重复归还流控容量，大上传回落 502，已修。
-> 内核 1.18.2；Rust 489 项、集成测试与 lintVital 全部通过。
+> 2026-12-03 4.4.3 正式版。4.4.2 实测问题 10 项 + 诊断报告里的 2 项确证问题，全部落到代码：
+> ① **H1 上一条正文串进下一条请求**（`mitm/mod.rs`）：chunked 分支改写成功时仍把组帧字节回填连接缓冲，`prepare_request_body` 不再消费它，残留被下一条请求当成正文读走（同连接 POST 后 GET，源站收到 GET + 旧正文）。现在只有「超限跳过改写」才回填。回归用例 `h1_chunked_body_rewrite_does_not_leak_into_next_request` 覆盖同连接 POST→GET。
+> ② **H1 分块上传漏判响应条件**：可预览正文的白名单原先只放行 `BodyKind::None` 和定长且未超限的请求，chunked 一律不采集，导致响应条件看不到 5 字节正文。chunked 现在也进有界采集。
+> ③ **H2 缓存判定时机**（`mitm/h2.rs`、`script.rs`）：判定挪到最终上游请求成型之后，用脚本改头后的 headers 重建 `final_request_headers`；`response_body_possible` 遇到 `depends_on_response()` 的条件按「未知」处理，不再在收到响应前用默认值把 `status == 200` 判成不命中。H1 同步改用同一判定，规则明确不命中时保留 304，不再无谓地摘校验头变 200 全量重传。
+> ④ **H2 204/205/304 不再执行正文脚本**：`body_permitted` 与 `allow_loon_body` 分开判断，修 gRPC 二进制脚本时误把 204 放进正文可用分支的问题。
+> ⑤ **H2 池回收后上游不关**（`mitm/pool.rs`）：`H2Entry` 加关闭信号，`mark_closed` / `evict_if_expired` / `close_if_idle` 都发通知，连接任务 `select!` 到信号即退，空闲回收不再等下游断开。
+> ⑥ **空闲嗅探期限**（`netstack.rs`）：应用层截止时间提到分支之前计算，idle 分支取 `min(app, 250ms)`。2.4 秒 UDP 空闲窗口内 TUN 空读从多次降到 1 次；无其他会话时新 TCP 首包从约 253 ms 降到嗅探窗口量级。
+> ⑦ **后台测速重复拨号**（`strategy.rs`、`outbound.rs`）：每组同一时刻只跑一轮，上一轮未结束不再叠加；同一「节点 + 测速目标」的并发探测共享一次在途结果（`probe_node_shared`），不同组不再各自拨号。
+> ⑧ **后台每 5 秒生成整张策略组状态表**（`lib.rs`、`StatsRepository.kt`）：新增 `nativeStatsLight`，常驻轮询只取流量与运行计数；策略组健康表（约 119 KiB / 980 成员）只在组页面打开或导出诊断时取全量。
+> ⑨ **两次热重载重复解析同一批规则**（`ruleset.rs`、`lib.rs`）：规则集缓存从「容量 8 的 Vec 顺序淘汰」改为 64 条 HashMap，10 个规则集不会再互相挤掉；同一份配置 2 秒内重复提交直接复用上次结果。
+> ⑩ **H2 诊断漏记后续接口**（`mitm/mod.rs`、`h2.rs`）：`ConnTrace` 从「每连接只记第一条」改为按路径去重留痕（上限 8 条），并区分「无候选规则」「有候选脚本但条件未满足」「脚本执行但内容未变」。
+> ⑪ **不可路由地址前置判断**（`outbound.rs`）：`0.0.0.0/8`、组播/保留段、未指定 IPv6 直接判失败，不再白等拨号超时；`connect_any_with_pref` 先剔除不可路由候选。
+> ⑫ **TLS 失败重复计数**（`outbound.rs`）：`tcp_connect` 移到 TLS 异步块之外，拨号失败不再同时记一次 `tls_fail`。
+> 内核 1.18.3；Rust 495 项、集成测试全过。
 
-> 2026-12-03 4.4 正式版。MITM 改写链路七项收尾，全部是「规则该生效却没生效」类问题：
-> ① **HTTP/2 双向流卡住**：预读请求正文时最多等 30 秒收齐，双向流客户端发完首段等回包，两边互等到超时。现在预读带 250 ms 窗口，超时把已读前缀交给流式转发、按「正文未读取」重算规则（依赖正文的条件跳过），不等上传结束就能拿到响应。取消点只落在 `data()`，不会丢已读块。
-> ② **响应条件拿不到请求正文**：`response_ops` 原来给响应条件传 `None`，已缓冲的请求正文没被认作已知，`$request.body` 与原 Loon 正文条件都是空。现在五参数化，h1/h2 都把缓冲正文传进去，区分「正文为空」和「正文未读取」。
-> ③ **304 跳过响应头脚本**：304 无正文，原来直接走透传分支，只应用了头部动作，响应脚本整条不执行。现在无正文路径单独跑「只改头」脚本通道，304 状态与缓存校验语义保留。
-> ④ **改成 204 后仍发正文**：脚本把状态改成 204 后，原正文和 `Content-Length` 照发。现在按脚本输出的最终状态码重新决定：204/304 清正文、清长度与编码字段，h1/h2 共用同一条判断。
-> ⑤ **改一个普通响应头丢 Set-Cookie**：脚本侧头是键值视图，同名多值头被折叠，全量替换后源站两条 Set-Cookie 只剩一条。现在按字段合并：脚本没动的同名头保留原始全部条目，只有值序列真的变了才按脚本写回。
-> ⑥ **304 缓存校验让正文规则拿不到数据**：请求带 `If-None-Match`/`If-Modified-Since` 时源站回 304，正文规则没数据可改，客户端继续用旧正文。现在确认要改正文（正文规则 / 响应正文脚本）时剥掉条件请求头；正文真的变了再移除原 `ETag`/`Last-Modified`。
-> ⑦ **只改头脚本在二进制/超限响应上被跳过**：非文本、超过 2 MiB、chunked 超限这几条直通路径原来完全不跑脚本。现在这些路径都跑头部脚本通道，依赖正文的脚本按 `body_known=false` 过滤，正文继续流式转发。
-> 内核 1.18.0；Rust 486 项、壳层单测与 lintVital 全部通过。
-> **历史版本**：[4.3](https://github.com/nanmenyuze/nanmen/releases/tag/v4.3) · [4.2.4](https://github.com/nanmenyuze/nanmen/releases/tag/v4.2.4) · [4.2](https://github.com/nanmenyuze/nanmen/releases/tag/v4.2) · [4.1.10](https://github.com/nanmenyuze/nanmen/releases/tag/v4.1.10) · [全部 Release](https://github.com/nanmenyuze/nanmen/releases)
-
-> 2026-12-02 4.3.1 正式版。合并社区 PR（BIGGGJerry）并做了两处修正：
+> 2026-12-03 4.4.2 正式版。两批实测回归共 11 项，全部改完。
 > ① **Hysteria2 分享链接丢掉端口跳跃**：`shareLink()` 原来不写 `mport`，导出再导入会丢 `20000-30000`。原 PR 的写法是「authority 保留范围 + 追加 mport」，会让链接里端口范围出现两次，而且 `host:20000-20005,30000` 这段标准客户端的 `url.Parse` 直接失败。本版改为标准写法：authority 只放单端口，范围走 `?mport=`。解析端本来就同时支持 authority 与 mport，自解析不受影响。
 > ② **测速把 TLS 失败混成连接失败**：`ProbeFail::Tls` 枚举一直存在，但 `classify_proxy_err` 从不返回它，证书错误和端口没人听在列表里长得一样。现在 TLS/证书/`TimedOut` 分别归入 `Tls`、`Timeout`。
 > ③ **AnyTLS 首包拆成两次 TLS 写**：认证与 Settings/SYN/PSH 是同一次逻辑握手，分开写会在移动网络（TCP_NODELAY）下拆成多个 TCP 段，首包多等一个 RTT。合并为一次写。
