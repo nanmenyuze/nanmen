@@ -510,6 +510,12 @@ impl MitmState {
         let environment = self.engine.environment.clone();
         let notification_file = self.engine.notification_file.clone();
         let pool = self.script_pool.clone();
+        // 缓存预判、正文预读和正式执行必须看到同一份参数：这里取一次快照，
+        // 而不是在闭包里重新按规则读，避免热更新把两处值拆开。
+        let effective_arguments: std::collections::HashMap<String, std::collections::HashMap<String, String>> =
+            hits.iter()
+                .map(|r| (r.key.clone(), self.engine.scripts.effective_argument_values(r)))
+                .collect();
         let result = tokio::task::spawn_blocking(move || {
             let mut out = ScriptBatchResult {
                 message: base.clone(),
@@ -518,13 +524,28 @@ impl MitmState {
             let mut current = base;
             for (idx, rule) in hits.iter().enumerate() {
                 out.matched += 1;
+                // 单脚本输入上限：正文超过 max-size 就不交给 JS。
+                // 早先只在输出后检查，脚本仍能读到完整的超限正文（用户表第 4 项）。
+                let limit = rule.max_size.min(body_limit);
+                if current.body_len() > limit {
+                    out.errors.push(format!(
+                        "{}: 输入正文 {}B 超过脚本上限 {}B，已跳过该脚本",
+                        rule.name,
+                        current.body_len(),
+                        limit
+                    ));
+                    continue;
+                }
                 let opts = crate::script::ScriptOptions {
                     request_context: request_context.clone(),
                     timeout_ms: rule.timeout_ms,
                     allow_private_network: false,
                     arguments: rule.arguments.clone(),
                     argument_types: rule.argument_types.clone(),
-                    argument_values: rule.argument_values.clone(),
+                    argument_values: effective_arguments
+                        .get(&rule.key)
+                        .cloned()
+                        .unwrap_or_default(),
                     argument_text: rule.argument_text.clone(),
                     store: Some(store.clone()),
                     script_name: rule.name.clone(),
@@ -904,18 +925,48 @@ fn plan_loon_request<'a>(
     }
     // 响应规则按最终出站 URL 选：请求阶段改过 URL 后，新路径上的响应头规则
     // 必须生效，否则会出现「请求打到改写后路径，响应规则还停在旧路径」。
+    refresh_response_rules(&mut plan, candidates, &url_now);
+    plan.host = host_now;
+    plan.target = target_now;
+    plan
+}
+
+/// 按最终 URL 重建响应阶段的 Loon 规则列表（顺序与全量规则一致）。
+///
+/// 两个阶段都要用：Loon 改址（`plan_loon_request` 内部）和请求脚本改址
+/// （脚本在计划之后执行）。脚本改址时请求阶段动作绝不能再跑一遍，
+/// 只刷新这份响应候选，否则会出现「脚本改了路径、响应规则还用旧路径」。
+fn refresh_response_rules<'a>(
+    plan: &mut LoonRequestPlan<'a>,
+    candidates: &[&'a LoonRule],
+    url: &str,
+) {
+    plan.response_rules.clear();
     for &rule in candidates {
         if matches!(
             rule.action,
             LoonAction::ResponseHeader(_) | LoonAction::ResponseBody(_)
-        ) && rule.url.is_match(&url_now)
+        ) && rule.url.is_match(url)
         {
-            plan.response_rules.push((rule, url_now.clone()));
+            plan.response_rules.push((rule, url.to_string()));
         }
     }
-    plan.host = host_now;
-    plan.target = target_now;
-    plan
+}
+
+/// 按最终 URL 重新筛选 Surge `[Body Rewrite]` 规则。
+///
+/// Loon 改址或请求脚本改址后，旧路径的替换规则不能落到新路径返回的正文上；
+/// 响应正文阶段与缓存预判必须共用这一份结果，避免「预判按旧规则摘校验头、
+/// 正文按新规则改写」的口径分裂。
+fn surge_body_rules<'a>(
+    engine: &'a rewrite::MitmEngine,
+    url: &str,
+) -> Vec<&'a RewriteRule> {
+    engine
+        .rules_for(url)
+        .into_iter()
+        .filter(|rule| rule.action == RewriteAction::Body)
+        .collect()
 }
 
 fn request_script_message(url: &str, req: &RequestHead, body: &[u8]) -> ScriptMessage {
@@ -1275,24 +1326,43 @@ where
     Ok(())
 }
 
+/// 预读结果：解码后的正文 + 已经读进来、又原样回填到连接缓冲的原始组帧字节数。
+///
+/// `wire_len` 不能丢：脚本把上传正文整段换掉时，上游要写的是脚本正文，
+/// 回填进 `cio.buf` 的那段原始组帧必须按这个长度抵掉，否则定长上传的残留
+/// 会被下一条请求当成请求行（POST 之后同连接的 GET 方法被污染），分块上传
+/// 的残留还会让下一条请求读不到响应。
+struct PreviewedBody {
+    body: Option<Vec<u8>>,
+    wire_len: usize,
+}
+
 /// 用有界正文检查 Loon 条件，再把原始组帧放回读取缓冲。
 /// 超限时正常透传已读分块和余下数据，保持请求尾部字段。
 async fn preview_h1_request_body<S>(
     cio: &mut Buffered<S>,
     req: &mut RequestHead,
     limit: usize,
-) -> io::Result<Option<Vec<u8>>>
+) -> io::Result<PreviewedBody>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     if request_body_is_encoded(&req.headers)
         || matches!(req.body, http1::BodyKind::Length(n) if n > limit as u64)
     {
-        return Ok(None);
+        return Ok(PreviewedBody {
+            body: None,
+            wire_len: 0,
+        });
     }
     send_continue(cio, req).await?;
     let (body, mut wire) = match req.body {
-        http1::BodyKind::None => return Ok(Some(Vec::new())),
+        http1::BodyKind::None => {
+            return Ok(PreviewedBody {
+                body: Some(Vec::new()),
+                wire_len: 0,
+            })
+        }
         http1::BodyKind::Length(n) => {
             let wire = cio.read_n(n as usize).await?;
             (Some(wire.clone()), wire)
@@ -1307,9 +1377,10 @@ where
             (body, wire)
         }
     };
+    let wire_len = wire.len();
     wire.append(&mut cio.buf);
     cio.buf = wire;
-    Ok(body)
+    Ok(PreviewedBody { body, wire_len })
 }
 
 /// 请求体规则命中时先缓冲请求体；返回 Some(缓冲后的正文) 表示上游必须写这份字节，
@@ -1728,17 +1799,17 @@ pub async fn handle<S>(
             continue;
         }
         let mut req = req;
+        // 原始客户端方法单独留存：脚本可能把 HEAD 改成 GET（上游会回正文），
+        // 但回给客户端时仍必须按原始方法组帧——HEAD 只发响应头。
+        let client_method = req.method.clone();
         for r in hits.iter().filter(|r| r.action == RewriteAction::Header) {
             http1::set_header(&mut req.headers, &r.header_field, &r.replacement);
         }
-        let body_rules: Vec<&RewriteRule> = hits
-            .iter()
-            .filter(|r| r.action == RewriteAction::Body)
-            .copied()
-            .collect();
         let loon_hits = state.engine.loon_rules_for(&url);
         let loon_all = state.engine.all_loon_rules();
-        let mut original = loon_request_before_preview(&loon_hits, &req);
+        // 候选按「全量 Loon 规则」判断：改址后新路径上的规则才可能用得上请求正文，
+        // 只看旧 URL 的命中会让改址访问拿不到正文条件（直接访问目标路径却正常）。
+        let mut original = loon_request_before_preview(&loon_all, &req);
         let request_body = (req.body == http1::BodyKind::None).then_some(&[][..]);
         let mut plan = plan_loon_request(&loon_all, &host, &target, &mut req, request_body);
         if let Some(original) = original.as_mut().filter(|_| plan.needs_request_body) {
@@ -1755,7 +1826,13 @@ pub async fn handle<S>(
                 }
             };
             req = original.clone();
-            plan = plan_loon_request(&loon_all, &host, &target, &mut req, preview.as_deref());
+            plan = plan_loon_request(
+                &loon_all,
+                &host,
+                &target,
+                &mut req,
+                preview.body.as_deref(),
+            );
         }
         // Surge [Header Rewrite] 默认语义是响应头；请求侧 set_header 已执行，
         // 这里再把同一条规则追加到响应侧，保持现有模块靠它改请求头的兼容行为。
@@ -1765,6 +1842,10 @@ pub async fn handle<S>(
                 value: r.replacement.clone(),
             });
         }
+        // Loon 改址后按最终 URL 重新筛选 Surge 正文规则：旧路径的替换规则
+        // 不能落到新路径返回的正文上；这份结果同时供缓存预判使用。
+        let final_url = match_url(&plan.host, plan.target.port, &req.path);
+        let body_rules = surge_body_rules(&state.engine, &final_url);
         let script_url = match_url(&plan.host, plan.target.port, &req.path);
         // 第 4 参不能用「存在正文规则」：surge/RewriteRule 进了 hits 只说明 URL 命中，
         // 正文条件可能明确为假。预先禁用会把纯头脚本一起挡掉（H1 二进制响应尤其明显）。
@@ -1904,6 +1985,8 @@ pub async fn handle<S>(
         // chunked/超限一律不读、按原始上传流式转发——绝不因为读不完就回 413。
         let must_rewrite = plan.request_mock.is_some() || !plan.request_body_ops.is_empty();
         let mut preview_body: Option<Vec<u8>> = None;
+        // 预读回填进连接缓冲的原始组帧长度：脚本改正文时要按它抵掉残留。
+        let mut preview_wire_len = 0usize;
         let mut buffered_body = if !must_rewrite {
             // chunked 同样做有界采集：预览函数内部按上限读原始组帧，
             // 收齐才复用、超限则回填后按原样流式转发。
@@ -1911,14 +1994,12 @@ pub async fn handle<S>(
                 || req.body == http1::BodyKind::Chunked
                 || matches!(req.body, http1::BodyKind::Length(n) if n as usize <= state.engine.body_limit);
             if peekable && (script_needs_body || response_needs_request_body) {
-                preview_body = preview_h1_request_body(
-                    &mut cio,
-                    &mut req,
-                    state.engine.body_limit,
-                )
-                .await
-                .ok()
-                .flatten();
+                if let Ok(preview) =
+                    preview_h1_request_body(&mut cio, &mut req, state.engine.body_limit).await
+                {
+                    preview_body = preview.body;
+                    preview_wire_len = preview.wire_len;
+                }
             }
             None
         } else {
@@ -2002,7 +2083,7 @@ pub async fn handle<S>(
                     &mut cio,
                     &batch.message,
                     keep_alive,
-                    req.method.eq_ignore_ascii_case("HEAD"),
+                    client_method.eq_ignore_ascii_case("HEAD"),
                 )
                 .await
                 .is_ok()
@@ -2046,6 +2127,15 @@ pub async fn handle<S>(
                                     http1::remove_header(&mut req.headers, name);
                                 }
                             }
+                            // 从这里开始上游写的是脚本给的那份正文（组帧已改成定长）。
+                            // 预读时回填进连接缓冲的原始组帧必须先抵掉，否则：
+                            // 定长上传的残留被当成下一条请求行 → 下一条 GET 的方法被污染；
+                            // 分块上传的残留（含 0-chunk/trailer）让下一条请求收不到响应。
+                            if preview_wire_len > 0 {
+                                let drop = preview_wire_len.min(cio.buf.len());
+                                cio.buf.drain(..drop);
+                                preview_wire_len = 0;
+                            }
                             buffered_body = Some(next_body);
                         }
                         ctx.stats.mitm_rewritten.fetch_add(1, Ordering::Relaxed);
@@ -2066,6 +2156,15 @@ pub async fn handle<S>(
                 }
             }
         }
+        // 脚本可能改了 URL：响应阶段必须按最终 URL 重新取规则（请求阶段动作只执行一次）。
+        // 旧路径的 Loon 响应头规则与 Surge 正文替换规则都不能落到新路径的响应上。
+        let script_final_url = match_url(&plan.host, plan.target.port, &req.path);
+        let body_rules = if script_final_url != final_url {
+            refresh_response_rules(&mut plan, &loon_all, &script_final_url);
+            surge_body_rules(&state.engine, &script_final_url)
+        } else {
+            body_rules
+        };
         let keep = match forward(
             &mut cio,
             &plan.host,
@@ -2079,6 +2178,7 @@ pub async fn handle<S>(
             preview_body.as_deref(),
             &plan,
             conn_id,
+            client_method.as_str(),
         )
         .await
         {
@@ -2136,10 +2236,16 @@ async fn forward<S>(
     body_preview: Option<&[u8]>,
     plan: &LoonRequestPlan<'_>,
     conn_id: u64,
+    // 客户端原始方法：脚本可能把它改成 GET，但 HEAD 客户端只能收到响应头。
+    client_method: &str,
 ) -> io::Result<bool>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
+    // 客户端原始方法决定「回给客户端的组帧」，上游最终方法决定「怎么读源站响应」。
+    // 脚本把 HEAD 改成 GET 后，上游会按 GET 返回正文：必须读完/排空正文再复用连接，
+    // 但发给客户端的仍然只能是响应头。
+    let client_head = client_method.eq_ignore_ascii_case("HEAD");
     let route = ctx.mitm_route_snapshot(route);
     let dns = ctx.dns();
     let websocket = http1::is_upgrade_request(&req.headers);
@@ -2560,11 +2666,21 @@ where
             ))
             .await?;
         cio.stream.flush().await?;
-        match framing {
-            Framing::Length(n) => up.pipe_n(&mut cio.stream, n).await?,
-            Framing::Chunked => up.pipe_chunked(&mut cio.stream).await?,
-            Framing::Eof => up.pipe_rest(&mut cio.stream).await?,
-            Framing::None => {}
+        if client_head {
+            // 原始 HEAD：只回头，上游正文排空后再复用连接。
+            match framing {
+                Framing::Length(n) => up.pipe_n(&mut tokio::io::sink(), n).await?,
+                Framing::Chunked => up.pipe_chunked(&mut tokio::io::sink()).await?,
+                Framing::Eof => up.pipe_rest(&mut tokio::io::sink()).await?,
+                Framing::None => {}
+            }
+        } else {
+            match framing {
+                Framing::Length(n) => up.pipe_n(&mut cio.stream, n).await?,
+                Framing::Chunked => up.pipe_chunked(&mut cio.stream).await?,
+                Framing::Eof => up.pipe_rest(&mut cio.stream).await?,
+                Framing::None => {}
+            }
         }
         if upstream_keep {
             lease.mark_reusable();
@@ -2646,6 +2762,11 @@ where
                     &[],
                 ))
                 .await?;
+            if client_head {
+                // 原始 HEAD：头已写，正文丢弃；这条分支本就 close，不复用上游。
+                cio.stream.flush().await?;
+                return Ok(false);
+            }
             cio.stream.write_all(&raw_body).await?;
             cio.stream.flush().await?;
             match chunk_remainder {
@@ -2917,6 +3038,22 @@ where
                 } else {
                     "OK".to_string()
                 };
+                if client_head {
+                    // 原始 HEAD：正文已完整收下（可复用连接），但客户端只收头。
+                    // 长度声明按「GET 会拿到的这份正文」给出，分块头必须去掉。
+                    http1::remove_header(&mut h, "Transfer-Encoding");
+                    http1::set_header(&mut h, "Content-Length", &body_out.len().to_string());
+                    cio.stream
+                        .write_all(&http1::serialize_response(
+                            status_out, &reason, &h, &[],
+                        ))
+                        .await?;
+                    cio.stream.flush().await?;
+                    if upstream_keep {
+                        lease.mark_reusable();
+                    }
+                    return Ok(keep);
+                }
                 cio.stream
                     .write_all(&http1::serialize_response(
                         status_out, &reason, &h, &body_out,
@@ -2990,7 +3127,7 @@ where
                         head.status,
                         &head.reason,
                         &h,
-                        &raw_body,
+                        if client_head { &[] } else { &raw_body },
                     ))
                     .await?;
                 cio.stream.flush().await?;
@@ -3064,6 +3201,21 @@ where
             &[],
         ))
         .await?;
+    if client_head {
+        // 原始 HEAD：头已写，上游正文排空后才允许复用这条上游连接。
+        match framing {
+            Framing::Length(n) => up.pipe_n(&mut tokio::io::sink(), n).await?,
+            Framing::Chunked => up.pipe_chunked(&mut tokio::io::sink()).await?,
+            Framing::Eof => up.pipe_rest(&mut tokio::io::sink()).await?,
+            Framing::None => {
+                cio.stream.flush().await?;
+            }
+        }
+        if upstream_keep {
+            lease.mark_reusable();
+        }
+        return Ok(keep);
+    }
     match framing {
         Framing::Length(n) => up.pipe_n(&mut cio.stream, n).await?,
         Framing::Chunked => up.pipe_chunked(&mut cio.stream).await?,

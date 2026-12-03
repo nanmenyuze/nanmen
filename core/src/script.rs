@@ -84,6 +84,7 @@ fn default_true() -> bool {
 impl Default for ScriptRuleConf {
     fn default() -> Self {
         Self {
+            id: String::new(),
             name: String::new(),
             phase: String::new(),
             pattern: String::new(),
@@ -114,6 +115,10 @@ fn default_script_max_size() -> usize {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ScriptRuleConf {
+    /// 稳定规则 ID（外壳按「模块 ID + 模块内规则身份」生成）。
+    /// 非空时用它做参数覆盖键，避免两个模块的同名/同 pattern 脚本共用一份参数。
+    #[serde(default)]
+    pub id: String,
     #[serde(default)]
     pub name: String,
     /// request | response
@@ -334,8 +339,14 @@ impl ScriptEngine {
             } else {
                 c.name.clone()
             };
+            // 稳定键：外壳已按「模块 ID + 模块内规则身份」生成；老配置退回 phase|pattern|name。
+            let key = if c.id.trim().is_empty() {
+                script_key(&c.phase, c.pattern.trim(), &name)
+            } else {
+                c.id.trim().to_string()
+            };
             rules.push(CompiledScriptRule {
-                key: script_key(&c.phase, c.pattern.trim(), &name),
+                key,
                 name,
                 phase,
                 url,
@@ -382,15 +393,24 @@ impl ScriptEngine {
     }
 
     pub fn effective_argument_values(&self, rule: &CompiledScriptRule) -> HashMap<String, String> {
+        // 默认值 + 配置值先合并成一份基线，再叠加运行期覆盖。
+        // 覆盖表只保存用户改过的键，不能整份替换基线——否则 `enabled=false`
+        // 这类没被改过的开关会丢，脚本被「改一个无关参数」误打开。
+        let mut base = rule.arguments.clone();
+        base.extend(rule.argument_values.clone());
         let guard = self
             .argument_overrides
             .lock()
             .unwrap_or_else(|p| p.into_inner());
-        guard.get(&rule.key).cloned().unwrap_or_else(|| {
-            let mut base = rule.arguments.clone();
-            base.extend(rule.argument_values.clone());
-            base
-        })
+        if let Some(over) = guard.get(&rule.key) {
+            for (key, value) in over {
+                // 只接受已声明的键，避免配置里残留的旧参数凭空注入。
+                if base.contains_key(key) || rule.argument_types.contains_key(key) {
+                    base.insert(key.clone(), value.clone());
+                }
+            }
+        }
+        base
     }
 
     /// 脚本当前是否启用。静态 `enable=false` 编译期已剔除，这里只处理
@@ -503,12 +523,7 @@ impl ScriptEngine {
         let Some(cond) = &rule.cond else {
             return Some(true);
         };
-        let mut args = rule.arguments.clone();
-        for (key, value) in self.effective_argument_values(rule) {
-            if args.contains_key(&key) || rule.argument_types.contains_key(&key) {
-                args.insert(key, value);
-            }
-        }
+        let args = self.effective_argument_values(rule);
         let context = crate::mitm::loon::LoonMatch {
             arguments: &args,
             ..*context
@@ -575,10 +590,14 @@ impl ScriptEngine {
             // 先用已有方法/头字段排除确定不命中的条件，再决定要不要为正文预读。
             // 一条要求 `X-Audit-Mode: on` 的脚本，实际头是 off 时不该让上游
             // 连接等到预读超时才建立（用户表第 15 项）。
+            // 参数条件必须按模块实际值求值：空参数表会把 `${argument.enabled} == 'true'`
+            // 当成 false，整条规则被误排除，后面就不预读正文了。
+            let args = self.effective_argument_values(rule);
             let ctx = crate::mitm::loon::LoonMatch {
                 url,
                 method,
                 request_headers,
+                arguments: &args,
                 ..Default::default()
             };
             !matches!(cond.matches_before_response(&ctx, false), Some(false))
@@ -622,11 +641,13 @@ impl ScriptEngine {
             let Some(cond) = rule.cond.as_ref() else {
                 return true;
             };
+            let args = self.effective_argument_values(rule);
             let ctx = crate::mitm::loon::LoonMatch {
                 url,
                 method,
                 request_headers,
                 request_body,
+                arguments: &args,
                 ..Default::default()
             };
             // 响应还没到：三值求值，请求侧条件按实际值，响应侧条件未知。
@@ -3223,6 +3244,69 @@ mod tests {
         );
         assert!(out.error.is_none());
         assert!(!out.aborted, "cron/generic 的 $done() 是正常结束");
+    }
+
+    #[test]
+    fn same_name_scripts_keep_separate_arguments_per_module() {
+        // 两个模块同名、同阶段、同 pattern 的脚本，参数键必须各自独立。
+        let mk = |id: &str, tag: &str| ScriptRuleConf {
+            id: id.to_string(),
+            name: "tagger".to_string(),
+            phase: "request".to_string(),
+            pattern: r"/x$".to_string(),
+            source: "$done({});".to_string(),
+            arguments: HashMap::from([("tag".to_string(), tag.to_string())]),
+            argument_values: HashMap::from([("tag".to_string(), tag.to_string())]),
+            legacy_chain: true,
+            ..Default::default()
+        };
+        let engine = ScriptEngine::from_config(
+            &[mk("modA|x", "a"), mk("modB|x", "b")],
+            "",
+        );
+        assert_eq!(engine.rules.len(), 2);
+        assert_eq!(
+            engine
+                .effective_argument_values(&engine.rules[0])
+                .get("tag")
+                .map(String::as_str),
+            Some("a")
+        );
+        assert_eq!(
+            engine
+                .effective_argument_values(&engine.rules[1])
+                .get("tag")
+                .map(String::as_str),
+            Some("b")
+        );
+    }
+
+    #[test]
+    fn overriding_unrelated_argument_keeps_enable_default() {
+        // 只改 region 时，默认的 enabled=false 必须保留：
+        // 覆盖表是增量，不是整份参数表的替代。
+        let conf = ScriptRuleConf {
+            name: "switch".to_string(),
+            phase: "request".to_string(),
+            pattern: r"/x$".to_string(),
+            source: "$done({});".to_string(),
+            arguments: HashMap::from([
+                ("enabled".to_string(), "false".to_string()),
+                ("region".to_string(), "us".to_string()),
+            ]),
+            argument_values: HashMap::from([("region".to_string(), "eu".to_string())]),
+            enable_param: "enabled".to_string(),
+            ..Default::default()
+        };
+        let engine = ScriptEngine::from_config(&[conf], "");
+        assert_eq!(engine.rules.len(), 1);
+        assert!(
+            !engine.rule_enabled(&engine.rules[0]),
+            "只改无关参数不能把默认关闭的脚本打开"
+        );
+        let values = engine.effective_argument_values(&engine.rules[0]);
+        assert_eq!(values.get("enabled").map(String::as_str), Some("false"));
+        assert_eq!(values.get("region").map(String::as_str), Some("eu"));
     }
 
     #[test]

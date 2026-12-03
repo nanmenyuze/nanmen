@@ -553,7 +553,8 @@ object ConfigStore {
         localForMeta.forEach { c ->
             c.urlRewrites.forEach { putLocalMitmMeta("url", it) }
             c.headerRewrites.forEach { putLocalMitmMeta("header", it) }
-            c.loonRewrites.forEach { putLocalMitmMeta("loon", it) }
+            // Loon 归因按「来源 ID|行」对齐下发的 loon_rewrite_keys，不能只用行。
+            c.loonRewrites.forEach { putLocalMitmMeta("loon", "${GlobalRuleStore.ID_LOCAL_MITM}|$it") }
             c.bodyRewrites.forEach { putLocalMitmMeta("body", it) }
             c.wsRewrites.forEach { putLocalMitmMeta("ws", it) }
             c.scripts.forEach { putLocalMitmMeta("script", scriptKey(it)) }
@@ -566,19 +567,21 @@ object ConfigStore {
             val skips = LinkedHashSet(g.scope.skipHostnames)
             val urls = LinkedHashSet<String>()
             val headers = LinkedHashSet<String>()
-            val loon = LinkedHashSet<String>()
-            // 行 → 模块 [Argument]；[Rewrite] 条件里的 $argument 由内核按模块取值。
+            // 键（来源 ID|原始行）→ 行；同一行可由不同来源各声明一次，各带各的参数。
+            val loon = LinkedHashMap<String, String>()
+            // 键 → 模块 [Argument]；[Rewrite] 条件里的 $argument 由内核按模块取值。
             val loonArguments = LinkedHashMap<String, Map<String, String>>()
             val body = LinkedHashSet<String>()
             val wsRules = LinkedHashSet<String>()
             val scripts = LinkedHashMap<String, ScriptConfig>()
             localContents.forEach { c ->
-                urls.addAll(c.urlRewrites); headers.addAll(c.headerRewrites); loon.addAll(c.loonRewrites)
+                urls.addAll(c.urlRewrites); headers.addAll(c.headerRewrites)
+                c.loonRewrites.forEach { line -> loon.putIfAbsent("${GlobalRuleStore.ID_LOCAL_MITM}|$line", line) }
                 body.addAll(c.bodyRewrites); wsRules.addAll(c.wsRewrites)
                 c.scripts.forEach { sc -> scripts.putIfAbsent(scriptKey(sc), sc) }
             }
             val mitmLocalRules = if (g.localRulesEnabled) g.localRules else emptyList()
-            fun addHttpRule(rule: RuleItem): String {
+            fun addHttpRule(rule: RuleItem, sourceId: String): String {
                 val action = rule.action.trim().lowercase().let { if (it == "block") "reject" else it }
                 val line = if (rule.type == "URL-REGEX") {
                     "${rule.value} $action"
@@ -597,19 +600,20 @@ object ConfigStore {
                     val quoted = regex.replace("\\", "\\\\").replace("\"", "\\\"")
                     "^.*$ $action user-agent-regex \"$quoted\""
                 }
-                loon.add(line)
-                return line
+                val key = "$sourceId|$line"
+                loon.putIfAbsent(key, line)
+                return key
             }
             // 本地规则 + 订阅 [Rule] 里的 HTTP 类型：连接级无法判定，统一延后到 MITM 请求阶段。
-            mitmLocalRules.filter { it.enabled }.forEach(::addHttpRule)
+            mitmLocalRules.filter { it.enabled }.forEach { addHttpRule(it, GlobalRuleStore.ID_LOCAL_MITM) }
             cfg.rules.filter {
                 it.enabled && it.type in NON_ROUTING_TYPES && isImportedRoutingRule(it)
-            }.forEach(::addHttpRule)
+            }.forEach { addHttpRule(it, GlobalRuleStore.ID_LOCAL_RULES) }
             // ⑩ 规则源展开出的 HTTP 类型同口径下沉，归因到规则源本身。
             ruleSetHttpSinks.forEach { (rule, src) ->
-                val line = addHttpRule(rule)
-                mitmMeta["loon|$line"] = makeMeta(
-                    "loon", line,
+                val key = addHttpRule(rule, src?.id ?: GlobalRuleStore.ID_LOCAL_RULES)
+                mitmMeta["loon|$key"] = makeMeta(
+                    "loon", key,
                     src?.id ?: GlobalRuleStore.ID_LOCAL_RULES,
                     src?.name ?: "规则集",
                     mitmMetaOrder++,
@@ -624,7 +628,14 @@ object ConfigStore {
                 m.optJSONArray("skipHostnames")?.let { a -> for (i in 0 until a.length()) skips.add(a.optString(i)) }
                 m.optJSONArray("urlRewrites")?.let { a -> for (i in 0 until a.length()) urls.add(a.optString(i)) }
                 m.optJSONArray("headerRewrites")?.let { a -> for (i in 0 until a.length()) headers.add(a.optString(i)) }
-                m.optJSONArray("loonRewrites")?.let { a -> for (i in 0 until a.length()) loon.add(a.optString(i)) }
+                m.optJSONArray("loonRewrites")?.let { a ->
+                    val keys = m.optJSONArray("loonRewriteKeys")
+                    for (i in 0 until a.length()) {
+                        val line = a.optString(i)
+                        val key = keys?.optString(i, "")?.ifBlank { "$line" } ?: line
+                        loon.putIfAbsent(key, line)
+                    }
+                }
                 m.optJSONObject("loonArguments")?.let { o ->
                     o.keys().forEach { key ->
                         o.optJSONObject(key)?.let { args ->
@@ -655,14 +666,18 @@ object ConfigStore {
             put("url_rewrites", JSONArray(urls.toList()))
             put("header_rewrites", JSONArray(headers.toList()))
             // Loon [Rewrite] 与 Surge [URL Rewrite] 分开下发，内核不把一种语法推导成另一种。
-            put("loon_rewrites", JSONArray(loon.toList()))
+            put("loon_rewrites", JSONArray(loon.values.toList()))
+            put("loon_rewrite_keys", JSONArray(loon.keys.toList()))
             put("loon_arguments", JSONObject(loonArguments as Map<*, *>))
             put("body_rewrites", JSONArray(body.toList()))
             put("websocket_rewrites", JSONArray(wsRules.toList()))
             // ScriptConfig.toJsonObject 使用 camelCase，Rust serde 已按 camelCase 对齐。
             // 参数当前值按脚本键覆盖模块默认值；只影响 $argument，不参与源码展开。
-            put("scripts", JSONArray(scripts.values.map { sc ->
-                g.scriptArguments[scriptArgumentKey(sc)]?.let { sc.copy(argumentValues = it) } ?: sc
+            val allScripts = scripts.values.toList()
+            put("scripts", JSONArray(allScripts.map { sc ->
+                // 新键（模块 ID+规则身份）优先；旧键只在唯一对应时迁移，避免串参。
+                val values = migrateScriptArguments(g.scriptArguments, allScripts, sc)
+                if (values.isEmpty()) sc else sc.copy(argumentValues = values)
             }.map { it.toJsonObject() }))
             put("script_store_file", File(File(dir, "scripts"), "store.json").absolutePath)
             // Map Local 相对 data-path 的基准目录；`$notification` 队列供服务轮询发系统通知。
@@ -1016,12 +1031,31 @@ object ConfigStore {
         )
     }
 
-    fun scriptKey(rule: ScriptConfig): String =
-        "${rule.phase}|${rule.pattern}|${rule.name}|${rule.scriptPath}"
+    fun scriptKey(rule: ScriptConfig): String {
+        // 完整条件参与去重：两条 Script v2 引用同一脚本、URL 预筛相同但条件不同时，
+        // 是两条独立规则，不能后一条吃掉前一条（用户表第 6 项）。
+        val base = "${rule.phase}|${rule.pattern}|${rule.name}|${rule.scriptPath}|${rule.condition}"
+        return if (rule.id.isBlank()) base else "${rule.id}|$base"
+    }
 
-    /** 与 Rust CompiledScriptRule.key 对齐；脚本路径变化不影响参数覆盖。 */
+    /** 与 Rust CompiledScriptRule.key 对齐：优先用模块内稳定 ID。 */
     fun scriptArgumentKey(rule: ScriptConfig): String =
-        "${rule.phase.trim().lowercase()}|${rule.pattern.trim()}|${rule.name}"
+        rule.id.ifBlank { "${rule.phase.trim().lowercase()}|${rule.pattern.trim()}|${rule.name}" }
+
+    /** 旧键（phase|pattern|name）只在能唯一对应一条脚本时迁移到新键。 */
+    fun migrateScriptArguments(
+        saved: Map<String, Map<String, String>>,
+        scripts: List<ScriptConfig>,
+        rule: ScriptConfig,
+    ): Map<String, String> {
+        saved[scriptArgumentKey(rule)]?.let { return it }
+        val legacy = "${rule.phase.trim().lowercase()}|${rule.pattern.trim()}|${rule.name}"
+        if (legacy == scriptArgumentKey(rule)) return emptyMap()
+        val owners = scripts.count {
+            "${it.phase.trim().lowercase()}|${it.pattern.trim()}|${it.name}" == legacy
+        }
+        return if (owners == 1) saved[legacy] ?: emptyMap() else emptyMap()
+    }
 
     /**
      * 把所有启用模块的规则重新合并成一份 DNS 阻断文件 + 一份分流规则 JSON。
@@ -1040,7 +1074,9 @@ object ConfigStore {
         val mitmOptions = LinkedHashMap<String, String>()
         val urlRewrites = LinkedHashSet<String>()
         val headerRewrites = LinkedHashSet<String>()
-        val loonRewrites = LinkedHashSet<String>()
+        // 键 = 模块 ID|原始行。两个模块可以声明同一条 [Rewrite] 但 [Argument] 不同，
+        // 不能按行去重——否则排在后面的模块连规则带参数一起丢（用户表第 5 项）。
+        val loonRewrites = LinkedHashMap<String, String>()
         // 每条 [Rewrite] 行所属模块的 [Argument]：内核求值 $argument 时按模块取值。
         val loonArguments = LinkedHashMap<String, Map<String, String>>()
         val bodyRewrites = LinkedHashSet<String>()
@@ -1140,9 +1176,10 @@ object ConfigStore {
                 }
             }
             parsed.loonRewrites.forEach { line ->
-                if (loonRewrites.add(line)) {
-                    mitmMeta["loon|$line"] = makeMeta("loon", line, src.id, src.name, ruleOrder++)
-                    if (parsed.arguments.isNotEmpty()) loonArguments[line] = parsed.arguments
+                val key = "${src.id}|$line"
+                if (loonRewrites.putIfAbsent(key, line) == null) {
+                    mitmMeta["loon|$key"] = makeMeta("loon", key, src.id, src.name, ruleOrder++)
+                    if (parsed.arguments.isNotEmpty()) loonArguments[key] = parsed.arguments
                 }
             }
             parsed.bodyRewrites.forEach { line ->
@@ -1174,11 +1211,14 @@ object ConfigStore {
                 if (body.isBlank()) {
                     scriptIssues.add("${src.name.ifBlank { "模块" }}｜${rule.name}: 脚本正文未缓存，不会执行")
                 } else {
-                    val key = scriptKey(rule)
+                    // 稳定 ID = 模块 ID + 模块内规则身份；参数覆盖只认这个键。
+                    val stableId = "${src.id}|${rule.phase.trim().lowercase()}|${rule.pattern.trim()}|${rule.name}"
+                    val identified = rule.copy(id = stableId)
+                    val key = scriptKey(identified)
                     if (!scripts.containsKey(key)) {
                         val meta = makeMeta("script", key, src.id, src.name, ruleOrder++)
                         mitmMeta["script|$key"] = meta
-                        scripts[key] = rule.copy(
+                        scripts[key] = identified.copy(
                             source = body,
                             meta = meta,
                             legacyChain = rule.legacyChain || legacyChain,
@@ -1200,7 +1240,10 @@ object ConfigStore {
                 if (headerRewrites.add(line)) mitmMeta["header|$line"] = makeMeta("header", line, GlobalRuleStore.ID_LOCAL_MITM, "本地重写与脚本", ruleOrder++)
             }
             c.loonRewrites.forEach { line ->
-                if (loonRewrites.add(line)) mitmMeta["loon|$line"] = makeMeta("loon", line, GlobalRuleStore.ID_LOCAL_MITM, "本地重写与脚本", ruleOrder++)
+                val key = "${GlobalRuleStore.ID_LOCAL_MITM}|$line"
+                if (loonRewrites.putIfAbsent(key, line) == null) {
+                    mitmMeta["loon|$key"] = makeMeta("loon", key, GlobalRuleStore.ID_LOCAL_MITM, "本地重写与脚本", ruleOrder++)
+                }
             }
             c.bodyRewrites.forEach { line ->
                 if (bodyRewrites.add(line)) mitmMeta["body|$line"] = makeMeta("body", line, GlobalRuleStore.ID_LOCAL_MITM, "本地重写与脚本", ruleOrder++)
@@ -1242,7 +1285,8 @@ object ConfigStore {
                 put("mitmOptions", JSONObject(mitmOptions as Map<*, *>))
                 put("urlRewrites", JSONArray(urlRewrites.toList()))
                 put("headerRewrites", JSONArray(headerRewrites.toList()))
-                put("loonRewrites", JSONArray(loonRewrites.toList()))
+                put("loonRewrites", JSONArray(loonRewrites.values.toList()))
+                put("loonRewriteKeys", JSONArray(loonRewrites.keys.toList()))
                 put("loonArguments", JSONObject(loonArguments as Map<*, *>))
                 put("bodyRewrites", JSONArray(bodyRewrites.toList()))
                 put("wsRewrites", JSONArray(wsRewrites.toList()))

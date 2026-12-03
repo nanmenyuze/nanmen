@@ -1,12 +1,22 @@
-# 南门 DNS 4.5.1（内核 1.19.1，versionCode 243）
+# 南门 DNS 4.5.2（内核 1.20.0，versionCode 244）
 
-> **最新版下载**：[APK](https://github.com/nanmenyuze/nanmen/releases/download/v4.5.1/NanmenDNS-4.5.1-official.apk) · [完整源码](https://github.com/nanmenyuze/nanmen/releases/download/v4.5.1/NanmenDNS-4.5.1-source.zip) · [mapping](https://github.com/nanmenyuze/nanmen/releases/download/v4.5.1/NanmenDNS-4.5.1-mapping.zip) · [Release 说明](https://github.com/nanmenyuze/nanmen/releases/tag/v4.5.1)
+> **最新版下载**：[APK](https://github.com/nanmenyuze/nanmen/releases/download/v4.5.2/NanmenDNS-4.5.2-official.apk) · [完整源码](https://github.com/nanmenyuze/nanmen/releases/download/v4.5.2/NanmenDNS-4.5.2-source.zip) · [mapping](https://github.com/nanmenyuze/nanmen/releases/download/v4.5.2/NanmenDNS-4.5.2-mapping.zip) · [Release 说明](https://github.com/nanmenyuze/nanmen/releases/tag/v4.5.2)
 >
-> **历史版本**：[4.5](https://github.com/nanmenyuze/nanmen/releases/tag/v4.5) · [4.4.8](https://github.com/nanmenyuze/nanmen/releases/tag/v4.4.8) · [4.4.4](https://github.com/nanmenyuze/nanmen/releases/tag/v4.4.4) · [4.4.3](https://github.com/nanmenyuze/nanmen/releases/tag/v4.4.3) · [全部 Release](https://github.com/nanmenyuze/nanmen/releases)
+> **历史版本**：[4.5.1](https://github.com/nanmenyuze/nanmen/releases/tag/v4.5.1) · [4.5](https://github.com/nanmenyuze/nanmen/releases/tag/v4.5) · [4.4.8](https://github.com/nanmenyuze/nanmen/releases/tag/v4.4.8) · [4.4.4](https://github.com/nanmenyuze/nanmen/releases/tag/v4.4.4) · [4.4.3](https://github.com/nanmenyuze/nanmen/releases/tag/v4.4.3) · [全部 Release](https://github.com/nanmenyuze/nanmen/releases)
 
-> **最新版下载**：[APK](https://github.com/nanmenyuze/nanmen/releases/download/v4.4.4/NanmenDNS-4.4.4-official.apk) · [完整源码](https://github.com/nanmenyuze/nanmen/releases/download/v4.4.4/NanmenDNS-4.4.4-source.zip) · [mapping](https://github.com/nanmenyuze/nanmen/releases/download/v4.4.4/NanmenDNS-4.4.4-mapping.zip) · [Release 说明](https://github.com/nanmenyuze/nanmen/releases/tag/v4.4.4)
->
-> **历史版本**：[4.4.3](https://github.com/nanmenyuze/nanmen/releases/tag/v4.4.3) · [4.4.2](https://github.com/nanmenyuze/nanmen/releases/tag/v4.4.2) · [4.4](https://github.com/nanmenyuze/nanmen/releases/tag/v4.4) · [4.3.9](https://github.com/nanmenyuze/nanmen/releases/tag/v4.3.9) · [4.3.2](https://github.com/nanmenyuze/nanmen/releases/tag/v4.3.2) · [全部 Release](https://github.com/nanmenyuze/nanmen/releases)
+> 2026-12-04 4.5.2 正式版。MITM 组帧/改址 6 项 + 脚本参数与配置合并 5 项，共 11 项实测问题：
+> ① **H1 脚本改正文后同连接下一条请求异常**（`mitm/mod.rs`）：预读返回「已回填进连接缓冲的原始组帧字节数」，脚本换成新正文前按该长度抵掉残留；定长污染方法、分块收不到下一条响应都不再出现。
+> ② **H2 经 Loon 改址后目标路径规则不执行**（`mitm/h2.rs`、`mod.rs`）：候选从「只看旧 URL 命中」改为全部规则，改址后按最终 URL 重推请求/响应候选并保留顺序。
+> ③ **改址后目标规则需要的请求正文没有预读**：H1/H2 的 Loon 预读取值同步改为全量候选，由 `plan.needs_request_body` 精确门控。
+> ④ **脚本改址后 Loon 响应规则仍用旧路径**：新增 `refresh_response_rules`，按最终 URL 清空重推响应规则并重算正文规则。
+> ⑤ **改址后 Surge 正文规则改错目标**：新增 `surge_body_rules(engine, url)`，只取最终 URL 命中的正文规则，缓存预判与正文阶段共用同一份。
+> ⑥ **H1 脚本把 HEAD 改成 GET 后客户端收到正文**：分开保存客户端原始方法与最终上游方法，所有出流点按客户端语义发头/排空正文。
+> ⑦ **两个模块同名脚本共用参数开关**（`script.rs`、`ConfigStore.kt`）：参数键改为「模块 ID + 模块内稳定规则身份」，配置保存、热更新、内核查找统一用这个键；旧键仅在唯一对应时迁移。
+> ⑧ **只改无关参数把默认关闭的脚本打开**：参数覆盖改为在「默认值+配置值」基线上增量叠加，不再整份替换，`enabled=false` 不会丢。
+> ⑨ **响应脚本预判漏模块参数**：预判上下文注入模块实际参数；参数条件满足时仍会为响应脚本预读请求正文。
+> ⑩ **脚本 max-size 只在输出后检查**：执行前按单脚本上限检查输入正文，超限跳过并记诊断，输出检查独立保留。
+> ⑪ **Android 配置合并两处丢规则**：Loon `[Rewrite]` 按「来源 ID + 原始行」保留并逐条绑定参数；脚本去重键加入完整 `condition` 与来源身份。
+> 内核 1.20.0；Rust 523 项、集成测试 72 项全过。
 
 > 2026-12-03 4.5.1 正式版。MITM 的 H2 缓存/脚本判定、编码协商与 H1 组帧 10 项实测问题：
 > ① **H2 正文正则未命中仍跳过响应脚本**（`mitm/h2.rs`）：脚本互斥条件改为 `scripts_for_url && !body_changed`，与 H1 对齐——未真正改正文时响应脚本照常执行。

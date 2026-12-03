@@ -1626,8 +1626,23 @@ pub fn parse_loon_rewrites_with_args(
     lines: &[String],
     arguments: &HashMap<String, HashMap<String, String>>,
 ) -> LoonSet {
+    let entries: Vec<(String, Option<HashMap<String, String>>)> = lines
+        .iter()
+        .map(|line| {
+            let args = arguments.get(line.trim()).cloned();
+            (line.clone(), args)
+        })
+        .collect();
+    parse_loon_rewrites_with_entries(&entries)
+}
+
+/// 逐条带参数解析：两个模块可以声明同一条 `[Rewrite]` 行，
+/// 但各自的 `[Argument]` 不同；按条目绑定参数，不按行去重。
+pub fn parse_loon_rewrites_with_entries(
+    entries: &[(String, Option<HashMap<String, String>>)],
+) -> LoonSet {
     let mut set = LoonSet::default();
-    for line in lines {
+    for (line, args) in entries {
         let line = line.trim();
         if line.is_empty()
             || line.starts_with('#')
@@ -1645,7 +1660,7 @@ pub fn parse_loon_rewrites_with_args(
         };
         match parsed {
             Some(mut rules) => {
-                if let Some(args) = arguments.get(line) {
+                if let Some(args) = args {
                     for rule in &mut rules {
                         rule.arguments = args.clone();
                     }

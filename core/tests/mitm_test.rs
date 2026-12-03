@@ -3821,9 +3821,7 @@ async fn h1_request_body_preview_keeps_framing_and_next_request_clean() {
             .await
             .unwrap();
         io.stream.flush().await.unwrap();
-        eprintln!("[dbg] fixed POST sent");
         let head = http1::read_response_head(&mut io).await.unwrap();
-        eprintln!("[dbg] fixed POST resp {}", head.status);
         assert_eq!(head.status, 200);
         assert_eq!(
             http1::get_header(&head.headers, "x-rb"),
@@ -3841,9 +3839,7 @@ async fn h1_request_body_preview_keeps_framing_and_next_request_clean() {
             .await
             .unwrap();
         io.stream.flush().await.unwrap();
-        eprintln!("[dbg] GET sent");
         let head2 = http1::read_response_head(&mut io).await.unwrap();
-        eprintln!("[dbg] GET resp {}", head2.status);
         assert_eq!(head2.status, 200, "定长 POST 后同连接 GET 必须正常");
         let len2: usize = http1::get_header(&head2.headers, "content-length")
             .and_then(|v| v.parse().ok())
@@ -3856,9 +3852,7 @@ async fn h1_request_body_preview_keeps_framing_and_next_request_clean() {
             .await
             .unwrap();
         io.stream.flush().await.unwrap();
-        eprintln!("[dbg] chunked POST sent");
         let head3 = http1::read_response_head(&mut io).await.unwrap();
-        eprintln!("[dbg] chunked POST resp {}", head3.status);
         assert_eq!(head3.status, 200, "chunked POST 必须收到响应");
         assert_eq!(http1::get_header(&head3.headers, "x-rb"), Some("1"));
         let len3: usize = http1::get_header(&head3.headers, "content-length")
@@ -4190,5 +4184,423 @@ async fn h1_unchanged_chunked_body_keeps_trailer() {
         text.contains("X-Checksum: verified"),
         "未改写的 chunked 上传必须保留尾部字段，源站实际收到: {text}"
     );
+    let _ = std::fs::remove_file(&ca);
+}
+
+#[tokio::test]
+async fn h1_request_script_body_replacement_consumes_preview_wire() {
+    // 回归：预读（响应条件/请求脚本要读正文）会把原始组帧回填进连接缓冲。
+    // 脚本改成另一份正文后，那份残留必须抵掉——定长残留会被当成下一条请求行
+    // （GET 方法被污染），分块残留（含 0-chunk/trailer）会让下一条请求收不到响应。
+    let ca = tmp_ca("h1_script_body_replace_wire.pem");
+    let (port, _) = spawn_origin().await;
+    let cfg = MitmConfig {
+        scripts: vec![ScriptRuleConf {
+            name: "replace upload".into(),
+            phase: "request".into(),
+            pattern: r"/echo$".into(),
+            requires_body: true,
+            source: "$done({body:'script-body'});".into(),
+            ..Default::default()
+        }],
+        ..rule_context_config(&ca, "api.test.local")
+    };
+    let h1 = start_h1_mitm(&ca, port, cfg).await;
+    let mut io = Buffered::new(h1);
+    tokio::time::timeout(std::time::Duration::from_secs(6), async {
+        for (label, head) in [
+            (
+                "定长",
+                b"POST /echo HTTP/1.1\r\nHost: api.test.local\r\nContent-Length: 5\r\n\r\nhello".to_vec(),
+            ),
+            (
+                "分块",
+                b"POST /echo HTTP/1.1\r\nHost: api.test.local\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n".to_vec(),
+            ),
+        ] {
+            io.stream.write_all(&head).await.unwrap();
+            io.stream.flush().await.unwrap();
+            let resp = http1::read_response_head(&mut io).await.unwrap();
+            assert_eq!(resp.status, 200, "{label} 上传必须收到响应");
+            let len: usize = http1::get_header(&resp.headers, "content-length")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0);
+            let body = io.read_n(len).await.unwrap();
+            assert_eq!(body, b"script-body", "{label} 上传应写脚本正文");
+
+            // 同连接紧接着 GET：缓冲必须干净，方法不能被上一条正文污染。
+            // 走 /plain（不命中上传脚本），能正常解析并拿到 hello 就说明没有残留。
+            io.stream
+                .write_all(b"GET /plain HTTP/1.1\r\nHost: api.test.local\r\n\r\n")
+                .await
+                .unwrap();
+            io.stream.flush().await.unwrap();
+            let next = http1::read_response_head(&mut io).await.unwrap();
+            assert_eq!(next.status, 200, "{label} 后同连接 GET 必须正常");
+            let nlen: usize = http1::get_header(&next.headers, "content-length")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0);
+            assert_eq!(
+                io.read_n(nlen).await.unwrap(),
+                b"hello",
+                "{label} 残留不能串进 GET"
+            );
+        }
+    })
+    .await
+    .unwrap();
+    let _ = std::fs::remove_file(&ca);
+}
+
+#[tokio::test]
+async fn h2_loon_url_rewrite_applies_target_request_and_response_headers() {
+    // 回归：H2 的 Loon 候选只看旧 URL，改址后新路径上的请求头/响应头规则全都不执行。
+    // 这里响应头规则要求看到「目标路径请求头规则」加的头，两条都生效才拿得到。
+    let ca = tmp_ca("h2_loon_rewrite_target_rules.pem");
+    let (port, _, _) = spawn_h2_origin().await;
+    let cfg = MitmConfig {
+        loon_rewrites: vec![
+            r"^https://grpc\.test\.local/old$ https://grpc.test.local/plain header".into(),
+            r#"request if ${url} ~= /^https:\/\/grpc\.test\.local\/plain$/ then request.header.add("X-Target-Req", "1")"#.into(),
+            r#"response if ${url} ~= /^https:\/\/grpc\.test\.local\/plain$/ && ${request.headers['X-Target-Req']} == '1' then response.header.add("X-Target-Resp", "1")"#.into(),
+        ],
+        ..rule_context_config(&ca, "grpc.test.local")
+    };
+    let (_, _, tls) = start_h2_mitm(&ca, port, cfg).await;
+    let (mut send, connection) = h2::client::handshake(tls).await.unwrap();
+    tokio::spawn(connection);
+    let request = http::Request::get("https://grpc.test.local/old")
+        .body(())
+        .unwrap();
+    let (response, _) = send.send_request(request, true).unwrap();
+    let wait = std::time::Duration::from_secs(4);
+    let response = tokio::time::timeout(wait, response).await.unwrap().unwrap();
+    assert_eq!(response.status(), 200);
+    assert_eq!(
+        response
+            .headers()
+            .get("x-target-resp")
+            .map(|v| v.to_str().unwrap()),
+        Some("1"),
+        "改址后目标路径的请求头与响应头规则都必须执行"
+    );
+    assert_eq!(collect_h2_payload(response.into_body()).await, b"hello");
+    let _ = std::fs::remove_file(&ca);
+}
+
+#[tokio::test]
+async fn h1_url_rewrite_reselects_request_and_response_rules() {
+    // 回归三件事：
+    // ① Loon 改址后，目标路径规则依赖的请求正文必须预读（否则条件读不到正文、上传原文）；
+    // ② Loon 改址后，Surge 响应正文规则按最终 URL 重筛（旧路径规则不能改新路径正文）；
+    // ③ 脚本再改址后，Loon 响应头规则同样按最终 URL 重选。
+    let ca = tmp_ca("h1_url_rewrite_rules.pem");
+    let (port, _) = spawn_origin().await;
+    let cfg = MitmConfig {
+        loon_rewrites: vec![
+            r"^https://api\.test\.local/old$ https://api.test.local/echo header".into(),
+            r#"request if ${url} ~= /^https:\/\/api\.test\.local\/echo$/ && ${request.body} ~= /hello/ then request.body.replace("hello", "step1")"#.into(),
+            r#"response if ${url} ~= /^https:\/\/api\.test\.local\/echo$/ then response.header.add("X-New-Path", "1")"#.into(),
+            r#"response if ${url} ~= /^https:\/\/api\.test\.local\/old$/ then response.header.add("X-Old-Path", "1")"#.into(),
+        ],
+        // 旧路径与新路径各一条 Surge 正文替换：只能用最终 URL 的那条。
+        rules: vec![
+            rule(r"^https://api\.test\.local/old", "body", "hello|step1", "BAD-old"),
+            rule(r"^https://api\.test\.local/echo", "body", "hello|step1", "world"),
+        ],
+        scripts: vec![ScriptRuleConf {
+            name: "go final".into(),
+            phase: "request".into(),
+            pattern: r"/to-final$".into(),
+            source: "$done({url:'https://api.test.local/echo'});".into(),
+            ..Default::default()
+        }],
+        ..rule_context_config(&ca, "api.test.local")
+    };
+    let h1 = start_h1_mitm(&ca, port, cfg).await;
+    let mut io = Buffered::new(h1);
+    tokio::time::timeout(std::time::Duration::from_secs(6), async {
+        // ① + ②：Loon 改址 + 正文条件 + 正文替换。
+        io.stream
+            .write_all(b"POST /old HTTP/1.1\r\nHost: api.test.local\r\nContent-Length: 5\r\n\r\nhello")
+            .await
+            .unwrap();
+        io.stream.flush().await.unwrap();
+        let resp = http1::read_response_head(&mut io).await.unwrap();
+        assert_eq!(resp.status, 200);
+        assert_eq!(
+            http1::get_header(&resp.headers, "x-new-path"),
+            Some("1"),
+            "改址后目标路径的响应头规则要生效"
+        );
+        assert_eq!(
+            http1::get_header(&resp.headers, "x-old-path"),
+            None,
+            "旧路径响应头规则不能落到新路径响应上"
+        );
+        let len: usize = http1::get_header(&resp.headers, "content-length")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
+        assert_eq!(
+            io.read_n(len).await.unwrap(),
+            b"world",
+            "正文条件要按预读的正文求值，且只能用最终 URL 的正文规则"
+        );
+
+        // ③：脚本改址后，Loon 响应头规则按最终 URL 选。
+        io.stream
+            .write_all(b"POST /to-final HTTP/1.1\r\nHost: api.test.local\r\nContent-Length: 5\r\n\r\nhello")
+            .await
+            .unwrap();
+        io.stream.flush().await.unwrap();
+        let resp2 = http1::read_response_head(&mut io).await.unwrap();
+        assert_eq!(resp2.status, 200);
+        assert_eq!(
+            http1::get_header(&resp2.headers, "x-new-path"),
+            Some("1"),
+            "脚本改址后必须按最终 URL 重建响应规则"
+        );
+        assert_eq!(http1::get_header(&resp2.headers, "x-old-path"), None);
+        let len2: usize = http1::get_header(&resp2.headers, "content-length")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
+        assert_eq!(io.read_n(len2).await.unwrap(), b"world");
+    })
+    .await
+    .unwrap();
+    let _ = std::fs::remove_file(&ca);
+}
+
+#[tokio::test]
+async fn h2_url_rewrite_reselects_body_and_response_rules() {
+    // H2 同口径：Loon 改址 → 目标正文条件要预读、Surge 正文规则按最终 URL 重筛；
+    // 请求脚本再改址 → 响应头规则按最终 URL 重建。
+    let ca = tmp_ca("h2_url_rewrite_rules.pem");
+    let (port, _, _) = spawn_h2_origin().await;
+    let cfg = MitmConfig {
+        loon_rewrites: vec![
+            r"^https://grpc\.test\.local/old$ https://grpc.test.local/echo header".into(),
+            r#"request if ${url} ~= /^https:\/\/grpc\.test\.local\/echo$/ && ${request.body} ~= /hello/ then request.body.replace("hello", "step1")"#.into(),
+            r#"response if ${url} ~= /^https:\/\/grpc\.test\.local\/echo$/ then response.header.add("X-New-Path", "1")"#.into(),
+            r#"response if ${url} ~= /^https:\/\/grpc\.test\.local\/old$/ then response.header.add("X-Old-Path", "1")"#.into(),
+        ],
+        rules: vec![
+            rule(r"^https://grpc\.test\.local/old", "body", "hello|step1", "BAD-old"),
+            rule(r"^https://grpc\.test\.local/echo", "body", "hello|step1", "world"),
+        ],
+        scripts: vec![ScriptRuleConf {
+            name: "go final".into(),
+            phase: "request".into(),
+            pattern: r"/to-final$".into(),
+            source: "$done({url:'https://grpc.test.local/echo'});".into(),
+            ..Default::default()
+        }],
+        ..rule_context_config(&ca, "grpc.test.local")
+    };
+    let (_, _, tls) = start_h2_mitm(&ca, port, cfg).await;
+    let (mut send, connection) = h2::client::handshake(tls).await.unwrap();
+    tokio::spawn(connection);
+    let wait = std::time::Duration::from_secs(4);
+    for path in ["/old", "/to-final"] {
+        let request = http::Request::post(format!("https://grpc.test.local{path}"))
+            .header("content-length", "5")
+            .body(())
+            .unwrap();
+        let (response, mut upload) = send.send_request(request, false).unwrap();
+        upload
+            .send_data(bytes::Bytes::from_static(b"hello"), true)
+            .unwrap();
+        let response = tokio::time::timeout(wait, response).await.unwrap().unwrap();
+        assert_eq!(response.status(), 200, "{path}");
+        assert_eq!(
+            response
+                .headers()
+                .get("x-new-path")
+                .map(|v| v.to_str().unwrap()),
+            Some("1"),
+            "{path} 响应头规则要按最终 URL"
+        );
+        assert_eq!(response.headers().get("x-old-path"), None, "{path}");
+        assert_eq!(
+            collect_h2_payload(response.into_body()).await,
+            b"world",
+            "{path} 正文条件/正文规则都要按最终 URL"
+        );
+    }
+    let _ = std::fs::remove_file(&ca);
+}
+
+#[tokio::test]
+async fn h1_head_script_method_change_keeps_client_bodyless() {
+    // 回归：脚本把 HEAD 改成 GET 后，上游回正文，但 HEAD 客户端只能收响应头；
+    // 正文必须排空，否则同连接的下一条请求会读到上一条的正文。
+    let ca = tmp_ca("h1_head_to_get.pem");
+    let (port, _) = spawn_origin().await;
+    let cfg = MitmConfig {
+        pool_enabled: true,
+        scripts: vec![ScriptRuleConf {
+            name: "head to get".into(),
+            phase: "request".into(),
+            pattern: r"/head-script$".into(),
+            source: "$done({method:'GET'});".into(),
+            ..Default::default()
+        }],
+        ..rule_context_config(&ca, "api.test.local")
+    };
+    let h1 = start_h1_mitm(&ca, port, cfg).await;
+    let mut io = Buffered::new(h1);
+    tokio::time::timeout(std::time::Duration::from_secs(6), async {
+        io.stream
+            .write_all(b"HEAD /head-script HTTP/1.1\r\nHost: api.test.local\r\n\r\n")
+            .await
+            .unwrap();
+        io.stream.flush().await.unwrap();
+        let head = http1::read_response_head(&mut io).await.unwrap();
+        assert_eq!(head.status, 404, "源站按 GET 回 404");
+        assert_eq!(
+            http1::get_header(&head.headers, "content-length"),
+            Some("2"),
+            "HEAD 可以声明 GET 会拿到的长度"
+        );
+        // 正文被错误写出时，这两字节会顶在下一条响应前面，解析直接失败。
+        io.stream
+            .write_all(b"GET /plain HTTP/1.1\r\nHost: api.test.local\r\n\r\n")
+            .await
+            .unwrap();
+        io.stream.flush().await.unwrap();
+        let next = http1::read_response_head(&mut io).await.unwrap();
+        assert_eq!(next.status, 200, "HEAD 响应不能把正文写给客户端");
+        let len: usize = http1::get_header(&next.headers, "content-length")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
+        assert_eq!(io.read_n(len).await.unwrap(), b"hello");
+    })
+    .await
+    .unwrap();
+    let _ = std::fs::remove_file(&ca);
+}
+
+#[tokio::test]
+async fn h1_response_script_argument_condition_still_previews_request_body() {
+    // 回归：响应脚本的条件里既有模块参数、又依赖请求正文时，预判必须按模块实际参数
+    // 求值；空参数表会把 `${argument.mode} == 'on'` 判成 false，整条规则被误排除，
+    // 后面既不预读正文也不会执行脚本。
+    let ca = tmp_ca("h1_resp_arg_body.pem");
+    let (port, _) = spawn_origin().await;
+    let cfg = MitmConfig {
+        scripts: vec![ScriptRuleConf {
+            name: "arg body".into(),
+            phase: "response".into(),
+            pattern: r"/echo$".into(),
+            condition: r#"${mode} == 'on' && ${request.body} ~= /up/"#.into(),
+            arguments: std::collections::HashMap::from([(
+                "mode".to_string(),
+                "on".to_string(),
+            )]),
+            source: "$done({body:'rewritten'});".into(),
+            ..Default::default()
+        }],
+        ..rule_context_config(&ca, "api.test.local")
+    };
+    let h1 = start_h1_mitm(&ca, port, cfg).await;
+    let mut io = Buffered::new(h1);
+    tokio::time::timeout(std::time::Duration::from_secs(6), async {
+        io.stream
+            .write_all(
+                b"POST /echo HTTP/1.1\r\nHost: api.test.local\r\nContent-Length: 2\r\n\r\nup",
+            )
+            .await
+            .unwrap();
+        io.stream.flush().await.unwrap();
+        let resp = http1::read_response_head(&mut io).await.unwrap();
+        assert_eq!(resp.status, 200);
+        let len: usize = http1::get_header(&resp.headers, "content-length")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
+        assert_eq!(
+            io.read_n(len).await.unwrap(),
+            b"rewritten",
+            "参数条件满足时仍要为响应脚本预读请求正文"
+        );
+    })
+    .await
+    .unwrap();
+    let _ = std::fs::remove_file(&ca);
+}
+
+#[tokio::test]
+async fn h2_response_script_input_over_max_size_is_skipped() {
+    // 回归：max-size 原来只在输出后检查，4 KiB 的脚本仍能读到完整 9,000 字节响应。
+    let ca = tmp_ca("h2_script_input_limit.pem");
+    let big: &'static [u8] = Box::leak(vec![b'x'; 9000].into_boxed_slice());
+    let (port, _, _, _) = spawn_h2_origin_with_body(0, big).await;
+    let cfg = MitmConfig {
+        scripts: vec![ScriptRuleConf {
+            name: "small limit".into(),
+            phase: "response".into(),
+            pattern: r".*".into(),
+            max_size: 4096,
+            source: "$done({body:'small'});".into(),
+            ..Default::default()
+        }],
+        ..rule_context_config(&ca, "grpc.test.local")
+    };
+    let (_, _, tls) = start_h2_mitm(&ca, port, cfg).await;
+    let (mut send, connection) = h2::client::handshake(tls).await.unwrap();
+    tokio::spawn(connection);
+    let request = http::Request::get("https://grpc.test.local/big")
+        .body(())
+        .unwrap();
+    let (response, _) = send.send_request(request, true).unwrap();
+    let response = tokio::time::timeout(std::time::Duration::from_secs(4), response)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let payload = collect_h2_payload(response.into_body()).await;
+    assert_eq!(payload.len(), 9000, "输入超限时脚本不应改写正文");
+    assert!(payload.iter().all(|b| *b == b'x'));
+    let _ = std::fs::remove_file(&ca);
+}
+
+#[tokio::test]
+async fn h1_loon_duplicate_line_keeps_per_module_arguments() {
+    // 回归：两个模块声明同一条 [Rewrite]、[Argument] 不同时，只保留了排在前面的模块。
+    // 这里第一条（mode=no）不命中，第二条（mode=yes）必须能改址。
+    let ca = tmp_ca("h1_loon_module_args.pem");
+    let (port, _) = spawn_origin().await;
+    let line = r#"request if ${mode} == 'yes' then url.replace("https://api.test.local/plain")"#;
+    let mut args = std::collections::HashMap::new();
+    args.insert(
+        "modA|line".to_string(),
+        std::collections::HashMap::from([("mode".to_string(), "no".to_string())]),
+    );
+    args.insert(
+        "modB|line".to_string(),
+        std::collections::HashMap::from([("mode".to_string(), "yes".to_string())]),
+    );
+    let cfg = MitmConfig {
+        loon_rewrites: vec![line.to_string(), line.to_string()],
+        loon_rewrite_keys: vec!["modA|line".to_string(), "modB|line".to_string()],
+        loon_arguments: args,
+        ..rule_context_config(&ca, "api.test.local")
+    };
+    let h1 = start_h1_mitm(&ca, port, cfg).await;
+    let mut io = Buffered::new(h1);
+    tokio::time::timeout(std::time::Duration::from_secs(6), async {
+        io.stream
+            .write_all(b"GET /old HTTP/1.1\r\nHost: api.test.local\r\n\r\n")
+            .await
+            .unwrap();
+        io.stream.flush().await.unwrap();
+        let resp = http1::read_response_head(&mut io).await.unwrap();
+        assert_eq!(resp.status, 200, "后一个模块的同名规则也要生效");
+        let len: usize = http1::get_header(&resp.headers, "content-length")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
+        assert_eq!(io.read_n(len).await.unwrap(), b"hello");
+    })
+    .await
+    .unwrap();
     let _ = std::fs::remove_file(&ca);
 }

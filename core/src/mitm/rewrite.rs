@@ -86,7 +86,12 @@ pub struct MitmConfig {
     /// Loon `[Rewrite]` 原始行（旧版与新版语法混排），由 loon 解析器编译。
     #[serde(default)]
     pub loon_rewrites: Vec<String>,
-    /// 每条 Loon `[Rewrite]` 行所属模块的 `[Argument]`（key = 原始行）。
+    /// 与 `loon_rewrites` 等长的稳定键（模块 ID + 模块内规则身份）。
+    /// 两个模块可以有完全相同的 `[Rewrite]` 行但不同 `[Argument]`；
+    /// 只有按这份键取值才能各用各的参数，而不是被行级去重吃掉一份。
+    #[serde(default, alias = "loonRewriteKeys")]
+    pub loon_rewrite_keys: Vec<String>,
+    /// 每条 Loon `[Rewrite]` 行所属模块的 `[Argument]`（key = 稳定键，老配置回退原始行）。
     /// 条件里的 `$argument` 必须按模块取值，否则 `[Script]` 命中而 `[Rewrite]` 不命中。
     #[serde(default, alias = "loonArguments")]
     pub loon_arguments: std::collections::HashMap<
@@ -157,6 +162,7 @@ impl Default for MitmConfig {
             url_rewrites: Vec::new(),
             header_rewrites: Vec::new(),
             loon_rewrites: Vec::new(),
+            loon_rewrite_keys: Vec::new(),
             loon_arguments: std::collections::HashMap::new(),
             body_rewrites: Vec::new(),
             websocket_rewrites: Vec::new(),
@@ -764,12 +770,27 @@ impl MitmEngine {
                 identity,
             });
         }
-        let mut loon_lines = cfg.loon_rewrites.clone();
-        loon_lines.extend(extra_loon);
-        let mut loon = crate::mitm::loon::parse_loon_rewrites_with_args(
-            &loon_lines,
-            &cfg.loon_arguments,
-        );
+        // 逐条带键解析：同一条 [Rewrite] 行可由不同模块各声明一次，
+        // 各自绑定自己的模块参数；不能再按行去重或按行取参数。
+        let mut loon_entries: Vec<(String, Option<std::collections::HashMap<String, String>>)> =
+            Vec::with_capacity(cfg.loon_rewrites.len() + extra_loon.len());
+        for (i, line) in cfg.loon_rewrites.iter().enumerate() {
+            let key = cfg
+                .loon_rewrite_keys
+                .get(i)
+                .map(|k| k.trim())
+                .filter(|k| !k.is_empty());
+            let args = key
+                .and_then(|k| cfg.loon_arguments.get(k))
+                .or_else(|| cfg.loon_arguments.get(line.trim()))
+                .cloned();
+            loon_entries.push((line.clone(), args));
+        }
+        for line in extra_loon {
+            let args = cfg.loon_arguments.get(line.trim()).cloned();
+            loon_entries.push((line, args));
+        }
+        let mut loon = crate::mitm::loon::parse_loon_rewrites_with_entries(&loon_entries);
         let body_loon = crate::mitm::loon::parse_body_rewrites(&cfg.body_rewrites);
         loon.rules.extend(body_loon.rules);
         loon.unsupported.extend(body_loon.unsupported);

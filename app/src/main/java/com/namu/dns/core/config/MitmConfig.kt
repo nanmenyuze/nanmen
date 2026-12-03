@@ -23,6 +23,11 @@ import com.namu.dns.RuleMeta
  */
 @Serializable
 data class ScriptConfig(
+    /**
+     * 稳定规则 ID：`模块 ID|phase|pattern|name`。参数覆盖、热更新与内核查找统一用它，
+     * 避免两个模块的同名/同 pattern 脚本共用一份 `$argument`。
+     */
+    val id: String = "",
     val name: String = "",
     val phase: String = "request",
     /** 预筛 URL 正则；有 condition 时由内核按条件树重算。 */
@@ -57,6 +62,7 @@ data class ScriptConfig(
     val enableParam: String = "",
 ) {
     fun toJsonObject(): JSONObject = JSONObject().apply {
+        if (id.isNotBlank()) put("id", id)
         put("name", name)
         put("phase", phase)
         put("pattern", pattern)
@@ -80,6 +86,7 @@ data class ScriptConfig(
 
     companion object {
         fun fromJsonObject(o: JSONObject): ScriptConfig = ScriptConfig(
+            id = o.optString("id", ""),
             name = o.optString("name", ""),
             phase = o.optString("phase", "request"),
             pattern = o.optString("pattern", ""),

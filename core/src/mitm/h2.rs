@@ -616,7 +616,8 @@ async fn handle_stream(
         return Ok(());
     }
 
-    let body_rules: Vec<&RewriteRule> = hits
+    // 先按原始 URL 取一份，Loon 改址/脚本改址后会按最终 URL 重新筛选。
+    let mut body_rules: Vec<&RewriteRule> = hits
         .iter()
         .filter(|r| r.action == RewriteAction::Body)
         .copied()
@@ -652,11 +653,13 @@ async fn handle_stream(
     }
     let loon_hits = state.engine.loon_rules_for(&url);
     let loon_all = state.engine.all_loon_rules();
-    let original = super::loon_request_before_preview(&loon_hits, &rh);
+    // 与 H1 同一套语义：候选必须是全量 Loon 规则。只看旧 URL 的命中，
+    // 改址后新路径上的请求头/响应头规则就不会执行（直接访问目标却正常）。
+    let original = super::loon_request_before_preview(&loon_all, &rh);
     let mut request_body = req.into_body();
     let end = request_body.is_end_stream();
     let mut plan = super::plan_loon_request(
-        &loon_hits,
+        &loon_all,
         host,
         upstream_handle.target(),
         &mut rh,
@@ -721,7 +724,11 @@ async fn handle_stream(
             value: r.replacement.clone(),
         });
     }
-    let script_url = super::match_url(&plan.host, plan.target.port, &rh.path);
+    // Loon 改址后按最终 URL 重新筛选 Surge 正文规则：旧路径的替换规则
+    // 不能落到新路径返回的正文上；缓存预判与正文阶段共用这份结果。
+    let plan_url = super::match_url(&plan.host, plan.target.port, &rh.path);
+    body_rules = super::surge_body_rules(&state.engine, &plan_url);
+    let script_url = plan_url.clone();
     let (script_disabled_req, script_disabled_resp) = super::script_disable_flags(
         plan.terminal.is_some(),
         plan.request_mock.is_some(),
@@ -1098,9 +1105,13 @@ async fn handle_stream(
             }
         }
     }
-    // 请求脚本可能改了 URL：此后所有「响应侧」判定（缓存预判、响应脚本匹配）
-    // 必须共用这份最终 URL，否则改写请求打到新路径、规则仍按旧 URL 求值。
+    // 请求脚本可能改了 URL：此后所有「响应侧」判定（缓存预判、响应脚本匹配、
+    // Loon 响应头规则、Surge 正文规则）必须共用这份最终 URL。请求阶段动作不再重跑。
     let script_url = super::match_url(&plan.host, plan.target.port, &rh.path);
+    if script_url != plan_url {
+        super::refresh_response_rules(&mut plan, &loon_all, &script_url);
+        body_rules = super::surge_body_rules(&state.engine, &script_url);
+    }
     // 空的缓冲正文已经读完，可在请求头上直接发送 END_STREAM。
     let wire_end = pre_body
         .as_ref()
