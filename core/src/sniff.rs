@@ -149,10 +149,23 @@ pub(crate) fn client_hello_sni(hs: &[u8]) -> Option<String> {
     None
 }
 
+/// 只产出以 CRLF 结尾的完整行：首包尾部可能停在半个头字段上
+/// （`Host: cdn.exa` 后面还没收到 `mple.com`），半个行不能当识别结果。
+fn complete_http_lines(d: &[u8]) -> impl Iterator<Item = &[u8]> {
+    let mut rest = d;
+    std::iter::from_fn(move || {
+        let pos = rest.windows(2).position(|w| w == b"\r\n")?;
+        let line = &rest[..pos];
+        rest = &rest[pos + 2..];
+        Some(line)
+    })
+}
+
 fn http_host(d: &[u8]) -> Option<String> {
-    let text = std::str::from_utf8(d).ok()?;
-    let mut lines = text.split("\r\n");
-    let request = lines.next()?;
+    // 按字节切行、逐行解码：整段 from_utf8 会让「完整头 + 二进制正文」一起到达时
+    // 因为正文不是合法 UTF-8 而整条漏识别。
+    let mut lines = complete_http_lines(d);
+    let request = std::str::from_utf8(lines.next()?).ok()?;
     let mut parts = request.split_whitespace();
     let method = parts.next()?;
     if !matches!(
@@ -166,12 +179,37 @@ fn http_host(d: &[u8]) -> Option<String> {
         if line.is_empty() {
             break;
         }
-        if line.len() >= 5 && line.as_bytes()[..5].eq_ignore_ascii_case(b"host:") {
-            return clean_host(line[5..].trim());
+        if line.len() >= 5 && line[..5].eq_ignore_ascii_case(b"host:") {
+            let value = std::str::from_utf8(&line[5..]).ok()?;
+            return clean_host(value.trim());
         }
     }
     if method == "CONNECT" {
         return clean_host(authority?);
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn host_split_across_packets_is_not_a_domain() {
+        // 首包停在 Host 值中间（没有 CRLF）：半个字段不能当完整域名。
+        assert_eq!(http_host(b"GET / HTTP/1.1\r\nHost: cdn.exa"), None);
+        // 收齐后才识别。
+        assert_eq!(
+            http_host(b"GET / HTTP/1.1\r\nHost: cdn.example.com\r\n"),
+            Some("cdn.example.com".into())
+        );
+    }
+
+    #[test]
+    fn binary_body_does_not_block_host_detection() {
+        // 头与二进制正文同包到达：正文不参与 UTF-8 解码，不能因正文非法而漏识别。
+        let mut data = b"GET / HTTP/1.1\r\nHost: cdn.example.com\r\n\r\n".to_vec();
+        data.extend_from_slice(&[0xff, 0xfe, 0x00, 0x80, 0x9f]);
+        assert_eq!(http_host(&data), Some("cdn.example.com".into()));
+    }
 }

@@ -734,45 +734,70 @@ object ConfigStore {
     internal fun freezeRollbackRules(snapshotDir: File, json: String): String? {
         return try {
             val root = JSONObject(json)
-            val files = root.optJSONArray("ads_files") ?: return json
-            val labels = root.optJSONObject("ads_file_labels")
             if (!snapshotDir.isDirectory && !snapshotDir.mkdirs()) return null
-            val frozen = JSONArray()
-            val frozenLabels = JSONObject()
-            for (i in 0 until files.length()) {
-                val path = files.optString(i, "")
-                if (path.isEmpty()) {
-                    frozen.put(path)
-                    continue
-                }
-                val src = File(path)
-                if (!src.isFile) return null
-                // 只读一次：同一批字节同时用于哈希与写临时文件。
-                val bytes = src.readBytes()
-                val digest = java.security.MessageDigest.getInstance("SHA-256")
-                    .digest(bytes)
-                    .joinToString("") { "%02x".format(it) }
-                val dst = File(snapshotDir, "$digest.rule")
-                if (!dst.isFile || dst.length() != bytes.size.toLong()) {
-                    val tmp = File.createTempFile("rule-", ".tmp", snapshotDir)
-                    try {
-                        tmp.writeBytes(bytes)
-                        if (!tmp.renameTo(dst)) return null
-                    } finally {
-                        tmp.delete()
+            // ① 广告/过滤源：ads_files 整组换成快照路径。
+            val files = root.optJSONArray("ads_files")
+            val labels = root.optJSONObject("ads_file_labels")
+            if (files != null) {
+                val frozen = JSONArray()
+                val frozenLabels = JSONObject()
+                for (i in 0 until files.length()) {
+                    val path = files.optString(i, "")
+                    if (path.isEmpty()) {
+                        frozen.put(path)
+                        continue
                     }
+                    val target = freezeOneFile(snapshotDir, File(path)) ?: return null
+                    frozen.put(target)
+                    labels?.optString(path, null)?.let { frozenLabels.put(target, it) }
                 }
-                val target = dst.absolutePath
-                frozen.put(target)
-                labels?.optString(path, null)?.let { frozenLabels.put(target, it) }
+                root.put("ads_files", frozen)
+                if (frozenLabels.length() > 0) root.put("ads_file_labels", frozenLabels)
             }
-            root.put("ads_files", frozen)
-            if (frozenLabels.length() > 0) root.put("ads_file_labels", frozenLabels)
+            // ② 分流规则集：RULE-SET / DOMAIN-SET 的 value 是绝对路径时，内核直读该文件。
+            // 订阅更新会原地覆盖，回滚配置就会读到新版分流规则——同样按内容冻结。
+            root.optJSONArray("rules")?.let { rules ->
+                val frozenSets = linkedSetOf<String>()
+                for (i in 0 until rules.length()) {
+                    val rule = rules.optJSONObject(i) ?: continue
+                    val type = rule.optString("type", "").uppercase()
+                    if (type != "RULE-SET" && type != "DOMAIN-SET") continue
+                    val value = rule.optString("value", "")
+                    if (!value.startsWith("/")) continue
+                    val target = freezeOneFile(snapshotDir, File(value)) ?: return null
+                    rule.put("value", target)
+                    frozenSets.add(target)
+                }
+                if (frozenSets.isNotEmpty()) {
+                    root.put("_frozen_rule_sets", JSONArray(frozenSets.toList()))
+                }
+            }
             // 冻结只负责产出快照，不清理：清理统一放在内核确认后的 commitRollback。
             root.toString()
         } catch (_: Throwable) {
             null
         }
+    }
+
+    /** 按内容哈希把一份规则文件冻结进快照目录，返回快照绝对路径；失败返回 null。 */
+    private fun freezeOneFile(snapshotDir: File, src: File): String? {
+        if (!src.isFile) return null
+        // 只读一次：同一批字节同时用于哈希与写临时文件。
+        val bytes = src.readBytes()
+        val digest = java.security.MessageDigest.getInstance("SHA-256")
+            .digest(bytes)
+            .joinToString("") { "%02x".format(it) }
+        val dst = File(snapshotDir, "$digest.rule")
+        if (!dst.isFile || dst.length() != bytes.size.toLong()) {
+            val tmp = File.createTempFile("rule-", ".tmp", snapshotDir)
+            try {
+                tmp.writeBytes(bytes)
+                if (!tmp.renameTo(dst)) return null
+            } finally {
+                tmp.delete()
+            }
+        }
+        return dst.absolutePath
     }
 
     /**
@@ -842,6 +867,7 @@ object ConfigStore {
         if (!active.isFile) return null
         val root = runCatching { JSONObject(active.readText()) }.getOrNull() ?: return null
         root.remove("_rollback_previous")
+        root.remove("_frozen_rule_sets")
         val owner = root.optString("_profile", "")
         root.remove("_profile")
         if (owner.isNotEmpty() && profile.isNotEmpty() && owner != profile) return null
@@ -867,8 +893,20 @@ object ConfigStore {
     }
 
     private fun referencedSnapshots(json: JSONObject?): Set<String> {
-        val arr = json?.optJSONArray("ads_files") ?: return emptySet()
-        return (0 until arr.length()).map { arr.optString(it, "") }.filter { it.isNotEmpty() }.toSet()
+        if (json == null) return emptySet()
+        val out = mutableSetOf<String>()
+        json.optJSONArray("ads_files")?.let { arr ->
+            for (i in 0 until arr.length()) {
+                arr.optString(i, "").takeIf { it.isNotEmpty() }?.let { out.add(it) }
+            }
+        }
+        // 分流规则集快照与 ads_files 一样受保护：清理只能删无人引用的文件。
+        json.optJSONArray("_frozen_rule_sets")?.let { arr ->
+            for (i in 0 until arr.length()) {
+                arr.optString(i, "").takeIf { it.isNotEmpty() }?.let { out.add(it) }
+            }
+        }
+        return out
     }
 
     /** 只保留最近若干份**无人引用**的规则快照；被引用的文件永不删除。 */
@@ -977,7 +1015,7 @@ object ConfigStore {
      * 把所有启用模块的规则重新合并成一份 DNS 阻断文件 + 一份分流规则 JSON。
      * 模块被关闭/删除时，旧聚合文件会被清空，不会继续生效。
      */
-    fun rebuildModules(context: Context, cfg: AppConfig) {
+    fun rebuildModules(context: Context, cfg: AppConfig): Boolean {
         // 规则集展开缓存目录（3.9.3）：正文哈希命中就跳过重新解析。
         val expandCache = RuleSetExpandCache.directory(context)
         val blocks = LinkedHashSet<String>()
@@ -1168,15 +1206,17 @@ object ConfigStore {
         val generalEffects = com.namu.dns.core.config.ModuleGeneral.parse(generalOptions)
         mitmSkips.addAll(generalEffects.skipHosts)
         // block 与 allow 必须写入同一个过滤文件：FilterEngine 按文件顺序处理 @@ 例外。
-        writeAtomic(moduleBlockFile(context), (blocks + allows).joinToString("\n"))
-        writeAtomic(
+        // 三份聚合必须全部落盘成功才算重建完成：任何一份失败都返回 false，
+        // 调用方不得据此提交状态或请求热重载（否则界面显示已生效、实际还是旧规则）。
+        var written = writeAtomic(moduleBlockFile(context), (blocks + allows).joinToString("\n"))
+        written = writeAtomic(
             moduleRulesFile(context),
             JSONArray().apply {
                 routes.distinctBy { "${it.type}|${it.value}|${it.action}" }
                     .forEach { put(it.toJson()) }
             }.toString(),
-        )
-        writeAtomic(
+        ) && written
+        written = writeAtomic(
             moduleMitmFile(context),
             JSONObject().apply {
                 put("hostnames", JSONArray(mitmHosts.toList()))
@@ -1205,13 +1245,14 @@ object ConfigStore {
                 })
                 put("ignoredRules", ignored)
             }.toString(),
-        )
+        ) && written
+        return written
     }
 
     fun writeAtomicPublic(file: File, text: String) = writeAtomic(file, text)
 
-    private fun writeAtomic(file: File, text: String) {
-        try {
+    private fun writeAtomic(file: File, text: String): Boolean {
+        return try {
             file.parentFile?.mkdirs()
             val temporary = File.createTempFile(".${file.name}-", ".tmp", file.parentFile)
             try {
@@ -1228,7 +1269,9 @@ object ConfigStore {
             } finally {
                 temporary.delete()
             }
+            true
         } catch (_: Exception) {
+            false
         }
     }
 

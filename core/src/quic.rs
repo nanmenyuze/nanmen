@@ -240,6 +240,13 @@ struct KnownHost {
     expires: Instant,
 }
 
+/// 只判协议、不要求解出 SNI：报文能否被解成 QUIC Initial。
+/// 迫降 QUIC 前必须先过这一关，否则一条普通 UDP 报文只要目标 IP
+/// 能反查到 MITM 域名就会被当成 HTTP/3 丢弃。
+pub(crate) fn looks_like_quic_initial(payload: &[u8]) -> bool {
+    decrypt_initial(payload).is_some()
+}
+
 pub(crate) struct SniffedHost<'a> {
     pub host: &'a str,
     pub fresh: bool,

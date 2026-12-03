@@ -156,6 +156,7 @@ async fn spawn_origin() -> (u16, Arc<rcgen::KeyPair>) {
                             (200, "application/json", http1::gzip_encode(plain).unwrap())
                         }
                         "/plain" | "/early-hints" => (200, "text/plain", b"hello".to_vec()),
+                        "/digest" => (200, "text/plain", b"hello".to_vec()),
                         "/bin204" => (200, "application/octet-stream", b"\x00\xff\x01ab".to_vec()),
                         "/noclen" => (200, "text/plain", b"hello".to_vec()),
                         "/echo" => (200, "application/json", req.body.clone()),
@@ -169,6 +170,12 @@ async fn spawn_origin() -> (u16, Arc<rcgen::KeyPair>) {
                     ];
                     if req.path == "/gz" {
                         headers.push(("Content-Encoding".into(), "gzip".into()));
+                    }
+                    if req.path == "/digest" {
+                        headers.push((
+                            "Content-Digest".into(),
+                            "sha-256=:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=:".into(),
+                        ));
                     }
                     let resp = http1::serialize_response(status, "OK", &headers, &body);
                     if io.stream.write_all(&resp).await.is_err() {
@@ -1101,6 +1108,109 @@ async fn h1_header_only_script_turns_binary_response_into_bodyless_204() {
         "204 不得带 Content-Length: {:?}",
         headers
     );
+    let _ = std::fs::remove_file(&ca_path);
+}
+
+#[tokio::test]
+async fn h1_script_200_to_205_sends_no_body_and_drops_digest() {
+    let ca_path = tmp_ca("e2e_h1_205_bodyless.pem");
+    let (port, _key) = spawn_origin().await;
+    let cfg = MitmConfig {
+        enabled: true,
+        ca_file: ca_path.clone(),
+        hostnames: vec!["api.test.local".into()],
+        // 正文规则指向别的路径，本条请求只跑纯头脚本（脚本与正文改写在同一条上互斥）。
+        rules: vec![rule(
+            r"^https://api\.test\.local/never$",
+            "body",
+            "hello",
+            "world",
+        )],
+        scripts: vec![ScriptRuleConf {
+            phase: "response".into(),
+            pattern: r"^https://api\.test\.local/plain$".into(),
+            source: "$done({status:205});".into(),
+            ..Default::default()
+        }],
+        upstream_insecure: true,
+        ..Default::default()
+    };
+    let mut tls = start_h1_mitm(&ca_path, port, cfg).await;
+    let (status, body, headers) =
+        client_request_headers(&mut tls, "GET", "/plain", &[], None).await;
+    // 205 与 204/304 同属无正文状态：脚本把 200 改成 205 后不得再发原正文。
+    assert_eq!(status, 205);
+    assert!(body.is_empty(), "205 不得带正文，实际 {} 字节", body.len());
+    assert!(
+        !headers
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case("content-length")),
+        "205 不得带 Content-Length: {:?}",
+        headers
+    );
+    let _ = std::fs::remove_file(&ca_path);
+}
+
+#[tokio::test]
+async fn h1_body_rewrite_drops_content_digest() {
+    let ca_path = tmp_ca("e2e_h1_content_digest.pem");
+    let (port, _key) = spawn_origin().await;
+    let cfg = MitmConfig {
+        enabled: true,
+        ca_file: ca_path.clone(),
+        hostnames: vec!["api.test.local".into()],
+        rules: vec![rule(
+            r"^https://api\.test\.local/digest$",
+            "body",
+            "hello",
+            "world",
+        )],
+        upstream_insecure: true,
+        ..Default::default()
+    };
+    let mut tls = start_h1_mitm(&ca_path, port, cfg).await;
+    let (status, body, headers) =
+        client_request_headers(&mut tls, "GET", "/digest", &[], None).await;
+    assert_eq!(status, 200);
+    assert_eq!(body, b"world");
+    // 源站摘要描述的是 "hello"，改写后必须移除，否则校验正文的客户端会拒收。
+    assert!(
+        !headers
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case("content-digest")),
+        "正文改写后不得保留 Content-Digest: {:?}",
+        headers
+    );
+    let _ = std::fs::remove_file(&ca_path);
+}
+
+#[tokio::test]
+async fn h2_second_authority_outside_connection_gets_421() {
+    let ca_path = tmp_ca("e2e_h2_authority_421.pem");
+    let (port, _, _) = spawn_h2_origin().await;
+    let config = MitmConfig {
+        enabled: true,
+        ca_file: ca_path.clone(),
+        hostnames: vec!["grpc.test.local".into()],
+        rules: vec![rule(r"^https://grpc\.test\.local/ad", "reject", "", "")],
+        upstream_insecure: true,
+        ..Default::default()
+    };
+    let (_state, _stats, tls) = start_h2_mitm(&ca_path, port, config).await;
+    let (mut send, connection) = h2::client::handshake(tls).await.unwrap();
+    tokio::spawn(connection);
+    // 第一条流：连接域名的 REJECT 正常命中。
+    let request = http::Request::get("https://grpc.test.local/ad")
+        .body(())
+        .unwrap();
+    let (response, _) = send.send_request(request, true).unwrap();
+    assert_eq!(response.await.unwrap().status(), 204);
+    // 第二条流换了 :authority：不能沿用连接域名的规则，必须 421 让客户端换连接。
+    let request = http::Request::get("https://other.test.local/ad")
+        .body(())
+        .unwrap();
+    let (response, _) = send.send_request(request, true).unwrap();
+    assert_eq!(response.await.unwrap().status(), 421);
     let _ = std::fs::remove_file(&ca_path);
 }
 

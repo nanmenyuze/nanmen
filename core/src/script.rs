@@ -223,6 +223,19 @@ fn script_key(phase: &str, pattern: &str, name: &str) -> String {
 
 /// D5：Loon 默认每阶段只执行首条条件为 true 的脚本；
 /// 仅当首条脚本所属模块显式开启 legacy-chain 时保留 2.8 的链式集合。
+/// 只编译不执行：脚本落盘前的语法检查。
+/// 用 module 语义的 compile-only 路径，普通 Loon 脚本（顶层调用/IIFE）同样适用；
+/// 目的是拦住「下载到半截 / 语法错误」的新正文覆盖掉上一份可用脚本。
+pub fn validate_source(source: &str) -> Result<(), String> {
+    let rt = rquickjs::Runtime::new().map_err(|e| format!("QuickJS 初始化失败: {e}"))?;
+    let ctx = rquickjs::Context::full(&rt).map_err(|e| format!("QuickJS 上下文创建失败: {e}"))?;
+    ctx.with(|ctx| {
+        rquickjs::Module::declare(ctx.clone(), "script", source.to_string())
+            .map(|_| ())
+            .map_err(|e| format!("{e}"))
+    })
+}
+
 pub fn select_phase_hits(mut hits: Vec<CompiledScriptRule>) -> Vec<CompiledScriptRule> {
     if !hits.first().map(|r| r.legacy_chain).unwrap_or(false) {
         hits.truncate(1);

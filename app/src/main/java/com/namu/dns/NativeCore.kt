@@ -21,6 +21,9 @@ object NativeCore {
     @JvmStatic external fun nativeCountDnsRules(text: String): Int
     @JvmStatic external fun nativeValidateConfig(configJson: String): Boolean
 
+    /** 只编译不执行：返回 null 表示语法通过，否则为错误文本。 */
+    @JvmStatic external fun nativeValidateScript(source: String): String?
+
     /** 上一次启动失败的具体原因（MITM CA / 协议栈），空串表示无。 */
     @JvmStatic external fun nativeStartError(): String
     @JvmStatic external fun nativeReloadRules(configJson: String): Int

@@ -99,6 +99,41 @@ fn sanitize_te(headers: &mut HeaderMap) {
     }
 }
 
+/// 每条流自己的 `:authority`（h2 语义里它才是请求目标，连接只是传输载体）。
+fn stream_authority(req: &Request<RecvStream>) -> Option<(String, Option<u16>)> {
+    let authority = req.uri().authority()?;
+    let host = authority.host().trim_end_matches('.').to_ascii_lowercase();
+    if host.is_empty() {
+        return None;
+    }
+    Some((host, authority.port_u16()))
+}
+
+fn is_ip_literal(host: &str) -> bool {
+    let bare = host.trim_start_matches('[').trim_end_matches(']');
+    bare.parse::<std::net::IpAddr>().is_ok()
+}
+
+/// 流的目标是否落在连接建立时协商的域名/端口内。
+/// 同一条连接出现**别的域名**时不能沿用连接域名套规则：
+/// 那会让 A 域名的 REJECT 命中 B 的请求，或把 B 的正文按 A 的规则改写。
+/// IP 字面量 authority 视为同一目标（客户端用 IP 直连、TLS SNI 仍是连接域名）。
+fn authority_within_connection(conn_host: &str, conn_port: u16, authority: &(String, Option<u16>)) -> bool {
+    let (host, stream_port) = authority;
+    if is_ip_literal(host) {
+        return true;
+    }
+    if host != &conn_host.trim_end_matches('.').to_ascii_lowercase() {
+        return false;
+    }
+    // 未显式写端口时按连接端口执行（TLS 的隐式端口就是连接端口）；
+    // 只有显式声明了别的端口才算越界。
+    match stream_port {
+        Some(port) => *port == conn_port || (*port == 443 && conn_port == 443),
+        None => true,
+    }
+}
+
 fn url_for(host: &str, port: u16, req: &Request<RecvStream>) -> String {
     let path = req
         .uri()
@@ -498,7 +533,32 @@ async fn handle_stream(
     conn_id: u64,
     trace: Arc<ConnTrace>,
 ) -> Result<(), String> {
-    let url = url_for(host, port, &req);
+    // 先校验本条流的 :authority：超出连接允许范围时按 RFC 9110 §15.5.20 回 421，
+    // 让客户端换连接重试，绝不能让本条流的请求落到连接域名的规则里。
+    if let Some(authority) = stream_authority(&req) {
+        if !authority_within_connection(host, port, &authority) {
+            logging::warn(
+                "mitm",
+                format!(
+                    "#{} {} h2 :authority 越界（{}），返回 421",
+                    conn_id, host, authority.0
+                ),
+            );
+            let body = req.into_body();
+            let _ = send_status(responder, 421);
+            tokio::spawn(async move {
+                let _ = tokio::time::timeout(Duration::from_secs(5), drain(body)).await;
+            });
+            return Ok(());
+        }
+    }
+    // 规则按每条流自己的域名匹配（IP authority 回退到连接域名），
+    // 避免同一条连接上的第二条流借用第一条的域名命中拦截。
+    let stream_host = stream_authority(&req)
+        .filter(|(value, _)| !is_ip_literal(value))
+        .map(|(value, _)| value)
+        .unwrap_or_else(|| host.to_string());
+    let url = url_for(&stream_host, port, &req);
     let hits = state.engine.rules_for(&url);
     let is_head = req.method() == http::Method::HEAD;
     let client_accepts_gzip = accepts_gzip(req.headers());
@@ -1807,8 +1867,7 @@ async fn copy_response(
     let mut headers = script_headers;
     // 脚本把状态改成 204/304 时按 RFC 不得带正文，长度与校验头一并清掉；
     // 与 h1 共用同一条判断，避免两种协议一边清一边发。
-    let bodyless = status_out == http::StatusCode::NO_CONTENT
-        || status_out == http::StatusCode::NOT_MODIFIED;
+    let bodyless = super::h1_bodyless(status_out.as_u16());
     let (new_body, gzip) = if bodyless {
         new_body.clear();
         for name in ["content-length", "transfer-encoding", "content-encoding"] {
@@ -1817,6 +1876,9 @@ async fn copy_response(
         if body_changed {
             headers.remove("etag");
             headers.remove("last-modified");
+            headers.remove("content-digest");
+            headers.remove("digest");
+            headers.remove("content-md5");
         }
         (new_body, false)
     } else {
@@ -1831,6 +1893,10 @@ async fn copy_response(
         if body_changed {
             headers.remove("etag");
             headers.remove("last-modified");
+            // 源站摘要描述原始字节，重压/改写后必然对不上。
+            headers.remove("content-digest");
+            headers.remove("digest");
+            headers.remove("content-md5");
         }
         (body, gzip)
     };

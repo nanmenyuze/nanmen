@@ -603,9 +603,10 @@ pub enum Framing {
 }
 
 pub fn response_framing(head: &ResponseHead, req_method: &str) -> Framing {
+    // 204/205/304 与 1xx 一律无正文：205 少判会让下游一直等一个不会来的正文，
+    // 复用连接时还会把下一帧当成本响应正文。
     if req_method.eq_ignore_ascii_case("HEAD")
-        || head.status == 204
-        || head.status == 304
+        || super::h1_bodyless(head.status)
         || (100..200).contains(&head.status)
     {
         return Framing::None;
@@ -696,7 +697,9 @@ pub fn decode_content_limited(body: &[u8], encoding: &str, limit: usize) -> Opti
     let enc = encoding.trim().to_ascii_lowercase();
     match enc.as_str() {
         "" | "identity" => Some(body.to_vec()),
-        "gzip" => read_limited(flate2::read::GzDecoder::new(body), limit),
+        // 多成员 gzip（CDN 分段预压缩、gzip -c 追加）必须解全部成员，
+        // GzDecoder 只读第一个成员，后续成员会被静默丢弃。
+        "gzip" => read_limited(flate2::read::MultiGzDecoder::new(body), limit),
         "deflate" => {
             if let Some(out) = read_limited(flate2::read::ZlibDecoder::new(body), limit) {
                 return Some(out);
@@ -743,7 +746,7 @@ pub fn decode_content_capped(
                 Ok(CappedContent::Complete(body.to_vec()))
             }
         }
-        "gzip" => read_capped(flate2::read::GzDecoder::new(body), limit).map_err(|_| ()),
+        "gzip" => read_capped(flate2::read::MultiGzDecoder::new(body), limit).map_err(|_| ()),
         "deflate" => match read_capped(flate2::read::ZlibDecoder::new(body), limit) {
             Ok(out) => Ok(out),
             Err(_) => read_capped(flate2::read::DeflateDecoder::new(body), limit).map_err(|_| ()),
@@ -779,6 +782,26 @@ pub fn accepts_gzip_value(value: &str) -> bool {
         }
     }
     gzip.unwrap_or(wildcard)
+}
+
+/// 多行 `Accept-Encoding` 合并后统一判定：逐行 `any()` 会让
+/// `gzip;q=0` 与 `*;q=0.5` 分成两行时被后一行放行，与实际协商结果相反。
+/// 按 RFC 把同名字段视作逗号拼接的一个列表，再交给 `accepts_gzip_value`。
+pub fn accepts_gzip_headers<'a, I>(values: I) -> bool
+where
+    I: Iterator<Item = &'a str>,
+{
+    let mut merged = String::new();
+    for value in values {
+        if !merged.is_empty() {
+            merged.push(',');
+        }
+        merged.push_str(value);
+    }
+    if merged.is_empty() {
+        return false;
+    }
+    accepts_gzip_value(&merged)
 }
 
 /// 从 accept-encoding 里剥掉本引擎解不了的 br/zstd，保留 gzip/deflate/identity
@@ -1054,6 +1077,35 @@ mod tests {
     }
 
     #[test]
+    #[test]
+    fn multi_member_gzip_decodes_every_member() {
+        // CDN 分段预压缩 / gzip -c 追加会产生多成员流：只解第一成员会静默丢掉后续内容。
+        use std::io::Write;
+        let mut stream = Vec::new();
+        for part in [b"AAAA".as_slice(), b"BBBB".as_slice(), b"CCCC".as_slice()] {
+            let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+            enc.write_all(part).unwrap();
+            stream.extend_from_slice(&enc.finish().unwrap());
+        }
+        assert_eq!(decode_content_limited(&stream, "gzip", 1024).unwrap(), b"AAAABBBBCCCC");
+        // 累计上限同样要覆盖全部成员：解出 12 字节、限 8 必须返回 None（调用方原样透传）。
+        assert!(decode_content_limited(&stream, "gzip", 8).is_none());
+        // capped 版本超限时给截断前缀，且必须是所有成员的前缀而不是第一成员。
+        match decode_content_capped(&stream, "gzip", 8) {
+            Ok(CappedContent::Truncated(prefix)) => assert_eq!(prefix.len(), 8),
+            other => panic!("期望截断结果，实际 {other:?}"),
+        }
+    }
+
+    #[test]
+    fn multi_line_accept_encoding_is_merged_before_judging() {
+        // gzip;q=0 与 *;q=0.5 分成两行时，逐行 any() 会误判为接受 gzip。
+        assert!(!accepts_gzip_headers(["gzip;q=0", "*;q=0.5"].into_iter()));
+        assert!(!accepts_gzip_headers(["gzip;q=0, *;q=0.5"].into_iter()));
+        assert!(accepts_gzip_headers(["deflate", "gzip"].into_iter()));
+        assert!(!accepts_gzip_headers(["br"].into_iter()));
+    }
+
     fn accepts_gzip_value_respects_explicit_q0_over_wildcard() {
         // 评审：`gzip;q=0, *;q=1` 被旧逻辑当成接受 gzip，改写后回 gzip 会被客户端拒收。
         // RFC 9110：显式列出的编码优先于通配符。

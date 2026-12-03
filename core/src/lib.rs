@@ -1605,18 +1605,38 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeMitmExportCa<'local>(
     to_jstring(&mut env, json)
 }
 
+/// 返回 null 表示语法通过；否则返回错误文本。只编译，不执行脚本。
+#[no_mangle]
+pub extern "system" fn Java_com_namu_dns_NativeCore_nativeValidateScript<'local>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    source: JString<'local>,
+) -> jstring {
+    let src: String = match env.get_string(&source) {
+        Ok(value) => value.into(),
+        Err(_) => return std::ptr::null_mut(),
+    };
+    match crate::script::validate_source(&src) {
+        Ok(()) => std::ptr::null_mut(),
+        Err(message) => env
+            .new_string(message)
+            .map(|value| value.into_raw())
+            .unwrap_or(std::ptr::null_mut()),
+    }
+}
+
 #[no_mangle]
 pub extern "system" fn Java_com_namu_dns_NativeCore_nativeVersion<'local>(
     mut env: JNIEnv<'local>,
     _class: JClass<'local>,
 ) -> jstring {
-    to_jstring(&mut env, "1.18.5".into())
+    to_jstring(&mut env, "1.18.6".into())
 }
 
 /// 给发布产物做独立校验用：即使 JNI 入口被裁剪，`llvm-strings` 仍能在
 /// libnanmen_core.so 里读到 `nanmen_core-1.18.2`，不必只信清单文件。
 #[no_mangle]
-pub static NAMU_CORE_VERSION: [u8; 18] = *b"nanmen_core-1.18.5";
+pub static NAMU_CORE_VERSION: [u8; 18] = *b"nanmen_core-1.18.6";
 
 #[cfg(test)]
 mod rule_test_transport_tests {

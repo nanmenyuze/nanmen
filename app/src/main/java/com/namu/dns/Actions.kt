@@ -1255,7 +1255,11 @@ object Actions {
         parsed.blockLines.isNotEmpty() || parsed.routeRules.isNotEmpty() || parsed.ruleSets.isNotEmpty() ||
             parsed.mitmHostnames.isNotEmpty() || parsed.urlRewrites.isNotEmpty() ||
             parsed.headerRewrites.isNotEmpty() || parsed.loonRewrites.isNotEmpty() ||
-            parsed.scripts.isNotEmpty() || parsed.scriptLines.isNotEmpty()
+            parsed.scripts.isNotEmpty() || parsed.scriptLines.isNotEmpty() ||
+            // 纯白名单（@@）/ 纯 Host 映射 / 纯 Body Rewrite / WS Rewrite 模块同样有实际作用，
+            // 只按阻断类规则判断会把它们整包拒掉。
+            parsed.allowLines.isNotEmpty() || parsed.hostMappings.isNotEmpty() ||
+            parsed.bodyRewrites.isNotEmpty() || parsed.wsRewrites.isNotEmpty()
 
     private fun mitmRuleCount(parsed: ParsedModule): Int =
         parsed.mitmHostnames.size + parsed.urlRewrites.size + parsed.headerRewrites.size +
@@ -1288,6 +1292,11 @@ object Actions {
                         )
                         if (source.any { it.code < 0x09 || (it.code in 0x0E..0x1F) }) {
                             throw RuntimeException("脚本包含异常控制字符")
+                        }
+                        // 落盘前先做语法编译：半截下载或语法错误的新正文一旦覆盖缓存，
+                        // 下次离线加载会直接拿坏脚本，去广告整段失效。
+                        NativeCore.nativeValidateScript(source)?.let { error ->
+                            throw RuntimeException("脚本语法校验失败: $error")
                         }
                         cache.parentFile?.mkdirs()
                         val tmp = File(cache.parentFile, cache.name + ".tmp")
@@ -1507,7 +1516,9 @@ object Actions {
             GlobalRuleStore.update(App.context) { st ->
                 st.copy(modules = st.modules.filterNot { it.url == target } + source)
             }
-            ConfigStore.rebuildModules(App.context, settings.current())
+            if (!ConfigStore.rebuildModules(App.context, settings.current())) {
+                messages.show("模块规则写入失败，本次导入暂未生效")
+            }
         }
         return ModuleResult(
             source.name,
@@ -1747,7 +1758,9 @@ object Actions {
             GlobalRuleStore.update(App.context) { st ->
                 st.copy(modules = mergeModuleSyncResults(st.modules, results))
             }
-            ConfigStore.rebuildModules(App.context, settings.current())
+            if (!ConfigStore.rebuildModules(App.context, settings.current())) {
+                errors.add("模块规则写入失败，本次同步未生效")
+            }
         }
         if (updated > 0 && runtime.current().connected) {
             withContext(Dispatchers.Main) { ApplyCoordinator.requestApply(App.context, "配置变更") }
@@ -1759,7 +1772,15 @@ object Actions {
         GlobalRuleStore.update(App.context) { st ->
             st.copy(modules = st.modules.map { if (it.id == id) it.copy(enabled = enabled) else it })
         }
-        ConfigStore.rebuildModules(App.context, settings.current())
+        // 三份聚合没全部落盘成功时不能提交：把开关回滚到原值，
+        // 既不请求热重载，也不让界面显示成「已应用」。
+        if (!ConfigStore.rebuildModules(App.context, settings.current())) {
+            GlobalRuleStore.update(App.context) { st ->
+                st.copy(modules = st.modules.map { if (it.id == id) it.copy(enabled = !enabled) else it })
+            }
+            messages.show("模块规则写入失败，开关已保持原状态")
+            return@withContext
+        }
         if (runtime.current().connected) ApplyCoordinator.requestApply(App.context, "配置变更")
         if (enabled && GlobalRuleStore.state.modules.any { it.id == id && it.url.startsWith("https://") && it.updatedAt == 0L }) {
             val result = syncConfigPlugins(listOf(id))

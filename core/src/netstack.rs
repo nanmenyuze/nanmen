@@ -3783,6 +3783,8 @@ pub async fn run(fd: RawFd, ctx: Arc<Ctx>) -> io::Result<()> {
                     .lock()
                     .map(|map| (map.lookup_confident(ip), map.lookup(ip)))
                     .unwrap_or_default();
+                // 先判协议、再取 SNI：普通 UDP 不能因为目标 IP 反查到域名就被迫降。
+                let quic_like = crate::quic::looks_like_quic_initial(&data);
                 let quic_host = quic_initial.sniff(key, &data);
                 if quic_host.as_ref().is_some_and(|entry| entry.fresh) {
                     ctx.stats.udp_sniff_hits.fetch_add(1, Ordering::Relaxed);
@@ -3793,11 +3795,13 @@ pub async fn run(fd: RawFd, ctx: Arc<Ctx>) -> io::Result<()> {
                     map.lookup_flow(IpAddr::from(client.addr), client.port, ip, dst.port)
                 });
 
-                // 443 保留 DNS 反查兜底；其余端口只按可识别的 QUIC 连接迫降。
-                let mitm_host = if dst.port == 443 {
+                // 迫降必须与 TCP MITM 的接管范围完全一致：TCP 只在 443 上做 TLS 终止，
+                // 非 443 的 QUIC Initial 一旦丢弃，客户端回落 TCP 也没人接管，等于整条断掉。
+                // 同时必须确认是 QUIC：普通 UDP 在 443 上仅凭 DNS 反查命中域名就会被误杀。
+                let mitm_host = if dst.port == 443 && quic_like {
                     route_domain
                 } else {
-                    sniffed
+                    None
                 };
                 if mitm_host.is_some_and(|host| ctx.mitm().should_mitm_uid(host, uid)) {
                     ctx.stats.mitm_quic_blocked.fetch_add(1, Ordering::Relaxed);

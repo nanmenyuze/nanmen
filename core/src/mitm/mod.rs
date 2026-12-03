@@ -2729,11 +2729,14 @@ where
                         // 压缩在 spawn_blocking 里做，不占主循环。
                         let upstream_compressed =
                             enc.eq_ignore_ascii_case("gzip") || enc.eq_ignore_ascii_case("deflate");
-                        let client_gzip = req
-                            .headers
-                            .iter()
-                            .filter(|(k, _)| k.eq_ignore_ascii_case("accept-encoding"))
-                            .any(|(_, v)| http1::accepts_gzip_value(v));
+                        // 多行同名头必须合并成一个列表再判定：逐行 any() 会让
+                        // `gzip;q=0` 与 `*;q=0.5` 分成两行时被后一行放行。
+                        let client_gzip = http1::accepts_gzip_headers(
+                            req.headers
+                                .iter()
+                                .filter(|(k, _)| k.eq_ignore_ascii_case("accept-encoding"))
+                                .map(|(_, v)| v.as_str()),
+                        );
                         if upstream_compressed && client_gzip && !body_out.is_empty() {
                             let src = body_out.clone();
                             let joined =
@@ -2751,6 +2754,11 @@ where
                     if body_changed {
                         http1::remove_header(&mut h, "ETag");
                         http1::remove_header(&mut h, "Last-Modified");
+                        // Content-Digest / Digest 描述的是源站原始字节，
+                        // 改写后保留会让下游校验者拒收。
+                        http1::remove_header(&mut h, "Content-Digest");
+                        http1::remove_header(&mut h, "Digest");
+                        http1::remove_header(&mut h, "Content-MD5");
                     }
                 } else {
                     // Keep the original encoding and wire framing on a no-op.
