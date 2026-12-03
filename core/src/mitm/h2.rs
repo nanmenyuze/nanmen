@@ -651,6 +651,7 @@ async fn handle_stream(
         super::http1::set_header(&mut rh.headers, &r.header_field, &r.replacement);
     }
     let loon_hits = state.engine.loon_rules_for(&url);
+    let loon_all = state.engine.all_loon_rules();
     let original = super::loon_request_before_preview(&loon_hits, &rh);
     let mut request_body = req.into_body();
     let end = request_body.is_end_stream();
@@ -684,7 +685,7 @@ async fn handle_stream(
             } else if complete {
                 rh = original;
                 plan = super::plan_loon_request(
-                    &loon_hits,
+                    &loon_all,
                     host,
                     upstream_handle.target(),
                     &mut rh,
@@ -703,7 +704,7 @@ async fn handle_stream(
                 }
                 rh = original;
                 plan = super::plan_loon_request(
-                    &loon_hits,
+                    &loon_all,
                     host,
                     upstream_handle.target(),
                     &mut rh,
@@ -843,10 +844,11 @@ async fn handle_stream(
                 .map(|c| c.needs_request_body())
                 .unwrap_or(false)
         })
-        || state
-            .engine
-            .scripts
-            .needs_request_body_for_response(&script_url);
+        || state.engine.scripts.needs_request_body_for_response(
+            &script_url,
+            &rh.method,
+            &rh.headers,
+        );
     // 压缩请求体保留原样，只有 mock 可以整体替换。
     let wants_body_work = preview_body.is_some()
         || plan.request_mock.is_some()
@@ -1550,6 +1552,45 @@ async fn copy_response(
     };
     let limit = limit.min(super::BODY_PASSTHROUGH_LIMIT);
 
+    // gRPC 逐条消息流式：命中的是纯 gRPC 字段改写、没有响应脚本要读全文、
+    // 也没有 Loon 响应规则时，按「收一条完整消息就改写下发」处理。
+    // 收齐再改会让「源站先发首条、再等客户端信号」的双向流互相等死。
+    // 声明了 content-length 的响应说明长度固定，头部要写回改写后的新长度，
+    // 仍走收齐路径；只有 trailer 结尾（无 content-length）的流才逐帧下发。
+    let grpc_streamable = grpc_body
+        && content_length.is_none()
+        && !body_rules.is_empty()
+        && !scripts_for_url
+        && plan.response_rules.is_empty()
+        && !is_head
+        && !super::h1_bodyless(parts.status.as_u16());
+    if grpc_streamable {
+        let mut headers = parts.headers.clone();
+        // 正文会被逐帧改写，长度与摘要必然失效；压缩在消息级（grpc-encoding），
+        // 不需要动 content-encoding，但 content-length 必须删掉。
+        for name in [
+            "content-length",
+            "content-digest",
+            "digest",
+            "content-md5",
+            "etag",
+            "last-modified",
+            "content-encoding",
+        ] {
+            headers.remove(name);
+        }
+        return stream_grpc_frames(
+            responder,
+            parts.status,
+            &headers,
+            body,
+            body_rules,
+            limit,
+            &grpc_encoding,
+        )
+        .await;
+    }
+
     // DATA 帧重组：只对命中 body 规则的小响应缓冲，超过 limit 立即
     // 回退为「已收原始字节 + 剩余流式转发」，不把正文读进无界内存。
     let mut raw = Vec::new();
@@ -2163,6 +2204,77 @@ async fn drain(mut body: RecvStream) {
 /// 204/205/304 与 HEAD 一律不带正文：已收的字节丢弃、未读完的上游数据排空，
 /// 下游立即 END_STREAM。否则「直通 + 只改头脚本把状态改成 204」会发出
 /// 204 + Content-Length: 3 + 3 字节正文，客户端按 RFC 解析即错位。
+/// gRPC 响应逐帧改写：每凑够一条完整消息（flags + u32 长度 + 正文）就改写并下发，
+/// 不等 END_STREAM。超限/无法改写的帧原样发送，之后全程透传，避免破坏帧边界。
+async fn stream_grpc_frames(
+    responder: &mut Responder,
+    status: http::StatusCode,
+    headers: &http::HeaderMap,
+    mut body: RecvStream,
+    body_rules: &[&RewriteRule],
+    limit: usize,
+    grpc_encoding: &str,
+) -> Result<(), String> {
+    let mut send = responder.send(response_head(status, headers)?, false)?;
+    let mut pending: Vec<u8> = Vec::new();
+    let mut give_up = false;
+    while let Some(chunk) = body.data().await {
+        let chunk = chunk.map_err(|e| format!("{}h2 gRPC 响应体读取失败: {}", UPSTREAM_ERROR, e))?;
+        let len = chunk.len();
+        pending.extend_from_slice(&chunk);
+        body.flow_control()
+            .release_capacity(len)
+            .map_err(|e| format!("{}h2 响应体流控失败: {}", UPSTREAM_ERROR, e))?;
+        if give_up {
+            send_chunked(&mut send, Bytes::from(std::mem::take(&mut pending))).await?;
+            continue;
+        }
+        loop {
+            let Some(total) = grpc_frame_total(&pending) else {
+                break;
+            };
+            let frame: Vec<u8> = pending.drain(..total).collect();
+            match super::grpc::rewrite_grpc_body(&frame, body_rules, limit, grpc_encoding) {
+                Some((out, _)) => send_chunked(&mut send, Bytes::from(out)).await?,
+                None => {
+                    // 单帧改写失败：原样发出这一帧，后续继续按帧处理。
+                    send_chunked(&mut send, Bytes::from(frame)).await?;
+                }
+            }
+        }
+        if pending.len() > limit {
+            // 迟迟凑不齐的巨帧：整体透传并放弃改写，绝不让 pending 无界增长。
+            give_up = true;
+            send_chunked(&mut send, Bytes::from(std::mem::take(&mut pending))).await?;
+        }
+    }
+    if !pending.is_empty() {
+        send_chunked(&mut send, Bytes::from(std::mem::take(&mut pending))).await?;
+    }
+    if let Some(trailers) = body
+        .trailers()
+        .await
+        .map_err(|e| format!("{}h2 响应 trailers 读取失败: {}", UPSTREAM_ERROR, e))?
+    {
+        send.send_trailers(trailers)
+            .map_err(|e| format!("{}h2 gRPC trailers 发送失败: {}", UPSTREAM_ERROR, e))?;
+    } else {
+        send.send_data(Bytes::new(), true)
+            .map_err(|e| format!("{}h2 gRPC 响应结束失败: {}", UPSTREAM_ERROR, e))?;
+    }
+    Ok(())
+}
+
+/// 缓冲里是否已有一条完整 gRPC 消息；返回总字节数（5 + 声明长度）。
+fn grpc_frame_total(buf: &[u8]) -> Option<usize> {
+    if buf.len() < 5 {
+        return None;
+    }
+    let len = u32::from_be_bytes([buf[1], buf[2], buf[3], buf[4]]) as usize;
+    let total = 5usize.checked_add(len)?;
+    (buf.len() >= total).then_some(total)
+}
+
 async fn send_final(
     responder: &mut Responder,
     status: http::StatusCode,

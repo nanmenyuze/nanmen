@@ -567,6 +567,8 @@ object ConfigStore {
             val urls = LinkedHashSet<String>()
             val headers = LinkedHashSet<String>()
             val loon = LinkedHashSet<String>()
+            // 行 → 模块 [Argument]；[Rewrite] 条件里的 $argument 由内核按模块取值。
+            val loonArguments = LinkedHashMap<String, Map<String, String>>()
             val body = LinkedHashSet<String>()
             val wsRules = LinkedHashSet<String>()
             val scripts = LinkedHashMap<String, ScriptConfig>()
@@ -623,6 +625,15 @@ object ConfigStore {
                 m.optJSONArray("urlRewrites")?.let { a -> for (i in 0 until a.length()) urls.add(a.optString(i)) }
                 m.optJSONArray("headerRewrites")?.let { a -> for (i in 0 until a.length()) headers.add(a.optString(i)) }
                 m.optJSONArray("loonRewrites")?.let { a -> for (i in 0 until a.length()) loon.add(a.optString(i)) }
+                m.optJSONObject("loonArguments")?.let { o ->
+                    o.keys().forEach { key ->
+                        o.optJSONObject(key)?.let { args ->
+                            val values = LinkedHashMap<String, String>()
+                            args.keys().forEach { k -> values[k] = args.optString(k) }
+                            if (values.isNotEmpty()) loonArguments[key] = values
+                        }
+                    }
+                }
                 m.optJSONArray("bodyRewrites")?.let { a -> for (i in 0 until a.length()) body.add(a.optString(i)) }
                 m.optJSONArray("wsRewrites")?.let { a -> for (i in 0 until a.length()) wsRules.add(a.optString(i)) }
                 m.optJSONArray("scripts")?.let { a ->
@@ -645,6 +656,7 @@ object ConfigStore {
             put("header_rewrites", JSONArray(headers.toList()))
             // Loon [Rewrite] 与 Surge [URL Rewrite] 分开下发，内核不把一种语法推导成另一种。
             put("loon_rewrites", JSONArray(loon.toList()))
+            put("loon_arguments", JSONObject(loonArguments as Map<*, *>))
             put("body_rewrites", JSONArray(body.toList()))
             put("websocket_rewrites", JSONArray(wsRules.toList()))
             // ScriptConfig.toJsonObject 使用 camelCase，Rust serde 已按 camelCase 对齐。
@@ -1029,6 +1041,8 @@ object ConfigStore {
         val urlRewrites = LinkedHashSet<String>()
         val headerRewrites = LinkedHashSet<String>()
         val loonRewrites = LinkedHashSet<String>()
+        // 每条 [Rewrite] 行所属模块的 [Argument]：内核求值 $argument 时按模块取值。
+        val loonArguments = LinkedHashMap<String, Map<String, String>>()
         val bodyRewrites = LinkedHashSet<String>()
         val wsRewrites = LinkedHashSet<String>()
         val hostMappings = LinkedHashMap<String, String>()
@@ -1128,6 +1142,7 @@ object ConfigStore {
             parsed.loonRewrites.forEach { line ->
                 if (loonRewrites.add(line)) {
                     mitmMeta["loon|$line"] = makeMeta("loon", line, src.id, src.name, ruleOrder++)
+                    if (parsed.arguments.isNotEmpty()) loonArguments[line] = parsed.arguments
                 }
             }
             parsed.bodyRewrites.forEach { line ->
@@ -1228,6 +1243,7 @@ object ConfigStore {
                 put("urlRewrites", JSONArray(urlRewrites.toList()))
                 put("headerRewrites", JSONArray(headerRewrites.toList()))
                 put("loonRewrites", JSONArray(loonRewrites.toList()))
+                put("loonArguments", JSONObject(loonArguments as Map<*, *>))
                 put("bodyRewrites", JSONArray(bodyRewrites.toList()))
                 put("wsRewrites", JSONArray(wsRewrites.toList()))
                 put("hostMappings", JSONObject(hostMappings as Map<*, *>))

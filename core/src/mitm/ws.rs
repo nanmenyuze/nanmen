@@ -15,7 +15,9 @@
 
 use regex::bytes::Regex;
 use std::io;
+use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::sync::watch;
 
 /// 单条聚合消息上限，与 MITM 的 body_limit 对齐。
 pub const WS_MESSAGE_LIMIT: usize = 2 * 1024 * 1024;
@@ -464,25 +466,157 @@ async fn send_close<W: AsyncWrite + Unpin>(
     Ok(())
 }
 
+/// 关闭握手等待回执的上限：一端发 Close 后，另一端超过这个时间没回就强制收尾。
+const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct CloseState {
+    client: bool,
+    upstream: bool,
+}
+
+impl CloseState {
+    fn any_closed(&self) -> bool {
+        self.client || self.upstream
+    }
+    fn both_closed(&self) -> bool {
+        self.client && self.upstream
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Side {
+    Client,
+    Upstream,
+}
+
+/// 两个方向共享的关闭进度。任一端发出 Close 后另一端据此设期限，
+/// 两端都完成后各自收尾——不再出现「客户端发了 Close 只读到 EOF」。
+struct CloseLink {
+    tx: watch::Sender<CloseState>,
+}
+
+impl CloseLink {
+    fn new() -> Self {
+        Self {
+            tx: watch::Sender::new(CloseState::default()),
+        }
+    }
+
+    fn mark(&self, side: Side) {
+        self.tx.send_modify(|state| match side {
+            Side::Client => state.client = true,
+            Side::Upstream => state.upstream = true,
+        });
+    }
+}
+
+/// 单方向泵：读自己、写对端。读和写各占一个独立任务，
+/// 上行写缓冲满时只回压本方向，不会把另一方向的下行卡住。
+#[allow(clippy::too_many_arguments)]
+async fn pump<R, W, RL, RF>(
+    mut src: R,
+    mut dst: W,
+    mut relay: Relay,
+    early: &[u8],
+    plan: &WsPlan,
+    side: Side,
+    link: &CloseLink,
+    reload: RL,
+) -> io::Result<()>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+    RL: Fn() -> RF,
+    RF: std::future::Future<Output = ()>,
+{
+    let mut closed_self = false;
+    let mut deadline: Option<tokio::time::Instant> = None;
+    let mut close_rx = link.tx.subscribe();
+    let reload = reload();
+    tokio::pin!(reload);
+
+    if !early.is_empty() && relay.feed(early, &mut dst, plan).await? == WsFlow::Closed {
+        closed_self = true;
+        link.mark(side);
+        deadline = Some(tokio::time::Instant::now() + CLOSE_TIMEOUT);
+        let _ = dst.flush().await;
+    }
+
+    let mut buf = vec![0u8; 16 * 1024];
+    loop {
+        let expiry = async {
+            match deadline {
+                Some(at) => tokio::time::sleep_until(at).await,
+                None => std::future::pending::<()>().await,
+            }
+        };
+        tokio::select! {
+            // 规则已热重载：已升级连接不能继续用旧 plan，走关闭握手让客户端重连。
+            _ = &mut reload => {
+                let _ = send_close(&mut dst, 1001, relay.masked, b"rules reloaded").await;
+                break;
+            }
+            changed = close_rx.changed() => {
+                if changed.is_err() {
+                    break;
+                }
+                let snapshot = *close_rx.borrow_and_update();
+                if snapshot.both_closed() {
+                    break;
+                }
+                if snapshot.any_closed() && deadline.is_none() {
+                    deadline = Some(tokio::time::Instant::now() + CLOSE_TIMEOUT);
+                }
+            }
+            read = src.read(&mut buf), if !closed_self => {
+                match read {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        if relay.feed(&buf[..n], &mut dst, plan).await? == WsFlow::Closed {
+                            closed_self = true;
+                            link.mark(side);
+                            if deadline.is_none() {
+                                deadline = Some(tokio::time::Instant::now() + CLOSE_TIMEOUT);
+                            }
+                            let _ = dst.flush().await;
+                        }
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::ConnectionReset => break,
+                    Err(e) => return Err(e),
+                }
+            }
+            _ = expiry, if deadline.is_some() => {
+                // 对端迟迟不回 Close：补一发 1001 再收尾，避免连接悬着。
+                let _ = send_close(&mut dst, 1001, relay.masked, b"close timeout").await;
+                break;
+            }
+        }
+    }
+    let _ = dst.flush().await;
+    let _ = dst.shutdown().await;
+    Ok(())
+}
+
 /// 进入帧模式后的双向 relay。
 ///
 /// `early_client` / `early_upstream` 是握手读取时残留在 Buffered 里的字节，
 /// 必须先从对应方向喂给解析器，否则首帧会被丢掉。
 #[allow(clippy::too_many_arguments)]
-pub async fn relay<C, U>(
+pub async fn relay<C, U, RL, RF>(
     client: &mut C,
     upstream: &mut U,
     early_client: &[u8],
     early_upstream: &[u8],
     plan: WsPlan,
+    reload: RL,
 ) -> io::Result<()>
 where
     C: AsyncRead + AsyncWrite + Unpin,
     U: AsyncRead + AsyncWrite + Unpin,
+    RL: Fn() -> RF,
+    RF: std::future::Future<Output = ()>,
 {
-    let mut c2s = Relay::new(true, plan.has_replacements());
-    let mut s2c = Relay::new(false, plan.has_replacements());
-
     if plan.block {
         send_close(client, 1008, false, b"blocked by WebSocket rule").await?;
         send_close(upstream, 1008, true, b"blocked by WebSocket rule").await?;
@@ -491,63 +625,32 @@ where
         return Ok(());
     }
 
-    if !early_client.is_empty() {
-        if c2s.feed(early_client, upstream, &plan).await? == WsFlow::Closed {
-            let _ = client.shutdown().await;
-        }
-    }
-    if !early_upstream.is_empty() {
-        if s2c.feed(early_upstream, client, &plan).await? == WsFlow::Closed {
-            let _ = upstream.shutdown().await;
-        }
-    }
-
-    let mut cbuf = vec![0u8; 16 * 1024];
-    let mut ubuf = vec![0u8; 16 * 1024];
-    let mut client_eof = false;
-    let mut upstream_eof = false;
-    while !(client_eof && upstream_eof) {
-        tokio::select! {
-            r = client.read(&mut cbuf), if !client_eof => {
-                match r {
-                    Ok(0) => {
-                        client_eof = true;
-                        let _ = upstream.shutdown().await;
-                    }
-                    Ok(n) => {
-                        if c2s.feed(&cbuf[..n], upstream, &plan).await? == WsFlow::Closed {
-                            let _ = client.shutdown().await;
-                            client_eof = true;
-                        }
-                    }
-                    Err(e) if e.kind() == io::ErrorKind::ConnectionReset => {
-                        client_eof = true;
-                        let _ = upstream.shutdown().await;
-                    }
-                    Err(e) => return Err(e),
-                }
-            }
-            r = upstream.read(&mut ubuf), if !upstream_eof => {
-                match r {
-                    Ok(0) => {
-                        upstream_eof = true;
-                        let _ = client.shutdown().await;
-                    }
-                    Ok(n) => {
-                        if s2c.feed(&ubuf[..n], client, &plan).await? == WsFlow::Closed {
-                            let _ = upstream.shutdown().await;
-                            upstream_eof = true;
-                        }
-                    }
-                    Err(e) if e.kind() == io::ErrorKind::ConnectionReset => {
-                        upstream_eof = true;
-                        let _ = client.shutdown().await;
-                    }
-                    Err(e) => return Err(e),
-                }
-            }
-        }
-    }
+    let link = CloseLink::new();
+    let (cr, cw) = tokio::io::split(client);
+    let (ur, uw) = tokio::io::split(upstream);
+    let c2s = pump(
+        cr,
+        uw,
+        Relay::new(true, plan.has_replacements()),
+        early_client,
+        &plan,
+        Side::Client,
+        &link,
+        &reload,
+    );
+    let s2c = pump(
+        ur,
+        cw,
+        Relay::new(false, plan.has_replacements()),
+        early_upstream,
+        &plan,
+        Side::Upstream,
+        &link,
+        &reload,
+    );
+    let (c2s_res, s2c_res) = tokio::join!(c2s, s2c);
+    c2s_res?;
+    s2c_res?;
     Ok(())
 }
 
@@ -692,5 +795,125 @@ mod tests {
         let frames = decode_all(&out.0.lock().unwrap());
         assert_eq!(frames[0].opcode, 0x8);
         assert_eq!(&frames[0].payload[..2], &1008u16.to_be_bytes());
+    }
+
+    #[tokio::test]
+    async fn client_close_gets_peer_close_forwarded_back() {
+        let (mut client, proxy_c) = tokio::io::duplex(64 * 1024);
+        let (proxy_u, mut server) = tokio::io::duplex(64 * 1024);
+        let plan = WsPlan {
+            active: true,
+            ..WsPlan::default()
+        };
+        let handle = tokio::spawn(async move {
+            let mut c = proxy_c;
+            let mut u = proxy_u;
+            relay(&mut c, &mut u, &[], &[], plan, || std::future::pending::<()>()).await
+        });
+
+        let close = encode_frame(true, 0x8, &1000u16.to_be_bytes(), true);
+        client.write_all(&close).await.unwrap();
+
+        let mut buf = vec![0u8; 4096];
+        let n = server.read(&mut buf).await.unwrap();
+        let (frame, _) = parse_frame(&buf[..n]).unwrap().unwrap();
+        assert_eq!(frame.opcode, 0x8);
+        assert_eq!(&frame.payload[..2], &1000u16.to_be_bytes());
+
+        let echo = encode_frame(true, 0x8, &1000u16.to_be_bytes(), false);
+        server.write_all(&echo).await.unwrap();
+
+        // 关键：客户端拿到的是 Close 回执，而不是直接 EOF。
+        let n = tokio::time::timeout(std::time::Duration::from_secs(2), client.read(&mut buf))
+            .await
+            .expect("client should receive close receipt")
+            .unwrap();
+        assert!(n > 0, "client saw EOF instead of close frame");
+        let (frame, _) = parse_frame(&buf[..n]).unwrap().unwrap();
+        assert_eq!(frame.opcode, 0x8);
+        assert_eq!(&frame.payload[..2], &1000u16.to_be_bytes());
+
+        drop(client);
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), handle).await;
+    }
+
+    #[tokio::test]
+    async fn upstream_write_backpressure_does_not_stall_downlink() {
+        let (client_io, proxy_c) = tokio::io::duplex(8 * 1024);
+        let (proxy_u, server_io) = tokio::io::duplex(8 * 1024);
+        let mut plan = WsPlan {
+            active: true,
+            ..WsPlan::default()
+        };
+        plan.replacements
+            .push((Regex::new("x").unwrap(), "y".to_string()));
+
+        let handle = tokio::spawn(async move {
+            let mut c = proxy_c;
+            let mut u = proxy_u;
+            relay(&mut c, &mut u, &[], &[], plan, || std::future::pending::<()>()).await
+        });
+
+        let (mut cr, mut cw) = tokio::io::split(client_io);
+        let (mut sr, mut sw) = tokio::io::split(server_io);
+
+        // 上行塞一条 200 KiB 文本消息：c2s 写上游会被 8 KiB 缓冲卡住（server 故意不读）。
+        let writer = tokio::spawn(async move {
+            let payload = vec![b'x'; 200 * 1024];
+            let frame = encode_frame(true, 0x1, &payload, true);
+            let _ = cw.write_all(&frame).await;
+            let _ = cw.flush().await;
+            cw
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+
+        // 上行堵着时，下行必须仍能到达客户端。
+        let down = encode_frame(true, 0x1, b"downlink", false);
+        sw.write_all(&down).await.unwrap();
+        let mut buf = vec![0u8; 4096];
+        let n = tokio::time::timeout(std::time::Duration::from_secs(2), cr.read(&mut buf))
+            .await
+            .expect("downlink stalled behind uplink backpressure")
+            .unwrap();
+        let (frame, _) = parse_frame(&buf[..n]).unwrap().unwrap();
+        assert_eq!(frame.opcode, 0x1);
+        assert_eq!(frame.payload, b"downlink");
+
+        drop(sr);
+        let _ = writer.await;
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), handle).await;
+    }
+
+    #[tokio::test]
+    async fn rule_reload_closes_upgraded_connection() {
+        let (mut client, proxy_c) = tokio::io::duplex(64 * 1024);
+        let (proxy_u, _server) = tokio::io::duplex(64 * 1024);
+        let plan = WsPlan {
+            active: true,
+            ..WsPlan::default()
+        };
+        let notify = std::sync::Arc::new(tokio::sync::Notify::new());
+        let trigger = notify.clone();
+        let handle = tokio::spawn(async move {
+            let mut c = proxy_c;
+            let mut u = proxy_u;
+            relay(&mut c, &mut u, &[], &[], plan, || {
+                let notify = trigger.clone();
+                async move { notify.notified().await }
+            })
+            .await
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        notify.notify_waiters();
+
+        let mut buf = vec![0u8; 4096];
+        let n = tokio::time::timeout(std::time::Duration::from_secs(2), client.read(&mut buf))
+            .await
+            .expect("reload should close the upgraded connection")
+            .unwrap();
+        let (frame, _) = parse_frame(&buf[..n]).unwrap().unwrap();
+        assert_eq!(frame.opcode, 0x8);
+        assert_eq!(&frame.payload[..2], &1001u16.to_be_bytes());
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), handle).await;
     }
 }

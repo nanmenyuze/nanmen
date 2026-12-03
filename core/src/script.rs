@@ -559,12 +559,29 @@ impl ScriptEngine {
 
     /// 响应阶段的条件是否要读请求正文；有就在请求转发的同一趟把正文留下，
     /// 否则响应条件只能拿到空串走兜底。
-    pub fn needs_request_body_for_response(&self, url: &str) -> bool {
-        self.hits(url, ScriptPhase::Response).iter().any(|r| {
-            r.cond
-                .as_ref()
-                .map(|c| c.needs_request_body())
-                .unwrap_or(false)
+    pub fn needs_request_body_for_response(
+        &self,
+        url: &str,
+        method: &str,
+        request_headers: &[(String, String)],
+    ) -> bool {
+        self.hits(url, ScriptPhase::Response).iter().any(|rule| {
+            let Some(cond) = rule.cond.as_ref() else {
+                return false;
+            };
+            if !cond.needs_request_body() {
+                return false;
+            }
+            // 先用已有方法/头字段排除确定不命中的条件，再决定要不要为正文预读。
+            // 一条要求 `X-Audit-Mode: on` 的脚本，实际头是 off 时不该让上游
+            // 连接等到预读超时才建立（用户表第 15 项）。
+            let ctx = crate::mitm::loon::LoonMatch {
+                url,
+                method,
+                request_headers,
+                ..Default::default()
+            };
+            !matches!(cond.matches_before_response(&ctx, false), Some(false))
         })
     }
 
@@ -3449,7 +3466,11 @@ mod request_body_for_response_tests {
     #[test]
     fn response_condition_reads_request_body() {
         let engine = engine();
-        assert!(engine.needs_request_body_for_response("https://api.example.com/v1"));
+        assert!(engine.needs_request_body_for_response(
+            "https://api.example.com/v1",
+            "POST",
+            &[]
+        ));
 
         let hit = engine.hits_with_context(
             "https://api.example.com/v1",

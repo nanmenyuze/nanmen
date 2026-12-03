@@ -688,6 +688,7 @@ impl LoonRequestPlan<'_> {
                     response_headers: headers,
                     request_body: request_body.unwrap_or_default(),
                     response_body: response_body.unwrap_or_default(),
+                    arguments: &rule.arguments,
                     ..Default::default()
                 };
                 match cond.matches_available(
@@ -805,7 +806,7 @@ fn loon_request_before_preview(hits: &[&LoonRule], req: &RequestHead) -> Option<
 
 /// 只对请求阶段执行 URL/头/mock 动作；响应动作收集起来等上游响应回来再应用。
 fn plan_loon_request<'a>(
-    hits: &[&'a LoonRule],
+    candidates: &[&'a LoonRule],
     host: &str,
     target: &Target,
     req: &mut RequestHead,
@@ -824,14 +825,14 @@ fn plan_loon_request<'a>(
         response_headers: Vec::new(),
         response_rules: Vec::new(),
     };
-    for &rule in hits {
+    // 候选是全量 Loon 规则：URL 被 url.replace 改写后，新路径要能命中
+    // 改写前根本匹配不上的规则（用户表第 14 项）。响应动作不在这里收，
+    // 循环结束后按「最终出站 URL」统一筛。
+    for &rule in candidates {
         if matches!(
             rule.action,
             LoonAction::ResponseHeader(_) | LoonAction::ResponseBody(_)
         ) {
-            if rule.url.is_match(&url_now) {
-                plan.response_rules.push((rule, url_now.clone()));
-            }
             continue;
         }
         // 新版 Loon 条件可引用请求头/参数；旧规则 cond=None，行为不变。
@@ -845,6 +846,7 @@ fn plan_loon_request<'a>(
                 method: &req.method,
                 request_headers: &req.headers,
                 request_body: request_body.unwrap_or_default(),
+                arguments: &rule.arguments,
                 ..Default::default()
             };
             match cond.matches_available(&context, request_body.is_some(), false) {
@@ -898,6 +900,17 @@ fn plan_loon_request<'a>(
             LoonAction::RequestHeader(op) => loon::apply_header_ops(&mut req.headers, &[op]),
             LoonAction::RequestBody(op) => plan.request_body_ops.push(op.clone()),
             LoonAction::ResponseHeader(_) | LoonAction::ResponseBody(_) => unreachable!(),
+        }
+    }
+    // 响应规则按最终出站 URL 选：请求阶段改过 URL 后，新路径上的响应头规则
+    // 必须生效，否则会出现「请求打到改写后路径，响应规则还停在旧路径」。
+    for &rule in candidates {
+        if matches!(
+            rule.action,
+            LoonAction::ResponseHeader(_) | LoonAction::ResponseBody(_)
+        ) && rule.url.is_match(&url_now)
+        {
+            plan.response_rules.push((rule, url_now.clone()));
         }
     }
     plan.host = host_now;
@@ -1679,9 +1692,10 @@ pub async fn handle<S>(
             .copied()
             .collect();
         let loon_hits = state.engine.loon_rules_for(&url);
+        let loon_all = state.engine.all_loon_rules();
         let mut original = loon_request_before_preview(&loon_hits, &req);
         let request_body = (req.body == http1::BodyKind::None).then_some(&[][..]);
-        let mut plan = plan_loon_request(&loon_hits, &host, &target, &mut req, request_body);
+        let mut plan = plan_loon_request(&loon_all, &host, &target, &mut req, request_body);
         if let Some(original) = original.as_mut().filter(|_| plan.needs_request_body) {
             let preview = preview_h1_request_body(
                 &mut cio,
@@ -1696,7 +1710,7 @@ pub async fn handle<S>(
                 }
             };
             req = original.clone();
-            plan = plan_loon_request(&loon_hits, &host, &target, &mut req, preview.as_deref());
+            plan = plan_loon_request(&loon_all, &host, &target, &mut req, preview.as_deref());
         }
         // Surge [Header Rewrite] 默认语义是响应头；请求侧 set_header 已执行，
         // 这里再把同一条规则追加到响应侧，保持现有模块靠它改请求头的兼容行为。
@@ -1835,10 +1849,11 @@ pub async fn handle<S>(
                     .map(|c| c.needs_request_body())
                     .unwrap_or(false)
             })
-            || state
-                .engine
-                .scripts
-                .needs_request_body_for_response(&script_url);
+            || state.engine.scripts.needs_request_body_for_response(
+                &script_url,
+                &req.method,
+                &req.headers,
+            );
         // 只有真正的改写（mock / Loon 正文改写）才必须拿到完整正文。
         // 请求脚本或响应条件「想读」正文时只做有界预览：长度已知且不超限才整体读，
         // chunked/超限一律不读、按原始上传流式转发——绝不因为读不完就回 413。
@@ -2288,7 +2303,8 @@ where
                 &mut up.stream,
                 &client_early,
                 &upstream_early,
-                ws_plan,
+                ws_plan.clone(),
+                || ctx.wait_for_mitm_reload(state),
             )
             .await?;
             return Ok(false);
@@ -2311,7 +2327,8 @@ where
                     &mut up.stream,
                     &client_early,
                     &upstream_early,
-                    ws_plan,
+                    ws_plan.clone(),
+                    || ctx.wait_for_mitm_reload(state),
                 )
                 .await?;
                 return Ok(false);
@@ -3358,5 +3375,68 @@ mod local_response_tests {
         let text = String::from_utf8_lossy(&out);
         assert!(text.contains("Content-Length: 5"), "{text}");
         assert!(text.ends_with("hello"), "正文必须完整且只出现一次: {text}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mitm::http1::{BodyKind, RequestHead};
+    use crate::config::Target;
+    use regex::Regex;
+
+    fn compact_rule(url: &str, action: LoonAction, raw: &str) -> LoonRule {
+        LoonRule {
+            phase: match action {
+                LoonAction::ResponseHeader(_) | LoonAction::ResponseBody(_) => LoonPhase::Response,
+                _ => LoonPhase::Request,
+            },
+            url: Regex::new(url).unwrap(),
+            cond: None,
+            action,
+            raw: raw.to_string(),
+            arguments: Default::default(),
+        }
+    }
+
+    #[test]
+    fn response_rules_match_final_rewritten_url() {
+        let rules = vec![
+            compact_rule(
+                r"^https://api\.x\.com/old$",
+                LoonAction::UrlReplace("/new".into()),
+                "rewrite-old",
+            ),
+            compact_rule(
+                r"^https://api\.x\.com/new$",
+                LoonAction::ResponseHeader(loon::HeaderOp::Replace {
+                    name: "X-New".into(),
+                    value: "1".into(),
+                }),
+                "resp-new",
+            ),
+        ];
+        let all: Vec<&LoonRule> = rules.iter().collect();
+        let mut req = RequestHead {
+            method: "GET".into(),
+            path: "/old".into(),
+            headers: Vec::new(),
+            keep_alive: true,
+            body: BodyKind::None,
+        };
+        let target = Target {
+            ip: "127.0.0.1".parse().unwrap(),
+            port: 443,
+            domain: Some("api.x.com".into()),
+        };
+        let plan = plan_loon_request(&all, "api.x.com", &target, &mut req, Some(&[]));
+        assert_eq!(req.path, "/new", "URL 应被改写");
+        assert_eq!(
+            plan.response_rules.len(),
+            1,
+            "改写后路径上的响应头规则必须被选中"
+        );
+        assert_eq!(plan.response_rules[0].0.raw, "resp-new");
+        assert_eq!(plan.response_rules[0].1, "https://api.x.com/new");
     }
 }

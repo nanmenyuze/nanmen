@@ -86,6 +86,13 @@ pub struct MitmConfig {
     /// Loon `[Rewrite]` 原始行（旧版与新版语法混排），由 loon 解析器编译。
     #[serde(default)]
     pub loon_rewrites: Vec<String>,
+    /// 每条 Loon `[Rewrite]` 行所属模块的 `[Argument]`（key = 原始行）。
+    /// 条件里的 `$argument` 必须按模块取值，否则 `[Script]` 命中而 `[Rewrite]` 不命中。
+    #[serde(default, alias = "loonArguments")]
+    pub loon_arguments: std::collections::HashMap<
+        String,
+        std::collections::HashMap<String, String>,
+    >,
     /// Surge `[Body Rewrite]` 原始行：http-request/http-response <url> <regex> <replacement>。
     #[serde(default, alias = "bodyRewrites")]
     pub body_rewrites: Vec<String>,
@@ -150,6 +157,7 @@ impl Default for MitmConfig {
             url_rewrites: Vec::new(),
             header_rewrites: Vec::new(),
             loon_rewrites: Vec::new(),
+            loon_arguments: std::collections::HashMap::new(),
             body_rewrites: Vec::new(),
             websocket_rewrites: Vec::new(),
             scripts: Vec::new(),
@@ -758,7 +766,10 @@ impl MitmEngine {
         }
         let mut loon_lines = cfg.loon_rewrites.clone();
         loon_lines.extend(extra_loon);
-        let mut loon = crate::mitm::loon::parse_loon_rewrites(&loon_lines);
+        let mut loon = crate::mitm::loon::parse_loon_rewrites_with_args(
+            &loon_lines,
+            &cfg.loon_arguments,
+        );
         let body_loon = crate::mitm::loon::parse_body_rewrites(&cfg.body_rewrites);
         loon.rules.extend(body_loon.rules);
         loon.unsupported.extend(body_loon.unsupported);
@@ -969,6 +980,12 @@ impl MitmEngine {
             "rewrite",
         );
         hits
+    }
+
+    /// 全量 Loon 规则，按声明顺序。请求阶段 URL 改写后要重新按「当前 URL」
+    /// 判定后续规则，因此需要完整候选表而不是预筛过的命中列表。
+    pub fn all_loon_rules(&self) -> Vec<&LoonRule> {
+        self.loon_rules.iter().collect()
     }
 
     /// 命中该 URL 的 Loon 规则；按声明顺序执行，不把 Surge 规则混进来。

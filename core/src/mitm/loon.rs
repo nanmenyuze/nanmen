@@ -433,6 +433,9 @@ pub struct LoonRule {
     pub cond: Option<LoonCond>,
     pub action: LoonAction,
     pub raw: String,
+    /// 该规则所属模块的 `[Argument]`：条件里的 `$argument` 按模块取值，
+    /// 与同模块脚本看到的是同一份参数，不能落到空表上。
+    pub arguments: HashMap<String, String>,
 }
 
 impl LoonRule {
@@ -440,6 +443,7 @@ impl LoonRule {
         let ctx = LoonMatch {
             url,
             request_headers: headers,
+            arguments: &self.arguments,
             ..Default::default()
         };
         self.applies_ctx(&ctx)
@@ -760,6 +764,7 @@ fn build_old_rule(
             cond: None,
             action: a,
             raw: line.into(),
+            arguments: HashMap::new(),
         }])
     };
     if action == "header" {
@@ -786,6 +791,7 @@ fn build_old_rule(
             cond,
             action: LoonAction::Reject(kind),
             raw: line.into(),
+            arguments: HashMap::new(),
         }]);
     }
     if action == "mock-request-body" {
@@ -812,6 +818,7 @@ fn build_old_rule(
                         LoonAction::ResponseHeader(op)
                     },
                     raw: line.into(),
+            arguments: HashMap::new(),
                 })
                 .collect(),
         );
@@ -834,6 +841,7 @@ fn build_old_rule(
                         LoonAction::ResponseBody(op)
                     },
                     raw: line.into(),
+            arguments: HashMap::new(),
                 })
                 .collect(),
         );
@@ -1599,6 +1607,7 @@ fn parse_new(line: &str) -> Option<Vec<LoonRule>> {
             cond: Some(cond_ast.clone()),
             action: a,
             raw: line.into(),
+            arguments: HashMap::new(),
         });
     }
     if rules.is_empty() {
@@ -1608,6 +1617,15 @@ fn parse_new(line: &str) -> Option<Vec<LoonRule>> {
 }
 
 pub fn parse_loon_rewrites(lines: &[String]) -> LoonSet {
+    parse_loon_rewrites_with_args(lines, &HashMap::new())
+}
+
+/// 带模块参数表解析：key = 原始规则行（trim 后），value = 该模块 `[Argument]`。
+/// 内核在求值 `$argument.x` 时用这条规则自己的参数，而不是全局空表。
+pub fn parse_loon_rewrites_with_args(
+    lines: &[String],
+    arguments: &HashMap<String, HashMap<String, String>>,
+) -> LoonSet {
     let mut set = LoonSet::default();
     for line in lines {
         let line = line.trim();
@@ -1626,7 +1644,14 @@ pub fn parse_loon_rewrites(lines: &[String]) -> LoonSet {
             parse_old(line)
         };
         match parsed {
-            Some(mut rules) => set.rules.append(&mut rules),
+            Some(mut rules) => {
+                if let Some(args) = arguments.get(line) {
+                    for rule in &mut rules {
+                        rule.arguments = args.clone();
+                    }
+                }
+                set.rules.append(&mut rules);
+            }
             None => set.unsupported.push(line.to_string()),
         }
     }
@@ -1697,6 +1722,7 @@ pub fn parse_body_rewrites(lines: &[String]) -> LoonSet {
                 LoonAction::ResponseBody(action)
             },
             raw: raw.to_string(),
+            arguments: HashMap::new(),
         });
     }
     set
@@ -2084,6 +2110,36 @@ mod tests {
             set.rules[2].action,
             LoonAction::Reject(RejectKind::Drop)
         ));
+    }
+
+    #[test]
+    fn module_arguments_reach_rewrite_conditions() {
+        let line = r#"request if ${url} ~= /^https:\/\/api\.x\.com\/v1/ && ${mode} == on then request.header.add("X-Audit", "1")"#
+            .to_string();
+        let mut module = HashMap::new();
+        module.insert("mode".to_string(), "on".to_string());
+        let mut args = HashMap::new();
+        args.insert(line.clone(), module);
+        let set = parse_loon_rewrites_with_args(&[line.clone()], &args);
+        assert_eq!(set.rules.len(), 1, "带模块参数应能解析");
+        let rule = &set.rules[0];
+        assert_eq!(rule.arguments.get("mode").map(String::as_str), Some("on"));
+        let ctx = LoonMatch {
+            url: "https://api.x.com/v1/a",
+            method: "GET",
+            arguments: &rule.arguments,
+            ..Default::default()
+        };
+        assert!(rule.applies_ctx(&ctx), "参数为 on 时条件必须命中");
+
+        // 同一行在没有模块参数时应判不命中（此前 Rewrite 落到空参数表）。
+        let plain = parse_loon_rewrites(&[line]);
+        let ctx = LoonMatch {
+            url: "https://api.x.com/v1/a",
+            method: "GET",
+            ..Default::default()
+        };
+        assert!(!plain.rules[0].applies_ctx(&ctx));
     }
 
     #[test]

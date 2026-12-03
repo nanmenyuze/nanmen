@@ -408,6 +408,34 @@ async fn spawn_h2_origin_with_body(
                         });
                         continue;
                     }
+                    // /grpc-stream：不写 content-length，先发首条消息，停 1s 再发第二条并结束。
+                    // 用于验证 gRPC 正文改写是逐条消息下发的，而不是等 END_STREAM 才发。
+                    if path == "/grpc-stream" {
+                        tokio::spawn(async move {
+                            let inner = proto_string_field(1, "inner ad");
+                            let mut payload = proto_string_field(1, "top ad");
+                            payload.extend_from_slice(&proto_bytes_field(2, &inner));
+                            let response = http::Response::builder()
+                                .status(200)
+                                .header("content-type", "application/grpc")
+                                .body(())
+                                .unwrap();
+                            let Ok(mut send) = respond.send_response(response, false) else {
+                                return;
+                            };
+                            if send
+                                .send_data(bytes::Bytes::from(grpc_frame(&payload)), false)
+                                .is_err()
+                            {
+                                return;
+                            }
+                            tokio::time::sleep(std::time::Duration::from_millis(1000)).await;
+                            let tail = grpc_frame(&proto_string_field(1, "tail ad"));
+                            let _ = send.send_data(bytes::Bytes::from(tail), false);
+                            let _ = send.send_data(bytes::Bytes::new(), true);
+                        });
+                        continue;
+                    }
                     let (ctype, encoding, body, with_len) = if path == "/grpc" {
                         let inner = proto_string_field(1, "inner ad");
                         let mut payload = proto_string_field(1, "top ad");
@@ -2113,6 +2141,67 @@ async fn mitm_h2_grpc_body_rewrites_protobuf_fields() {
     assert!(got.windows(5).any(|w| w == b"top x"));
     assert!(got.windows(7).any(|w| w == b"inner x"));
     assert_eq!(content_length, got.len());
+    let _ = std::fs::remove_file(&ca_path);
+}
+
+#[tokio::test]
+async fn mitm_h2_grpc_streaming_sends_first_message_before_end() {
+    let ca_path = tmp_ca("e2e_h2_grpc_stream.pem");
+    let (origin_port, _origin_key, _origin_accepts) = spawn_h2_origin().await;
+    let cfg = MitmConfig {
+        enabled: true,
+        ca_file: ca_path.clone(),
+        hostnames: vec!["grpc.test.local".into()],
+        rules: vec![rule(r"^https://grpc\.test\.local/grpc-stream", "body", "ad", "x")],
+        upstream_insecure: true,
+        body_limit: 4096,
+        ..Default::default()
+    };
+    let (_, _, tls) = start_h2_mitm(&ca_path, origin_port, cfg).await;
+    let (mut send, conn) = h2::client::handshake(tls).await.unwrap();
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+
+    let req = http::Request::builder()
+        .method("GET")
+        .uri("https://grpc.test.local/grpc-stream")
+        .body(())
+        .unwrap();
+    let (resp_fut, _req_body) = send.send_request(req, true).unwrap();
+    let resp = tokio::time::timeout(std::time::Duration::from_secs(5), resp_fut)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert!(resp.headers().get("content-length").is_none());
+    let mut body = resp.into_body();
+
+    // 源站首条消息后要停 1s 才发第二条：内核必须在 END_STREAM 之前就把首条改写下发。
+    let first = tokio::time::timeout(std::time::Duration::from_millis(400), body.data())
+        .await
+        .expect("首条 gRPC 消息必须流式到达，不能等整个响应结束")
+        .unwrap()
+        .unwrap();
+    assert!(
+        first.windows(5).any(|w| w == b"top x"),
+        "首条消息的字段应已改写: {:?}",
+        String::from_utf8_lossy(&first)
+    );
+    let _ = body.flow_control().release_capacity(first.len());
+
+    let mut rest = Vec::new();
+    while let Some(chunk) = body.data().await {
+        let chunk = chunk.unwrap();
+        let len = chunk.len();
+        rest.extend_from_slice(&chunk);
+        let _ = body.flow_control().release_capacity(len);
+    }
+    assert!(
+        rest.windows(6).any(|w| w == b"tail x"),
+        "第二条消息同样应改写: {:?}",
+        String::from_utf8_lossy(&rest)
+    );
     let _ = std::fs::remove_file(&ca_path);
 }
 
