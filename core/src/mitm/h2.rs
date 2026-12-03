@@ -574,7 +574,15 @@ async fn handle_stream(
             RewriteAction::Reject | RewriteAction::Reject200 | RewriteAction::RejectTinyGif
         )
     }) {
-        let grpc = is_grpc(req.headers());
+        // 三种 gRPC 形态的拒绝应答不同：原生走 trailers，web 把尾字段封进正文，
+        // web-text 再 base64。按同一个原生应答回复会把 web 客户端打断。
+        let grpc_kind = super::grpc::classify(
+            req.headers()
+                .get(http::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or(""),
+        );
+        let grpc = grpc_kind.is_some();
         let action = rule.action.clone();
         let path = http1_redact(
             req.uri()
@@ -583,10 +591,12 @@ async fn handle_stream(
                 .unwrap_or("/"),
         );
         let body = req.into_body();
-        if grpc {
-            send_grpc_reject(responder)?;
-        } else {
-            send_http_reject(responder, &action)?;
+        match grpc_kind {
+            Some(super::grpc::GrpcKind::Native) => send_grpc_reject(responder)?,
+            Some(kind @ (super::grpc::GrpcKind::WebProto | super::grpc::GrpcKind::WebText)) => {
+                send_grpc_web_reject(responder, kind)?
+            }
+            None => send_http_reject(responder, &action)?,
         }
         ctx.stats.mitm_rejected.fetch_add(1, Ordering::Relaxed);
         logging::info(
@@ -1379,6 +1389,11 @@ async fn copy_response(
         .unwrap_or("")
         .trim()
         .to_string();
+    // gRPC 的逐消息压缩由 grpc-encoding 声明，与 content-encoding 无关。
+    let grpc_encoding = header_str(&parts.headers, "grpc-encoding")
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
     let content_length =
         header_str(&parts.headers, "content-length").and_then(|v| v.trim().parse::<usize>().ok());
     let (header_ops, mut response_body_ops, deferred_rules) =
@@ -1426,12 +1441,18 @@ async fn copy_response(
         response_body_ops.clear();
     }
     let response_body_rewrite = !body_rules.is_empty() || !response_body_ops.is_empty();
-    let scripts_for_url = (binary_response_scripts || !grpc_body)
-        && state
-            .engine
-            .scripts
-            .has_phase(script_url, ScriptPhase::Response);
-    let response_scripts = !response_body_rewrite && scripts_for_url;
+    // 头脚本只看「这个 URL 有没有响应脚本」；能不能读正文是另一回事：
+    // gRPC 只有 binary-body-mode 脚本能读二进制帧，文本脚本读不了。
+    let scripts_for_url = state
+        .engine
+        .scripts
+        .has_phase(script_url, ScriptPhase::Response);
+    let script_can_read_body = if grpc_body {
+        binary_response_scripts
+    } else {
+        allow_loon_body
+    };
+    let response_scripts = !response_body_rewrite && scripts_for_url && script_can_read_body;
     let defer_until_body = deferred_rules && allow_loon_body;
     // 206 的正文与 Content-Range 绑定（脚本改字节数会让分段/续传拼错）：
     // 正文一律不进改写，响应头脚本仍照常执行。
@@ -1590,7 +1611,7 @@ async fn copy_response(
         .map_err(|e| format!("{}h2 响应 trailers 读取失败: {}", UPSTREAM_ERROR, e))?;
     let (mut new_body, mut changed, grpc_rewrite) = if grpc_body {
         // gRPC：帧头 + protobuf wire format 递归改写字符串字段；压缩帧不碰。
-        match super::grpc::rewrite_grpc_body(&raw, body_rules, limit) {
+        match super::grpc::rewrite_grpc_body(&raw, body_rules, limit, &grpc_encoding) {
             Some((body, changed)) => (body, changed, true),
             None => {
                 drop(rewrite_permit);
@@ -2271,6 +2292,44 @@ fn send_grpc_reject(responder: &mut Responder) -> Result<(), String> {
     );
     send.send_trailers(trailers)
         .map_err(|e| format!("h2 gRPC trailers 发送失败: {}", e))?;
+    Ok(())
+}
+
+/// gRPC-Web 拒绝：HTTP 200 + 正文里的 trailer 帧（0x80 + 长度 + 文本尾字段），
+/// web-text 再整体 base64。客户端按同一套 gRPC-Web 语义解析，不会当成坏帧。
+fn send_grpc_web_reject(
+    responder: &mut Responder,
+    kind: super::grpc::GrpcKind,
+) -> Result<(), String> {
+    let text = kind == super::grpc::GrpcKind::WebText;
+    let trailers = b"grpc-status: 7\r\ngrpc-message: blocked by NamuDNS\r\n";
+    let mut framed = Vec::with_capacity(trailers.len() + 5);
+    framed.push(0x80);
+    framed.extend_from_slice(&(trailers.len() as u32).to_be_bytes());
+    framed.extend_from_slice(trailers);
+    let body = if text {
+        super::http1::base64_encode(&framed)
+    } else {
+        framed
+    };
+    let ctype = if text {
+        "application/grpc-web-text+proto"
+    } else {
+        "application/grpc-web+proto"
+    };
+    let response = Response::builder()
+        .status(200)
+        .version(Version::HTTP_2)
+        .header("content-type", ctype)
+        .header("cache-control", "no-store")
+        .header("content-length", body.len().to_string())
+        .body(())
+        .map_err(|e| format!("h2 gRPC-Web 拒绝头构造失败: {}", e))?;
+    let mut send = responder.send(response, true)?;
+    if !body.is_empty() {
+        send.send_data(Bytes::from(body), true)
+            .map_err(|e| format!("h2 gRPC-Web 拒绝正文发送失败: {}", e))?;
+    }
     Ok(())
 }
 

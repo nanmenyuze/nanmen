@@ -15,12 +15,42 @@ use super::RewriteRule;
 
 const MAX_DEPTH: usize = 24;
 
+/// 三种 gRPC 传输形态的媒体类型。它们的拒绝应答与正文编码都不同：
+/// 原生 gRPC 用 HTTP/2 trailers 送 grpc-status；gRPC-Web 把尾字段封在正文里；
+/// gRPC-Web-Text 再整体 base64。混为一谈会把 web 客户端打断。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum GrpcKind {
+    Native,
+    WebProto,
+    WebText,
+}
+
+pub fn classify(content_type: &str) -> Option<GrpcKind> {
+    let ct = content_type.trim().to_ascii_lowercase();
+    if !ct.starts_with("application/grpc") {
+        return None;
+    }
+    if ct.starts_with("application/grpc-web-text") {
+        Some(GrpcKind::WebText)
+    } else if ct.starts_with("application/grpc-web") {
+        Some(GrpcKind::WebProto)
+    } else {
+        Some(GrpcKind::Native)
+    }
+}
+
+/// 原生与 web+proto 的正文都是 5 字节帧；web-text 是 base64，逐帧改写不适用。
+pub fn framed(kind: GrpcKind) -> bool {
+    matches!(kind, GrpcKind::Native | GrpcKind::WebProto)
+}
+
 /// 改写 gRPC 正文。返回 `(新正文, 是否有改动)`；
 /// 帧结构非法、protobuf 解析失败或输出超过 `limit` 时返回 `None`。
 pub fn rewrite_grpc_body(
     body: &[u8],
     rules: &[&RewriteRule],
     limit: usize,
+    encoding: &str,
 ) -> Option<(Vec<u8>, bool)> {
     if body.is_empty() {
         return Some((Vec::new(), false));
@@ -42,9 +72,10 @@ pub fn rewrite_grpc_body(
         let payload = &body[pos..pos + len];
         pos += len;
 
-        // 压缩帧不解析；flag 原样保留，避免误改压缩流。
+        // 压缩帧按 grpc-encoding 有界解压后改写、再按同一编码重新封帧；
+        // 未知编码或解压失败时保留原帧（不能整体回退，其它帧仍可改）。
         let (new_payload, payload_changed) = if flags & 1 != 0 {
-            (payload.to_vec(), false)
+            rewrite_compressed_frame(payload, rules, limit, encoding)?
         } else {
             rewrite_message(payload, rules, limit, 0)?
         };
@@ -60,6 +91,44 @@ pub fn rewrite_grpc_body(
         Some((out, true))
     } else {
         Some((body.to_vec(), false))
+    }
+}
+
+/// 压缩帧：只认 gzip（gRPC 事实标准）。解压有界，改写后重新压回；
+/// 任何一步失败都返回原帧，不影响同响应里的其它帧。
+fn rewrite_compressed_frame(
+    payload: &[u8],
+    rules: &[&RewriteRule],
+    limit: usize,
+    encoding: &str,
+) -> Option<(Vec<u8>, bool)> {
+    if !encoding.trim().eq_ignore_ascii_case("gzip") {
+        return Some((payload.to_vec(), false));
+    }
+    let Some(plain) = gunzip_limited(payload, limit) else {
+        return Some((payload.to_vec(), false));
+    };
+    let Some((rewritten, changed)) = rewrite_message(&plain, rules, limit, 0) else {
+        return Some((payload.to_vec(), false));
+    };
+    if !changed {
+        return Some((payload.to_vec(), false));
+    }
+    match super::http1::gzip_encode(&rewritten) {
+        Ok(gz) if gz.len() <= limit => Some((gz, true)),
+        _ => Some((payload.to_vec(), false)),
+    }
+}
+
+fn gunzip_limited(payload: &[u8], limit: usize) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let mut out = Vec::new();
+    let mut reader = flate2::read::GzDecoder::new(payload).take(limit.saturating_add(1) as u64);
+    reader.read_to_end(&mut out).ok()?;
+    if out.len() > limit {
+        None
+    } else {
+        Some(out)
     }
 }
 
@@ -186,19 +255,41 @@ fn rewrite_length_payload(
     if depth >= MAX_DEPTH || payload.is_empty() {
         return Some((payload.to_vec(), false));
     }
-    if let Ok(text) = std::str::from_utf8(payload) {
-        if is_textual(text) {
-            return match apply_body_rules_limited(text.as_bytes(), rules, limit) {
-                Some(v) => Some(v),
-                // 规则替换后超限，按未改处理，由整体路径决定是否回退。
-                None => Some((payload.to_vec(), false)),
-            };
-        }
+    if let Some(text) = textual_payload(payload) {
+        return match apply_body_rules_limited(text.as_bytes(), rules, limit) {
+            Some(v) => Some(v),
+            // 规则替换后超限，按未改处理，由整体路径决定是否回退。
+            None => Some((payload.to_vec(), false)),
+        };
     }
     match rewrite_message(payload, rules, limit, depth + 1) {
         Some(v) => Some(v),
         None => Some((payload.to_vec(), false)),
     }
+}
+
+/// 只有明确像文本的字段才套正文正则：
+/// - 2~4 字节的全 ASCII 字母数字串与 packed varint 无法区分（`[97,100]` 就是 "ad"），
+///   一律保留原字节；
+/// - 能完整解析成一条 protobuf 消息的 payload 优先按嵌套消息递归，不当文本。
+fn textual_payload(payload: &[u8]) -> Option<&str> {
+    let text = std::str::from_utf8(payload).ok()?;
+    if !is_textual(text) {
+        return None;
+    }
+    if payload.len() <= 4 && text.chars().all(|c| c.is_ascii_alphanumeric()) {
+        return None;
+    }
+    // 「能完整解析」本身不能证明是嵌套消息：任意 9 字节可打印文本都可能
+    // 恰好凑成一个定长字段（如 "ad second" → field12/fixed64）。
+    // 只有解出 length-delimited 字段才说明里面真有内层长度前缀——
+    // 那时必须走递归，否则文本替换会让内层长度与实际字节数脱节。
+    if let Some(fields) = parse_message(payload) {
+        if fields.iter().any(|f| f.prefix.is_some()) {
+            return None;
+        }
+    }
+    Some(text)
 }
 
 fn is_textual(text: &str) -> bool {
@@ -306,7 +397,7 @@ mod tests {
         let rule = body_rule("ad", "x");
         let rules = [&rule];
         let body = frame(&msg);
-        let (out, changed) = rewrite_grpc_body(&body, &rules, 4096).unwrap();
+        let (out, changed) = rewrite_grpc_body(&body, &rules, 4096, "gzip").unwrap();
         assert!(changed);
         let payload = &out[5..];
         let fields = parse_message(payload).unwrap();
@@ -326,7 +417,7 @@ mod tests {
         body.extend_from_slice(&raw[1..]);
         let rule = body_rule("ad", "x");
         let rules = [&rule];
-        let (out, changed) = rewrite_grpc_body(&body, &rules, 4096).unwrap();
+        let (out, changed) = rewrite_grpc_body(&body, &rules, 4096, "gzip").unwrap();
         assert!(!changed);
         assert_eq!(out, body);
     }
@@ -336,40 +427,104 @@ mod tests {
         let rule = body_rule("ad", "x");
         let rules = [&rule];
         let bad = vec![0u8, 0, 0, 0, 9, 1];
-        assert!(rewrite_grpc_body(&bad, &rules, 4096).is_none());
+        assert!(rewrite_grpc_body(&bad, &rules, 4096, "gzip").is_none());
         let mut body = frame(&field_str(1, "ad"));
         body.truncate(body.len() - 1);
-        assert!(rewrite_grpc_body(&body, &rules, 4096).is_none());
+        assert!(rewrite_grpc_body(&body, &rules, 4096, "gzip").is_none());
     }
 
     #[test]
     fn multiple_messages_keep_frame_boundaries() {
         let rule = body_rule("ad", "x");
         let rules = [&rule];
-        let mut body = frame(&field_str(1, "ad1"));
-        body.extend_from_slice(&frame(&field_str(1, "ad2")));
-        let (out, changed) = rewrite_grpc_body(&body, &rules, 4096).unwrap();
+        let mut body = frame(&field_str(1, "ad first"));
+        body.extend_from_slice(&frame(&field_str(1, "ad second")));
+        let (out, changed) = rewrite_grpc_body(&body, &rules, 4096, "gzip").unwrap();
         assert!(changed);
-        assert_eq!(out.len(), 18);
         let mut pos = 0;
-        for i in 0..2u8 {
+        for i in 0..2 {
+            let expect: &[u8] = if i == 0 { b"x first" } else { b"x second" };
             assert_eq!(out[pos], 0);
             let len = u32::from_be_bytes([out[pos + 1], out[pos + 2], out[pos + 3], out[pos + 4]])
                 as usize;
+            let mut want = vec![10u8, expect.len() as u8];
+            want.extend_from_slice(expect);
             assert_eq!(
                 &out[pos + 5..pos + 5 + len],
-                &[10, 2, b'x', b'1' + i],
-                "帧边界应保留，字段值应依次改成 x1/x2"
+                &want[..],
+                "帧边界应保留，字段值应依次改成 x first / x second"
             );
             pos += 5 + len;
         }
         assert_eq!(pos, out.len());
+        assert_eq!(out.len(), 14 + 15);
+    }
+
+    #[test]
+    fn classifies_grpc_transport_flavors() {
+        assert_eq!(classify("application/grpc"), Some(GrpcKind::Native));
+        assert_eq!(classify("application/grpc+proto"), Some(GrpcKind::Native));
+        assert_eq!(classify("application/grpc-web+proto"), Some(GrpcKind::WebProto));
+        assert_eq!(classify("application/grpc-web-text"), Some(GrpcKind::WebText));
+        assert_eq!(classify("text/plain"), None);
+    }
+
+    #[test]
+    fn packed_varints_are_not_rewritten_as_text() {
+        // packed int32 [97,100] 的字节恰好是 "ad"：不能当字符串套正则。
+        let rule = body_rule("ad", "x");
+        let rules = [&rule];
+        let mut msg = Vec::new();
+        let mut packed = varint(1u64 << 3 | 2);
+        packed.extend_from_slice(&varint(2));
+        packed.extend_from_slice(&[97, 100]);
+        msg.extend_from_slice(&packed);
+        let body = frame(&msg);
+        let (out, changed) = rewrite_grpc_body(&body, &rules, 4096, "").unwrap();
+        assert!(!changed, "打包整数必须原样保留");
+        assert_eq!(out, body);
+    }
+
+    #[test]
+    fn nested_length_is_recomputed_after_shrink() {
+        // 内层 "ad segment"(10) → "x segment"(9)，外层 length-delimited 必须重算。
+        let inner = field_str(1, "ad segment");
+        let mut outer = varint(2u64 << 3 | 2);
+        outer.extend_from_slice(&varint(inner.len() as u64));
+        outer.extend_from_slice(&inner);
+        let body = frame(&outer);
+        let rule = body_rule("ad", "x");
+        let (out, changed) = rewrite_grpc_body(&body, &[&rule], 4096, "").unwrap();
+        assert!(changed);
+        let fields = parse_message(&out[5..]).unwrap();
+        assert_eq!(fields.len(), 1);
+        // 内层完整字段 = tag + len + "x segment" = 11，外层长度必须跟着变成 11。
+        assert_eq!(fields[0].payload.len(), 11, "外层长度应重算为 11");
+        let inner2 = parse_message(&fields[0].payload).unwrap();
+        assert_eq!(inner2[0].payload, b"x segment");
+    }
+
+    #[test]
+    fn gzip_compressed_message_is_decoded_rewritten_and_reframed() {
+        let plain = field_str(1, "ad segment");
+        let gz = super::super::http1::gzip_encode(&plain).unwrap();
+        let mut body = vec![1u8];
+        body.extend_from_slice(&(gz.len() as u32).to_be_bytes());
+        body.extend_from_slice(&gz);
+        let rule = body_rule("ad", "x");
+        let (out, changed) = rewrite_grpc_body(&body, &[&rule], 1 << 20, "gzip").unwrap();
+        assert!(changed);
+        assert_eq!(out[0] & 1, 1, "压缩标志保留");
+        let len = u32::from_be_bytes([out[1], out[2], out[3], out[4]]) as usize;
+        let decoded = gunzip_limited(&out[5..5 + len], 4096).unwrap();
+        let fields = parse_message(&decoded).unwrap();
+        assert_eq!(fields[0].payload, b"x segment");
     }
 
     #[test]
     fn rejects_output_over_limit() {
         let rule = body_rule("ad", "a much longer replacement");
         let rules = [&rule];
-        assert!(rewrite_grpc_body(&frame(&field_str(1, "ad")), &rules, 8).is_none());
+        assert!(rewrite_grpc_body(&frame(&field_str(1, "ad")), &rules, 8, "gzip").is_none());
     }
 }

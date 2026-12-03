@@ -2268,7 +2268,32 @@ where
         // 先按方向补写，再进入纯字节双向复制。
         let client_early = std::mem::take(&mut cio.buf);
         let upstream_early = std::mem::take(&mut up.buf);
-        if ws_plan.active {
+        // 请求与响应都必须确认 `Upgrade: websocket`：只凭 101 就套 WS 帧规则
+        // 会把 h2c 等其它升级协议的字节当成 WS 帧解析。
+        let ws_confirmed = http1::is_websocket_upgrade(&req.headers)
+            && http1::is_websocket_upgrade_response(&head.headers);
+        if ws_plan.block && ws_confirmed {
+            // 拦截不消耗改写名额：名额满时命中 ws-block 的连接仍要收到 1008。
+            logging::info(
+                "mitm",
+                format!(
+                    "#{} MITM {} {} -> WebSocket 拦截",
+                    conn_id,
+                    host,
+                    http1::redact_path(&req.path)
+                ),
+            );
+            ws::relay(
+                &mut cio.stream,
+                &mut up.stream,
+                &client_early,
+                &upstream_early,
+                ws_plan,
+            )
+            .await?;
+            return Ok(false);
+        }
+        if ws_plan.active && ws_confirmed {
             // WebSocket 长连接有独立并发闸，不占 h2 短正文改写的 2 条预算。
             let permit = state.ws_slots.clone().try_acquire_owned().ok();
             if let Some(_permit) = permit {

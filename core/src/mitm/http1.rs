@@ -497,6 +497,23 @@ pub fn is_upgrade_request(headers: &Headers) -> bool {
             .unwrap_or(false)
 }
 
+/// 请求侧是否真的是 WebSocket 升级：只有 `Upgrade: websocket` 才允许启用
+/// WebSocket 帧规则；其他 Upgrade 协议（h2c、自定义协议）字节原样透传。
+pub fn is_websocket_upgrade(headers: &Headers) -> bool {
+    is_upgrade_request(headers)
+        && get_header(headers, "upgrade")
+            .map(|v| v.trim().eq_ignore_ascii_case("websocket"))
+            .unwrap_or(false)
+}
+
+/// 响应侧同样的确认：`101` 只证明切换成功，切换到的必须是 websocket。
+pub fn is_websocket_upgrade_response(headers: &Headers) -> bool {
+    is_upgrade_response(headers)
+        && get_header(headers, "upgrade")
+            .map(|v| v.trim().eq_ignore_ascii_case("websocket"))
+            .unwrap_or(false)
+}
+
 /// 是否是 101 Switching Protocols 响应。
 pub fn is_upgrade_response(headers: &Headers) -> bool {
     get_header(headers, "upgrade").is_some()
@@ -827,6 +844,30 @@ pub fn strip_unsupported_accept_encoding(value: &str) -> String {
     } else {
         kept.join(", ")
     }
+}
+
+/// 标准 base64（带 `=` 补位）：gRPC-Web-Text 的正文就是 base64 后的帧流。
+pub fn base64_encode(data: &[u8]) -> Vec<u8> {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = Vec::with_capacity(data.len().div_ceil(3) * 4);
+    for chunk in data.chunks(3) {
+        let b0 = chunk[0];
+        let b1 = chunk.get(1).copied().unwrap_or(0);
+        let b2 = chunk.get(2).copied().unwrap_or(0);
+        out.push(TABLE[(b0 >> 2) as usize]);
+        out.push(TABLE[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize]);
+        if chunk.len() > 1 {
+            out.push(TABLE[(((b1 & 0x0f) << 2) | (b2 >> 6)) as usize]);
+        } else {
+            out.push(b'=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(b2 & 0x3f) as usize]);
+        } else {
+            out.push(b'=');
+        }
+    }
+    out
 }
 
 pub fn gzip_encode(body: &[u8]) -> io::Result<Vec<u8>> {

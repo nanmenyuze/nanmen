@@ -416,7 +416,9 @@ impl Relay {
                     out.write_all(&raw).await?;
                 }
                 self.msg = None;
-                self.passthrough = true;
+                // 直通只持续到当前消息的 FIN：超限帧本身就是末帧时必须立即恢复，
+                // 否则下一条小消息的首帧还会被当成残留直通，漏掉一次改写。
+                self.passthrough = !frame.fin;
                 continue;
             }
             if !frame.fin {
