@@ -76,4 +76,17 @@ SO_ARM64="$(sha256sum "$ROOT/app/src/main/jniLibs/arm64-v8a/libnanmen_core.so" |
 SO_ARM32="$(sha256sum "$ROOT/app/src/main/jniLibs/armeabi-v7a/libnanmen_core.so" | cut -d' ' -f1)"
 [ -n "$VER" ] && printf '%s\n%s\n%s\n%s\n%s\n' \
   "$VER" "$SRC_HASH" "$CARGO_HASH" "$SO_ARM64" "$SO_ARM32" > "$ROOT/app/src/main/jniLibs/kernel_version.txt"
+# JNI 导出符号必须真的落在 .so 里：`#[no_mangle]` 错放到别的静态变量上时，
+# 函数会被 Rust 改名成内部符号，Java 侧只拿到 UnsatisfiedLinkError 或空结果。
+EXPECTED="$(grep -o 'Java_com_namu_dns_NativeCore_native[A-Za-z0-9_]*' "$ROOT/core/src/lib.rs" | sort -u)"
+for SO in "$ROOT/app/src/main/jniLibs/arm64-v8a/libnanmen_core.so" "$ROOT/app/src/main/jniLibs/armeabi-v7a/libnanmen_core.so"; do
+  for SYM in $EXPECTED; do
+    nm -D --defined-only "$SO" 2>/dev/null | grep -qw "$SYM" || {
+      echo "ERROR: $SO 缺少 JNI 导出 $SYM" >&2
+      exit 1
+    }
+  done
+done
+echo "jni exports ok: $(printf '%s\n' $EXPECTED | wc -l) 个符号 × 2 ABI"
+
 echo "native libs updated: $VER"

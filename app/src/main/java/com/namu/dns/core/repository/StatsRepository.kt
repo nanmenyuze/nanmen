@@ -38,10 +38,10 @@ interface StatsSource {
     fun read(): StatsData
 }
 
-/** App 前后台标志：由 MainActivity onStart/onStop 驱动，供统计轮询自适应。
- *  默认 true（进程刚起、UI 未上报时按前台对待，避免漏刷）。 */
+/** App 前后台标志：由 MainActivity onStart/onStop 驱动，供统计/日志/命中/通知自适应。
+ *  默认 false = 后台档：开机自启 VPN、一直没打开主界面时（UI 从未上报）不能按前台频率轮询。 */
 object AppForeground {
-    val state = MutableStateFlow(true)
+    val state = MutableStateFlow(false)
 }
 
 object NativeStatsSource : StatsSource {

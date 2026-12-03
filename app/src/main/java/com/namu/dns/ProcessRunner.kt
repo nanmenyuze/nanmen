@@ -14,12 +14,22 @@ internal object ProcessRunner {
         val exitCode: Int,
         val output: String,
         val timedOut: Boolean,
+        /** 进程根本没起来（su 不存在、exec 被拒），与「起来了但失败」要分开。 */
+        val spawnFailed: Boolean = false,
     )
 
     fun run(command: List<String>, timeoutMs: Long): Result {
-        val process = ProcessBuilder(command)
-            .redirectErrorStream(true)
-            .start()
+        val process = try {
+            ProcessBuilder(command)
+                .redirectErrorStream(true)
+                .start()
+        } catch (e: IOException) {
+            // 无 root 设备上 su 不存在时 start() 直接抛。之前这里让异常穿透到
+            // 轮询线程的 catch，绕过失败计数，于是每 2 秒重试一次。
+            return Result(-1, e.message ?: "启动失败", timedOut = false, spawnFailed = true)
+        } catch (e: SecurityException) {
+            return Result(-1, e.message ?: "启动被拒", timedOut = false, spawnFailed = true)
+        }
         process.outputStream.close()
 
         val output = StringBuffer()

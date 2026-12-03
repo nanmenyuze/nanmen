@@ -382,7 +382,7 @@ impl ScriptEngine {
 
     /// 脚本当前是否启用。静态 `enable=false` 编译期已剔除，这里只处理
     /// `enable=${name}`：按运行期参数值求值，拨开关后下一次请求即生效。
-    fn rule_enabled(&self, rule: &CompiledScriptRule) -> bool {
+    pub fn rule_enabled(&self, rule: &CompiledScriptRule) -> bool {
         if rule.enable_param.is_empty() {
             return true;
         }
@@ -431,7 +431,7 @@ impl ScriptEngine {
         phase: ScriptPhase,
         message: &ScriptMessage,
     ) -> Vec<&CompiledScriptRule> {
-        self.hits_with_context(url, phase, message, &[], true)
+        self.hits_with_context(url, phase, message, &[], &[], true, true)
     }
 
     pub(crate) fn hits_with_context(
@@ -440,6 +440,8 @@ impl ScriptEngine {
         phase: ScriptPhase,
         message: &ScriptMessage,
         request_headers: &[(String, String)],
+        request_body: &[u8],
+        request_body_known: bool,
         body_known: bool,
     ) -> Vec<&CompiledScriptRule> {
         let request = phase == ScriptPhase::Request;
@@ -454,7 +456,11 @@ impl ScriptEngine {
                 request_headers
             },
             response_headers: if response { &message.headers } else { &[] },
-            request_body: if request { message.body_bytes() } else { &[] },
+            request_body: if request {
+                message.body_bytes()
+            } else {
+                request_body
+            },
             response_body: if response { message.body_bytes() } else { &[] },
             ..Default::default()
         };
@@ -467,7 +473,7 @@ impl ScriptEngine {
                     && self.match_condition(
                         rule,
                         &context,
-                        request && body_known,
+                        if request { body_known } else { request_body_known },
                         response && body_known,
                     ) == Some(true)
             })
@@ -538,6 +544,17 @@ impl ScriptEngine {
         })
     }
 
+    /// 响应阶段的条件是否要读请求正文；有就在请求转发的同一趟把正文留下，
+    /// 否则响应条件只能拿到空串走兜底。
+    pub fn needs_request_body_for_response(&self, url: &str) -> bool {
+        self.hits(url, ScriptPhase::Response).iter().any(|r| {
+            r.cond
+                .as_ref()
+                .map(|c| c.needs_request_body())
+                .unwrap_or(false)
+        })
+    }
+
     /// 该 URL 的响应阶段是否有规则要读正文；有就必须绕开源站缓存校验。
     pub fn needs_response_body(&self, url: &str) -> bool {
         self.hits(url, ScriptPhase::Response).iter().any(|r| {
@@ -547,6 +564,46 @@ impl ScriptEngine {
                     .as_ref()
                     .map(|c| c.needs_response_body())
                     .unwrap_or(false)
+        })
+    }
+
+    /// 响应正文脚本是否「仍可能命中」：先用已知的请求侧条件排除确定不命中的规则。
+    /// 用于决定要不要为拿正文而绕开源站缓存校验（摘 If-None-Match）：
+    /// 一条只在 POST 条件下才命中的脚本，不该让所有 GET 的 304 变成 200 全量重传。
+    pub fn response_body_possible(
+        &self,
+        url: &str,
+        method: &str,
+        request_headers: &[(String, String)],
+        request_body: &[u8],
+        request_body_known: bool,
+    ) -> bool {
+        self.hits(url, ScriptPhase::Response).iter().any(|rule| {
+            let needs = rule.requires_body
+                || rule.binary_body_mode
+                || rule
+                    .cond
+                    .as_ref()
+                    .map(|c| c.needs_response_body())
+                    .unwrap_or(false);
+            if !needs {
+                return false;
+            }
+            let Some(cond) = rule.cond.as_ref() else {
+                return true;
+            };
+            let ctx = crate::mitm::loon::LoonMatch {
+                url,
+                method,
+                request_headers,
+                request_body,
+                ..Default::default()
+            };
+            // 只有「确定不命中」才算排除；未知（依赖响应侧）仍按需要正文处理。
+            !matches!(
+                cond.matches_available(&ctx, request_body_known, false),
+                Some(false)
+            )
         })
     }
 
@@ -901,9 +958,32 @@ fn value_string(v: &Value<'_>) -> Option<String> {
 }
 
 fn object_headers(obj: &Object<'_>) -> Vec<(String, String)> {
-    obj.props::<String, String>()
-        .filter_map(|p| p.ok())
-        .collect()
+    // 同名多值头（Set-Cookie 最常见）注入时是数组，读回必须展开成多条；
+    // 只按 String 读会把数组整个跳过，脚本原样返回也会丢掉多值。
+    let mut out = Vec::new();
+    for prop in obj.props::<String, Value>() {
+        let Ok((name, value)) = prop else { continue };
+        if let Some(arr) = value.as_array() {
+            for item in arr.iter::<Value>() {
+                if let Ok(item) = item {
+                    if let Some(text) = value_string(&item) {
+                        out.push((name.clone(), text));
+                    } else if let Some(bytes) = value_bytes(&item) {
+                        if let Ok(text) = String::from_utf8(bytes) {
+                            out.push((name.clone(), text));
+                        }
+                    }
+                }
+            }
+        } else if let Some(text) = value_string(&value) {
+            out.push((name, text));
+        } else if let Some(bytes) = value_bytes(&value) {
+            if let Ok(text) = String::from_utf8(bytes) {
+                out.push((name, text));
+            }
+        }
+    }
+    out
 }
 
 fn object_string(obj: &Object<'_>, key: &str) -> Option<String> {
@@ -1068,11 +1148,45 @@ fn js_request<'js>(
         obj.set("body", msg.body.clone())?;
     }
     let headers = Object::new(ctx.clone())?;
-    for (k, v) in &msg.headers {
-        headers.set(k.as_str(), v.as_str())?;
-    }
+    js_set_headers(ctx, &headers, &msg.headers)?;
     obj.set("headers", headers)?;
     Ok(obj)
+}
+
+/// 把脚本消息里的头注入 JS 对象：同名多值必须用数组，
+/// 否则对象键唯一会只剩最后一条（脚本没改任何头，回写时也会把源站两条 Set-Cookie 覆盖成一条）。
+fn js_set_headers<'js>(
+    ctx: &rquickjs::Ctx<'js>,
+    target: &Object<'js>,
+    headers: &[(String, String)],
+) -> rquickjs::Result<()> {
+    let mut order: Vec<String> = Vec::new();
+    let mut grouped: HashMap<String, Vec<String>> = HashMap::new();
+    for (name, value) in headers {
+        let key = name.to_ascii_lowercase();
+        if !grouped.contains_key(&key) {
+            order.push(key.clone());
+        }
+        grouped.entry(key).or_default().push(value.clone());
+    }
+    for key in order {
+        let values = grouped.remove(&key).unwrap_or_default();
+        let display = headers
+            .iter()
+            .find(|(n, _)| n.eq_ignore_ascii_case(&key))
+            .map(|(n, _)| n.clone())
+            .unwrap_or(key);
+        if values.len() == 1 {
+            target.set(display.as_str(), values[0].as_str())?;
+        } else {
+            let arr = rquickjs::Array::new(ctx.clone())?;
+            for (i, v) in values.iter().enumerate() {
+                arr.set(i, v.as_str())?;
+            }
+            target.set(display.as_str(), arr)?;
+        }
+    }
+    Ok(())
 }
 
 fn js_response<'js>(
@@ -1092,9 +1206,7 @@ fn js_response<'js>(
         obj.set("body", msg.body.clone())?;
     }
     let headers = Object::new(ctx.clone())?;
-    for (k, v) in &msg.headers {
-        headers.set(k.as_str(), v.as_str())?;
-    }
+    js_set_headers(ctx, &headers, &msg.headers)?;
     obj.set("headers", headers)?;
     Ok(obj)
 }
@@ -3161,6 +3273,8 @@ mod body_known_tests {
             ScriptPhase::Response,
             &m,
             &[],
+            &[],
+            true,
             false,
         );
         let names: Vec<_> = unknown.iter().map(|r| r.name.as_str()).collect();
@@ -3171,8 +3285,110 @@ mod body_known_tests {
             ScriptPhase::Response,
             &m,
             &[],
+            &[],
+            true,
             true,
         );
         assert_eq!(known.len(), 2);
+    }
+}
+
+#[cfg(test)]
+mod multi_value_header_tests {
+    use super::*;
+
+    /// 注入 → 脚本原样返回 → 读回：两条 Set-Cookie 必须一条不少。
+    /// 之前用对象注入（键唯一）只剩最后一条，脚本一个字没改也会把多值头覆盖掉。
+    #[test]
+    fn multi_value_headers_survive_js_roundtrip() {
+        let rt = Runtime::new().expect("runtime");
+        let ctx = Context::full(&rt).expect("ctx");
+        ctx.with(|ctx| {
+            let obj = Object::new(ctx.clone()).expect("obj");
+            let headers = vec![
+                ("Set-Cookie".to_string(), "a=1; Path=/".to_string()),
+                ("Set-Cookie".to_string(), "b=2; Path=/".to_string()),
+                ("Content-Type".to_string(), "text/html".to_string()),
+            ];
+            js_set_headers(&ctx, &obj, &headers).expect("注入头");
+            // 单值头仍是字符串，脚本按原样读得到。
+            let ct: String = obj.get("Content-Type").expect("content-type");
+            assert_eq!(ct, "text/html");
+            let back = object_headers(&obj);
+            let cookies: Vec<_> = back
+                .iter()
+                .filter(|(k, _)| k.eq_ignore_ascii_case("set-cookie"))
+                .map(|(_, v)| v.as_str())
+                .collect();
+            assert_eq!(cookies, vec!["a=1; Path=/", "b=2; Path=/"]);
+        });
+    }
+}
+
+mod request_body_for_response_tests {
+    use super::*;
+
+    fn engine() -> ScriptEngine {
+        let conf = ScriptRuleConf {
+            name: "resp-req-body".into(),
+            phase: "response".into(),
+            pattern: r"^https://api\.example\.com/".into(),
+            condition: "${request.body} ~= /hello/".into(),
+            source: "$done({ headers: { 'X-Hit': '1' } });".into(),
+            ..Default::default()
+        };
+        ScriptEngine::from_config(&[conf], "")
+    }
+
+    fn msg() -> ScriptMessage {
+        ScriptMessage {
+            url: "https://api.example.com/v1".into(),
+            method: "POST".into(),
+            status: 200,
+            headers: Vec::new(),
+            body: String::new(),
+            body_bytes: Some(Vec::new()),
+        }
+    }
+
+    /// 响应条件读请求正文：转发阶段留下的正文必须参与求值，而不是走兜底。
+    #[test]
+    fn response_condition_reads_request_body() {
+        let engine = engine();
+        assert!(engine.needs_request_body_for_response("https://api.example.com/v1"));
+
+        let hit = engine.hits_with_context(
+            "https://api.example.com/v1",
+            ScriptPhase::Response,
+            &msg(),
+            &[],
+            b"hello",
+            true,
+            true,
+        );
+        assert_eq!(hit.len(), 1, "请求正文命中时条件必须为真");
+
+        let miss = engine.hits_with_context(
+            "https://api.example.com/v1",
+            ScriptPhase::Response,
+            &msg(),
+            &[],
+            b"other",
+            true,
+            true,
+        );
+        assert!(miss.is_empty(), "正文不匹配时条件必须为假");
+
+        // 正文未读取：条件无法判定，不能当成命中。
+        let unknown = engine.hits_with_context(
+            "https://api.example.com/v1",
+            ScriptPhase::Response,
+            &msg(),
+            &[],
+            &[],
+            false,
+            true,
+        );
+        assert!(unknown.is_empty(), "正文未读取时不能按空正文求值");
     }
 }

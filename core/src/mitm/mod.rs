@@ -56,6 +56,10 @@ pub const BODY_PASSTHROUGH_LIMIT: usize = 8 * 1024 * 1024;
 pub enum BodyBypass {
     NonText,
     TooLarge,
+    /// 事件流（SSE 等）：逐条推送的长连接，缓冲到结束等于扣住首条消息。
+    EventStream,
+    /// 206 分段响应：正文必须与 Content-Range 一致，不能进改写。
+    PartialContent,
 }
 
 /// 大响应提前直通判定（纯函数，便于单测）。
@@ -295,6 +299,9 @@ impl MitmState {
             script_slots: Arc::new(tokio::sync::Semaphore::new(4)),
             ws_slots: Arc::new(tokio::sync::Semaphore::new(8)),
             script_pool: Arc::new(ScriptWorkerPool::new(script_workers)),
+            // 空闲回收任务不在这里挂：MitmState 可能在无 tokio 上下文的同步路径构造，
+            // Handle::try_current() 拿不到运行时，池超期也不会关连接。改由
+            // nativeStart 在 VPN 运行时里挂（随 shutdown 退出）。
             pool: Arc::new(pool::MitmPool::new(
                 cfg.pool_enabled,
                 cfg.pool_idle_secs,
@@ -363,7 +370,7 @@ impl MitmState {
         url: &str,
         message: &ScriptMessage,
     ) -> ScriptBatchResult {
-        self.run_scripts_with_context(phase, url, message, None, true)
+        self.run_scripts_with_context(phase, url, message, None, true, true)
             .await
     }
 
@@ -373,16 +380,29 @@ impl MitmState {
         url: &str,
         message: &ScriptMessage,
         request: Option<ScriptMessage>,
+        request_body_known: bool,
         body_known: bool,
     ) -> ScriptBatchResult {
         let request_headers = request
             .as_ref()
             .map(|request| request.headers.as_slice())
             .unwrap_or_default();
+        let request_body: &[u8] = request
+            .as_ref()
+            .map(|request| request.body_bytes())
+            .unwrap_or(&[]);
         let mut hits: Vec<_> = self
             .engine
             .scripts
-            .hits_with_context(url, phase, message, request_headers, body_known)
+            .hits_with_context(
+                url,
+                phase,
+                message,
+                request_headers,
+                request_body,
+                request_body_known,
+                body_known,
+            )
             .into_iter()
             .cloned()
             .map(|mut r| {
@@ -551,8 +571,16 @@ impl MitmState {
     ) -> bool {
         let msg_in = response_script_message(url, method, status, headers, &[]);
         let request = request_script_message(url, req, request_body.unwrap_or_default());
+        let body_known = request_body.is_some();
         let batch = self
-            .run_scripts_with_context(ScriptPhase::Response, url, &msg_in, Some(request), false)
+            .run_scripts_with_context(
+                ScriptPhase::Response,
+                url,
+                &msg_in,
+                Some(request),
+                body_known,
+                false,
+            )
             .await;
         if !batch.errors.is_empty() {
             logging::warn(
@@ -1255,6 +1283,29 @@ where
             );
             return Ok(None);
         }
+        http1::BodyKind::Chunked => {
+            // chunked 不能用「读到超限就报错」：先把原始字节读进缓冲再判断，
+            // 超限时原样回填、按原始上传继续转发，规则只跳过改写。
+            let (wire, remainder) = cio.read_chunked_raw_limit(limit).await?;
+            let body = if remainder.is_none() {
+                http1::decode_chunked(&wire)
+            } else {
+                None
+            };
+            let mut wire = wire;
+            wire.append(&mut cio.buf);
+            cio.buf = wire;
+            match body {
+                Some(b) => b,
+                None => {
+                    logging::info(
+                        "mitm",
+                        format!("请求体超过改写上限 {} 字节（chunked），按原始上传转发", limit),
+                    );
+                    return Ok(None);
+                }
+            }
+        }
         _ => http1::read_body_limited(cio, original_kind, limit).await?,
     };
     let (body, changed) = if let Some(mock) = &plan.request_mock {
@@ -1699,15 +1750,50 @@ pub async fn handle<S>(
             }
             continue;
         }
-        let mut buffered_body = match prepare_request_body(
-            &mut cio,
-            &mut req,
-            &plan,
-            state.engine.body_limit,
-            script_needs_body,
-        )
-        .await
-        {
+        // 响应阶段的条件若要读请求正文，必须在转发这趟就把正文留下：
+        // 否则响应条件只能看空串，Loon 与 Script 条件都会走兜底。
+        let response_needs_request_body = plan
+            .response_rules
+            .iter()
+            .any(|(rule, _)| {
+                rule.cond
+                    .as_ref()
+                    .map(|c| c.needs_request_body())
+                    .unwrap_or(false)
+            })
+            || state
+                .engine
+                .scripts
+                .needs_request_body_for_response(&script_url);
+        // 只有真正的改写（mock / Loon 正文改写）才必须拿到完整正文。
+        // 请求脚本或响应条件「想读」正文时只做有界预览：长度已知且不超限才整体读，
+        // chunked/超限一律不读、按原始上传流式转发——绝不因为读不完就回 413。
+        let must_rewrite = plan.request_mock.is_some() || !plan.request_body_ops.is_empty();
+        let mut preview_body: Option<Vec<u8>> = None;
+        let mut buffered_body = if !must_rewrite {
+            let peekable = req.body == http1::BodyKind::None
+                || matches!(req.body, http1::BodyKind::Length(n) if n as usize <= state.engine.body_limit);
+            if peekable && (script_needs_body || response_needs_request_body) {
+                preview_body = preview_h1_request_body(
+                    &mut cio,
+                    &mut req,
+                    state.engine.body_limit,
+                )
+                .await
+                .ok()
+                .flatten();
+            }
+            None
+        } else {
+            match prepare_request_body(
+                &mut cio,
+                &mut req,
+                &plan,
+                state.engine.body_limit,
+                true,
+            )
+            .await
+            {
             Ok(v) => v,
             Err(e) => {
                 logging::warn("mitm", format!("#{} 请求体改写失败: {}", conn_id, e));
@@ -1728,10 +1814,16 @@ pub async fn handle<S>(
                 let _ = cio.stream.flush().await;
                 break;
             }
+            }
         };
         if request_scripts {
-            let body_available = req.body == http1::BodyKind::None || buffered_body.is_some();
-            let body_now = buffered_body.as_deref().unwrap_or(&[]);
+            let body_available = req.body == http1::BodyKind::None
+                || buffered_body.is_some()
+                || preview_body.is_some();
+            let body_now = buffered_body
+                .as_deref()
+                .or(preview_body.as_deref())
+                .unwrap_or(&[]);
             let msg_in = request_script_message(&script_url, &req, body_now);
             let batch = state
                 .run_scripts_with_context(
@@ -1739,6 +1831,7 @@ pub async fn handle<S>(
                     &script_url,
                     &msg_in,
                     None,
+                    body_available,
                     body_available,
                 )
                 .await;
@@ -1832,7 +1925,7 @@ pub async fn handle<S>(
             &state,
             &mut req,
             &body_rules,
-            buffered_body.as_deref(),
+            buffered_body.as_deref().or(preview_body.as_deref()),
             &plan,
             conn_id,
         )
@@ -2172,9 +2265,21 @@ where
         Framing::Length(n) => Some(n as usize),
         _ => None,
     };
+    // 事件流必须逐块转发：把 SSE 正文缓冲到连接结束，等于让客户端到最后才
+    // 收到第一条消息（只加响应头的脚本也会命中这条路径）。
+    let event_stream = ctype.contains("text/event-stream");
+    // 206 的正文与 Content-Range 绑定：改字节数会让分段/续传拼错，
+    // 只保留原始字节，头脚本仍可跑。
+    let partial_content = head.status == 206;
     // 响应头已经改写，正文不必进缓冲：非文本大响应/超过 2 MiB 的正文直接透传。
     // 先 flush 已写出的头，再 pipe 剩余字节，保证 chunked 前缀不丢。
-    let early_bypass = if has_body_work && framing != Framing::None {
+    let early_bypass = if (event_stream || partial_content) && framing != Framing::None {
+        Some(if event_stream {
+            BodyBypass::EventStream
+        } else {
+            BodyBypass::PartialContent
+        })
+    } else if has_body_work && framing != Framing::None {
         body_bypass_reason(text_like, binary_response_scripts, content_length, limit)
     } else {
         None
@@ -2191,6 +2296,8 @@ where
                 match reason {
                     BodyBypass::NonText => "非文本",
                     BodyBypass::TooLarge => "超过 2MiB",
+                    BodyBypass::EventStream => "事件流",
+                    BodyBypass::PartialContent => "206 分段",
                 },
                 content_length
                     .map(|n| n.to_string())
@@ -2391,6 +2498,7 @@ where
                 let mut status_out = head.status;
                 let mut headers_out = resp_headers.clone();
                 let mut body_out = new_body;
+                let mut body_changed = body_changed;
                 let mut script_changed = false;
                 if body_rules.is_empty() && response_body_ops.is_empty() && scripts_for_url {
                     let msg_in = response_script_message(
@@ -2402,12 +2510,15 @@ where
                     );
                     let request =
                         request_script_message(&script_url, req, buffered_body.unwrap_or_default());
+                    let request_body_known =
+                        buffered_body.is_some() || req.body == http1::BodyKind::None;
                     let batch = state
                         .run_scripts_with_context(
                             ScriptPhase::Response,
                             &script_url,
                             &msg_in,
                             Some(request),
+                            request_body_known,
                             true,
                         )
                         .await;
@@ -2434,14 +2545,22 @@ where
                             );
                         } else {
                             let body_bytes = batch.message.body_bytes().to_vec();
+                            // 脚本改正文同样算正文变化：ETag 必须跟着失效，
+                            // 否则客户端拿旧校验值换回旧正文。
+                            if body_bytes != body_out {
+                                body_changed = true;
+                            }
+                            // 脚本头是键值视图，同名多值会被折叠：只写脚本真正改过的字段，
+                            // 没动的 Set-Cookie 等必须保留源站全部条目。
+                            let merged = merge_script_headers(&headers_out, &batch.message.headers);
                             script_changed = body_bytes != body_out
                                 || batch.message.status != status_out
-                                || batch.message.headers != headers_out;
+                                || merged != headers_out;
                             body_out = body_bytes;
                             if batch.message.status >= 100 && batch.message.status <= 599 {
                                 status_out = batch.message.status;
                             }
-                            headers_out = batch.message.headers.clone();
+                            headers_out = merged;
                         }
                     }
                 }

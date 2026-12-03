@@ -289,16 +289,28 @@ class NamuVpnService : VpnService() {
         )
     }
 
-    // B1 通知每 2 秒刷新实时速率（仅运行中；无通知权限时静默跳过）。
+    /** 上一次真正发出去的通知正文，用于「内容没变就不重建」。 */
+    private var announcedNotifContent: String? = null
+    /** buildNotification() 顺带算出本次正文，避免为了比较再拼一遍字符串。 */
+    private var builtNotifContent: String? = null
+
+    // B1 通知刷新：前台 2s 带实时速率；退后台 5s 且只在正文变化时才 notify，
+    // 避免息屏后每 2 秒重复一次跨进程通知更新（纯耗电）。
     private val notifTick = object : Runnable {
         override fun run() {
             if (!running || stopping) return
-            try {
-                NotificationManagerCompat.from(this@NamuVpnService).notify(NOTIF_ID, buildNotification())
-            } catch (_: SecurityException) {
+            val fg = com.namu.dns.core.repository.AppForeground.state.value
+            val n = buildNotification()
+            val content = builtNotifContent
+            if (fg || content != announcedNotifContent) {
+                try {
+                    NotificationManagerCompat.from(this@NamuVpnService).notify(NOTIF_ID, n)
+                    announcedNotifContent = content
+                } catch (_: SecurityException) {
+                }
             }
             drainScriptNotifications()
-            mainHandler.postDelayed(this, 2000)
+            mainHandler.postDelayed(this, if (fg) 2000 else 5000)
         }
     }
 
@@ -376,14 +388,18 @@ class NamuVpnService : VpnService() {
             Intent(this, MainActivity::class.java).putExtra("open_nodes", true),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
-        val speedText = if (!stopping && running) {
+        // 后台不显示速率：既省一次 stats 读取，也让正文稳定下来，
+        // 配合 notifTick 的「内容没变就不 notify」真正停机。
+        val speedText = if (!stopping && running && com.namu.dns.core.repository.AppForeground.state.value) {
             val s = App.container.stats.state.value.speedSamples.lastOrNull()
             if (s != null) " · ↑${com.namu.dns.ui.formatBytes(s.up)}/s ↓${com.namu.dns.ui.formatBytes(s.down)}/s" else ""
         } else ""
+        val content = if (stopping) "正在关闭，释放内核与 TUN…" else "${modeLabel()} · ${App.container.nodeLabel()}$speedText"
+        builtNotifContent = content
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_notification)
             .setContentTitle(getString(R.string.vpn_title))
-            .setContentText(if (stopping) "正在关闭，释放内核与 TUN…" else "${modeLabel()} · ${App.container.nodeLabel()}$speedText")
+            .setContentText(content)
             .setContentIntent(openIntent)
             .setOngoing(true)
             .setShowWhen(false)
@@ -402,6 +418,7 @@ class NamuVpnService : VpnService() {
         }
         try {
             NotificationManagerCompat.from(this).notify(NOTIF_ID, notification)
+            announcedNotifContent = builtNotifContent
         } catch (_: SecurityException) {
         }
     }

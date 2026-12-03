@@ -15,6 +15,32 @@ use std::time::{SystemTime, UNIX_EPOCH};
 static INFLIGHT: Lazy<Mutex<std::collections::HashSet<String>>> =
     Lazy::new(|| Mutex::new(std::collections::HashSet::new()));
 
+/// 串行闸的 RAII 持有者：任务被取消（VPN 重建、停机 abort）时 future 直接被 drop，
+/// 之前靠任务尾部手动 remove，取消路径永远不会执行，同一脚本会被旧标记永久挡在门外。
+struct InflightGuard(String);
+
+impl InflightGuard {
+    /// 入队前就抢占标记。标记不能等任务第一次 poll 才创建：future 若在首次
+    /// poll 前被取消（VPN 重建 abort），async 块体根本不会执行，标记就永久残留。
+    fn claim(key: String) -> Option<Self> {
+        let mut set = INFLIGHT.lock().unwrap_or_else(|p| p.into_inner());
+        if set.insert(key.clone()) {
+            Some(Self(key))
+        } else {
+            None
+        }
+    }
+}
+
+impl Drop for InflightGuard {
+    fn drop(&mut self) {
+        INFLIGHT
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&self.0);
+    }
+}
+
 /// 无解 cron 表达式的复查间隔；表达式本身不会变，复查只是给系统时区/时钟调整留余地。
 const UNSOLVABLE_RECHECK_SECS: u64 = 6 * 60 * 60;
 
@@ -35,7 +61,7 @@ pub async fn run_cron_loop(
             .scripts
             .rules
             .iter()
-            .filter(|r| r.cron_spec.is_some())
+            .filter(|r| r.cron_spec.is_some() && state.engine.scripts.rule_enabled(r))
             .cloned()
             .collect();
         let now = now_secs();
@@ -102,16 +128,13 @@ pub fn trigger_scripts(
             };
             t.eq_ignore_ascii_case(kind)
         })
+        .filter(|r| state.engine.scripts.rule_enabled(r))
         .cloned()
         .collect();
     let mut started = 0;
     for rule in rules {
-        if INFLIGHT
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .insert(rule.key.clone())
-        {
-            spawn_trigger_inner(rule, shutdown.clone(), debounce_secs, mitm.clone());
+        if let Some(guard) = InflightGuard::claim(rule.key.clone()) {
+            spawn_trigger_inner(rule, shutdown.clone(), debounce_secs, mitm.clone(), guard);
             started += 1;
         }
     }
@@ -124,14 +147,9 @@ fn spawn_trigger(
     delay_secs: u64,
     mitm: Arc<RwLock<Arc<crate::mitm::MitmState>>>,
 ) {
-    if !INFLIGHT
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .insert(rule.key.clone())
-    {
-        return;
+    if let Some(guard) = InflightGuard::claim(rule.key.clone()) {
+        spawn_trigger_inner(rule, shutdown, delay_secs, mitm, guard);
     }
-    spawn_trigger_inner(rule, shutdown, delay_secs, mitm);
 }
 
 fn spawn_trigger_inner(
@@ -139,15 +157,14 @@ fn spawn_trigger_inner(
     shutdown: Arc<AtomicBool>,
     delay_secs: u64,
     mitm: Arc<RwLock<Arc<crate::mitm::MitmState>>>,
+    guard: InflightGuard,
 ) {
-    let key = rule.key.clone();
     tokio::spawn(async move {
+        // 标记与任务同生命周期：正常结束、提前返回、被取消（含首次 poll 前）
+        // 都由 Drop 释放。
+        let _inflight = guard;
         tokio::time::sleep(Duration::from_secs(delay_secs.max(1))).await;
         if shutdown.load(Ordering::Relaxed) {
-            INFLIGHT
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .remove(&key);
             return;
         }
         // 延迟队列里持有的是入队时的脚本快照。执行前必须回到当前脚本表校验：
@@ -170,12 +187,13 @@ fn spawn_trigger_inner(
                 "cron",
                 format!("触发任务已过期，跳过: {} ({})", rule.name, rule.key),
             );
-            INFLIGHT
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .remove(&key);
             return;
         };
+        // 入队时开启、延迟期间被关掉（enable 开关）的脚本，实际执行前再拦一次。
+        if !latest.engine.scripts.rule_enabled(&current) {
+            crate::logging::info("cron", format!("脚本已关闭，跳过: {}", current.name));
+            return;
+        }
         let state2 = latest;
         let rule2 = current;
         let result = tokio::task::spawn_blocking(move || state2.run_trigger_rule(&rule2)).await;
@@ -187,10 +205,6 @@ fn spawn_trigger_inner(
             }
             Err(e) => crate::logging::warn("cron", format!("触发任务 join 失败: {}", e)),
         }
-        INFLIGHT
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .remove(&key);
     });
 }
 

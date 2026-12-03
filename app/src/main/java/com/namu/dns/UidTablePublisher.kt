@@ -39,6 +39,8 @@ internal object UidTablePublisher {
         private set
 
     fun setVpnRunning(value: Boolean) = synchronized(this) {
+        // 新一轮会话开始时重探一次 root：用户可能刚授权。
+        if (value && !vpnRunning) UidResolver.resetRootProbe()
         vpnRunning = value
         reconcileLocked()
     }
@@ -82,6 +84,13 @@ internal object UidTablePublisher {
                             pushedEmpty = true
                             lastCount = 0
                         }
+                        // su 根本不存在：持续轮询只是白耗电，直接停线程；
+                        // 下一次 VPN 会话开始（setVpnRunning）会重探并重启。
+                        if (failures >= 3 && UidResolver.suUnavailable) {
+                            Log.i(TAG, "无 root，停止 UID 表轮询")
+                            running = false
+                            break
+                        }
                     } else {
                         failures = 0
                         pushedEmpty = false
@@ -91,7 +100,10 @@ internal object UidTablePublisher {
                     }
                 } catch (t: Throwable) {
                     // 这里任何异常都不能让线程死掉：一旦死掉，按 App 分流会静默失效。
+                    // 但异常同样要计入失败并退避，否则异常路径会绕过失败计数、每 2 秒重试。
                     lastError = t.message
+                    failures++
+                    if (failures >= 3) delay = BACKOFF_MS
                     Log.w(TAG, "UID 表下发异常", t)
                 }
                 try {

@@ -101,6 +101,44 @@ impl MitmPool {
         Duration::from_secs(self.idle_secs)
     }
 
+    /// 周期回收超过空闲期限的连接。
+    ///
+    /// 之前 h1 只在 `take_h1` 命中同键时才丢过期连接：某个键后面不再有请求，
+    /// socket 就一直挂到空闲期之后（甚至到下次查池），h2 同理。这里按池全量扫，
+    /// 有活跃流的 h2 条目不会被 `evict_if_expired` 判定为过期，保留。
+    pub fn sweep_idle(&self) {
+        if !self.enabled {
+            return;
+        }
+        let idle = self.idle();
+        let mut evicted = 0usize;
+        {
+            let mut g = self.h1.lock().unwrap_or_else(|p| p.into_inner());
+            g.retain(|_, list| {
+                let before = list.len();
+                list.retain(|c| c.last_used.elapsed() <= idle);
+                evicted += before - list.len();
+                !list.is_empty()
+            });
+        }
+        {
+            let mut g = self.h2.lock().unwrap_or_else(|p| p.into_inner());
+            g.retain(|_, list| {
+                list.retain(|e| {
+                    let keep = e.evict_if_expired(idle).is_none();
+                    if !keep {
+                        evicted += 1;
+                    }
+                    keep
+                });
+                !list.is_empty()
+            });
+        }
+        for _ in 0..evicted {
+            self.bump_evict();
+        }
+    }
+
     /// 取一条可复用的 h1 连接；取不到返回 None，由调用方新建并走 miss 计数。
     pub fn take_h1(&self, key: &str) -> Option<H1Conn> {
         if !self.enabled {

@@ -413,6 +413,23 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeStart<'local>(
         rt.spawn(async move {
             cron::run_cron_loop(cron_shutdown, cron_mitm).await;
         });
+        // MITM 上游连接池空闲回收：必须挂在真实运行时上——MitmState 可能在
+        // 同步路径构造，那里 Handle::try_current() 拿不到上下文，会静默不挂。
+        let pool_shutdown = ctx.shutdown.clone();
+        let pool_mitm = ctx.mitm.clone();
+        rt.spawn(async move {
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                if pool_shutdown.load(Ordering::Relaxed) {
+                    break;
+                }
+                let state = pool_mitm
+                    .read()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .clone();
+                state.pool.sweep_idle();
+            }
+        });
         // 等协议栈真正就绪再返回 true，避免界面先显示「已连接」但流量还没人接。
         // 每轮 10ms、最多 300 轮（约 3s）；fd 无效时 `netstack::run` 会立刻返回 Err：这种情况必须判启动失败，
         // 不能靠「超时就先当成功」把控制权交回壳层（否则界面显示已连接、流量无人处理）。
@@ -651,6 +668,38 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeParseSubscription<'loc
     to_jstring(&mut env, json)
 }
 
+/// 正在探测的「节点名 + URL」集合：跨 JNI 调用共享，保证同一探测不会并发跑两遍。
+static PROBE_INFLIGHT: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+    std::sync::OnceLock::new();
+
+fn probe_inflight() -> &'static std::sync::Mutex<std::collections::HashSet<String>> {
+    PROBE_INFLIGHT.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
+}
+
+fn probe_key(name: &str, url: &str) -> String {
+    format!("{}\u{1}{}", name, url)
+}
+
+fn claim_probe(name: &str, url: &str) -> bool {
+    let mut set = probe_inflight()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    set.insert(probe_key(name, url))
+}
+
+struct ProbeInflightGuard {
+    key: String,
+}
+
+impl Drop for ProbeInflightGuard {
+    fn drop(&mut self) {
+        let mut set = probe_inflight()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        set.remove(&self.key);
+    }
+}
+
 /// 端到端节点测速：经真实代理协议转发一个测速 URL 的 GET，量到首个响应字节。
 /// 壳层旧测速只对入口做 TCP/TLS 握手——入口快但转发不通的节点会被误选。
 /// 入参 {"nodes":[Node...],"url":"...","timeoutMs":5000}；
@@ -680,9 +729,20 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeProbeNodes<'local>(
                 let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(10));
                 let mut set = tokio::task::JoinSet::new();
                 for node in nodes {
+                    // 同一节点 + 同一 URL 正在探测时直接跳过这次：两个策略组会同时
+                    // 命中同一个成员，重复拨号既费流量也会让两批结果互相覆盖。
+                    // 跳过的节点不出现在结果里，UI 保留上一次延迟。
+                    if !claim_probe(&node.name, &url) {
+                        continue;
+                    }
                     let sem = sem.clone();
                     let url = url.clone();
+                    let node_name_for_guard = node.name.clone();
+                    let url_for_guard = url.clone();
                     set.spawn(async move {
+                        let _guard = ProbeInflightGuard {
+                            key: format!("{}\u{1}{}", node_name_for_guard, url_for_guard),
+                        };
                         let _permit = sem.acquire().await.ok();
                         // 总 deadline 仍是 timeoutMs：http 拿 2/3，回退 https 只花剩余时间，
                         // 不再对半切（旧法慢节点第二轮 TLS 没握完就被判死）。
@@ -1493,13 +1553,13 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeVersion<'local>(
     mut env: JNIEnv<'local>,
     _class: JClass<'local>,
 ) -> jstring {
-    to_jstring(&mut env, "1.18.0".into())
+    to_jstring(&mut env, "1.18.2".into())
 }
 
 /// 给发布产物做独立校验用：即使 JNI 入口被裁剪，`llvm-strings` 仍能在
-/// libnanmen_core.so 里读到 `nanmen_core-1.18.0`，不必只信清单文件。
+/// libnanmen_core.so 里读到 `nanmen_core-1.18.2`，不必只信清单文件。
 #[no_mangle]
-pub static NAMU_CORE_VERSION: [u8; 18] = *b"nanmen_core-1.18.0";
+pub static NAMU_CORE_VERSION: [u8; 18] = *b"nanmen_core-1.18.2";
 
 #[cfg(test)]
 mod rule_test_transport_tests {

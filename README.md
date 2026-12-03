@@ -1,8 +1,23 @@
-# 南门 DNS 4.4（内核 1.18.0，versionCode 232）
+# 南门 DNS 4.4.2（内核 1.18.2，versionCode 234）
 
-> **最新版下载**：[APK](https://github.com/nanmenyuze/nanmen/releases/download/v4.4/NanmenDNS-4.4-official.apk) · [完整源码](https://github.com/nanmenyuze/nanmen/releases/download/v4.4/NanmenDNS-4.4-source.zip) · [mapping](https://github.com/nanmenyuze/nanmen/releases/download/v4.4/NanmenDNS-4.4-mapping.zip) · [Release 说明](https://github.com/nanmenyuze/nanmen/releases/tag/v4.4)
+> **最新版下载**：[APK](https://github.com/nanmenyuze/nanmen/releases/download/v4.4.2/NanmenDNS-4.4.2-official.apk) · [完整源码](https://github.com/nanmenyuze/nanmen/releases/download/v4.4.2/NanmenDNS-4.4.2-source.zip) · [mapping](https://github.com/nanmenyuze/nanmen/releases/download/v4.4.2/NanmenDNS-4.4.2-mapping.zip) · [Release 说明](https://github.com/nanmenyuze/nanmen/releases/tag/v4.4.2)
 >
-> **历史版本**：[4.3.9](https://github.com/nanmenyuze/nanmen/releases/tag/v4.3.9) · [4.3.2](https://github.com/nanmenyuze/nanmen/releases/tag/v4.3.2) · [4.3.1](https://github.com/nanmenyuze/nanmen/releases/tag/v4.3.1) · [4.3](https://github.com/nanmenyuze/nanmen/releases/tag/v4.3) · [4.2.4](https://github.com/nanmenyuze/nanmen/releases/tag/v4.2.4) · [全部 Release](https://github.com/nanmenyuze/nanmen/releases)
+> **历史版本**：[4.4](https://github.com/nanmenyuze/nanmen/releases/tag/v4.4) · [4.3.9](https://github.com/nanmenyuze/nanmen/releases/tag/v4.3.9) · [4.3.2](https://github.com/nanmenyuze/nanmen/releases/tag/v4.3.2) · [4.3.1](https://github.com/nanmenyuze/nanmen/releases/tag/v4.3.1) · [4.3](https://github.com/nanmenyuze/nanmen/releases/tag/v4.3) · [4.2.4](https://github.com/nanmenyuze/nanmen/releases/tag/v4.2.4) · [全部 Release](https://github.com/nanmenyuze/nanmen/releases)
+
+> 2026-12-03 4.4.2 正式版。两批实测回归共 11 项，全部改完：
+> ① **首包等约 2 秒**：4.4.1 的等待只看了 smoltcp 协议截止时间，漏掉应用层 60 ms 嗅探窗口，`ESTABLISHED` 且对端未发数据时兜底 2 s 才醒。现在等待取协议与嗅探窗口两者最早的截止时间。
+> ② **节点测速 JNI 入口丢失**：helper 块插到了 `#[no_mangle]` 与函数之间，符号落到静态变量上，两 ABI 的 .so 都查不到 `nativeProbeNodes`，App 测速返回空结果。已重排，并给 `build-android.sh` 加导出符号校验，缺失即构建失败。
+> ③ **一条 H2 响应规则就卡住或拒绝上传**：读请求正文时双向流互等，超 4 KB 的正常上传被 413，空正文也被判未知。响应侧条件不再算「必须完整正文」，超限改为已读前缀按序继续转发；正文为空与未读取显式区分。
+> ④ **gRPC 二进制响应脚本回归**：Loon 文本规则的限制被误用于判断二进制脚本能否读正文。已把「文本规则资格」与「脚本正文可用性」分开判断。
+> ⑤ **改头仍丢 Set-Cookie**：脚本头对象同名多值被折叠成一条。现在多值注入为数组、回写时展开，单值头行为不变。
+> ⑥ **空闲池回收没挂上**：原来在 `MitmState::new` 同步取 runtime，失败会静默不挂。已挪到内核 runtime 的 spawn 区，5 s 一轮 `sweep_idle`。
+> ⑦ **H1 分块上传误拒 413**：chunked 超限不再报错，原始字节回填缓冲后按原样转发，规则只跳过本次改写。
+> ⑧ **H1 SSE 首条被攒到连接结束**：`text/event-stream` 单列直通，先跑响应头脚本，再逐块转发。
+> ⑨ **206 范围被改坏**：206 正文一律不进改写，头脚本照常执行，范围与字节数保持一致。
+> ⑩ **条件没命中却取消缓存验证**：新增 `response_body_possible()`，先按 URL 与条件筛，只有确定不命中才排除，304 不再变 200 全量重传。
+> ⑪ **前后台标志默认 true**：开机自启、一直没开主界面时统计/日志/命中历史/通知仍按前台频率。默认改为后台档，由界面生命周期切换。
+> 另外自测发现 H2 预读对同一块数据重复归还流控容量，大上传回落 502，已修。
+> 内核 1.18.2；Rust 489 项、集成测试与 lintVital 全部通过。
 
 > 2026-12-03 4.4 正式版。MITM 改写链路七项收尾，全部是「规则该生效却没生效」类问题：
 > ① **HTTP/2 双向流卡住**：预读请求正文时最多等 30 秒收齐，双向流客户端发完首段等回包，两边互等到超时。现在预读带 250 ms 窗口，超时把已读前缀交给流式转发、按「正文未读取」重算规则（依赖正文的条件跳过），不等上传结束就能拿到响应。取消点只落在 `data()`，不会丢已读块。
@@ -13,6 +28,7 @@
 > ⑥ **304 缓存校验让正文规则拿不到数据**：请求带 `If-None-Match`/`If-Modified-Since` 时源站回 304，正文规则没数据可改，客户端继续用旧正文。现在确认要改正文（正文规则 / 响应正文脚本）时剥掉条件请求头；正文真的变了再移除原 `ETag`/`Last-Modified`。
 > ⑦ **只改头脚本在二进制/超限响应上被跳过**：非文本、超过 2 MiB、chunked 超限这几条直通路径原来完全不跑脚本。现在这些路径都跑头部脚本通道，依赖正文的脚本按 `body_known=false` 过滤，正文继续流式转发。
 > 内核 1.18.0；Rust 486 项、壳层单测与 lintVital 全部通过。
+> **历史版本**：[4.3](https://github.com/nanmenyuze/nanmen/releases/tag/v4.3) · [4.2.4](https://github.com/nanmenyuze/nanmen/releases/tag/v4.2.4) · [4.2](https://github.com/nanmenyuze/nanmen/releases/tag/v4.2) · [4.1.10](https://github.com/nanmenyuze/nanmen/releases/tag/v4.1.10) · [全部 Release](https://github.com/nanmenyuze/nanmen/releases)
 
 > 2026-12-02 4.3.1 正式版。合并社区 PR（BIGGGJerry）并做了两处修正：
 > ① **Hysteria2 分享链接丢掉端口跳跃**：`shareLink()` 原来不写 `mport`，导出再导入会丢 `20000-30000`。原 PR 的写法是「authority 保留范围 + 追加 mport」，会让链接里端口范围出现两次，而且 `host:20000-20005,30000` 这段标准客户端的 `url.Parse` 直接失败。本版改为标准写法：authority 只放单端口，范围走 `?mport=`。解析端本来就同时支持 authority 与 mport，自解析不受影响。

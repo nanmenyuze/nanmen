@@ -357,6 +357,8 @@ class DefaultHitRepository(
     private val runtime: RuntimeRepository,
     private val facade: ShellFacade = ShellFacade(runtime = runtime),
     private val pollIntervalMs: Long = 2000L,
+    /** 退后台降到 10s：命中表整表读取要过 JNI，后台没人看就不该按 2s 拉。 */
+    private val backgroundPollIntervalMs: Long = 10_000L,
     autoPoll: Boolean = true,
 ) : HitRepository {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -367,10 +369,17 @@ class DefaultHitRepository(
 
     init {
         poll()
-        if (autoPoll) scope.launch {
-            while (isActive) {
-                poll()
-                delay(pollIntervalMs)
+        if (autoPoll) {
+            scope.launch {
+                while (isActive) {
+                    // 断开连接后没有新命中，继续按秒整表读取纯耗电。
+                    if (runtime.current().connected) poll()
+                    delay(if (AppForeground.state.value) pollIntervalMs else backgroundPollIntervalMs)
+                }
+            }
+            // 回前台立即补一帧，从 10s 档切回来时 UI 不滞后。
+            scope.launch {
+                AppForeground.state.collect { fg -> if (fg) poll() }
             }
         }
     }

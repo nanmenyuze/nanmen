@@ -117,6 +117,15 @@ internal object UidResolver {
      * 就会永远「读成功」而永远缺其他 App 的条目，UID 规则在大半场景静默失效。
      * 因此普通读取只作为无 root 时的兜底（至少能覆盖本 App 自己的连接）。
      */
+    /** 探到 su 不可用后不再每次轮询都 fork 一次：只在新一轮 VPN 会话开始时重探。 */
+    @Volatile
+    var suUnavailable: Boolean = false
+        private set
+
+    fun resetRootProbe() {
+        suUnavailable = false
+    }
+
     fun readAll(): List<Entry>? {
         val root = readAsRoot()
         if (root != null) return root
@@ -127,8 +136,15 @@ internal object UidResolver {
 
     /** 一次 su 调用读两份表，省掉一次 fork/exec——这张表是秒级轮询的。 */
     private fun readAsRoot(): List<Entry>? {
+        if (suUnavailable) return null
         val cmd = "cat /proc/net/tcp; echo $SPLIT; cat /proc/net/tcp6"
         val r = ProcessRunner.run(listOf("su", "-c", cmd), 3000)
+        // 127 = shell 找不到 su；spawnFailed = 连 exec 都没成功。两种都是「这台机器没有 root」，
+        // 记下来避免后续每轮都白 fork 一次。
+        if (r.spawnFailed || r.exitCode == 127) {
+            suUnavailable = true
+            return null
+        }
         if (r.timedOut || r.exitCode != 0 || r.output.isBlank()) return null
         val parts = r.output.split(SPLIT)
         if (parts.size < 2) return null

@@ -84,6 +84,8 @@ class DefaultLogRepository(
     private val runtime: RuntimeRepository,
     private val source: LogSource = NativeLogSource,
     private val pollIntervalMs: Long = 1000L,
+    /** 退后台降到 5s：日志只在有人看时才有意义，后台按秒拉 JNI 是纯耗电。 */
+    private val backgroundPollIntervalMs: Long = 5_000L,
     private val maxEntries: Int = 300,
     /**
      * MITM 独立桶。内核环 600 条里 mitm 行在 400+ 连接下会只剩个位数，
@@ -106,10 +108,15 @@ class DefaultLogRepository(
     private fun LogEntry.isMitm(): Boolean = tag.lowercase(Locale.US).startsWith("mitm")
 
     init {
-        if (autoPoll) scope.launch {
-            while (isActive) {
-                if (runtime.current().connected) poll()
-                delay(pollIntervalMs)
+        if (autoPoll) {
+            scope.launch {
+                while (isActive) {
+                    if (runtime.current().connected) poll()
+                    delay(if (AppForeground.state.value) pollIntervalMs else backgroundPollIntervalMs)
+                }
+            }
+            scope.launch {
+                AppForeground.state.collect { fg -> if (fg) poll() }
             }
         }
     }

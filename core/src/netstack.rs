@@ -335,6 +335,21 @@ const DIAL_BREAKER_CAP_SECS: u64 = 60;
 /// 新连接等待首包（SNI/HTTP 探测判定）的上限。180ms 会把「连上就不发数据」
 /// 的延迟探测类连接每条凭空加 180ms；60ms 足够覆盖正常 TLS ClientHello 到达。
 const SNI_WAIT_MS: u64 = 60;
+
+/// 应用层最近的截止时间。主循环兜底等待必须取「协议截止」与这里的最小值：
+/// smoltcp 的 poll_delay 只覆盖重传/握手/keepalive，看不到半开连接还在等
+/// ClientHello 嗅探——ESTABLISHED 且对端未发数据时它给不出截止时间，
+/// 只看它就会把首包拖到兜底上限（2s）。
+fn app_deadline_in(pending_accept: &[Instant], now: Instant) -> Option<Duration> {
+    let window = Duration::from_millis(SNI_WAIT_MS);
+    pending_accept
+        .iter()
+        .filter_map(|at| {
+            let remain = window.saturating_sub(now.duration_since(*at));
+            if remain.is_zero() { None } else { Some(remain) }
+        })
+        .min()
+}
 const TLS_SNI_PEEK_MAX: usize = 8192;
 const DEFAULT_SNI_PEEK_MAX: usize = 2048;
 
@@ -358,6 +373,9 @@ const RELAY_DRAIN_BURST: usize = 128;
 /// 非空闲时的兜底轮询间隔。出站数据由 Notify 事件唤醒，兜底只管「万一漏唤醒」，
 /// 因此保持 20ms：挂着的空闲长连接不该被更密的定时器反复空转，那是纯耗电。
 const IDLE_SAFETY_WAIT_MS: u64 = 20;
+/// 有会话但无背压时的最长兜底等待：协议截止时间（重传/握手/keepalive）
+/// 由 smoltcp 的 poll_delay 精确给出，这里只防漏唤醒。
+const MAX_PROTO_WAIT_MS: u64 = 2000;
 /// 收发缓冲池上限；每个缓冲最多 MAX_TUN_PACKET 字节（巨帧档 9216）。
 /// 512 档换更少的每包分配（虚拟 worst-case 约 9MB，物理按实际写入增长）。
 const MAX_POOL: usize = 512;
@@ -2483,7 +2501,22 @@ pub async fn run(fd: RawFd, ctx: Arc<Ctx>) -> io::Result<()> {
         } else if idle {
             Duration::from_millis(250)
         } else {
-            Duration::from_millis(IDLE_SAFETY_WAIT_MS)
+            // 空闲长连接不再每 20ms 空转：按 smoltcp 给出的最近截止时间醒，
+            // 重传、握手、keepalive 仍按各自时间点处理。
+            let proto_ms = iface
+                .poll_delay(smol_now(start), &sockets)
+                .map(|d| d.total_millis() as u64)
+                .unwrap_or(MAX_PROTO_WAIT_MS)
+                .clamp(1, MAX_PROTO_WAIT_MS);
+            let app = app_deadline_in(
+                &pending_accept.iter().map(|(_, _, _, at)| *at).collect::<Vec<_>>(),
+                Instant::now(),
+            );
+            let ms = match app {
+                Some(d) => proto_ms.min(d.as_millis().clamp(1, MAX_PROTO_WAIT_MS as u128) as u64),
+                None => proto_ms,
+            };
+            Duration::from_millis(ms.max(1))
         };
         // 事件驱动：TUN 可读、TUN 可写、UDP 响应、DNS 响应任一到达即唤醒。
         // 高水位不再停读（ACK 必须持续回填）；只有 read_starved 极端失控才兜底。
@@ -4461,6 +4494,18 @@ mod tests {
     }
 
     #[test]
+    fn app_deadline_tracks_sniff_window() {
+        let now = Instant::now();
+        assert!(app_deadline_in(&[], now).is_none());
+        // 刚进入嗅探窗口：必须给出接近整窗的截止，主循环兜底不能把这个等待吃掉。
+        let d = app_deadline_in(&[now], now).expect("应给出截止时间");
+        assert!(d >= Duration::from_millis(50) && d <= Duration::from_millis(SNI_WAIT_MS));
+        // 已过窗口：不必再为它额外唤醒。
+        let old = now - Duration::from_millis(SNI_WAIT_MS + 5);
+        assert!(app_deadline_in(&[old], now).is_none());
+    }
+
+    #[test]
     fn latency_plan_caps_queueing_and_sniff_wait() {
         // 字节预算 ≈1MB：1500 档仍 512 包；巨帧 9000 档按字节换算，背压口径不漂移。
         assert_eq!(queue_caps(1500), (512, 512, 512));
@@ -4478,6 +4523,9 @@ mod tests {
         // 出站数据必须由 Notify 唤醒，不能靠收紧兜底定时器去刷吞吐：
         // 兜底保持 20ms，挂着空闲长连接时不该被更密的定时器空转（那是纯耗电）。
         assert!(IDLE_SAFETY_WAIT_MS >= 20);
+        // 有会话时改由 smoltcp poll_delay 驱动，兜底上限 2s：
+        // 挂着空闲长连接时不能再按毫秒级定时器空转。
+        assert!(MAX_PROTO_WAIT_MS >= 1000);
         // 单次唤醒搬够 512KB，漏唤醒时的最坏下限也不至于掉回 100Mbps 量级。
         const RELAY_CHUNK: usize = 16384;
         assert!(RELAY_DRAIN_BURST * RELAY_CHUNK >= 512 * 1024);
