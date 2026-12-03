@@ -748,6 +748,13 @@ impl DnsEngine {
         }
     }
 
+    pub(crate) fn filter_snapshot(&self) -> Arc<FilterEngine> {
+        self.filter
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+
     /// 规则热重载（sing-box serviceReload 同款）：换过滤引擎，不重启 TUN。
     pub fn swap_filter(&self, filter: Arc<FilterEngine>) {
         if let Ok(mut f) = self.filter.write() {
@@ -1122,11 +1129,7 @@ impl DnsEngine {
             req.checking_disabled(),
         );
 
-        let filter = self
-            .filter
-            .read()
-            .map(|f| f.clone())
-            .unwrap_or_else(|p| p.into_inner().clone());
+        let filter = self.filter_snapshot();
         let filter_match = filter.match_detail(&qname);
         if self.block_enabled && filter_match.is_block() {
             self.stats.dns_blocked.fetch_add(1, Ordering::Relaxed);

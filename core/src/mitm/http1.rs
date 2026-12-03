@@ -23,6 +23,12 @@ pub enum BodyKind {
     Chunked,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChunkedRemainder {
+    Chunks,
+    Trailers,
+}
+
 /// 请求头解析结果：正文尚未读取，交给转发层流式搬运。
 #[derive(Clone)]
 pub struct RequestHead {
@@ -164,47 +170,59 @@ impl<S: AsyncRead + Unpin> Buffered<S> {
             let size = parse_chunk_size(&line)?;
             out.write_all(&line).await?;
             if size == 0 {
-                loop {
-                    let trailer = self.read_line_raw().await?;
-                    out.write_all(&trailer).await?;
-                    if trailer == b"\r\n" {
-                        break;
-                    }
-                }
-                out.flush().await?;
-                return Ok(());
+                return self.pipe_chunked_trailers(out).await;
             }
             self.pipe_n(out, size).await?;
             self.pipe_n(out, 2).await?; // chunk 末尾 CRLF
         }
     }
 
-    /// 读取完整 chunked 原始字节（保留组帧），最多 limit+1；供改写路径不依赖 EOF。
-    pub async fn read_chunked_raw_limit(&mut self, limit: usize) -> io::Result<(Vec<u8>, bool)> {
+    pub async fn pipe_chunked_trailers<W: AsyncWrite + Unpin>(
+        &mut self,
+        out: &mut W,
+    ) -> io::Result<()> {
+        loop {
+            let trailer = self.read_line_raw().await?;
+            out.write_all(&trailer).await?;
+            if trailer == b"\r\n" {
+                return out.flush().await;
+            }
+        }
+    }
+
+    /// 空的续读状态表示已读到终止分块和全部尾部字段。
+    pub async fn read_chunked_raw_limit(
+        &mut self,
+        limit: usize,
+    ) -> io::Result<(Vec<u8>, Option<ChunkedRemainder>)> {
         let mut out = Vec::new();
         loop {
-            let line = self.read_line_raw().await?;
+            let mut line = self.read_line_raw().await?;
             let size = parse_chunk_size(&line)?;
+            let chunk_len = if size == 0 { 0 } else { size.saturating_add(2) };
+            if chunk_len > limit.saturating_sub(out.len().saturating_add(line.len())) as u64
+                || out.len().saturating_add(line.len()) > limit
+            {
+                line.append(&mut self.buf);
+                self.buf = line;
+                return Ok((out, Some(ChunkedRemainder::Chunks)));
+            }
             out.extend_from_slice(&line);
             if size == 0 {
                 loop {
-                    let trailer = self.read_line_raw().await?;
+                    let mut trailer = self.read_line_raw().await?;
+                    if out.len().saturating_add(trailer.len()) > limit {
+                        trailer.append(&mut self.buf);
+                        self.buf = trailer;
+                        return Ok((out, Some(ChunkedRemainder::Trailers)));
+                    }
                     out.extend_from_slice(&trailer);
                     if trailer == b"\r\n" {
-                        return Ok((out, false));
+                        return Ok((out, None));
                     }
                 }
             }
-            if out.len() > limit {
-                return Ok((out, true));
-            }
-            let mut data = self.read_n(size as usize).await?;
-            out.append(&mut data);
-            let crlf = self.read_n(2).await?;
-            out.extend_from_slice(&crlf);
-            if out.len() > limit {
-                return Ok((out, true));
-            }
+            out.extend(self.read_n(chunk_len as usize).await?);
         }
     }
 

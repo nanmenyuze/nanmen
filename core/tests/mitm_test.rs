@@ -7,11 +7,11 @@ use nanmen_core::config::Target;
 use nanmen_core::engine::Action;
 use nanmen_core::mitm::http1::{self, Buffered};
 use nanmen_core::mitm::{MitmConfig, MitmRuleConf, MitmState};
-use nanmen_core::netstack::Ctx;
+use nanmen_core::netstack::{Ctx, MitmRoute};
 use nanmen_core::script::{ScriptMessage, ScriptPhase, ScriptRuleConf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 fn tmp_ca(name: &str) -> String {
     let dir = std::env::temp_dir().join(format!("namu_mitm_e2e_{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
@@ -71,7 +71,7 @@ fn test_ctx(state: Arc<MitmState>, stats: Arc<nanmen_core::stats::Stats>) -> Arc
     )));
     let dns = Arc::new(RwLock::new(Arc::new(nanmen_core::dns::DnsEngine::new(
         &cfg.dns,
-        filter.clone(),
+        filter,
         stats.clone(),
         "nxdomain",
         true,
@@ -81,7 +81,6 @@ fn test_ctx(state: Arc<MitmState>, stats: Arc<nanmen_core::stats::Stats>) -> Arc
     let strategy = Arc::new(nanmen_core::strategy::StrategySet::from_config(&cfg));
     Arc::new(Ctx {
         cfg: RwLock::new(cfg),
-        filter,
         rules,
         dns,
         stats,
@@ -92,6 +91,8 @@ fn test_ctx(state: Arc<MitmState>, stats: Arc<nanmen_core::stats::Stats>) -> Arc
         health: Arc::new(nanmen_core::strategy::HealthRegistry::new()),
         decision: Arc::new(RwLock::new(())),
         mitm: Arc::new(RwLock::new(state)),
+        mitm_changed: tokio::sync::watch::channel(()).0,
+        mitm_route_generation: std::sync::atomic::AtomicU64::new(1),
         uid_map: Arc::new(RwLock::new(nanmen_core::uidmap::UidMap::default())),
         conns: Arc::new(RwLock::new(nanmen_core::conns::ConnTable::new())),
         quic_clear: Arc::new(AtomicBool::new(false)),
@@ -126,6 +127,24 @@ async fn spawn_origin() -> (u16, Arc<rcgen::KeyPair>) {
                 };
                 let mut io = Buffered::new(tls);
                 while let Ok(Some(req)) = http1::read_request(&mut io).await {
+                    if req.path == "/bounded-chunks" {
+                        let head = b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nTransfer-Encoding: chunked\r\nConnection: keep-alive\r\n\r\n2000\r\n";
+                        io.stream.write_all(head).await.unwrap();
+                        io.stream.write_all(&vec![b'x'; 8192]).await.unwrap();
+                        io.stream
+                            .write_all(b"\r\n0\r\nX-End: ok\r\n\r\n")
+                            .await
+                            .unwrap();
+                        io.stream.flush().await.unwrap();
+                        continue;
+                    }
+
+                    if req.path == "/early-hints" {
+                        io.stream
+                            .write_all(b"HTTP/1.1 103 Early Hints\r\nLink: </base.css>; rel=preload\r\n\r\n")
+                            .await
+                            .unwrap();
+                    }
                     let (status, ctype, body): (u16, &str, Vec<u8>) = match req.path.as_str() {
                         "/feed" => (
                             200,
@@ -136,7 +155,7 @@ async fn spawn_origin() -> (u16, Arc<rcgen::KeyPair>) {
                             let plain = br#"{"list":[1],"ad_items":[7],"tail":2}"#;
                             (200, "application/json", http1::gzip_encode(plain).unwrap())
                         }
-                        "/plain" => (200, "text/plain", b"hello".to_vec()),
+                        "/plain" | "/early-hints" => (200, "text/plain", b"hello".to_vec()),
                         "/noclen" => (200, "text/plain", b"hello".to_vec()),
                         "/echo" => (200, "application/json", req.body.clone()),
                         "/big" => (200, "text/plain", vec![b'x'; 3 * 1024 * 1024]),
@@ -192,6 +211,13 @@ async fn spawn_h2_origin() -> (u16, Arc<rcgen::KeyPair>, Arc<AtomicUsize>) {
 async fn spawn_h2_origin_with_fail(
     fail_first: usize,
 ) -> (u16, Arc<rcgen::KeyPair>, Arc<AtomicUsize>, Arc<AtomicUsize>) {
+    spawn_h2_origin_with_body(fail_first, b"hello").await
+}
+
+async fn spawn_h2_origin_with_body(
+    fail_first: usize,
+    plain_body: &'static [u8],
+) -> (u16, Arc<rcgen::KeyPair>, Arc<AtomicUsize>, Arc<AtomicUsize>) {
     let key = rcgen::KeyPair::generate().unwrap();
     let mut params = rcgen::CertificateParams::new(vec!["grpc.test.local".to_string()]).unwrap();
     params.not_before = rcgen::date_time_ymd(2024, 1, 1);
@@ -232,6 +258,28 @@ async fn spawn_h2_origin_with_fail(
                 };
                 while let Some(Ok((req, mut respond))) = conn.accept().await {
                     let path = req.uri().path().to_string();
+                    if path.starts_with("/upload-trailer/") {
+                        tokio::spawn(async move {
+                            let mut body = req.into_body();
+                            let mut echo = Vec::new();
+                            while let Some(chunk) = body.data().await {
+                                let chunk = chunk.unwrap();
+                                body.flow_control().release_capacity(chunk.len()).unwrap();
+                                echo.extend_from_slice(&chunk);
+                            }
+                            echo.push(b':');
+                            if let Some(trailers) = body.trailers().await.unwrap() {
+                                if let Some(checksum) = trailers.get("x-checksum") {
+                                    echo.extend_from_slice(checksum.as_bytes());
+                                }
+                            }
+                            let response = http::Response::builder().status(200).body(()).unwrap();
+                            let mut send = respond.send_response(response, false).unwrap();
+                            send.send_data(echo.into(), true).unwrap();
+                        });
+                        continue;
+                    }
+
                     // /duplex：收到首段请求体后先回一段响应，再继续等剩余请求体，
                     // 用于验证 MITM 不会等上传结束才读上游响应。
                     if path == "/duplex" {
@@ -365,16 +413,23 @@ async fn spawn_h2_origin_with_fail(
                             http1::gzip_encode(plain).unwrap(),
                             true,
                         )
+                    } else if path == "/gz-big" {
+                        (
+                            "text/plain",
+                            Some("gzip"),
+                            http1::gzip_encode(&vec![b'x'; 8192]).unwrap(),
+                            true,
+                        )
                     } else if path == "/binary" {
                         ("application/octet-stream", None, vec![0, 255, 2], true)
                     } else if path == "/big" {
                         // 故意不写 content-length，用来触发 DATA 超限回退路径。
                         ("text/plain", None, vec![b'x'; 9000], false)
                     } else {
-                        ("text/plain", None, b"hello".to_vec(), true)
+                        ("text/plain", None, plain_body.to_vec(), true)
                     };
                     let mut builder = http::Response::builder()
-                        .status(200)
+                        .status(if path == "/created" { 201 } else { 200 })
                         .header("content-type", ctype);
                     if with_len {
                         builder = builder.header("content-length", body.len().to_string());
@@ -448,11 +503,30 @@ async fn start_h2_mitm(
     cfg: MitmConfig,
 ) -> (
     Arc<MitmState>,
+    Arc<nanmen_core::stats::Stats>,
     tokio_rustls::client::TlsStream<tokio::io::DuplexStream>,
 ) {
     let state = Arc::new(MitmState::build(&cfg));
     let stats = Arc::new(nanmen_core::stats::Stats::new());
-    let ctx = test_ctx(state.clone(), stats);
+    let ctx = test_ctx(state.clone(), stats.clone());
+    let tls = connect_h2_mitm(ctx, ca_path, origin_port).await;
+    (state, stats, tls)
+}
+
+async fn connect_h2_mitm(
+    ctx: Arc<Ctx>,
+    ca_path: &str,
+    origin_port: u16,
+) -> tokio_rustls::client::TlsStream<tokio::io::DuplexStream> {
+    connect_h2_mitm_with_action(ctx, ca_path, origin_port, Action::Direct).await
+}
+
+async fn connect_h2_mitm_with_action(
+    ctx: Arc<Ctx>,
+    ca_path: &str,
+    origin_port: u16,
+    action: impl Into<MitmRoute> + Send + 'static,
+) -> tokio_rustls::client::TlsStream<tokio::io::DuplexStream> {
     let ca = nanmen_core::mitm::ca::MitmCa::load_or_generate(ca_path).unwrap();
     let (client_side, server_side) = tokio::io::duplex(64 * 1024);
     let target = Target {
@@ -461,13 +535,13 @@ async fn start_h2_mitm(
         domain: Some("grpc.test.local".into()),
     };
     let ctx2 = ctx.clone();
-    let st2 = state.clone();
+    let st2 = ctx.mitm();
     tokio::spawn(async move {
         nanmen_core::mitm::handle(
             server_side,
             "grpc.test.local".into(),
             target,
-            Action::Direct,
+            action,
             ctx2,
             st2,
             47,
@@ -476,8 +550,170 @@ async fn start_h2_mitm(
     });
     let connector = tokio_rustls::TlsConnector::from(h2_client_config(ca.ca_der()));
     let name = rustls::pki_types::ServerName::try_from("grpc.test.local").unwrap();
-    let tls = connector.connect(name, client_side).await.unwrap();
-    (state, tls)
+    connector.connect(name, client_side).await.unwrap()
+}
+
+async fn h2_get_body(send: &mut h2::client::SendRequest<bytes::Bytes>, path: &str) -> Vec<u8> {
+    let url = format!("https://grpc.test.local{path}");
+    let req = http::Request::get(url).body(()).unwrap();
+    let (response, _) = send.send_request(req, true).unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(4), async {
+        let response = response.await.unwrap();
+        assert_eq!(response.status(), 200);
+        let mut stream = response.into_body();
+        let mut body = Vec::new();
+        while let Some(data) = stream.data().await {
+            let data = data.unwrap();
+            body.extend_from_slice(&data);
+            stream.flow_control().release_capacity(data.len()).unwrap();
+        }
+        body
+    })
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn h2_response_scripts_match_the_final_outbound_url() {
+    let ca_path = tmp_ca("e2e_h2_response_url.pem");
+    let (port, _, _) = spawn_h2_origin().await;
+    let cfg = MitmConfig {
+        enabled: true,
+        ca_file: ca_path.clone(),
+        hostnames: vec!["grpc.test.local".into()],
+        loon_rewrites: vec![
+            r"^https://grpc\.test\.local/from-loon$ header https://grpc.test.local/plain".into(),
+        ],
+        scripts: vec![
+            ScriptRuleConf {
+                name: "update URL".into(),
+                phase: "request".into(),
+                pattern: r"/from-script$".into(),
+                source: "$done({url:'https://grpc.test.local/echo'});".into(),
+                ..Default::default()
+            },
+            ScriptRuleConf {
+                name: "response script on final URL".into(),
+                phase: "response".into(),
+                pattern: r"/(plain|echo)$".into(),
+                source: "$done({body:'final URL:'+$response.body});".into(),
+                ..Default::default()
+            },
+        ],
+        upstream_insecure: true,
+        ..Default::default()
+    };
+    let (_, _, tls) = start_h2_mitm(&ca_path, port, cfg).await;
+    let (mut send, connection) = h2::client::handshake(tls).await.unwrap();
+    tokio::spawn(connection);
+    assert_eq!(
+        h2_get_body(&mut send, "/from-loon").await,
+        b"final URL:hello"
+    );
+    assert_eq!(h2_get_body(&mut send, "/from-script").await, b"final URL:");
+
+    let req = http::Request::post("https://grpc.test.local/from-script")
+        .header("content-length", "8")
+        .body(())
+        .unwrap();
+    let (response, mut upload) = send.send_request(req, false).unwrap();
+    upload
+        .send_data(bytes::Bytes::from_static(b"streamed"), true)
+        .unwrap();
+    let wait = std::time::Duration::from_secs(4);
+    let response = tokio::time::timeout(wait, response).await.unwrap().unwrap();
+    assert_eq!(response.status(), 200);
+    let mut chunks = response.into_body();
+    let mut body = Vec::new();
+    while let Some(chunk) = tokio::time::timeout(wait, chunks.data()).await.unwrap() {
+        let chunk = chunk.unwrap();
+        body.extend_from_slice(&chunk);
+        chunks.flow_control().release_capacity(chunk.len()).unwrap();
+    }
+    assert_eq!(body, b"final URL:streamed");
+    let _ = std::fs::remove_file(&ca_path);
+}
+
+async fn local_socks_route(name: &str, origin_port: u16) -> nanmen_core::config::Node {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((mut client, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut greeting = [0; 3];
+                client.read_exact(&mut greeting).await.unwrap();
+                assert_eq!(greeting, [5, 1, 0]);
+                client.write_all(&[5, 0]).await.unwrap();
+
+                let mut header = [0; 4];
+                client.read_exact(&mut header).await.unwrap();
+                assert_eq!(&header[..3], &[5, 1, 0]);
+                let length = match header[3] {
+                    1 => 4,
+                    3 => client.read_u8().await.unwrap() as usize,
+                    other => panic!("unexpected SOCKS address type {other}"),
+                };
+                client.read_exact(&mut vec![0; length + 2]).await.unwrap();
+                // The test fixture always forwards to its assigned loopback origin.
+                let mut origin = tokio::net::TcpStream::connect(("127.0.0.1", origin_port))
+                    .await
+                    .unwrap();
+                client
+                    .write_all(&[5, 0, 0, 1, 127, 0, 0, 1, 0, 0])
+                    .await
+                    .unwrap();
+                let _ = tokio::io::copy_bidirectional(&mut client, &mut origin).await;
+            });
+        }
+    });
+    nanmen_core::config::Node {
+        node_id: name.into(),
+        name: name.into(),
+        kind: "socks5".into(),
+        server: "127.0.0.1".into(),
+        port,
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn h2_current_route_is_used_by_old_and_new_downstream_connections() {
+    let ca_path = tmp_ca("e2e_h2_route_generation.pem");
+    let (origin_a, _, _, _) = spawn_h2_origin_with_body(0, b"route A").await;
+    let (origin_b, _, _, _) = spawn_h2_origin_with_body(0, b"route B").await;
+    let cfg = MitmConfig {
+        enabled: true,
+        ca_file: ca_path.clone(),
+        hostnames: vec!["grpc.test.local".into()],
+        pool_enabled: true,
+        upstream_insecure: true,
+        ..Default::default()
+    };
+    let stats = Arc::new(nanmen_core::stats::Stats::new());
+    let state = Arc::new(MitmState::build_with_stats(&cfg, Some(stats.clone())));
+    let ctx = test_ctx(state, stats.clone());
+    let a = local_socks_route("a", origin_a).await;
+    let b = local_socks_route("b", origin_b).await;
+    *ctx.nodes.write().unwrap() = Arc::new(vec![a, b]);
+    *ctx.selected.write().unwrap() = Some("a".into());
+
+    let tls = connect_h2_mitm_with_action(ctx.clone(), &ca_path, origin_a, Action::Proxy).await;
+    let (mut send, connection) = h2::client::handshake(tls).await.unwrap();
+    tokio::spawn(connection);
+    assert_eq!(h2_get_body(&mut send, "/plain").await, b"route A");
+    {
+        let _decision = ctx.decision.write().unwrap();
+        *ctx.selected.write().unwrap() = Some("b".into());
+        ctx.mitm_route_generation.fetch_add(1, Ordering::Relaxed);
+    }
+    assert_eq!(h2_get_body(&mut send, "/plain").await, b"route B");
+
+    let tls = connect_h2_mitm_with_action(ctx, &ca_path, origin_a, Action::Proxy).await;
+    let (mut new_send, connection) = h2::client::handshake(tls).await.unwrap();
+    tokio::spawn(connection);
+    assert_eq!(h2_get_body(&mut new_send, "/plain").await, b"route B");
+    assert_eq!(stats.mitm_pool_h2_hit.load(Ordering::Relaxed), 1);
+    let _ = std::fs::remove_file(&ca_path);
 }
 
 #[tokio::test]
@@ -497,6 +733,13 @@ async fn mitm_reject_rewrite_passthrough_keepalive() {
                 "",
             ),
         ],
+        scripts: vec![ScriptRuleConf {
+            name: "conflicting response script".into(),
+            phase: "response".into(),
+            pattern: r"/feed$".into(),
+            source: "$done({body:'unexpected script result'});".into(),
+            ..Default::default()
+        }],
         upstream_insecure: true, // 源站是自签证书
         ..Default::default()
     };
@@ -839,7 +1082,7 @@ async fn h2_binary_response_runs_binary_script() {
         upstream_insecure: true,
         ..Default::default()
     };
-    let (_, tls) = start_h2_mitm(&ca_path, port, config).await;
+    let (_, stats, tls) = start_h2_mitm(&ca_path, port, config).await;
     let (mut sender, connection) = h2::client::handshake(tls).await.unwrap();
     tokio::spawn(connection);
     let request = http::Request::get("https://grpc.test.local/binary")
@@ -857,6 +1100,8 @@ async fn h2_binary_response_runs_binary_script() {
     .await
     .unwrap();
     assert_eq!(received, [1, 255, 2]);
+    assert_eq!(stats.mitm_reqs.load(Ordering::Relaxed), 1);
+    assert_eq!(stats.mitm_no_rule.load(Ordering::Relaxed), 0);
     let _ = std::fs::remove_file(&ca_path);
 }
 
@@ -888,7 +1133,7 @@ async fn mitm_h2_scripts_mutate_request_and_response() {
         upstream_insecure: true,
         ..Default::default()
     };
-    let (state, tls) = start_h2_mitm(&ca_path, origin_port, cfg).await;
+    let (state, _, tls) = start_h2_mitm(&ca_path, origin_port, cfg).await;
     assert_eq!(state.engine.scripts.rules.len(), 2);
     let (mut send, conn) = h2::client::handshake(tls).await.unwrap();
     tokio::spawn(async move {
@@ -1343,7 +1588,7 @@ async fn mitm_h2_duplex_response_before_request_end() {
         upstream_insecure: true,
         ..Default::default()
     };
-    let (_state, tls) = start_h2_mitm(&ca_path, origin_port, cfg).await;
+    let (_, _, tls) = start_h2_mitm(&ca_path, origin_port, cfg).await;
     let (mut send, conn) = h2::client::handshake(tls).await.unwrap();
     tokio::spawn(async move {
         let _ = conn.await;
@@ -1398,7 +1643,7 @@ async fn mitm_h2_small_window_streams_without_stalling() {
         upstream_insecure: true,
         ..Default::default()
     };
-    let (_state, tls) = start_h2_mitm(&ca_path, origin_port, cfg).await;
+    let (_, _, tls) = start_h2_mitm(&ca_path, origin_port, cfg).await;
     let mut builder = h2::client::Builder::new();
     builder
         .initial_window_size(1024)
@@ -1471,7 +1716,7 @@ async fn mitm_h2_canceled_upload_keeps_upstream_connection() {
         upstream_insecure: true,
         ..Default::default()
     };
-    let (_state, tls) = start_h2_mitm(&ca_path, origin_port, cfg).await;
+    let (_, _, tls) = start_h2_mitm(&ca_path, origin_port, cfg).await;
     let (mut send, conn) = h2::client::handshake(tls).await.unwrap();
     tokio::spawn(async move {
         let _ = conn.await;
@@ -1530,6 +1775,137 @@ fn rewrite_budget_caps_and_releases() {
 }
 
 #[tokio::test]
+async fn rewrite_budget_waits_for_a_release_and_respects_timeout() {
+    let budget = nanmen_core::mitm::RewriteBudget::new(10);
+    let held = budget.try_acquire(10).unwrap();
+    assert!(budget
+        .acquire_within(1, std::time::Duration::ZERO)
+        .await
+        .is_none());
+
+    let waiter_budget = budget.clone();
+    let waiter = tokio::spawn(async move {
+        waiter_budget
+            .acquire_within(10, std::time::Duration::from_secs(1))
+            .await
+    });
+    tokio::task::yield_now().await;
+    drop(held);
+    assert!(waiter.await.unwrap().is_some());
+}
+
+#[tokio::test]
+async fn mitm_reload_retires_h2_after_in_flight_stream() {
+    let ca_path = tmp_ca("e2e_h2_hot_reload.pem");
+    let (port, _, _) = spawn_h2_origin().await;
+    let mut cfg = MitmConfig {
+        enabled: true,
+        ca_file: ca_path.clone(),
+        hostnames: vec!["grpc.test.local".into()],
+        upstream_insecure: true,
+        ..Default::default()
+    };
+    let old = Arc::new(MitmState::build(&cfg));
+    let ctx = test_ctx(old.clone(), Arc::new(nanmen_core::stats::Stats::new()));
+    let tls = connect_h2_mitm(ctx.clone(), &ca_path, port).await;
+    let (mut send, connection) = h2::client::handshake(tls).await.unwrap();
+    let driver = tokio::spawn(connection);
+    let request = http::Request::post("https://grpc.test.local/duplex")
+        .body(())
+        .unwrap();
+    let (response, mut upload) = send.send_request(request, false).unwrap();
+    upload
+        .send_data(bytes::Bytes::from_static(b"first"), false)
+        .unwrap();
+
+    let wait = std::time::Duration::from_secs(3);
+    let mut body = tokio::time::timeout(wait, response)
+        .await
+        .unwrap()
+        .unwrap()
+        .into_body();
+    let first = tokio::time::timeout(wait, body.data())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(&first[..], b"first");
+    body.flow_control().release_capacity(first.len()).unwrap();
+
+    cfg.rules.push(rule(r"/plain$", "body", "hello", "updated"));
+    ctx.replace_mitm(Arc::new(MitmState::build(&cfg)));
+    upload
+        .send_data(bytes::Bytes::from_static(b"last"), true)
+        .unwrap();
+    let last = tokio::time::timeout(wait, body.data())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(&last[..], b"last");
+    body.flow_control().release_capacity(last.len()).unwrap();
+    while let Some(chunk) = tokio::time::timeout(wait, body.data()).await.unwrap() {
+        assert!(chunk.unwrap().is_empty());
+    }
+    let _ = tokio::time::timeout(wait, driver)
+        .await
+        .expect("旧 h2 连接应收到 GOAWAY 并退场");
+
+    let tls = connect_h2_mitm(ctx, &ca_path, port).await;
+    let (mut send, connection) = h2::client::handshake(tls).await.unwrap();
+    tokio::spawn(connection);
+    let req = http::Request::get("https://grpc.test.local/plain")
+        .body(())
+        .unwrap();
+    let (response, _) = send.send_request(req, true).unwrap();
+    let mut body = tokio::time::timeout(wait, response)
+        .await
+        .unwrap()
+        .unwrap()
+        .into_body();
+    let updated = tokio::time::timeout(wait, body.data())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(&updated[..], b"updated");
+    let _ = std::fs::remove_file(&ca_path);
+}
+
+#[tokio::test]
+async fn h2_counts_decompressed_over_limit_and_preserves_original_gzip() {
+    let ca_path = tmp_ca("e2e_h2_gzip_budget.pem");
+    let (port, _, _) = spawn_h2_origin().await;
+    let cfg = MitmConfig {
+        enabled: true,
+        ca_file: ca_path.clone(),
+        hostnames: vec!["grpc.test.local".into()],
+        rules: vec![rule(r"/gz-big$", "body", "x", "y")],
+        upstream_insecure: true,
+        body_limit: 4096,
+        ..Default::default()
+    };
+    let (_, stats, tls) = start_h2_mitm(&ca_path, port, cfg).await;
+    let (mut send, connection) = h2::client::handshake(tls).await.unwrap();
+    tokio::spawn(connection);
+    let req = http::Request::get("https://grpc.test.local/gz-big").body(()).unwrap();
+    let (response, _) = send.send_request(req, true).unwrap();
+    let response = response.await.unwrap();
+    assert_eq!(response.headers().get("content-encoding").unwrap(), "gzip");
+    let mut body = response.into_body();
+    let mut encoded = Vec::new();
+    while let Some(chunk) = body.data().await {
+        let chunk = chunk.unwrap();
+        encoded.extend_from_slice(&chunk);
+        body.flow_control().release_capacity(chunk.len()).unwrap();
+    }
+    assert_eq!(encoded, http1::gzip_encode(&vec![b'x'; 8192]).unwrap());
+    assert_eq!(stats.mitm_body_bypassed.load(Ordering::Relaxed), 1);
+    assert_eq!(stats.mitm_rewritten.load(Ordering::Relaxed), 0);
+    let _ = std::fs::remove_file(&ca_path);
+}
+
+#[tokio::test]
 async fn mitm_h2_grpc_body_rewrites_protobuf_fields() {
     let ca_path = tmp_ca("e2e_h2_grpc_body.pem");
     let (origin_port, _origin_key, _origin_accepts) = spawn_h2_origin().await;
@@ -1542,7 +1918,7 @@ async fn mitm_h2_grpc_body_rewrites_protobuf_fields() {
         body_limit: 4096,
         ..Default::default()
     };
-    let (_state, tls) = start_h2_mitm(&ca_path, origin_port, cfg).await;
+    let (_, _, tls) = start_h2_mitm(&ca_path, origin_port, cfg).await;
     let (mut send, conn) = h2::client::handshake(tls).await.unwrap();
     tokio::spawn(async move {
         let _ = conn.await;
@@ -1727,7 +2103,7 @@ async fn mitm_loon_new_syntax_h2_response_json_headers_and_request_json() {
         upstream_insecure: true,
         ..Default::default()
     };
-    let (_state, tls) = start_h2_mitm(&ca_path, port, cfg).await;
+    let (_, _, tls) = start_h2_mitm(&ca_path, port, cfg).await;
     let (mut send, conn) = h2::client::handshake(tls).await.unwrap();
     tokio::spawn(async move {
         let _ = conn.await;
@@ -1816,7 +2192,7 @@ async fn mitm_loon_h2_request_mock_rewrites_content_type_and_length() {
         upstream_insecure: true,
         ..Default::default()
     };
-    let (_state, tls) = start_h2_mitm(&ca_path, port, cfg).await;
+    let (_, _, tls) = start_h2_mitm(&ca_path, port, cfg).await;
     let (mut send, conn) = h2::client::handshake(tls).await.unwrap();
     tokio::spawn(async move {
         let _ = conn.await;
@@ -2040,4 +2416,713 @@ async fn script_slot_waits_then_applies_rewrite() {
         r.message.body, "rewritten",
         "模块应得的改写结果不能被并发状况吃掉"
     );
+}
+
+#[tokio::test]
+async fn response_rules_receive_the_real_method_status_and_headers() {
+    let (port1, _) = spawn_origin().await;
+    let (port2, _, _) = spawn_h2_origin().await;
+    fn config(ca: &str, host: &str) -> MitmConfig {
+        let pattern = format!(r"^https:\/\/{}\/echo$", regex::escape(host));
+        MitmConfig {
+            enabled: true,
+            ca_file: ca.into(),
+            hostnames: vec![host.into()],
+            upstream_insecure: true,
+            scripts: vec![ScriptRuleConf {
+                name: "POST response".into(),
+                phase: "response".into(),
+                condition: format!(r#"${{url}} ~= /{pattern}/ && ${{request.method}} == "POST""#),
+                source: "$done({body:'post:'+$response.body});".into(),
+                ..Default::default()
+            }],
+            loon_rewrites: vec![
+                format!(
+                    r#"response if ${{url}} ~= /{pattern}/ && ${{response.status}} == 200 && ${{response.header['Content-Type']}} == "application/json" then response.header.add("X-Status-Rule", "yes")"#
+                ),
+                format!(
+                    r#"response if ${{url}} ~= /{pattern}/ && ${{response.status}} == 201 then response.header.add("X-Wrong-Status", "yes")"#
+                ),
+            ],
+            ..Default::default()
+        }
+    }
+    let ca1 = tmp_ca("post_method_h1.pem");
+    let ca2 = tmp_ca("post_method_h2.pem");
+    let mut h1 = start_h1_mitm(&ca1, port1, config(&ca1, "api.test.local")).await;
+    let (status, h1_body, headers) =
+        client_request_headers(&mut h1, "POST", "/echo", &[], Some(b"sent")).await;
+    assert_eq!(status, 200);
+    assert_eq!(h1_body, b"post:sent");
+    assert_eq!(http1::get_header(&headers, "X-Status-Rule"), Some("yes"));
+    assert_eq!(http1::get_header(&headers, "X-Wrong-Status"), None);
+
+    let (_, _, tls) = start_h2_mitm(&ca2, port2, config(&ca2, "grpc.test.local")).await;
+    let (mut h2, connection) = h2::client::handshake(tls).await.unwrap();
+    tokio::spawn(connection);
+    let request = http::Request::post("https://grpc.test.local/echo")
+        .header("content-length", "4")
+        .body(())
+        .unwrap();
+    let (response, mut upload) = h2.send_request(request, false).unwrap();
+    upload
+        .send_data(bytes::Bytes::from_static(b"sent"), true)
+        .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(4), async {
+        let response = response.await.unwrap();
+        assert_eq!(response.status(), 200);
+        assert_eq!(response.headers().get("x-status-rule").unwrap(), "yes");
+        assert!(!response.headers().contains_key("x-wrong-status"));
+        let mut body = response.into_body();
+        let mut h2_body = Vec::new();
+        while let Some(chunk) = body.data().await {
+            let chunk = chunk.unwrap();
+            body.flow_control().release_capacity(chunk.len()).unwrap();
+            h2_body.extend_from_slice(&chunk);
+        }
+        assert_eq!(h2_body, b"post:sent");
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn h1_forwards_final_response_after_early_hints() {
+    let ca = tmp_ca("early_hints.pem");
+    let (port, _) = spawn_origin().await;
+    let cfg = MitmConfig {
+        enabled: true,
+        ca_file: ca.clone(),
+        hostnames: vec!["api.test.local".into()],
+        upstream_insecure: true,
+        ..Default::default()
+    };
+    let mut tls = start_h1_mitm(&ca, port, cfg).await;
+    tls.write_all(
+        b"GET /early-hints HTTP/1.1\r\nHost: api.test.local\r\nConnection: close\r\n\r\n",
+    )
+    .await
+    .unwrap();
+    tls.flush().await.unwrap();
+    let mut io = Buffered::new(tls);
+    tokio::time::timeout(std::time::Duration::from_secs(4), async {
+        let hints = http1::read_response_head(&mut io).await.unwrap();
+        assert_eq!(hints.status, 103);
+        assert_eq!(
+            http1::get_header(&hints.headers, "Link"),
+            Some("</base.css>; rel=preload")
+        );
+        let response = http1::read_response_head(&mut io).await.unwrap();
+        assert_eq!(response.status, 200);
+        assert_eq!(io.read_n(5).await.unwrap(), b"hello");
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn h2_local_redirect_and_mock_keep_headers() {
+    let ca = tmp_ca("h2_terminal_headers.pem");
+    let (port, _, _) = spawn_h2_origin().await;
+    let cfg = MitmConfig {
+        enabled: true,
+        ca_file: ca.clone(),
+        hostnames: vec!["grpc.test.local".into()],
+        loon_rewrites: vec![
+            r"^https://grpc\.test\.local/redirect$ 302 https://grpc.test.local/plain".into(),
+            r#"^https://grpc\.test\.local/mock$ mock-response-body data-type=json data="{\"ok\":1}" status-code=201"#.into(),
+        ],
+        upstream_insecure: true,
+        ..Default::default()
+    };
+    let (_, _, tls) = start_h2_mitm(&ca, port, cfg).await;
+    let (mut h2, conn) = h2::client::handshake(tls).await.unwrap();
+    tokio::spawn(conn);
+    tokio::time::timeout(std::time::Duration::from_secs(4), async {
+        let request = http::Request::get("https://grpc.test.local/redirect")
+            .body(())
+            .unwrap();
+        let (response, _) = h2.send_request(request, true).unwrap();
+        let response = response.await.unwrap();
+        assert_eq!(response.status(), 302);
+        assert_eq!(
+            response.headers().get("location").unwrap(),
+            "https://grpc.test.local/plain"
+        );
+        let request = http::Request::get("https://grpc.test.local/mock")
+            .body(())
+            .unwrap();
+        let (response, _) = h2.send_request(request, true).unwrap();
+        let response = response.await.unwrap();
+        assert_eq!(response.status(), 201);
+        assert_eq!(
+            response.headers().get("content-type").unwrap(),
+            "application/json"
+        );
+        assert_eq!(response.headers().get("cache-control").unwrap(), "no-store");
+        let mut body = response.into_body();
+        assert_eq!(body.data().await.unwrap().unwrap().as_ref(), br#"{"ok":1}"#);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn h2_open_connection_follows_updated_strategy_group_selection() {
+    use nanmen_core::config::{Config, ProxyGroup};
+    use nanmen_core::strategy::{StrategySet, Transport};
+
+    let ca = tmp_ca("h2_group_update.pem");
+    let (port_a, _, _, _) = spawn_h2_origin_with_body(0, b"route A").await;
+    let (port_b, _, _, _) = spawn_h2_origin_with_body(0, b"route B").await;
+    let state = Arc::new(MitmState::build(&MitmConfig {
+        enabled: true,
+        ca_file: ca.clone(),
+        hostnames: vec!["grpc.test.local".into()],
+        pool_enabled: true,
+        upstream_insecure: true,
+        ..Default::default()
+    }));
+    let ctx = test_ctx(state, Arc::new(nanmen_core::stats::Stats::new()));
+    let cfg = Config {
+        nodes: vec![
+            local_socks_route("a", port_a).await,
+            local_socks_route("b", port_b).await,
+        ],
+        proxy_groups: vec![ProxyGroup {
+            name: "test-group".into(),
+            kind: "select".into(),
+            members: vec!["a".into(), "b".into()],
+            ..Default::default()
+        }],
+        group_selections: [("test-group".into(), "a".into())].into(),
+        ..Default::default()
+    };
+    *ctx.nodes.write().unwrap() = Arc::new(cfg.nodes.clone());
+    *ctx.strategy.write().unwrap() = Arc::new(StrategySet::from_config(&cfg));
+    let initial = ctx.strategy_snapshot();
+    let selected = initial
+        .resolve_group("test-group", Transport::Tcp, &ctx.health)
+        .unwrap()
+        .node;
+    assert_eq!(selected, "a");
+    let route = MitmRoute::for_group(
+        "test-group".into(),
+        format!("grpc.test.local:{port_a}"),
+        initial,
+        Action::Node(selected),
+    );
+    let tls = connect_h2_mitm_with_action(ctx.clone(), &ca, port_a, route).await;
+    let (mut h2, connection) = h2::client::handshake(tls).await.unwrap();
+    tokio::spawn(connection);
+    assert_eq!(h2_get_body(&mut h2, "/plain").await, b"route A");
+    {
+        let _guard = ctx.decision.write().unwrap();
+        let next = ctx
+            .strategy_snapshot()
+            .with_node_selection("test-group", "b")
+            .unwrap();
+        *ctx.strategy.write().unwrap() = Arc::new(next);
+    }
+    assert_eq!(h2_get_body(&mut h2, "/plain").await, b"route B");
+}
+
+fn rule_context_config(ca: &str, host: &str) -> MitmConfig {
+    MitmConfig {
+        enabled: true,
+        ca_file: ca.into(),
+        hostnames: vec![host.into()],
+        upstream_insecure: true,
+        ..Default::default()
+    }
+}
+
+async fn collect_h2_payload(mut stream: h2::RecvStream) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    while let Some(chunk) = stream.data().await {
+        let chunk = chunk.unwrap();
+        stream.flow_control().release_capacity(chunk.len()).unwrap();
+        bytes.extend_from_slice(&chunk);
+    }
+    bytes
+}
+
+#[tokio::test]
+async fn response_script_conditions_see_request_headers_on_h1_and_h2() {
+    fn config(ca: &str, host: &str) -> MitmConfig {
+        let host_pattern = regex::escape(host);
+        MitmConfig {
+            scripts: vec![ScriptRuleConf {
+                name: "request header selector".into(),
+                phase: "response".into(),
+                condition: format!(
+                    r#"${{url}} ~= /^https:\/\/{host_pattern}\/plain$/ && ${{request.header['X-Mode']}} == "filter""#
+                ),
+                source: "$done({body:'matched:'+$response.body});".into(),
+                ..Default::default()
+            }],
+            ..rule_context_config(ca, host)
+        }
+    }
+    let (p1, _) = spawn_origin().await;
+    let (p2, _, _) = spawn_h2_origin().await;
+    let ca1 = tmp_ca("response_selection_h1.pem");
+    let ca2 = tmp_ca("response_selection_h2.pem");
+    let mut tls = start_h1_mitm(&ca1, p1, config(&ca1, "api.test.local")).await;
+    assert_eq!(client_request(&mut tls, "/plain").await.1, b"hello");
+    assert_eq!(
+        client_request_headers(&mut tls, "GET", "/plain", &[("X-Mode", "filter")], None)
+            .await
+            .1,
+        b"matched:hello"
+    );
+    let (_, _, tls) = start_h2_mitm(&ca2, p2, config(&ca2, "grpc.test.local")).await;
+    let (mut sender, connection) = h2::client::handshake(tls).await.unwrap();
+    tokio::spawn(connection);
+    assert_eq!(h2_get_body(&mut sender, "/plain").await, b"hello");
+    let req = http::Request::get("https://grpc.test.local/plain")
+        .header("x-mode", "filter")
+        .body(())
+        .unwrap();
+    let (response, _) = sender.send_request(req, true).unwrap();
+    let body = tokio::time::timeout(std::time::Duration::from_secs(4), async {
+        collect_h2_payload(response.await.unwrap().into_body()).await
+    })
+    .await
+    .unwrap();
+    assert_eq!(body, b"matched:hello");
+}
+
+#[tokio::test]
+async fn loon_response_body_predicates_wait_for_the_decoded_body() {
+    fn config(ca: &str, host: &str) -> MitmConfig {
+        let host_pattern = regex::escape(host);
+        let prefix = format!(r"${{url}} ~= /^https:\/\/{host_pattern}\/plain$/");
+        MitmConfig {
+            loon_rewrites: vec![
+                format!(
+                    r#"response if {prefix} && ${{response.body}} ~= /hello/ then response.body.replace("hello", "seen")"#
+                ),
+                format!(
+                    r#"response if {prefix} && ${{response.body}} !~ /hello/ then response.header.add("X-No-Hello", "yes")"#
+                ),
+                format!(
+                    r#"response if {prefix} && ${{response.body}} ~= /hello/ then response.header.add("X-Saw-Hello", "yes")"#
+                ),
+            ],
+            ..rule_context_config(ca, host)
+        }
+    }
+    let (p1, _) = spawn_origin().await;
+    let (p2, _, _) = spawn_h2_origin().await;
+    let ca1 = tmp_ca("loon_body_context_h1.pem");
+    let ca2 = tmp_ca("loon_body_context_h2.pem");
+    let mut tls = start_h1_mitm(&ca1, p1, config(&ca1, "api.test.local")).await;
+    let (_, body, headers) = client_request_headers(&mut tls, "GET", "/plain", &[], None).await;
+    assert_eq!(body, b"seen");
+    assert_eq!(http1::get_header(&headers, "X-No-Hello"), None);
+    assert_eq!(http1::get_header(&headers, "X-Saw-Hello"), Some("yes"));
+
+    let cfg = MitmConfig {
+        loon_rewrites: [config(&ca2, "grpc.test.local").loon_rewrites, vec![
+            r#"response if ${url} ~= /^https:\/\/grpc\.test\.local\/created$/ && ${response.status} == 201 then response.body.replace("hello", "created")"#.into(),
+            r#"response if ${url} ~= /^https:\/\/grpc\.test\.local\/gz$/ && ${response.body} ~= /ad_items/ then response.body.replace("ad_items", "rewritten")"#.into(),
+            r#"response if ${url} ~= /^https:\/\/grpc\.test\.local\/big$/ && ${response.body} !~ /x/ then response.header.add("X-No-X", "yes")"#.into(),
+        ]].concat(),
+        body_limit: 4096,
+        ..rule_context_config(&ca2, "grpc.test.local")
+    };
+    let (_, _, tls) = start_h2_mitm(&ca2, p2, cfg).await;
+    let (mut sender, connection) = h2::client::handshake(tls).await.unwrap();
+    tokio::spawn(connection);
+    tokio::time::timeout(std::time::Duration::from_secs(4), async {
+        let req = http::Request::get("https://grpc.test.local/plain")
+            .body(())
+            .unwrap();
+        let (response, _) = sender.send_request(req, true).unwrap();
+        let response = response.await.unwrap();
+        assert!(!response.headers().contains_key("x-no-hello"));
+        assert_eq!(response.headers()["x-saw-hello"], "yes");
+        assert_eq!(collect_h2_payload(response.into_body()).await, b"seen");
+        let req = http::Request::get("https://grpc.test.local/created")
+            .body(())
+            .unwrap();
+        let (response, _) = sender.send_request(req, true).unwrap();
+        let response = response.await.unwrap();
+        assert_eq!(response.status(), 201);
+        assert_eq!(collect_h2_payload(response.into_body()).await, b"created");
+        let gzip_body = h2_get_body(&mut sender, "/gz").await;
+        assert!(String::from_utf8(gzip_body).unwrap().contains("rewritten"));
+        let req = http::Request::get("https://grpc.test.local/big").body(()).unwrap();
+        let (response, _) = sender.send_request(req, true).unwrap();
+        let response = response.await.unwrap();
+        assert!(!response.headers().contains_key("x-no-x"));
+        assert_eq!(collect_h2_payload(response.into_body()).await, vec![b'x'; 9000]);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn gzip_post_runs_header_script_with_an_unrelated_body_rule() {
+    let (port, _, _) = spawn_h2_origin().await;
+    let ca = tmp_ca("gzip_post_header_script.pem");
+    let cfg = MitmConfig {
+        scripts: vec![
+            ScriptRuleConf {
+                name: "body rule for GET".into(),
+                phase: "request".into(),
+                condition: r#"${url} ~= /^https:\/\/grpc\.test\.local\/echo-headers$/ && ${request.method} == "GET""#.into(),
+                requires_body: true,
+                source: "$done({});".into(),
+                ..Default::default()
+            },
+            ScriptRuleConf {
+                name: "POST header".into(),
+                phase: "request".into(),
+                pattern: r"^https://grpc\.test\.local/echo-headers$".into(),
+                source: r#"$done({headers:{...$request.headers,'content-type':'application/rewritten'}});"#.into(),
+                ..Default::default()
+            },
+        ],
+        ..rule_context_config(&ca, "grpc.test.local")
+    };
+    let (_, _, tls) = start_h2_mitm(&ca, port, cfg).await;
+    let (mut sender, connection) = h2::client::handshake(tls).await.unwrap();
+    tokio::spawn(connection);
+    let req = http::Request::post("https://grpc.test.local/echo-headers")
+        .header("content-type", "text/plain")
+        .header("content-encoding", "gzip")
+        .body(())
+        .unwrap();
+    let (response, mut upload) = sender.send_request(req, false).unwrap();
+    upload
+        .send_data(http1::gzip_encode(b"hello").unwrap().into(), true)
+        .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(4), async {
+        let response = response.await.unwrap();
+        assert_eq!(response.status(), 200);
+        let json: serde_json::Value =
+            serde_json::from_slice(&collect_h2_payload(response.into_body()).await).unwrap();
+        assert_eq!(json["content-type"], "application/rewritten");
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn buffered_h2_request_keeps_trailers_when_payload_is_unchanged() {
+    let (port, _, _) = spawn_h2_origin().await;
+    let ca = tmp_ca("buffered_upload_trailers.pem");
+    let cfg = MitmConfig {
+        scripts: vec![ScriptRuleConf {
+            name: "read body".into(),
+            phase: "request".into(),
+            pattern: r"^https://grpc\.test\.local/upload-trailer/".into(),
+            requires_body: true,
+            source: "$done({});".into(),
+            ..Default::default()
+        }],
+        ..rule_context_config(&ca, "grpc.test.local")
+    };
+    let (_, _, tls) = start_h2_mitm(&ca, port, cfg).await;
+    let (mut sender, connection) = h2::client::handshake(tls).await.unwrap();
+    tokio::spawn(connection);
+    tokio::time::timeout(std::time::Duration::from_secs(4), async {
+        for payload in [b"hello".as_slice(), b""] {
+            let req = http::Request::post("https://grpc.test.local/upload-trailer/read")
+                .body(())
+                .unwrap();
+            let (response, mut upload) = sender.send_request(req, false).unwrap();
+            if !payload.is_empty() {
+                upload
+                    .send_data(bytes::Bytes::copy_from_slice(payload), false)
+                    .unwrap();
+            }
+            let mut trailers = http::HeaderMap::new();
+            trailers.insert("x-checksum", http::HeaderValue::from_static("verified"));
+            upload.send_trailers(trailers).unwrap();
+            let response = response.await.unwrap();
+            assert_eq!(response.status(), 200);
+            assert_eq!(
+                collect_h2_payload(response.into_body()).await,
+                [payload, b":verified"].concat()
+            );
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn bounded_h1_chunk_passthrough_finishes_at_the_trailers() {
+    let (port, _) = spawn_origin().await;
+    let ca = tmp_ca("h1_chunk_limit.pem");
+    let cfg = MitmConfig {
+        pool_enabled: true,
+        body_limit: 4096,
+        rules: vec![rule(
+            r"^https://api\.test\.local/bounded-chunks$",
+            "body",
+            "x",
+            "y",
+        )],
+        ..rule_context_config(&ca, "api.test.local")
+    };
+    let mut tls = start_h1_mitm(&ca, port, cfg).await;
+    tls.write_all(b"GET /bounded-chunks HTTP/1.1\r\nHost: api.test.local\r\n\r\n")
+        .await
+        .unwrap();
+    tls.flush().await.unwrap();
+    let mut io = Buffered::new(tls);
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        let response = http1::read_response_head(&mut io).await.unwrap();
+        assert_eq!(response.status, 200);
+        let (raw, remainder) = io.read_chunked_raw_limit(16384).await.unwrap();
+        assert!(remainder.is_none());
+        assert!(raw.ends_with(b"0\r\nX-End: ok\r\n\r\n"));
+        assert_eq!(http1::decode_chunked(&raw).unwrap(), vec![b'x'; 8192]);
+        assert_eq!(io.stream.read(&mut [0u8; 1]).await.unwrap(), 0);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn bounded_h1_chunk_reader_can_resume_mid_trailers() {
+    let response = b"1\r\na\r\n0\r\nX-A: 1\r\nX-B: 2\r\n\r\n";
+    let next = b"HTTP/1.1 200 OK\r\n\r\n";
+    let mut io = Buffered::new(std::io::Cursor::new([response.as_slice(), next].concat()));
+    let (mut raw, remainder) = io.read_chunked_raw_limit(18).await.unwrap();
+    assert!(raw.len() <= 18);
+    assert_eq!(remainder, Some(http1::ChunkedRemainder::Trailers));
+    io.pipe_chunked_trailers(&mut raw).await.unwrap();
+    assert_eq!(raw, response);
+    assert_eq!(io.read_head().await.unwrap().unwrap(), next);
+}
+
+#[tokio::test]
+async fn response_script_request_object_contains_actual_client_headers() {
+    fn config(ca: &str, host: &str) -> MitmConfig {
+        MitmConfig {
+            scripts: vec![ScriptRuleConf {
+                name: "inspect runtime request and response objects".into(),
+                phase: "response".into(),
+                pattern: format!(r"^https://{}/plain$", regex::escape(host)),
+                source: r#"
+                    const readHeader = (headers, name) => {
+                        const key = Object.keys(headers).find(k => k.toLowerCase() === name);
+                        return key ? headers[key] : 'missing';
+                    };
+                    $done({
+                        body: [
+                            readHeader($request.headers, 'x-test-mode'),
+                            readHeader($request.headers, 'content-type'),
+                            readHeader($response.headers, 'content-type'),
+                            $response.body
+                        ].join('|')
+                    });
+                "#
+                .into(),
+                ..Default::default()
+            }],
+            ..rule_context_config(ca, host)
+        }
+    }
+
+    let (p1, _) = spawn_origin().await;
+    let (p2, _, _) = spawn_h2_origin().await;
+    let ca1 = tmp_ca("remaining_js_req_h1.pem");
+    let ca2 = tmp_ca("remaining_js_req_h2.pem");
+    let mut h1 = start_h1_mitm(&ca1, p1, config(&ca1, "api.test.local")).await;
+    let (status, h1_body, _) =
+        client_request_headers(&mut h1, "GET", "/plain", &[("x-test-mode", "filter")], None).await;
+    assert_eq!(status, 200);
+
+    let (_, _, tls) = start_h2_mitm(&ca2, p2, config(&ca2, "grpc.test.local")).await;
+    let (mut h2, connection) = h2::client::handshake(tls).await.unwrap();
+    tokio::spawn(connection);
+    let request = http::Request::get("https://grpc.test.local/plain")
+        .header("x-test-mode", "filter")
+        .body(())
+        .unwrap();
+    let (response, _) = h2.send_request(request, true).unwrap();
+    let h2_body = tokio::time::timeout(std::time::Duration::from_secs(4), async {
+        let response = response.await.unwrap();
+        assert_eq!(response.status(), 200);
+        collect_h2_payload(response.into_body()).await
+    })
+    .await
+    .unwrap();
+
+    let expected = "filter|missing|text/plain|hello";
+    assert_eq!(
+        (
+            String::from_utf8(h1_body).unwrap(),
+            String::from_utf8(h2_body).unwrap()
+        ),
+        (expected.into(), expected.into())
+    );
+}
+
+#[tokio::test]
+async fn loon_request_body_conditions_use_post_payload() {
+    fn config(ca: &str, host: &str) -> MitmConfig {
+        let hosts = regex::escape(host);
+        let url = format!(r"${{url}} ~= /^https:\/\/{hosts}\/echo$/");
+        MitmConfig {
+            loon_rewrites: vec![
+                format!(
+                    r#"request if {url} && ${{request.body}} ~= /hello/ then request.body.replace("hello", "matched")"#
+                ),
+                format!(
+                    r#"request if {url} && ${{request.body}} !~ /hello/ then request.body.replace("hello", "wrong-branch")"#
+                ),
+            ],
+            ..rule_context_config(ca, host)
+        }
+    }
+    let (p1, _) = spawn_origin().await;
+    let (p2, _, _) = spawn_h2_origin().await;
+    let ca1 = tmp_ca("remaining_loon_request_h1.pem");
+    let ca2 = tmp_ca("remaining_loon_request_h2.pem");
+    let cfg = config(&ca1, "api.test.local");
+    let parsed = nanmen_core::mitm::loon::parse_loon_rewrites(&cfg.loon_rewrites);
+    assert_eq!(parsed.rules.len(), 2, "{:?}", parsed.unsupported);
+    let context = nanmen_core::mitm::loon::LoonMatch {
+        url: "https://api.test.local/echo",
+        method: "POST",
+        request_body: b"hello",
+        ..Default::default()
+    };
+    assert!(parsed.rules[0].applies_ctx(&context));
+    assert!(!parsed.rules[1].applies_ctx(&context));
+    let mut h1 = start_h1_mitm(&ca1, p1, cfg).await;
+    let (status, h1_body, _) =
+        client_request_headers(&mut h1, "POST", "/echo", &[], Some(b"hello")).await;
+    assert_eq!(status, 200);
+
+    let (_, _, tls) = start_h2_mitm(&ca2, p2, config(&ca2, "grpc.test.local")).await;
+    let (mut h2, connection) = h2::client::handshake(tls).await.unwrap();
+    tokio::spawn(connection);
+    let request = http::Request::post("https://grpc.test.local/echo")
+        .header("content-length", "5")
+        .body(())
+        .unwrap();
+    let (response, mut upload) = h2.send_request(request, false).unwrap();
+    upload
+        .send_data(bytes::Bytes::from_static(b"hello"), true)
+        .unwrap();
+    let h2_body = tokio::time::timeout(std::time::Duration::from_secs(4), async {
+        let response = response.await.unwrap();
+        assert_eq!(response.status(), 200);
+        collect_h2_payload(response.into_body()).await
+    })
+    .await
+    .unwrap();
+
+    assert_eq!(
+        (
+            String::from_utf8(h1_body).unwrap(),
+            String::from_utf8(h2_body).unwrap()
+        ),
+        ("matched".into(), "matched".into())
+    );
+}
+
+#[tokio::test]
+async fn h2_rewrite_budget_waits_for_short_pressure_and_bypasses_sustained_pressure() {
+    let (port, _, _) = spawn_h2_origin().await;
+    let ca = tmp_ca("remaining_budget_pressure.pem");
+    let cfg = MitmConfig {
+        body_limit: 4096,
+        rules: vec![rule(
+            r"^https://grpc\.test\.local/plain$",
+            "body",
+            "hello",
+            "rewritten",
+        )],
+        ..rule_context_config(&ca, "grpc.test.local")
+    };
+    let (state, stats, tls) = start_h2_mitm(&ca, port, cfg).await;
+    let (mut h2, connection) = h2::client::handshake(tls).await.unwrap();
+    tokio::spawn(connection);
+    assert_eq!(h2_get_body(&mut h2, "/plain").await, b"rewritten");
+    let total = state.engine.body_limit
+        * nanmen_core::mitm::REWRITE_BUFFER_COPIES
+        * nanmen_core::mitm::MAX_CONCURRENT_REWRITE_STREAMS;
+    let held = state.rewrite_budget.try_acquire(total).unwrap();
+    let short_release = tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(45)).await;
+        drop(held);
+    });
+    assert_eq!(h2_get_body(&mut h2, "/plain").await, b"rewritten");
+    short_release.await.unwrap();
+    assert_eq!(stats.mitm_body_bypassed.load(Ordering::Relaxed), 0);
+
+    let held = state.rewrite_budget.try_acquire(total).unwrap();
+    assert_eq!(h2_get_body(&mut h2, "/plain").await, b"hello");
+    assert_eq!(stats.mitm_body_bypassed.load(Ordering::Relaxed), 1);
+    drop(held);
+    assert_eq!(h2_get_body(&mut h2, "/plain").await, b"rewritten");
+}
+
+#[tokio::test]
+async fn loon_request_body_preview_preserves_oversized_uploads_and_h2_trailers() {
+    fn config(ca: &str, host: &str) -> MitmConfig {
+        let host_pattern = regex::escape(host);
+        MitmConfig {
+            body_limit: 4096,
+            loon_rewrites: vec![format!(
+                r#"request if ${{url}} ~= /^https:\/\/{host_pattern}\/(echo|upload-trailer\/read)$/ && ${{request.body}} !~ /hello/ then request.body.replace("hello", "wrong-branch")"#
+            )],
+            ..rule_context_config(ca, host)
+        }
+    }
+
+    let (p1, _) = spawn_origin().await;
+    let (p2, _, _) = spawn_h2_origin().await;
+    let ca1 = tmp_ca("loom_preview_overflow_h1.pem");
+    let ca2 = tmp_ca("loom_preview_overflow_h2.pem");
+    let mut payload = b"hello".to_vec();
+    payload.resize(5000, b'x');
+    let h1 = start_h1_mitm(&ca1, p1, config(&ca1, "api.test.local")).await;
+    let mut io = Buffered::new(h1);
+    tokio::time::timeout(std::time::Duration::from_secs(4), async {
+        let head = b"POST /echo HTTP/1.1\r\nHost: api.test.local\r\nTransfer-Encoding: chunked\r\nExpect: 100-continue\r\n\r\n";
+        io.stream.write_all(head).await.unwrap();
+        io.stream.flush().await.unwrap();
+        assert_eq!(http1::read_response_head(&mut io).await.unwrap().status, 100);
+        io.stream.write_all(b"5\r\nhello\r\n").await.unwrap();
+        let chunk_size = format!("{:x}\r\n", payload.len() - 5);
+        io.stream.write_all(chunk_size.as_bytes()).await.unwrap();
+        io.stream.write_all(&payload[5..]).await.unwrap();
+        io.stream.write_all(b"\r\n0\r\n\r\n").await.unwrap();
+        io.stream.flush().await.unwrap();
+        assert_eq!(http1::read_response_head(&mut io).await.unwrap().status, 200);
+        assert_eq!(io.read_n(payload.len()).await.unwrap(), payload);
+    }).await.unwrap();
+
+    let (_, _, tls) = start_h2_mitm(&ca2, p2, config(&ca2, "grpc.test.local")).await;
+    let (mut h2, connection) = h2::client::handshake(tls).await.unwrap();
+    tokio::spawn(connection);
+    let request = http::Request::post("https://grpc.test.local/upload-trailer/read")
+        .body(())
+        .unwrap();
+    let (response, mut upload) = h2.send_request(request, false).unwrap();
+    upload
+        .send_data(bytes::Bytes::copy_from_slice(&payload), false)
+        .unwrap();
+    let mut trailers = http::HeaderMap::new();
+    trailers.insert("x-checksum", http::HeaderValue::from_static("verified"));
+    upload.send_trailers(trailers).unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(4), async {
+        let response = response.await.unwrap();
+        assert_eq!(response.status(), 200);
+        let mut expected = payload;
+        expected.extend_from_slice(b":verified");
+        assert_eq!(collect_h2_payload(response.into_body()).await, expected);
+    })
+    .await
+    .unwrap();
 }

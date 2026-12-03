@@ -363,7 +363,6 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeStart<'local>(
         }
         let ctx = Arc::new(Ctx {
             cfg: std::sync::RwLock::new(cfg),
-            filter,
             rules: Arc::new(std::sync::RwLock::new(rules)),
             dns: Arc::new(std::sync::RwLock::new(dns)),
             stats: stats.clone(),
@@ -374,6 +373,8 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeStart<'local>(
             health: health.clone(),
             decision: Arc::new(std::sync::RwLock::new(())),
             mitm: mitm_state,
+            mitm_changed: tokio::sync::watch::channel(()).0,
+            mitm_route_generation: std::sync::atomic::AtomicU64::new(1),
             uid_map: uid_map.clone(),
             conns: Arc::new(std::sync::RwLock::new(crate::conns::ConnTable::new())),
             quic_clear: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -907,11 +908,19 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeSelectNode<'local>(
             .write()
             .unwrap_or_else(|p| p.into_inner());
         if group.is_empty() || group == "PROXY" {
-            *engine
+            let mut selected = engine
                 .ctx
                 .selected
                 .write()
-                .unwrap_or_else(|p| p.into_inner()) = Some(node_id.clone());
+                .unwrap_or_else(|p| p.into_inner());
+            if selected.as_deref() != Some(node_id.as_str()) {
+                *selected = Some(node_id.clone());
+                engine
+                    .ctx
+                    .mitm_route_generation
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+            drop(selected);
             engine
                 .ctx
                 .cfg
@@ -1087,7 +1096,9 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeReloadRules<'local>(
         }
         // 运行配置/节点/选中线路一并热更：sniff、无节点策略、节点参数修改
         // 都走热重载路径，只换 DNS/规则引擎会让这些改动静默失效。
+        let mut mitm_route_changed = false;
         if let Ok(mut n) = engine.ctx.nodes.write() {
+            mitm_route_changed = n.as_slice() != cfg.nodes.as_slice();
             // 连接参数（地址/端口/密码/UUID/传输）变了的节点，旧健康记录作废：
             // 否则新配置从没测过，却继承旧端口的「健康」结论。
             for old in n.iter() {
@@ -1106,16 +1117,21 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeReloadRules<'local>(
             *n = Arc::new(cfg.nodes.clone());
         }
         if let Ok(mut s) = engine.ctx.selected.write() {
+            mitm_route_changed |= *s != cfg.selected;
             *s = cfg.selected.clone();
         }
-        // MITM 引擎与 CA 一并热更：规则/域名列表改动不中断现有连接。
-        if let Ok(mut m) = engine.ctx.mitm.write() {
-            *m = new_mitm;
+        if mitm_route_changed {
+            engine
+                .ctx
+                .mitm_route_generation
+                .fetch_add(1, Ordering::Relaxed);
         }
+        // MITM 规则变化时让旧 HTTP 长连接完成已接收的请求，再按协议退场。
+        engine.ctx.replace_mitm(new_mitm);
         if let Ok(mut c) = engine.ctx.cfg.write() {
             *c = cfg;
         }
-        logging::info("core", "配置热重载完成，TUN 与连接未中断");
+        logging::info("core", "配置热重载完成，TUN 保持运行");
         1
     }));
     result.unwrap_or(0)
@@ -1374,14 +1390,24 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeTestRule<'local>(
             Ok(ip) => (None, ip),
             Err(_) => (Some(input.as_str()), std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED)),
         };
-        let (action, mut detail) = match cfg.mode.as_str() {
-            "global" => (Action::Proxy, "全局模式：全部走代理".to_string()),
-            "dns_only" => (Action::Direct, "仅 DNS 模式：全部直连".to_string()),
-            _ => rules.decide_detail(domain, ip, 0, ConnKind::Tcp),
+        let filter = build_filter(&cfg);
+        let decide = |kind| {
+            let input = engine::MatchInput {
+                domain,
+                ip,
+                port: 0,
+                source_port: None,
+                kind,
+                uid: None,
+            };
+            let decision = rules.decide_connection(&cfg.mode, &input, false, None);
+            engine::connection_filter_overlay(decision, domain, &filter)
         };
-        let rule_action = rules.decision_label(&action);
+        let (tcp_action, mut detail, _) = decide(ConnKind::Tcp);
+        let (udp_action, _, _) = decide(ConnKind::Udp);
+        let rule_action = rules.decision_label(&tcp_action);
         let tcp = resolve_rule_transport(
-            &action,
+            &tcp_action,
             strategy::Transport::Tcp,
             &cfg,
             &strategy,
@@ -1389,7 +1415,7 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeTestRule<'local>(
             &rules,
         );
         let udp = resolve_rule_transport(
-            &action,
+            &udp_action,
             strategy::Transport::Udp,
             &cfg,
             &strategy,
@@ -1414,7 +1440,7 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeTestRule<'local>(
             .collect();
         serde_json::json!({
             "source": "kernel",
-            "order": "预匹配拦截 → 普通规则 → 国内直连 → FINAL",
+            "order": "预匹配拦截 → 普通规则 → 国内／局域网直连 → FINAL；连接过滤使用同一份 DNS 规则",
             "action": tcp.label,
             "ruleAction": rule_action,
             "detail": detail,
@@ -1467,13 +1493,13 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeVersion<'local>(
     mut env: JNIEnv<'local>,
     _class: JClass<'local>,
 ) -> jstring {
-    to_jstring(&mut env, "1.17.24".into())
+    to_jstring(&mut env, "1.18.0".into())
 }
 
 /// 给发布产物做独立校验用：即使 JNI 入口被裁剪，`llvm-strings` 仍能在
-/// libnanmen_core.so 里读到 `nanmen_core-1.17.24`，不必只信清单文件。
+/// libnanmen_core.so 里读到 `nanmen_core-1.18.0`，不必只信清单文件。
 #[no_mangle]
-pub static NAMU_CORE_VERSION: [u8; 19] = *b"nanmen_core-1.17.24";
+pub static NAMU_CORE_VERSION: [u8; 18] = *b"nanmen_core-1.18.0";
 
 #[cfg(test)]
 mod rule_test_transport_tests {

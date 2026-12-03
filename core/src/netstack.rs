@@ -1,11 +1,11 @@
 use crate::config::{Config, Node, Target};
 use crate::dns::DnsEngine;
-use crate::engine::{Action, ConnKind, FilterEngine, RuleEngine};
+use crate::engine::{connection_filter_overlay, Action, ConnKind, RuleEngine};
 use crate::logging;
 use crate::outbound::{self, BoxStream};
 use crate::stats::Stats;
 use crate::strategy::{HealthRegistry, NoNodePolicy, StrategySet, Transport};
-use crate::udp::UdpMode;
+use crate::udp::{ReplySender, UdpMode, UdpReply};
 use smoltcp::iface::{Config as IfaceConfig, Interface, SocketHandle, SocketSet};
 use smoltcp::phy::{ChecksumCapabilities, Device, DeviceCapabilities, Medium, RxToken, TxToken};
 use smoltcp::socket::{tcp, udp, AnySocket};
@@ -22,13 +22,12 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
-use tokio::sync::{mpsc, Notify, Semaphore};
+use tokio::sync::{mpsc, watch, Notify, Semaphore};
 
 pub struct Ctx {
     /// 运行配置可热更：nativeReloadRules 会整体替换，
     /// netstack 一律通过下面的快照方法读取，不再持有旧值。
     pub cfg: std::sync::RwLock<Config>,
-    pub filter: Arc<FilterEngine>,
     pub rules: Arc<std::sync::RwLock<Arc<RuleEngine>>>,
     pub dns: Arc<std::sync::RwLock<Arc<DnsEngine>>>,
     pub stats: Arc<Stats>,
@@ -44,6 +43,8 @@ pub struct Ctx {
     pub decision: Arc<std::sync::RwLock<()>>,
     /// MITM 去广告状态（引擎 + CA），热重载整体替换。
     pub mitm: Arc<std::sync::RwLock<Arc<crate::mitm::MitmState>>>,
+    pub mitm_changed: watch::Sender<()>,
+    pub mitm_route_generation: AtomicU64,
     /// 五元组 → 归属 UID。由壳层用 root 读 socket 表后整表下发；
     /// 没有 root 时为空，UID 规则不生效而不是猜。
     pub uid_map: Arc<std::sync::RwLock<crate::uidmap::UidMap>>,
@@ -54,7 +55,75 @@ pub struct Ctx {
     pub quic_clear: Arc<AtomicBool>,
 }
 
+pub(crate) struct MitmRouteSnapshot {
+    pub action: Action,
+    pub nodes: Arc<Vec<Node>>,
+    pub selected: Option<String>,
+    pub generation: u64,
+}
+
+pub struct MitmRoute(MitmRouteKind);
+
+enum MitmRouteKind {
+    Fixed(Action),
+    Group(MitmGroupRoute),
+}
+
+struct MitmGroupRoute {
+    name: String,
+    target: String,
+    selection: Mutex<(Arc<StrategySet>, Action)>,
+}
+
+impl From<Action> for MitmRoute {
+    fn from(action: Action) -> Self {
+        Self(MitmRouteKind::Fixed(action))
+    }
+}
+
+impl MitmRoute {
+    pub fn for_group(
+        name: String,
+        target: String,
+        strategy: Arc<StrategySet>,
+        action: Action,
+    ) -> Self {
+        Self(MitmRouteKind::Group(MitmGroupRoute {
+            name,
+            target,
+            selection: Mutex::new((strategy, action)),
+        }))
+    }
+}
+
 impl Ctx {
+    pub(crate) fn mitm_route_snapshot(&self, route: &MitmRoute) -> MitmRouteSnapshot {
+        let _decision = self.decision.read().unwrap_or_else(|p| p.into_inner());
+        let action = match &route.0 {
+            MitmRouteKind::Fixed(action) => action.clone(),
+            MitmRouteKind::Group(group) => {
+                let strategy = self.strategy_snapshot();
+                let mut selection = group.selection.lock().unwrap_or_else(|p| p.into_inner());
+                if !Arc::ptr_eq(&strategy, &selection.0) {
+                    let action =
+                        resolve_group_action(self, &group.name, ConnKind::Tcp, Some(&group.target));
+                    *selection = (strategy, action);
+                }
+                selection.1.clone()
+            }
+        };
+        MitmRouteSnapshot {
+            nodes: self.nodes_snapshot(),
+            selected: self.selected_snapshot(),
+            generation: if matches!(action, Action::Direct) {
+                0
+            } else {
+                self.mitm_route_generation.load(Ordering::Relaxed)
+            },
+            action,
+        }
+    }
+
     pub fn dns(&self) -> Arc<DnsEngine> {
         self.dns.read().unwrap_or_else(|p| p.into_inner()).clone()
     }
@@ -194,6 +263,24 @@ impl Ctx {
     pub fn mitm(&self) -> Arc<crate::mitm::MitmState> {
         self.mitm.read().unwrap_or_else(|p| p.into_inner()).clone()
     }
+
+    pub fn replace_mitm(&self, state: Arc<crate::mitm::MitmState>) {
+        let mut current = self.mitm.write().unwrap_or_else(|p| p.into_inner());
+        if !Arc::ptr_eq(&current, &state) {
+            *current = state;
+            self.mitm_changed.send_replace(());
+        }
+    }
+
+    pub(crate) async fn wait_for_mitm_reload(&self, state: &Arc<crate::mitm::MitmState>) {
+        let mut changes = self.mitm_changed.subscribe();
+        while Arc::ptr_eq(&self.mitm(), state) {
+            // The sender lives in this same Ctx for the entire wait.
+            if changes.changed().await.is_err() {
+                return;
+            }
+        }
+    }
 }
 
 struct TunDevice {
@@ -241,9 +328,6 @@ const QUIC_PROBE_WAIT_MS: u64 = 2500;
 const QUIC_HANDSHAKE_WAIT_MS: u64 = 5000;
 /// 判定为 UDP 黑洞后的压制时长；到期会重新试探，避免网络恢复后一直走 TCP。
 const QUIC_BLACKHOLE_TTL_SECS: u64 = 600;
-/// ① UDP 首包嗅探域名按 flow 缓存的有效期：Initial 只出现在首包，
-/// 后续包靠缓存复用；空闲超过 TTL 的 flow 视为已结束。
-const UDP_SNIFF_TTL_SECS: u64 = 120;
 /// 直连拨号熔断：首次失败容忍（瞬时抖动），第 2 次连续失败起冷却 10s，
 /// 之后翻倍、封顶 60s。冷却期内同目标新连接直接 RST，不发 SYN 白等 2s。
 const DIAL_BREAKER_BASE_SECS: u64 = 10;
@@ -251,6 +335,19 @@ const DIAL_BREAKER_CAP_SECS: u64 = 60;
 /// 新连接等待首包（SNI/HTTP 探测判定）的上限。180ms 会把「连上就不发数据」
 /// 的延迟探测类连接每条凭空加 180ms；60ms 足够覆盖正常 TLS ClientHello 到达。
 const SNI_WAIT_MS: u64 = 60;
+const TLS_SNI_PEEK_MAX: usize = 8192;
+const DEFAULT_SNI_PEEK_MAX: usize = 2048;
+
+fn wait_for_sniff_payload(
+    first: &[u8],
+    dns_could_match: bool,
+    https_could_intercept: bool,
+) -> bool {
+    let may_be_tls = crate::sniff::looks_like_tls_client_hello(first);
+    (https_could_intercept && (first.is_empty() || may_be_tls))
+        || (dns_could_match
+            && (first.is_empty() || may_be_tls || crate::sniff::looks_like_http(first)))
+}
 /// 每轮主循环从 TUN 连续读取的包数上限。
 /// 64 档在跑量时读侧先见底：RX 一停，ACK 回填就慢，反过来把下行窗口压住。
 /// 抬到 512 与写侧对齐；读取是非阻塞的，读到 WouldBlock 立刻停，不会长时间占住单轮。
@@ -415,6 +512,7 @@ const MAX_UDP_TARGETS: usize = 256;
 const UDP_TARGET_IDLE_SECS: u64 = 25;
 /// 每次动态绑定递增，DNS 异步回包前用它确认 socket 槽位没有被复用。
 static UDP_TARGET_GEN: AtomicU64 = AtomicU64::new(1);
+static UDP_SESSION_GEN: AtomicU64 = AtomicU64::new(1);
 
 /// TCP keep-alive 探测间隔。运营商 NAT / 家用路由器的空闲映射通常 3~5 分钟就被静默清掉，
 /// 不主动探测的话长连接会「看着还连着、实际已经死了」：推送延迟、消息半天不到、游戏掉线。
@@ -1095,9 +1193,58 @@ fn should_reap_idle(idle: Duration, busy: bool, closing: bool) -> bool {
     !closing && !busy && idle >= Duration::from_secs(TCP_IDLE_REAP_SECS)
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct QuicPath {
+    ip: IpAddr,
+    port: u16,
+    domain: Option<String>,
+    node: Option<String>,
+    route_generation: u64,
+}
+
+impl QuicPath {
+    fn new(target: &Target, mode: &UdpMode, route_generation: u64) -> Self {
+        let node = match mode {
+            UdpMode::Ss(node)
+            | UdpMode::Socks5(node)
+            | UdpMode::Trojan(node)
+            | UdpMode::Vless(node)
+            | UdpMode::Tuic(node)
+            | UdpMode::Hysteria2(node) => Some(if node.node_id.is_empty() {
+                node.name.clone()
+            } else {
+                node.node_id.clone()
+            }),
+            UdpMode::Direct | UdpMode::Unsupported(_) => None,
+        };
+        Self {
+            ip: target.ip,
+            port: target.port,
+            domain: if node.is_some() || outbound::is_fake_ip(target.ip) {
+                target.domain.clone()
+            } else {
+                None
+            },
+            route_generation: if node.is_some() { route_generation } else { 0 },
+            node,
+        }
+    }
+}
+
 struct UdpClient {
+    quic_path: Option<QuicPath>,
     tx: mpsc::Sender<(Target, Vec<u8>)>,
+    mode: UdpMode,
+    task: tokio::task::JoinHandle<()>,
+    generation: u64,
     last: Instant,
+}
+
+impl Drop for UdpClient {
+    fn drop(&mut self) {
+        // Sender 被丢弃时接收端仍会消费旧队列。取消旧任务才能停止旧出口。
+        self.task.abort();
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -1435,27 +1582,6 @@ fn lookup_udp_flow(pkt: &[u8]) -> Option<(IpEndpoint, IpEndpoint)> {
     }
 }
 
-/// 取 UDP 载荷（QUIC Initial 嗅探用）。解析失败一律 None，不影响转发路径。
-fn udp_payload(pkt: &[u8]) -> Option<&[u8]> {
-    match *pkt.first()? >> 4 {
-        4 => {
-            let ip = Ipv4Packet::new_checked(pkt).ok()?;
-            if ip.next_header() != IpProtocol::Udp {
-                return None;
-            }
-            Some(UdpPacket::new_checked(ip.payload()).ok()?.payload())
-        }
-        6 => {
-            let ip = Ipv6Packet::new_checked(pkt).ok()?;
-            if ip.next_header() != IpProtocol::Udp {
-                return None;
-            }
-            Some(UdpPacket::new_checked(ip.payload()).ok()?.payload())
-        }
-        _ => None,
-    }
-}
-
 /// 半开强制小档判据：半开堆积达到阈值「且」大档名额被**真实传输**用掉一半
 /// 以上才触发。real_big_used = BIG_TIER_IN_USE - 半开占用的大档数：半开自己
 /// 堆得再多也不该把真实连接降档（风暴隔离）；名额充足时即使半开偏高也不降级
@@ -1600,16 +1726,28 @@ fn add_udp_dst_socket(
     Some(sockets.add(socket))
 }
 
-/// 全锥型 UDP 会话：一个客户端源端口对应一个真实/代理 UDP 通道。
+/// 每个 UDP 流使用一个真实或代理 UDP 会话。
 fn spawn_udp_client(
     client: IpEndpoint,
     mode: UdpMode,
-    resp_tx: mpsc::Sender<(IpEndpoint, IpEndpoint, Vec<u8>)>,
+    resp_tx: mpsc::Sender<UdpReply>,
     dns: Arc<DnsEngine>,
-) -> Option<mpsc::Sender<(Target, Vec<u8>)>> {
+) -> UdpClient {
     let (tx, rx) = mpsc::channel::<(Target, Vec<u8>)>(64);
-    tokio::spawn(crate::udp::run(client, mode, rx, resp_tx, dns));
-    Some(tx)
+    let generation = UDP_SESSION_GEN.fetch_add(1, Ordering::Relaxed);
+    let reply = ReplySender {
+        generation,
+        tx: resp_tx,
+    };
+    let task = tokio::spawn(crate::udp::run(client, mode.clone(), rx, reply, dns));
+    UdpClient {
+        quic_path: None,
+        tx,
+        mode,
+        task,
+        generation,
+        last: Instant::now(),
+    }
 }
 
 fn selected_node(ctx: &Ctx) -> Option<Node> {
@@ -1664,32 +1802,7 @@ fn udp_mode(ctx: &Ctx, action: &Action) -> UdpMode {
     }
 }
 
-fn connection_filter_overlay(
-    action: Action,
-    detail: String,
-    has_explicit_route: bool,
-    domain: Option<&str>,
-    filter: &Arc<crate::engine::FilterEngine>,
-) -> (Action, String, Option<crate::hits::RuleIdentity>) {
-    if matches!(action, Action::Block) || has_explicit_route {
-        return (action, detail, None);
-    }
-    let Some(host) = domain else {
-        return (action, detail, None);
-    };
-    let filtered = filter.match_detail(host);
-    if !filtered.is_block() {
-        return (action, detail, None);
-    }
-    (
-        Action::Block,
-        format!("模块/DNS 过滤在连接层拦截：{} → REJECT", host),
-        Some(filtered.meta.identity()),
-    )
-}
-
-/// 同 decide_action_uid，额外返回「为什么这么判」的可读说明，供连接列表展示。
-/// 说明是多行文案，调用方展示时取第一行即可。
+/// 返回最终出站动作和用于连接日志的判定原因。
 fn decide_detail_for(
     ctx: &Ctx,
     domain: Option<&str>,
@@ -1700,75 +1813,44 @@ fn decide_detail_for(
     uid: Option<u32>,
     sniffed_domain: bool,
     base_domain: Option<&str>,
-) -> (Action, String) {
+) -> (Action, String, Option<String>) {
     // mihomo/sing-box 同款：853 是 DoT/DoQ，私人 DNS 开着时会绕过 53 劫持。
     // 直接拒绝，让 Android 的 opportunistic 模式回落到 VPN DNS。
     if port == 853 && ctx.block_dot() {
         ctx.stats.dot_blocked.fetch_add(1, Ordering::Relaxed);
-        return (Action::Block, "DoT(853) 已阻断".to_string());
+        return (Action::Block, "DoT(853) 已阻断".to_string(), None);
     }
-    let mut detail: String;
-    let mut matched_identity = None;
-    let mut action = match ctx.mode().as_str() {
-        "global" => {
-            detail = "全局模式：全部流量走节点".to_string();
-            Action::Proxy
-        }
-        "dns_only" => {
-            detail = "仅 DNS 接管：流量直连".to_string();
-            Action::Direct
-        }
-        _ => {
-            let (a, d, identity) = ctx
-                .rules
-                .read()
-                .unwrap_or_else(|p| p.into_inner())
-                .decide_input_attributed_with_sources(
-                    &crate::engine::MatchInput {
-                        domain,
-                        ip,
-                        port,
-                        source_port,
-                        kind,
-                        uid,
-                    },
-                    sniffed_domain,
-                    base_domain,
-                );
-            matched_identity = identity.clone();
-            if let Some(meta) = identity {
-                let host = domain
-                    .map(|d| d.to_string())
-                    .unwrap_or_else(|| ip.to_string());
-                let action = if matches!(a, Action::Block) {
-                    "block"
-                } else {
-                    "route"
-                };
-                ctx.stats.hits.record_hit(&meta, &host, action);
-            }
-            detail = d;
-            a
-        }
-    };
-    // DNS/模块过滤与连接路由取并集，但显式本地/模块路由优先。
-    // 这样 HTTPDNS、缓存 IP 后经 SNI/Host 找回域名的连接仍能被 REJECT，
-    // 同时一条明确的 DIRECT 白名单不会被另一份 DNS 黑名单反向覆盖。
-    let (merged_action, merged_detail, filter_identity) = connection_filter_overlay(
-        action,
-        detail,
-        matched_identity.is_some(),
-        domain,
-        &ctx.filter,
-    );
-    action = merged_action;
-    detail = merged_detail;
-    if let Some(identity) = filter_identity {
-        if let Some(host) = domain {
-            ctx.stats.hits.record_hit(&identity, host, "block");
-        }
+    let mode = ctx.mode();
+    let decision = ctx
+        .rules
+        .read()
+        .unwrap_or_else(|p| p.into_inner())
+        .decide_connection(
+            &mode,
+            &crate::engine::MatchInput {
+                domain,
+                ip,
+                port,
+                source_port,
+                kind,
+                uid,
+            },
+            sniffed_domain,
+            base_domain,
+        );
+    let filter = ctx.dns().filter_snapshot();
+    let (mut action, mut detail, identity) = connection_filter_overlay(decision, domain, &filter);
+    if let Some(identity) = identity {
+        let host = domain.map(str::to_owned).unwrap_or_else(|| ip.to_string());
+        let label = if matches!(action, Action::Block) {
+            "block"
+        } else {
+            "route"
+        };
+        ctx.stats.hits.record_hit(&identity, &host, label);
     }
     // 策略组只在规则/最终策略真正引用它时展开；global 模式仍走当前选中节点。
+    let mut group = None;
     if let Action::Group(name) = action.clone() {
         let target = format!(
             "{}:{}",
@@ -1778,14 +1860,15 @@ fn decide_detail_for(
             port
         );
         action = resolve_group_action(ctx, &name, kind, Some(&target));
-        detail = format!(
-            "策略组 {} → {}",
+        detail.push_str(&format!(
+            "\n策略组 {} → {}",
             name,
             ctx.rules
                 .read()
                 .unwrap_or_else(|p| p.into_inner())
                 .decision_label(&action)
-        );
+        ));
+        group = Some(name);
     }
     if let Action::Missing(name) = &action {
         logging::warn(
@@ -1798,6 +1881,7 @@ fn decide_detail_for(
         return (
             Action::Block,
             format!("{}；目标 {} 已失效，按拦截处理", detail, name),
+            None,
         );
     }
     if let Action::Node(name) = &action {
@@ -1809,6 +1893,7 @@ fn decide_detail_for(
             return (
                 Action::Block,
                 format!("{}；节点 {} 已不存在，按拦截处理", detail, name),
+                None,
             );
         }
     }
@@ -1842,11 +1927,12 @@ fn decide_detail_for(
                 return (
                     Action::Block,
                     "连通性探测：直连不可达，快速拒绝".to_string(),
+                    None,
                 );
             }
         }
     }
-    (action, detail)
+    (action, detail, group)
 }
 
 fn resolve_group_action(ctx: &Ctx, name: &str, kind: ConnKind, target: Option<&str>) -> Action {
@@ -2285,15 +2371,14 @@ pub async fn run(fd: RawFd, ctx: Arc<Ctx>) -> io::Result<()> {
     // 期间所有 listener 都还是 Listen，按状态判据会全部命中同一个 socket，
     // 第二条 SYN 无人认领会被 iface 直接 RST（不是静默等重传）。
     let mut claimed: HashSet<SocketHandle> = HashSet::new();
-    // QUIC 假活探测：(目标 IP, 目标端口) → (首次上行时刻, 最近上行时刻)。
+    // QUIC 假活探测按实际出口与目标归属，切换出口独立试探。
     // 只有「持续有上行、却一个回包都没见到」才算假活；纯空闲会话不判死，
     // 否则 keepalive 间隔长的 QUIC 会被误杀。
-    let mut quic_probe: HashMap<(IpAddress, u16), (Instant, Instant, bool)> = HashMap::new();
-    // 判为 UDP 黑洞的目标 + 判定时刻；冷却按 (IP, port)，有效期 10 分钟。
-    let mut quic_blackhole: HashMap<(IpAddress, u16), Instant> = HashMap::new();
-    // ① (src, dst) flow → 首包嗅探域名 + 时刻；QUIC Initial 只在首包，后续包复用。
-    let mut udp_sniff_hosts: HashMap<(IpAddress, u16, IpAddress, u16), (String, Instant)> =
-        HashMap::new();
+    let mut quic_probe: HashMap<QuicPath, (Instant, Instant, bool)> = HashMap::new();
+    // 判为 UDP 黑洞的路径 + 判定时刻，有效期 10 分钟。
+    let mut quic_blackhole: HashMap<QuicPath, Instant> = HashMap::new();
+    let mut quic_initial = crate::quic::InitialSniffer::new();
+    let mut sniff_buffer = [0u8; TLS_SNI_PEEK_MAX];
     let mut pending_accept: Vec<(IpAddress, u16, SocketHandle, Instant)> = Vec::new();
     let mut conns: Vec<TcpConn> = Vec::new();
     // 判别仪表节拍：每 500ms 扫一次连接队列水位。
@@ -2310,8 +2395,8 @@ pub async fn run(fd: RawFd, ctx: Arc<Ctx>) -> io::Result<()> {
 
     let mut udp_dsts: HashMap<(IpAddress, u16), UdpTarget> = HashMap::new();
     let mut udp_clients: HashMap<(IpAddress, u16, IpAddress, u16), UdpClient> = HashMap::new();
-    let (udp_resp_tx, mut udp_resp_rx) = mpsc::channel::<(IpEndpoint, IpEndpoint, Vec<u8>)>(256);
-    let mut udp_replies: VecDeque<(IpEndpoint, IpEndpoint, Vec<u8>)> = VecDeque::new();
+    let (udp_resp_tx, mut udp_resp_rx) = mpsc::channel::<UdpReply>(256);
+    let mut udp_replies = VecDeque::<UdpReply>::new();
 
     let mut pending_out: VecDeque<Vec<u8>> = VecDeque::new();
     let mut write_blocked = false;
@@ -2374,6 +2459,7 @@ pub async fn run(fd: RawFd, ctx: Arc<Ctx>) -> io::Result<()> {
             let n = quic_blackhole.len();
             quic_blackhole.clear();
             quic_probe.clear();
+            quic_initial.clear();
             if n > 0 {
                 logging::info("tun", format!("网络切换：清空 {} 条 QUIC 黑洞判定", n));
             }
@@ -2416,19 +2502,9 @@ pub async fn run(fd: RawFd, ctx: Arc<Ctx>) -> io::Result<()> {
                     write_blocked = false;
                 }
             }
-            r = udp_resp_rx.recv() => {
-                if let Some((client, remote, data)) = r {
-                    // 该会话任何下行包（含 ACK/PING）都算握手活着：标记已建立
-                    // （豁免黑洞判定），不再直接删探测记录——删记录会丢「见过下行」
-                    // 的信息，纯上传流下一轮上行又会被当成握手无回包误判。
-                    let key = (remote.addr, remote.port);
-                    if let Some(p) = quic_probe.get_mut(&key) {
-                        p.2 = true;
-                    }
-                    quic_blackhole.remove(&key);
-                    if udp_replies.len() < 512 {
-                        udp_replies.push_back((remote, client, data));
-                    }
+            r = udp_resp_rx.recv(), if udp_replies.len() < 512 => {
+                if let Some(reply) = r {
+                    udp_replies.push_back(reply);
                 }
             }
             r = dns_rx.recv(), if dns_pending.len() < DNS_MAX_PENDING_REPLIES => {
@@ -2505,156 +2581,24 @@ pub async fn run(fd: RawFd, ctx: Arc<Ctx>) -> io::Result<()> {
                                 claimed.insert(h);
                             }
                         }
-                        if let Some((src, dst)) = lookup_udp_flow(&pkt) {
-                            if dst.port == 53 && ctx.dns().hijack_enabled() {
-                                // hijack-dns 开启时 TUN 内所有 :53 交给本地 DNS 引擎（mihomo dns-hijack any:53）。
-                                // 本地 10.10.10.53/fd00:1::53 已有固定 socket；其他目的地址按地址动态建，
-                                // 这样应答源仍是 8.8.8.8:53、114.114.114.114:53，客户端不会因源地址不符丢弃。
-                                if !is_local_dns_endpoint(dst) {
-                                    let _ = ensure_udp_target(
-                                        &mut sockets,
-                                        &mut udp_dsts,
-                                        &mut dns_udp_dsts,
-                                        &udp_clients,
-                                        dst.addr,
-                                        dst.port,
-                                        Instant::now(),
-                                        true,
-                                    );
-                                }
-                            } else {
-                                let domain = ctx
-                                    .dns()
-                                    .reverse
-                                    .lock()
-                                    .ok()
-                                    .and_then(|m| m.lookup_confident(IpAddr::from(dst.addr)));
-                                // ① QUIC 嗅探进 UDP 分流：全端口首包解析 Initial SNI 并按 flow 缓存，
-                                // 分流优先嗅探域名、DNS 反查兜底，与 TCP 的 SNI 口径一致。
-                                let flow_key = (src.addr, src.port, dst.addr, dst.port);
-                                let parsed = udp_payload(&pkt).and_then(crate::quic::initial_sni);
-                                if let Some(host) = parsed.clone() {
-                                    ctx.stats.udp_sniff_hits.fetch_add(1, Ordering::Relaxed);
-                                    udp_sniff_hosts.insert(flow_key, (host, Instant::now()));
-                                }
-                                if udp_sniff_hosts.len() > 4096 {
-                                    udp_sniff_hosts.retain(|_, (_, at)| {
-                                        at.elapsed() < Duration::from_secs(UDP_SNIFF_TTL_SECS)
-                                    });
-                                }
-                                let sniffed = parsed.or_else(|| {
-                                    udp_sniff_hosts.get(&flow_key).and_then(|(host, at)| {
-                                        (at.elapsed() < Duration::from_secs(UDP_SNIFF_TTL_SECS))
-                                            .then(|| host.clone())
-                                    })
-                                });
-                                let route_domain = sniffed.clone().or_else(|| domain.clone());
-                                let uid = ctx.uid_map.read().ok().and_then(|m| {
-                                    m.lookup_flow(
-                                        IpAddr::from(src.addr),
-                                        src.port,
-                                        IpAddr::from(dst.addr),
-                                        dst.port,
-                                    )
-                                });
-                                // MITM 降级判定：443 保留反查兜底；其他端口只信真 QUIC 嗅探，
-                                // 避免误拦恰好有反查域名的非 QUIC UDP。
-                                let mitm_host = if dst.port == 443 {
-                                    route_domain.clone()
-                                } else {
-                                    sniffed.clone()
-                                };
-                                if mitm_host
-                                    .as_deref()
-                                    .is_some_and(|host| ctx.mitm().should_mitm_uid(host, uid))
-                                {
-                                    ctx.stats.mitm_quic_blocked.fetch_add(1, Ordering::Relaxed);
-                                    continue;
-                                }
-                                if sniffed.is_some() {
-                                    ctx.stats.udp_sniff_routed.fetch_add(1, Ordering::Relaxed);
-                                }
-                                let decision_guard =
-                                    ctx.decision.read().unwrap_or_else(|p| p.into_inner());
-                                let action = decide_detail_for(
-                                    &ctx,
-                                    route_domain.as_deref(),
-                                    IpAddr::from(dst.addr),
+                        if let Some((_, dst)) = lookup_udp_flow(&pkt) {
+                            let is_dns = dst.port == 53 && ctx.dns().hijack_enabled();
+                            // 劫持端口 53 的回包要保留原目的地址；固定 DNS 已有 socket。
+                            // 普通 UDP 只绑定到 smoltcp，等待校验后再为每个报文选出口。
+                            if !(is_dns && is_local_dns_endpoint(dst))
+                                && ensure_udp_target(
+                                    &mut sockets,
+                                    &mut udp_dsts,
+                                    &mut dns_udp_dsts,
+                                    &udp_clients,
+                                    dst.addr,
                                     dst.port,
-                                    Some(src.port),
-                                    ConnKind::Udp,
-                                    uid,
-                                    sniffed.is_some(),
-                                    domain.as_deref(),
+                                    Instant::now(),
+                                    is_dns,
                                 )
-                                .0;
-                                let mode = udp_mode(&ctx, &action);
-                                drop(decision_guard);
-                                // QUIC 假活回落：这个目标已被判为 UDP 黑洞时，直接吞掉 QUIC
-                                // 包（不发、也不建会话），让客户端自己的 Happy Eyeballs 回退 TCP。
-                                if dst.port == 443
-                                    && ctx
-                                        .cfg
-                                        .read()
-                                        .unwrap_or_else(|p| p.into_inner())
-                                        .quic_fallback
-                                {
-                                    let key = (dst.addr, dst.port);
-                                    if let Some(t) = quic_blackhole.get(&key) {
-                                        if Instant::now().duration_since(*t)
-                                            < Duration::from_secs(QUIC_BLACKHOLE_TTL_SECS)
-                                        {
-                                            ctx.stats.quic_fallback.fetch_add(1, Ordering::Relaxed);
-                                            continue;
-                                        }
-                                        quic_blackhole.remove(&key);
-                                    }
-                                    let now_up = Instant::now();
-                                    quic_probe
-                                        .entry(key)
-                                        .and_modify(|(_, last, _)| *last = now_up)
-                                        .or_insert((now_up, now_up, false));
-                                }
-                                if !matches!(mode, UdpMode::Unsupported(_)) {
-                                    let _ = ensure_udp_target(
-                                        &mut sockets,
-                                        &mut udp_dsts,
-                                        &mut dns_udp_dsts,
-                                        &udp_clients,
-                                        dst.addr,
-                                        dst.port,
-                                        Instant::now(),
-                                        false,
-                                    );
-                                    // 同一客户端源端口访问不同目标时，必须使用独立会话，
-                                    // 否则后续目标会沿用第一个目标的直连/代理模式。
-                                    let key = (src.addr, src.port, dst.addr, dst.port);
-                                    if !udp_clients.contains_key(&key) {
-                                        if udp_clients.len() >= 512 {
-                                            if let Some(oldest) = udp_clients
-                                                .iter()
-                                                .min_by_key(|(_, c)| c.last)
-                                                .map(|(k, _)| *k)
-                                            {
-                                                udp_clients.remove(&oldest);
-                                            }
-                                        }
-                                        if let Some(tx) = spawn_udp_client(
-                                            src,
-                                            mode,
-                                            udp_resp_tx.clone(),
-                                            ctx.dns(),
-                                        ) {
-                                            udp_clients.insert(
-                                                key,
-                                                UdpClient {
-                                                    tx,
-                                                    last: Instant::now(),
-                                                },
-                                            );
-                                        }
-                                    }
-                                }
+                                .is_none()
+                            {
+                                continue;
                             }
                         }
                         device.rx.push_back(pkt);
@@ -2825,35 +2769,40 @@ pub async fn run(fd: RawFd, ctx: Arc<Ctx>) -> io::Result<()> {
                     // 由上层透明转发，避免签出与 SNI 不匹配的叶子证书。
                     if ctx.sniff() && !dns_conn {
                         sniff_attempted = true;
-                        // 全端口读取首包；只有确有可能得到域名时才进入有限等待。
-                        // 最多等 SNI_WAIT_MS，避免 Server-first 协议被长时间卡住。
-                        let mut first = [0u8; 2048];
+                        let mitm = ctx.mitm();
+                        // 443 的 DNS 反查可能来自共享 CDN 上的其他主机，只用于分流提示。
+                        let https_could_intercept = port == 443
+                            && mitm.active()
+                            && !mitm.engine.hosts.is_empty()
+                            && mitm.app_allows(client_uid)
+                            && mitm.engine.finance_bypass(client_uid, None).is_none();
+                        let peek_limit = if https_could_intercept {
+                            TLS_SNI_PEEK_MAX
+                        } else {
+                            DEFAULT_SNI_PEEK_MAX
+                        };
                         let n = sockets
                             .get_mut::<tcp::Socket>(handle)
-                            .peek_slice(&mut first)
+                            .peek_slice(&mut sniff_buffer[..peek_limit])
                             .unwrap_or(0);
                         if n > 0 {
-                            let sniffed = crate::sniff::sniff_domain(&first[..n]);
-                            if sniffed.is_some() {
-                                sni = sniffed.clone();
-                            }
+                            sni = crate::sniff::sniff_domain(&sniff_buffer[..n]);
                             if domain.is_none() {
-                                domain = sniffed;
+                                domain = sni.clone();
                             }
                         }
-                        let may_be_tls = n > 0 && first[0] == 0x16;
-                        let may_be_http = n > 0 && crate::sniff::looks_like_http(&first[..n]);
-                        // 反向映射已有域名、且 MITM 不可能命中时不再等首包：
-                        // 延迟探测类连接连上后不发数据，等待只会凭空加延迟。
-                        // （MITM 可能命中时仍必须等 SNI，避免签错证书。）
-                        let mitm_maybe = domain
+                        let dns_could_match = domain
                             .as_deref()
-                            .map(|d| ctx.mitm().should_mitm_uid(d, client_uid))
+                            .map(|host| mitm.should_mitm_uid(host, client_uid))
                             .unwrap_or(true);
-                        if (domain.is_none() || sni.is_none())
+                        if sni.is_none()
+                            && n < peek_limit
                             && accepted_at.elapsed() < Duration::from_millis(SNI_WAIT_MS)
-                            && (n == 0 || may_be_tls || may_be_http)
-                            && (domain.is_none() || mitm_maybe)
+                            && wait_for_sniff_payload(
+                                &sniff_buffer[..n],
+                                dns_could_match,
+                                https_could_intercept,
+                            )
                         {
                             still_pending.push((addr, port, handle, accepted_at));
                             continue;
@@ -2960,8 +2909,8 @@ pub async fn run(fd: RawFd, ctx: Arc<Ctx>) -> io::Result<()> {
                     // 任意目的地址的 TCP/53 都由本地 DNS 服务端应答；
                     // 不能再走规则判定，否则命中外网规则会被 BLOCK 掉。
                     let decision_guard = ctx.decision.read().unwrap_or_else(|p| p.into_inner());
-                    let (action, rule_detail) = if dns_conn {
-                        (Action::Direct, "DNS over TCP：本地应答".to_string())
+                    let (action, rule_detail, group) = if dns_conn {
+                        (Action::Direct, "DNS over TCP：本地应答".to_string(), None)
                     } else {
                         decide_detail_for(
                             &ctx,
@@ -2977,18 +2926,20 @@ pub async fn run(fd: RawFd, ctx: Arc<Ctx>) -> io::Result<()> {
                     };
                     let conn_id = ctx.stats.new_conn_id();
                     let target_label = route_domain.clone().unwrap_or_else(|| local_ip.to_string());
+                    let group = group.map(|name| (name, ctx.strategy_snapshot()));
                     let (action_label, route_node, route_chain, route_note) =
                         ctx.describe_route(&action, ConnKind::Tcp, Some(&target_label));
                     drop(decision_guard);
                     logging::info(
                         "conn",
                         format!(
-                            "#{} {}:{} [{}]-> {}",
+                            "#{} {}:{} [{}]-> {} · {}",
                             conn_id,
                             target_label,
                             port,
                             action_label,
-                            remote.map(|r| r.to_string()).unwrap_or_else(|| "-".into())
+                            remote.map(|r| r.to_string()).unwrap_or_else(|| "-".into()),
+                            rule_detail.lines().take(2).collect::<Vec<_>>().join(" · ")
                         ),
                     );
 
@@ -3128,10 +3079,18 @@ pub async fn run(fd: RawFd, ctx: Arc<Ctx>) -> io::Result<()> {
                         let host = mitm_host.clone().unwrap_or_default();
                         let ctx2 = ctx.clone();
                         let ms = mitm_state.clone();
-                        let action2 = action.clone();
+                        let route = match group {
+                            Some((name, strategy)) => MitmRoute::for_group(
+                                name,
+                                format!("{target_label}:{port}"),
+                                strategy,
+                                action.clone(),
+                            ),
+                            None => action.clone().into(),
+                        };
                         let target2 = target.clone();
                         tokio::spawn(async move {
-                            crate::mitm::handle(a, host, target2, action2, ctx2, ms, conn_id).await;
+                            crate::mitm::handle(a, host, target2, route, ctx2, ms, conn_id).await;
                         });
                         let read_wake = Arc::new(Notify::new());
                         tokio::spawn(relay_stream(
@@ -3772,97 +3731,170 @@ pub async fn run(fd: RawFd, ctx: Arc<Ctx>) -> io::Result<()> {
                     }
                 }
             }
-            let mut dead_udp: Vec<(IpAddress, u16, IpAddress, u16)> = Vec::new();
             for (dst, client, data) in incoming {
-                if let Some(t) = udp_dsts.get_mut(&(dst.addr, dst.port)) {
-                    t.last = Instant::now();
+                if let Some(target) = udp_dsts.get_mut(&(dst.addr, dst.port)) {
+                    target.last = Instant::now();
                 }
                 let key = (client.addr, client.port, dst.addr, dst.port);
-                let domain = ctx
-                    .dns()
+                let decision_guard = ctx.decision.read().unwrap_or_else(|p| p.into_inner());
+                let dns = ctx.dns();
+                let ip = IpAddr::from(dst.addr);
+                let (domain, outbound_domain) = dns
                     .reverse
                     .lock()
-                    .ok()
-                    .and_then(|m| m.lookup(IpAddr::from(dst.addr)));
-                let target = Target {
-                    ip: IpAddr::from(dst.addr),
-                    port: dst.port,
-                    domain,
+                    .map(|map| (map.lookup_confident(ip), map.lookup(ip)))
+                    .unwrap_or_default();
+                let quic_host = quic_initial.sniff(key, &data);
+                if quic_host.as_ref().is_some_and(|entry| entry.fresh) {
+                    ctx.stats.udp_sniff_hits.fetch_add(1, Ordering::Relaxed);
+                }
+                let sniffed = quic_host.map(|entry| entry.host);
+                let route_domain = sniffed.or(domain.as_deref());
+                let uid = ctx.uid_map.read().ok().and_then(|map| {
+                    map.lookup_flow(IpAddr::from(client.addr), client.port, ip, dst.port)
+                });
+
+                // 443 保留 DNS 反查兜底；其余端口只按可识别的 QUIC 连接迫降。
+                let mitm_host = if dst.port == 443 {
+                    route_domain
+                } else {
+                    sniffed
                 };
-                if let Some(sess) = udp_clients.get_mut(&key) {
-                    sess.last = Instant::now();
-                    match sess.tx.try_send((target, data)) {
-                        Ok(_) => {}
-                        // 队列满只是瞬时背压，等下一包；通道关闭才是代理会话已经结束。
-                        Err(mpsc::error::TrySendError::Full(_)) => {}
-                        Err(mpsc::error::TrySendError::Closed(_)) => dead_udp.push(key),
+                if mitm_host.is_some_and(|host| ctx.mitm().should_mitm_uid(host, uid)) {
+                    ctx.stats.mitm_quic_blocked.fetch_add(1, Ordering::Relaxed);
+                    udp_clients.remove(&key);
+                    continue;
+                }
+                if sniffed.is_some() {
+                    ctx.stats.udp_sniff_routed.fetch_add(1, Ordering::Relaxed);
+                }
+                let action = decide_detail_for(
+                    &ctx,
+                    route_domain,
+                    ip,
+                    dst.port,
+                    Some(client.port),
+                    ConnKind::Udp,
+                    uid,
+                    sniffed.is_some(),
+                    domain.as_deref(),
+                )
+                .0;
+                let mode = udp_mode(&ctx, &action);
+                if matches!(mode, UdpMode::Unsupported(_)) {
+                    udp_clients.remove(&key);
+                    continue;
+                }
+
+                let target = Target {
+                    ip,
+                    port: dst.port,
+                    domain: sniffed.map(str::to_owned).or(outbound_domain),
+                };
+                let quic_path = if dst.port == 443
+                    && ctx
+                        .cfg
+                        .read()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .quic_fallback
+                {
+                    let path = QuicPath::new(
+                        &target,
+                        &mode,
+                        ctx.mitm_route_generation.load(Ordering::Relaxed),
+                    );
+                    if let Some(at) = quic_blackhole.get(&path) {
+                        if at.elapsed() < Duration::from_secs(QUIC_BLACKHOLE_TTL_SECS) {
+                            ctx.stats.quic_fallback.fetch_add(1, Ordering::Relaxed);
+                            continue;
+                        }
+                        quic_blackhole.remove(&path);
+                    }
+                    Some(path)
+                } else {
+                    None
+                };
+
+                // 每个报文在已验证的 UDP 载荷上判定，按当时的决定立即入队。
+                // 同一收包批次里的后续报文不能改变此前报文的出口。
+                if udp_clients.get(&key).is_some_and(|sess| {
+                    sess.mode != mode
+                        || sess.tx.is_closed()
+                        || sess
+                            .quic_path
+                            .as_ref()
+                            .zip(quic_path.as_ref())
+                            .is_some_and(|(old, new)| old.domain != new.domain)
+                }) {
+                    udp_clients.remove(&key);
+                }
+                if !udp_clients.contains_key(&key) && udp_clients.len() >= 512 {
+                    if let Some(oldest) = udp_clients
+                        .iter()
+                        .min_by_key(|(_, sess)| sess.last)
+                        .map(|(k, _)| *k)
+                    {
+                        udp_clients.remove(&oldest);
                     }
                 }
-            }
-            // 代理任务退出后立刻移除，后续包会重建会话；否则要等 180s 空闲清扫，
-            // 中途所有 UDP（QUIC/游戏/语音）都会被静默丢掉。
-            for key in dead_udp {
-                udp_clients.remove(&key);
+                let sess = udp_clients
+                    .entry(key)
+                    .or_insert_with(|| spawn_udp_client(client, mode, udp_resp_tx.clone(), dns));
+                sess.last = Instant::now();
+                match sess.tx.try_send((target, data)) {
+                    Ok(()) => {
+                        if let Some(path) = &quic_path {
+                            let now = Instant::now();
+                            quic_probe
+                                .entry(path.clone())
+                                .and_modify(|(_, last, _)| *last = now)
+                                .or_insert((now, now, false));
+                        }
+                        sess.quic_path = quic_path;
+                    }
+                    Err(mpsc::error::TrySendError::Closed(_)) => {
+                        udp_clients.remove(&key);
+                    }
+                    Err(mpsc::error::TrySendError::Full(_)) => {}
+                }
+                drop(decision_guard);
             }
         }
 
-        // 远端 -> UDP 客户端：把响应写回透明 UDP socket（源地址保持为远端地址）
-        while let Ok((client, remote, data)) = udp_resp_rx.try_recv() {
-            let dst_key = (remote.addr, remote.port);
-            let Some(target) = udp_dsts.get(&dst_key).copied().or_else(|| {
-                ensure_udp_target(
-                    &mut sockets,
-                    &mut udp_dsts,
-                    &mut dns_udp_dsts,
-                    &udp_clients,
-                    remote.addr,
-                    remote.port,
-                    Instant::now(),
-                    false,
-                )
-                .and_then(|_| udp_dsts.get(&dst_key).copied())
-            }) else {
+        // 旧会话回包即便已排队，也不能投递给同一四元组上的新会话。
+        while udp_replies.len() < 512 {
+            let Ok(reply) = udp_resp_rx.try_recv() else {
+                break;
+            };
+            udp_replies.push_back(reply);
+        }
+        while let Some((generation, client, remote, data)) = udp_replies.front() {
+            let flow_key = (client.addr, client.port, remote.addr, remote.port);
+            let target_key = (remote.addr, remote.port);
+            let Some(sess) = udp_clients
+                .get(&flow_key)
+                .filter(|sess| sess.generation == *generation)
+            else {
+                udp_replies.pop_front();
                 continue;
             };
-            let s = sockets.get_mut::<udp::Socket>(target.handle);
-            if s.can_send() {
-                if s.send_slice(&data, IpEndpoint::new(client.addr, client.port))
-                    .is_ok()
-                {
-                    if let Some(t) = udp_dsts.get_mut(&dst_key) {
-                        t.last = Instant::now();
-                    }
-                    continue;
+            let Some(target) = udp_dsts.get_mut(&target_key) else {
+                udp_replies.pop_front();
+                continue;
+            };
+            // 已见回包的会话豁免 QUIC 黑洞判定。
+            if let Some(path) = &sess.quic_path {
+                if let Some(probe) = quic_probe.get_mut(path) {
+                    probe.2 = true;
                 }
+                quic_blackhole.remove(path);
             }
-            if udp_replies.len() < 512 {
-                udp_replies.push_back((remote, client, data));
+            let socket = sockets.get_mut::<udp::Socket>(target.handle);
+            if socket.send_slice(data, *client).is_err() {
+                break;
             }
-        }
-        while let Some((remote, client, data)) = udp_replies.front() {
-            let dst_key = (remote.addr, remote.port);
-            match udp_dsts.get(&dst_key) {
-                Some(target) => {
-                    let s = sockets.get_mut::<udp::Socket>(target.handle);
-                    if s.can_send() {
-                        if s.send_slice(data, IpEndpoint::new(client.addr, client.port))
-                            .is_ok()
-                        {
-                            udp_replies.pop_front();
-                            if let Some(t) = udp_dsts.get_mut(&dst_key) {
-                                t.last = Instant::now();
-                            }
-                        } else {
-                            break;
-                        }
-                    } else {
-                        break;
-                    }
-                }
-                None => {
-                    udp_replies.pop_front();
-                }
-            }
+            target.last = Instant::now();
+            udp_replies.pop_front();
         }
 
         // 定期回收闲置监听器 / UDP 会话，避免长期运行累积 socket
@@ -3904,12 +3936,12 @@ pub async fn run(fd: RawFd, ctx: Arc<Ctx>) -> io::Result<()> {
                 .unwrap_or_else(|p| p.into_inner())
                 .quic_fallback
             {
-                let mut judged: Vec<(IpAddress, u16)> = Vec::new();
-                let mut idle: Vec<(IpAddress, u16)> = Vec::new();
+                let mut judged = Vec::new();
+                let mut idle = Vec::new();
                 for (key, (first, last, saw_down)) in quic_probe.iter() {
                     if now_i.duration_since(*last) >= Duration::from_millis(QUIC_PROBE_WAIT_MS) {
                         // 已经静默了：纯空闲会话不判死，只丢掉探测记录，下次上行重新计时。
-                        idle.push(*key);
+                        idle.push(key.clone());
                     } else if !saw_down
                         && now_i.duration_since(*first)
                             >= Duration::from_millis(QUIC_HANDSHAKE_WAIT_MS)
@@ -3917,7 +3949,7 @@ pub async fn run(fd: RawFd, ctx: Arc<Ctx>) -> io::Result<()> {
                         // 窗口内一直有上行、却从头到尾没见过任何下行 = 握手无回包 → 判黑洞。
                         // 已建立流（saw_down）豁免：纯上传阶段（同步/备份/上报）本来就没有
                         // 下行，判死会把健康 QUIC 白拆成 TCP。
-                        judged.push(*key);
+                        judged.push(key.clone());
                     }
                 }
                 for key in idle {
@@ -3926,28 +3958,21 @@ pub async fn run(fd: RawFd, ctx: Arc<Ctx>) -> io::Result<()> {
                 for key in judged {
                     quic_probe.remove(&key);
                     if !quic_blackhole.contains_key(&key) {
-                        quic_blackhole.insert(key, now_i);
+                        quic_blackhole.insert(key.clone(), now_i);
                         ctx.stats.quic_blackholed.fetch_add(1, Ordering::Relaxed);
                         logging::warn(
                             "tun",
                             format!(
                                 "QUIC 握手无回包：{}:{} 持续 {}ms 有上行但无任何下行回包（握手未完成），{}s 内丢弃它的 QUIC 让客户端回落 TCP；已建立流豁免此判定",
-                                key.0, key.1, QUIC_HANDSHAKE_WAIT_MS, QUIC_BLACKHOLE_TTL_SECS
+                                key.ip, key.port, QUIC_HANDSHAKE_WAIT_MS, QUIC_BLACKHOLE_TTL_SECS
                             ),
                         );
                     }
                 }
                 // 过期黑洞重新试探。
-                let expired: Vec<(IpAddress, u16)> = quic_blackhole
-                    .iter()
-                    .filter(|(_, t)| {
-                        now_i.duration_since(**t) >= Duration::from_secs(QUIC_BLACKHOLE_TTL_SECS)
-                    })
-                    .map(|(k, _)| *k)
-                    .collect();
-                for key in expired {
-                    quic_blackhole.remove(&key);
-                }
+                quic_blackhole.retain(|_, at| {
+                    now_i.duration_since(*at) < Duration::from_secs(QUIC_BLACKHOLE_TTL_SECS)
+                });
             }
 
             // 诊断口径：真实大档占用（分配/释放处维护），不再用 min(socket 总数,128)
@@ -4421,6 +4446,18 @@ mod tests {
         assert!(QUIC_HANDSHAKE_WAIT_MS <= 10_000);
         // 黑洞有效期至少几分钟，否则客户端每轮都要重新踩一次假活。
         assert!(QUIC_BLACKHOLE_TTL_SECS >= 300);
+    }
+
+    #[test]
+    fn https_sniff_waits_even_if_reverse_dns_would_skip_mitm() {
+        assert!(wait_for_sniff_payload(&[], false, true));
+        assert!(wait_for_sniff_payload(&[0x16, 3, 1, 0, 50, 1], false, true));
+        assert!(!wait_for_sniff_payload(b"SSH-2.0", false, true));
+        assert!(!wait_for_sniff_payload(
+            &[0x16, 3, 1, 0, 50, 1],
+            false,
+            false
+        ));
     }
 
     #[test]
@@ -5029,10 +5066,39 @@ mod tests {
         assert_eq!(UDP_TARGET_IDLE_SECS, 25);
     }
 
-    /// 占位 sender：本组单测只看会话存在性，不真正转发。
-    fn dummy_tx() -> mpsc::Sender<(Target, Vec<u8>)> {
-        let (tx, _rx) = mpsc::channel::<(Target, Vec<u8>)>(1);
-        tx
+    #[test]
+    fn quic_fallback_keys_do_not_cross_egress_or_proxy_destinations() {
+        let mut target = Target {
+            ip: "192.0.2.1".parse().unwrap(),
+            port: 443,
+            domain: Some("first.test".into()),
+        };
+        let node = |id: &str| {
+            UdpMode::Socks5(Node {
+                node_id: id.into(),
+                ..Default::default()
+            })
+        };
+        let path_a = QuicPath::new(&target, &node("a"), 1);
+        let cooldown = HashMap::from([(path_a.clone(), Instant::now())]);
+        assert!(cooldown.contains_key(&QuicPath::new(&target, &node("a"), 1)));
+        assert!(!cooldown.contains_key(&QuicPath::new(&target, &node("b"), 1)));
+        assert!(!cooldown.contains_key(&QuicPath::new(&target, &node("a"), 2)));
+        assert!(!cooldown.contains_key(&QuicPath::new(&target, &UdpMode::Direct, 1)));
+        target.domain = Some("second.test".into());
+        assert!(!cooldown.contains_key(&QuicPath::new(&target, &node("a"), 1)));
+    }
+
+    /// 占位会话：目标表测试只看会话存在性。
+    fn dummy_udp_client(last: Instant) -> UdpClient {
+        UdpClient {
+            quic_path: None,
+            tx: mpsc::channel(1).0,
+            mode: UdpMode::Direct,
+            task: tokio::spawn(std::future::pending()),
+            generation: 1,
+            last,
+        }
     }
 
     /// 造一个绑定到指定目标的 udp socket，供 UDP 目标表单测复用。
@@ -5108,8 +5174,8 @@ mod tests {
         assert_eq!(socket.send_queue(), 24, "只应有新代回包入队");
     }
 
-    #[test]
-    fn active_session_survives_idle_reap_then_expires() {
+    #[tokio::test]
+    async fn active_session_survives_idle_reap_then_expires() {
         // QUIC 有会话但静默超过 25s：只按时间空转不能回收（会话还活着）；
         // 会话本身 180s 过期后，静默目标才允许清掉。
         let mut sockets = SocketSet::new(vec![]);
@@ -5134,7 +5200,7 @@ mod tests {
                 key.0,
                 key.1,
             ),
-            UdpClient { tx: dummy_tx(), last: now },
+            dummy_udp_client(now),
         );
         reap_udp_targets(&mut sockets, &mut targets, now, |k| {
             !udp_target_has_session(&clients, k.0, k.1)
@@ -5149,8 +5215,8 @@ mod tests {
         assert!(targets.is_empty(), "会话消失后静默目标应被回收");
     }
 
-    #[test]
-    fn full_target_table_evicts_idle_and_still_creates() {
+    #[tokio::test]
+    async fn full_target_table_evicts_idle_and_still_creates() {
         // 两张表共用 256 预算：满载时先淘汰最久空闲的目标，新连接仍能建起来；
         // 全部目标都忙时返回 None（宁可丢包也不挤掉活跃目标）。
         let mut sockets = SocketSet::new(vec![]);
@@ -5187,8 +5253,13 @@ mod tests {
         let mut busy_clients = HashMap::new();
         for key in normal.keys() {
             busy_clients.insert(
-                (IpAddress::Ipv4(Ipv4Address::new(10, 0, 0, 2)), 50000, key.0, key.1),
-                UdpClient { tx: dummy_tx(), last: now },
+                (
+                    IpAddress::Ipv4(Ipv4Address::new(10, 0, 0, 2)),
+                    50000,
+                    key.0,
+                    key.1,
+                ),
+                dummy_udp_client(now),
             );
         }
         let denied = ensure_udp_target(
@@ -5353,34 +5424,46 @@ mod tests {
     }
 
     #[test]
-    fn connection_filter_rejects_only_without_explicit_route() {
-        let mut cfg = Config::default();
-        cfg.rules = vec![crate::config::RuleConf {
-            kind: "DOMAIN".into(),
-            value: "ads.example".into(),
-            action: "REJECT".into(),
-            source: Some("模块A".into()),
-            meta: None,
-            no_resolve: false,
-        }];
-        let filter = Arc::new(crate::engine::build_filter(&cfg));
-        let (blocked, _, identity) = connection_filter_overlay(
-            Action::Direct,
-            "FINAL".into(),
-            false,
+    fn connection_filter_honors_local_allow_and_overrides_generic_route() {
+        let cfg = Config {
+            rules: vec![crate::config::RuleConf {
+                kind: "DOMAIN".into(),
+                value: "ads.example".into(),
+                action: "block,extended-matching".into(),
+                source: Some("广告模块".into()),
+                meta: None,
+                no_resolve: false,
+            }],
+            ..Config::default()
+        };
+        let filter = crate::engine::build_filter(&cfg);
+        let identity = |source: &'static str| crate::hits::RuleIdentity {
+            source_id: Arc::from(source),
+            ..Default::default()
+        };
+        let (blocked, detail, matched) = connection_filter_overlay(
+            (
+                Action::Direct,
+                "IP-CIDR → DIRECT".into(),
+                Some(identity("ip-list")),
+            ),
             Some("ads.example"),
             &filter,
         );
         assert_eq!(blocked, Action::Block);
-        assert!(identity.is_some());
-        let (allowed, _, identity) = connection_filter_overlay(
-            Action::Direct,
-            "本地白名单".into(),
-            true,
+        assert!(detail.contains("拦截"));
+        assert!(matched.is_some());
+
+        let (allowed, _, matched) = connection_filter_overlay(
+            (
+                Action::Direct,
+                "本地白名单".into(),
+                Some(identity("__local_rules__")),
+            ),
             Some("ads.example"),
             &filter,
         );
         assert_eq!(allowed, Action::Direct);
-        assert!(identity.is_none());
+        assert_eq!(matched.unwrap().source_id.as_ref(), "__local_rules__");
     }
 }

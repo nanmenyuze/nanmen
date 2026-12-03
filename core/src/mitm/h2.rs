@@ -6,9 +6,8 @@ use super::http1::{BodyKind, RequestHead};
 use super::loon::{self, BodyOp, HeaderOp};
 use super::{ConnTrace, MitmState, RewriteAction, RewriteRule, ScriptMessage, ScriptPhase};
 use crate::config::Target;
-use crate::engine::Action;
 use crate::logging;
-use crate::netstack::Ctx;
+use crate::netstack::{Ctx, MitmRoute};
 use crate::outbound;
 use ::h2::server::SendResponse;
 use ::h2::{RecvStream, SendStream};
@@ -22,6 +21,10 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_rustls::server::TlsStream;
 
 const H2_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// 请求正文预读窗口：双向流客户端发一段就等回包，不能等正文收齐。
+const H2_REQUEST_PREVIEW_WAIT: Duration = Duration::from_millis(250);
+/// 给已在收尾的改写流一个短暂释放缓冲的机会，超时后继续透传。
+const H2_REWRITE_BUDGET_WAIT: Duration = Duration::from_millis(100);
 /// 客户端 h2 preface 等待：App 连接池常预热多条 TLS 但延迟启用，给足空闲窗口（真实服务器 60s+）。
 const H2_CLIENT_PREFACE_TIMEOUT: Duration = Duration::from_secs(60);
 const H2_STREAM_TIMEOUT: Duration = Duration::from_secs(300);
@@ -134,15 +137,15 @@ async fn send_chunked(send: &mut SendStream<Bytes>, data: Bytes) -> Result<(), S
 async fn connect_upstream(
     host: &str,
     target: &Target,
-    action: &Action,
     ctx: &Arc<Ctx>,
+    route: &crate::netstack::MitmRouteSnapshot,
     state: &Arc<MitmState>,
     conn_id: u64,
 ) -> Result<Arc<super::pool::H2Entry>, io::Error> {
     let raw = outbound::connect(
-        action,
-        &ctx.nodes_snapshot(),
-        ctx.selected_snapshot().as_deref(),
+        &route.action,
+        &route.nodes,
+        route.selected.as_deref(),
         target.clone(),
         Some(&ctx.dns()),
     )
@@ -170,6 +173,7 @@ async fn connect_upstream(
 struct UpstreamSlot {
     entry: Option<(Arc<super::pool::H2Entry>, u64)>,
     generation: u64,
+    key: Option<String>,
 }
 
 /// 每条下游 h2 连接共享的上游连接槽：首个非拒绝流惰性建连，
@@ -177,7 +181,7 @@ struct UpstreamSlot {
 struct UpstreamHandle {
     slot: tokio::sync::Mutex<UpstreamSlot>,
     target: Target,
-    action: Action,
+    route: Arc<MitmRoute>,
 }
 
 impl UpstreamHandle {
@@ -185,18 +189,15 @@ impl UpstreamHandle {
         &self.target
     }
 
-    fn action(&self) -> &Action {
-        &self.action
-    }
-
-    fn new(target: Target, action: Action) -> Self {
+    fn new(target: Target, route: Arc<MitmRoute>) -> Self {
         Self {
             slot: tokio::sync::Mutex::new(UpstreamSlot {
                 entry: None,
                 generation: 0,
+                key: None,
             }),
             target,
-            action,
+            route,
         }
     }
 
@@ -207,21 +208,30 @@ impl UpstreamHandle {
         state: &Arc<MitmState>,
         conn_id: u64,
     ) -> Result<(super::pool::H2Lease, u64), String> {
+        let mut slot = self.slot.lock().await;
+        let route = ctx.mitm_route_snapshot(&self.route);
         let key = super::pool::h2_key(
             host,
             &self.target,
-            &self.action,
+            &route.action,
             state.engine.upstream_insecure,
+            route.generation,
         );
-        let mut slot = self.slot.lock().await;
+        if slot.key.as_deref() != Some(key.as_str()) {
+            // 已持有租约的流继续完成。新流从当前出口重新取连接。
+            slot.entry = None;
+            slot.key = Some(key.clone());
+        }
         if let Some((entry, generation)) = slot.entry.as_ref() {
             if let Some(lease) = entry.reserve() {
+                ctx.stats.mitm_pool_h2_local_hit.fetch_add(1, Ordering::Relaxed);
                 return Ok((lease, *generation));
             }
             // 当前连接流配额已满：池化模式允许再建一条，旧连接继续服务已有流。
             if !state.pool.enabled() {
                 // 非池化保持既有行为：由 h2 客户端内部排队/报错，不主动拆连接。
                 if let Some(lease) = entry.reserve_unbounded() {
+                    ctx.stats.mitm_pool_h2_local_hit.fetch_add(1, Ordering::Relaxed);
                     return Ok((lease, *generation));
                 }
             }
@@ -238,7 +248,7 @@ impl UpstreamHandle {
         for attempt in 0..2 {
             let result = tokio::time::timeout(
                 H2_CONNECT_TIMEOUT,
-                connect_upstream(host, &self.target, &self.action, ctx, state, conn_id),
+                connect_upstream(host, &self.target, ctx, &route, state, conn_id),
             )
             .await;
             match result {
@@ -305,7 +315,7 @@ pub async fn serve<S>(
     tls: TlsStream<S>,
     host: String,
     target: Target,
-    action: Action,
+    route: MitmRoute,
     ctx: Arc<Ctx>,
     state: Arc<MitmState>,
     conn_id: u64,
@@ -318,7 +328,7 @@ where
         tls,
         host,
         target,
-        action,
+        route,
         ctx,
         state,
         conn_id,
@@ -333,7 +343,7 @@ pub async fn serve_with_preface_timeout<S>(
     tls: TlsStream<S>,
     host: String,
     target: Target,
-    action: Action,
+    route: impl Into<MitmRoute> + Send,
     ctx: Arc<Ctx>,
     state: Arc<MitmState>,
     conn_id: u64,
@@ -373,10 +383,24 @@ where
     };
 
     let port = target.port;
-    let upstream = Arc::new(UpstreamHandle::new(target, action));
+    let upstream = Arc::new(UpstreamHandle::new(target, Arc::new(route.into())));
 
-    while let Some(next) = conn.accept().await {
-        let (req, respond) = match next {
+    let reload = ctx.wait_for_mitm_reload(&state);
+    tokio::pin!(reload);
+    let mut draining = false;
+    loop {
+        let next = tokio::select! {
+            biased;
+            _ = &mut reload, if !draining => {
+                conn.graceful_shutdown();
+                draining = true;
+                logging::info("mitm", format!("#{} {} h2 旧规则连接开始退场", conn_id, host));
+                continue;
+            }
+            next = conn.accept() => next,
+        };
+        let Some(next) = next else { break };
+        let (req, mut respond) = match next {
             Ok(v) => v,
             Err(e) => {
                 logging::warn(
@@ -386,6 +410,11 @@ where
                 continue;
             }
         };
+        // GOAWAY 传播期间仍可能收到新流。它尚未发往上游，可以让客户端在新连接重试。
+        if draining {
+            respond.send_reset(::h2::Reason::REFUSED_STREAM);
+            continue;
+        }
         let path = req
             .uri()
             .path_and_query()
@@ -428,7 +457,7 @@ where
                     );
                     return;
                 }
-                super::host_stats::record(&host, super::host_stats::Metric::Failed);
+                super::host_stats::record(&host, super::host_stats::Metric::StreamFailed);
                 logging::warn(
                     "mitm",
                     format!("#{} {} h2 stream 失败: {}", conn_id, host, e),
@@ -528,13 +557,78 @@ async fn handle_stream(
             })
             .collect(),
         keep_alive: true,
-        body: BodyKind::None,
+        // 此处仅标识是否还有待接收的数据，实际 HTTP/2 组帧由 RecvStream 负责。
+        body: if req.body().is_end_stream() {
+            BodyKind::None
+        } else {
+            BodyKind::Chunked
+        },
     };
     for r in hits.iter().filter(|r| r.action == RewriteAction::Header) {
         super::http1::set_header(&mut rh.headers, &r.header_field, &r.replacement);
     }
     let loon_hits = state.engine.loon_rules_for(&url);
-    let mut plan = super::plan_loon_request(&loon_hits, host, upstream_handle.target(), &mut rh);
+    let original = super::loon_request_before_preview(&loon_hits, &rh);
+    let mut request_body = req.into_body();
+    let end = request_body.is_end_stream();
+    let mut plan = super::plan_loon_request(
+        &loon_hits,
+        host,
+        upstream_handle.target(),
+        &mut rh,
+        end.then_some(&[][..]),
+    );
+    let mut preview_body = None;
+    let mut prefetched_upload = Vec::new();
+    if let Some(original) = original.filter(|_| plan.needs_request_body) {
+        let limit = state.engine.body_limit.min(super::BODY_PASSTHROUGH_LIMIT);
+        let content_length = super::http1::get_header(&original.headers, "content-length")
+            .and_then(|value| value.trim().parse::<u64>().ok());
+        if !super::request_body_is_encoded(&original.headers)
+            && content_length.is_none_or(|length| length <= limit as u64)
+        {
+            let (body, overflow, complete) = read_h2_request_prefix_until(
+                &mut request_body,
+                limit,
+                H2_REQUEST_PREVIEW_WAIT,
+            )
+            .await?;
+            if let Some(chunk) = overflow {
+                if !body.is_empty() {
+                    prefetched_upload.push(Bytes::from(body));
+                }
+                prefetched_upload.push(chunk);
+            } else if complete {
+                rh = original;
+                plan = super::plan_loon_request(
+                    &loon_hits,
+                    host,
+                    upstream_handle.target(),
+                    &mut rh,
+                    Some(&body),
+                );
+                preview_body = Some(body);
+            } else {
+                // 双向流：正文迟迟收不齐，按「正文未读取」重算规则（依赖正文的条件跳过），
+                // 已读前缀交给流式转发，不等上传结束就能读响应。
+                logging::info(
+                    "mitm",
+                    format!("#{} {} h2 请求体未在窗口内收齐，按流式转发", conn_id, host),
+                );
+                if !body.is_empty() {
+                    prefetched_upload.push(Bytes::from(body));
+                }
+                rh = original;
+                plan = super::plan_loon_request(
+                    &loon_hits,
+                    host,
+                    upstream_handle.target(),
+                    &mut rh,
+                    None,
+                );
+            }
+        }
+    }
     // Surge [Header Rewrite] 默认语义是响应头；请求侧 set_header 已执行，
     // 这里再把同一条规则追加到响应侧，保持现有模块靠它改请求头的兼容行为。
     for r in hits.iter().filter(|r| r.action == RewriteAction::Header) {
@@ -548,14 +642,18 @@ async fn handle_stream(
         plan.terminal.is_some(),
         plan.request_mock.is_some(),
         !plan.request_body_ops.is_empty(),
-        !plan.response_body_ops.is_empty() || !hits.iter().any(|r| r.action == RewriteAction::Body),
+        plan.has_response_body_rules() || !body_rules.is_empty(),
     );
     let request_scripts = !script_disabled_req
         && state
             .engine
             .scripts
             .has_phase(&script_url, ScriptPhase::Request);
-    let script_needs_body = request_scripts && state.engine.scripts.needs_request_body(&script_url);
+    let script_needs_body = request_scripts
+        && state
+            .engine
+            .scripts
+            .request_needs_body(&script_url, &rh.method, &rh.headers);
     trace.reqs.fetch_add(1, Ordering::Relaxed);
     ctx.stats.mitm_reqs.fetch_add(1, Ordering::Relaxed);
     super::host_stats::record(host, super::host_stats::Metric::Request);
@@ -571,7 +669,7 @@ async fn handle_stream(
         || request_scripts
         || response_scripts
         || !plan.response_headers.is_empty()
-        || !plan.response_body_ops.is_empty()
+        || !plan.response_rules.is_empty()
         || plan.request_mock.is_some()
         || plan.terminal.is_some();
     if !matched {
@@ -591,12 +689,7 @@ async fn handle_stream(
         }
     }
     if let Some(term) = &plan.terminal {
-        send_terminal(
-            responder,
-            term,
-            &plan.response_headers,
-            &state.engine.mock_base_dir,
-        )?;
+        send_terminal(responder, term, &plan, &rh, &state.engine.mock_base_dir)?;
         ctx.stats.mitm_rejected.fetch_add(1, Ordering::Relaxed);
         logging::info(
             "mitm",
@@ -607,9 +700,8 @@ async fn handle_stream(
                 http1_redact(&path_for_log)
             ),
         );
-        let body = req.into_body();
         tokio::spawn(async move {
-            let _ = tokio::time::timeout(Duration::from_secs(10), drain(body)).await;
+            let _ = tokio::time::timeout(Duration::from_secs(10), drain(request_body)).await;
         });
         return Ok(());
     }
@@ -639,35 +731,52 @@ async fn handle_stream(
         headers.remove(name);
     }
     sanitize_te(&mut headers);
+    // 与 h1 一致：正文要改写时绕开源站缓存校验，否则源站回 304，
+    // 正文规则拿不到数据，客户端继续用旧正文。
+    let has_body_rewrite = !body_rules.is_empty()
+        || plan.has_response_body_rules()
+        || state.engine.scripts.needs_response_body(&script_url);
+    if has_body_rewrite {
+        headers.remove("if-none-match");
+        headers.remove("if-modified-since");
+    }
 
-    let mut request_body = req.into_body();
-    let end = request_body.is_end_stream();
-    let encoded_request = super::http1::get_header(&rh.headers, "content-encoding")
-        .map(|v| {
-            let v = v.trim().to_ascii_lowercase();
-            !v.is_empty() && v != "identity"
-        })
-        .unwrap_or(false);
-    // 压缩请求体不猜测语义：没有 mock 时保留原样，跳过正文改写。
-    let wants_body_work =
-        plan.request_mock.is_some() || !plan.request_body_ops.is_empty() || script_needs_body;
-    let pre_body = if wants_body_work && !(encoded_request && plan.request_mock.is_none()) {
+    let encoded_request = super::request_body_is_encoded(&rh.headers);
+    // 压缩请求体保留原样，只有 mock 可以整体替换。
+    let wants_body_work = preview_body.is_some()
+        || plan.request_mock.is_some()
+        || !plan.request_body_ops.is_empty()
+        || script_needs_body;
+    let mut request_trailers = None;
+    let pre_body = if wants_body_work
+        && prefetched_upload.is_empty()
+        && !(preview_body.is_none() && encoded_request && plan.request_mock.is_none())
+    {
         let limit = state.engine.body_limit;
-        let original = if end {
+        let original = if let Some(body) = preview_body {
+            body
+        } else if end {
             Vec::new()
         } else {
-            match read_h2_body_limited(&mut request_body, limit).await {
-                Ok(v) => v,
-                Err(e) => {
+            match read_h2_request_prefix(&mut request_body, limit).await {
+                Ok((body, None)) => body,
+                Ok((_, Some(_))) => {
                     logging::warn(
                         "mitm",
-                        format!("#{} {} h2 请求体改写失败: {}", conn_id, host, e),
+                        format!("#{} {} h2 请求体超过改写上限", conn_id, host),
                     );
                     send_status(responder, 413)?;
                     return Ok(());
                 }
+                Err(error) => return Err(error),
             }
         };
+        if !end {
+            request_trailers = request_body
+                .trailers()
+                .await
+                .map_err(|e| format!("h2 请求 trailers 读取失败: {}", e))?;
+        }
         let (body, changed) = if let Some(mock) = &plan.request_mock {
             headers.insert(
                 http::header::CONTENT_TYPE,
@@ -679,6 +788,7 @@ async fn handle_stream(
             loon::apply_body_ops(&original, &refs, limit).unwrap_or((original, false))
         };
         if changed {
+            request_trailers = None;
             headers.remove(http::header::CONTENT_ENCODING);
             headers.remove(http::header::CONTENT_LENGTH);
             headers.insert(
@@ -701,114 +811,123 @@ async fn handle_stream(
     };
     let mut pre_body = pre_body;
     if request_scripts {
-        if script_needs_body && pre_body.is_none() {
+        let body_available = end || pre_body.is_some();
+        let body_now = pre_body.as_deref().unwrap_or(&[]);
+        let msg_in = super::request_script_message(&script_url, &rh, body_now);
+        let batch = state
+            .run_scripts_with_context(
+                ScriptPhase::Request,
+                &script_url,
+                &msg_in,
+                None,
+                body_available,
+            )
+            .await;
+        if !batch.errors.is_empty() {
+            logging::warn(
+                "mitm",
+                format!(
+                    "#{} h2 请求脚本 {} 条，问题: {}",
+                    conn_id,
+                    batch.matched,
+                    batch.errors.join("; ")
+                ),
+            );
+        }
+        if batch.aborted {
             logging::info(
                 "mitm",
                 format!(
-                    "#{} {} h2 脚本需要正文但正文超限/带编码，跳过请求脚本",
-                    conn_id, host
+                    "#{} MITM {} {} 请求脚本 $done() 放弃请求，h2 流断开",
+                    conn_id,
+                    host,
+                    http1_redact(&path_for_log)
                 ),
             );
-        } else {
-            let body_now = pre_body.as_deref().unwrap_or(&[]);
-            let msg_in = super::request_script_message(&script_url, &rh, body_now);
-            let batch = state
-                .run_scripts(ScriptPhase::Request, &script_url, &msg_in)
-                .await;
-            if !batch.errors.is_empty() {
-                logging::warn(
-                    "mitm",
-                    format!(
-                        "#{} h2 请求脚本 {} 条，问题: {}",
-                        conn_id,
-                        batch.matched,
-                        batch.errors.join("; ")
-                    ),
-                );
-            }
-            if batch.aborted {
-                logging::info(
-                    "mitm",
-                    format!(
-                        "#{} MITM {} {} 请求脚本 $done() 放弃请求，h2 流断开",
-                        conn_id,
-                        host,
-                        http1_redact(&path_for_log)
-                    ),
-                );
-                ctx.stats.mitm_rewritten.fetch_add(1, Ordering::Relaxed);
-                return Ok(());
-            }
-            if batch.short_circuit {
-                send_script_h2(responder, &batch.message, is_head).await?;
-                ctx.stats.mitm_rewritten.fetch_add(1, Ordering::Relaxed);
-                super::host_stats::record(host, super::host_stats::Metric::Rewritten);
-                logging::info(
-                    "mitm",
-                    format!(
-                        "#{} MITM {} {} -> h2 脚本本地响应 {}",
-                        conn_id,
-                        host,
-                        http1_redact(&path_for_log),
-                        batch.message.status
-                    ),
-                );
-                tokio::spawn(async move {
-                    let _ =
-                        tokio::time::timeout(Duration::from_secs(10), drain(request_body)).await;
-                });
-                return Ok(());
-            }
-            let mut rh_try = rh.clone();
-            match super::apply_request_script(&mut rh_try, &batch.message, &plan.host, &script_url)
-            {
-                Ok(changed) => {
-                    rh = rh_try;
-                    if changed {
+            ctx.stats.mitm_rewritten.fetch_add(1, Ordering::Relaxed);
+            return Ok(());
+        }
+        if batch.short_circuit {
+            send_script_h2(responder, &batch.message, is_head).await?;
+            ctx.stats.mitm_rewritten.fetch_add(1, Ordering::Relaxed);
+            super::host_stats::record(host, super::host_stats::Metric::Rewritten);
+            logging::info(
+                "mitm",
+                format!(
+                    "#{} MITM {} {} -> h2 脚本本地响应 {}",
+                    conn_id,
+                    host,
+                    http1_redact(&path_for_log),
+                    batch.message.status
+                ),
+            );
+            tokio::spawn(async move {
+                let _ = tokio::time::timeout(Duration::from_secs(10), drain(request_body)).await;
+            });
+            return Ok(());
+        }
+        let mut rh_try = rh.clone();
+        match super::apply_request_script(
+            &mut rh_try,
+            &batch.message,
+            &plan.host,
+            &script_url,
+            body_available,
+        ) {
+            Ok(changed) => {
+                rh = rh_try;
+                if changed {
+                    if body_available {
+                        if batch.message.body_bytes() != body_now {
+                            request_trailers = None;
+                        }
                         pre_body = Some(batch.message.body_bytes().to_vec());
-                        headers.clear();
-                        for (name, value) in &rh.headers {
-                            let Ok(name) = HeaderName::from_bytes(name.as_bytes()) else {
-                                continue;
-                            };
-                            let Ok(value) = HeaderValue::from_str(value) else {
-                                continue;
-                            };
-                            // 同 RFC 9113：Cookie 可拆多行，append 才能保留全部值。
-                            headers.append(name, value);
-                        }
-                        headers.remove(http::header::HOST);
-                        for name in [
-                            "connection",
-                            "keep-alive",
-                            "proxy-connection",
-                            "transfer-encoding",
-                            "upgrade",
-                            "expect",
-                        ] {
-                            headers.remove(name);
-                        }
-                        sanitize_te(&mut headers);
-                        ctx.stats.mitm_rewritten.fetch_add(1, Ordering::Relaxed);
-                        super::host_stats::record(host, super::host_stats::Metric::Rewritten);
-                        logging::info(
-                            "mitm",
-                            format!(
-                                "#{} MITM {} {} -> 请求脚本已修改",
-                                conn_id,
-                                host,
-                                http1_redact(&path_for_log)
-                            ),
-                        );
                     }
+                    headers.clear();
+                    for (name, value) in &rh.headers {
+                        let Ok(name) = HeaderName::from_bytes(name.as_bytes()) else {
+                            continue;
+                        };
+                        let Ok(value) = HeaderValue::from_str(value) else {
+                            continue;
+                        };
+                        // 同 RFC 9113：Cookie 可拆多行，append 才能保留全部值。
+                        headers.append(name, value);
+                    }
+                    headers.remove(http::header::HOST);
+                    for name in [
+                        "connection",
+                        "keep-alive",
+                        "proxy-connection",
+                        "transfer-encoding",
+                        "upgrade",
+                        "expect",
+                    ] {
+                        headers.remove(name);
+                    }
+                    sanitize_te(&mut headers);
+                    ctx.stats.mitm_rewritten.fetch_add(1, Ordering::Relaxed);
+                    super::host_stats::record(host, super::host_stats::Metric::Rewritten);
+                    logging::info(
+                        "mitm",
+                        format!(
+                            "#{} MITM {} {} -> 请求脚本已修改",
+                            conn_id,
+                            host,
+                            http1_redact(&path_for_log)
+                        ),
+                    );
                 }
-                Err(e) => {
-                    logging::warn("mitm", format!("#{} h2 请求脚本结果丢弃: {}", conn_id, e));
-                }
+            }
+            Err(e) => {
+                logging::warn("mitm", format!("#{} h2 请求脚本结果丢弃: {}", conn_id, e));
             }
         }
     }
-    let wire_end = end && pre_body.is_none();
+    // 空的缓冲正文已经读完，可在请求头上直接发送 END_STREAM。
+    let wire_end = pre_body
+        .as_ref()
+        .map_or(end, |body| body.is_empty() && request_trailers.is_none());
 
     // URL 改写后必须以 plan.host + 改写后的 path 为准；不能继续复用
     // 客户端原始 :scheme/:authority，否则跨域改写只改了本地变量、线上仍打旧域名。
@@ -845,7 +964,7 @@ async fn handle_stream(
     {
         Arc::new(UpstreamHandle::new(
             plan.target.clone(),
-            upstream_handle.action().clone(),
+            upstream_handle.route.clone(),
         ))
     } else {
         upstream_handle.clone()
@@ -868,9 +987,10 @@ async fn handle_stream(
         };
 
     let retry_req = out_req.clone();
-    let (response_future, mut upstream_body) =
+    // 首次发送和重试都持有流租约，直到上传、响应及改写处理结束。
+    let (response_future, mut upstream_body, _stream_lease) =
         match upstream_lease.send().send_request(out_req, wire_end) {
-            Ok(v) => v,
+            Ok((response, body)) => (response, body, upstream_lease),
             Err(e) => {
                 logging::warn(
                     "mitm",
@@ -883,21 +1003,32 @@ async fn handle_stream(
                     .get(&plan.host, ctx, state, conn_id)
                     .await?;
                 upstream_generation = retry_generation;
-                let result = retry_lease
+                let (response, body) = retry_lease
                     .send()
                     .send_request(retry_req, wire_end)
                     .map_err(|e2| format!("h2 上游请求重试失败: {}", e2))?;
-                let _retry_lease = retry_lease;
-                result
+                (response, body, retry_lease)
             }
         };
 
     // 请求上传与上游响应必须并发：半双工客户端/双向 gRPC 可能先发一条消息，
     // 等服务端回话后才继续发送；若先等上传结束再读响应，两边会互相等待。
     // 请求体已被 Loon 改写时正文已在内存里，直接写完再读响应即可。
-    let mut upload_task = if let Some(body) = pre_body.clone() {
+    let response_script_url = super::match_url(&plan.host, plan.target.port, &rh.path);
+    let pre_body = pre_body.map(Bytes::from);
+    // 已完整缓冲的请求正文：响应脚本的 $request.body 和 Loon 响应条件共用。
+    let request_script_body = pre_body.clone();
+    // 请求体已完整读完时才能顺序先发再读响应；流式上传必须与响应并发。
+    let mut upload_done = end || pre_body.is_some();
+    let mut upload_task = if let Some(body) = pre_body {
         if !body.is_empty() {
-            send_chunked(&mut upstream_body, Bytes::from(body)).await?;
+            send_chunked(&mut upstream_body, body).await?;
+        }
+        if let Some(trailers) = request_trailers {
+            upstream_body
+                .send_trailers(trailers)
+                .map_err(|e| format!("{}h2 请求 trailers 发送失败: {}", UPSTREAM_ERROR, e))?;
+        } else if !wire_end {
             upstream_body
                 .send_data(Bytes::new(), true)
                 .map_err(|e| format!("{}h2 请求体结束失败: {}", UPSTREAM_ERROR, e))?;
@@ -909,9 +1040,9 @@ async fn handle_stream(
         Some(tokio::spawn(forward_request_body(
             request_body,
             upstream_body,
+            prefetched_upload,
         )))
     };
-    let mut upload_done = end || pre_body.is_some();
     let response = {
         tokio::pin!(response_future);
         loop {
@@ -949,11 +1080,11 @@ async fn handle_stream(
                             return Ok(());
                         }
                         Ok(Err(ForwardBodyError::Fatal(e))) => {
-                            upstream_handle.invalidate(upstream_generation).await;
+                            effective_handle.invalidate(upstream_generation).await;
                             return Err(e);
                         }
                         Err(e) => {
-                            upstream_handle.invalidate(upstream_generation).await;
+                            effective_handle.invalidate(upstream_generation).await;
                             return Err(format!("{}h2 请求体转发任务失败: {}", UPSTREAM_ERROR, e));
                         }
                     }
@@ -967,13 +1098,14 @@ async fn handle_stream(
         responder,
         state,
         &body_rules,
-        &plan.response_headers,
-        &plan.response_body_ops,
+        &plan,
+        &rh,
+        request_script_body.as_deref().unwrap_or_default(),
         is_head,
         client_accepts_gzip,
         host,
-        port,
         &path_for_log,
+        &response_script_url,
         conn_id,
         ctx,
     )
@@ -1003,7 +1135,13 @@ fn forward_body_read_error(e: ::h2::Error) -> ForwardBodyError {
 async fn forward_request_body(
     mut body: RecvStream,
     mut send: SendStream<Bytes>,
+    prefetched: Vec<Bytes>,
 ) -> Result<(), ForwardBodyError> {
+    for chunk in prefetched {
+        send_chunked(&mut send, chunk)
+            .await
+            .map_err(ForwardBodyError::Fatal)?;
+    }
     while let Some(chunk) = body.data().await {
         let chunk = chunk.map_err(forward_body_read_error)?;
         let len = chunk.len();
@@ -1029,51 +1167,45 @@ async fn copy_response(
     responder: &mut Responder,
     state: &Arc<MitmState>,
     body_rules: &[&RewriteRule],
-    response_header_ops: &[HeaderOp],
-    response_body_ops: &[BodyOp],
+    plan: &super::LoonRequestPlan<'_>,
+    req: &RequestHead,
+    request_script_body: &[u8],
     is_head: bool,
     client_accepts_gzip: bool,
     host: &str,
-    port: u16,
     path: &str,
+    script_url: &str,
     conn_id: u64,
     ctx: &Arc<Ctx>,
 ) -> Result<(), String> {
     let (mut parts, mut body) = response.into_parts();
+    let input_headers = header_values(&parts.headers);
+    // 响应条件里的 $request.body：已缓冲的请求正文（含空正文）才算已知。
+    let request_body_for_rules = if req.body == super::http1::BodyKind::None
+        || !request_script_body.is_empty()
     {
-        let mut hv: Vec<(String, String)> = parts
-            .headers
-            .iter()
-            .filter_map(|(k, v)| {
-                v.to_str()
-                    .ok()
-                    .map(|v| (k.as_str().to_string(), v.to_string()))
-            })
-            .collect();
-        loon::apply_header_ops(&mut hv, &response_header_ops.iter().collect::<Vec<_>>());
-        let mut hm = HeaderMap::new();
-        for (k, v) in hv {
-            let Ok(n) = HeaderName::from_bytes(k.as_bytes()) else {
-                continue;
-            };
-            let Ok(v) = HeaderValue::from_str(&v) else {
-                continue;
-            };
-            hm.append(n, v);
-        }
-        parts.headers = hm;
-    }
-    let limit = state.engine.body_limit;
-    let ctype = header_str(&parts.headers, "content-type")
-        .unwrap_or("")
-        .trim()
-        .to_ascii_lowercase();
+        Some(request_script_body)
+    } else {
+        None
+    };
     let encoding = header_str(&parts.headers, "content-encoding")
         .unwrap_or("")
         .trim()
         .to_string();
     let content_length =
         header_str(&parts.headers, "content-length").and_then(|v| v.trim().parse::<usize>().ok());
+    let (header_ops, mut response_body_ops, deferred_rules) =
+        plan.response_ops(req, parts.status.as_u16(), &input_headers, request_body_for_rules, None);
+    if !header_ops.is_empty() {
+        let mut headers = input_headers.clone();
+        loon::apply_header_ops(&mut headers, &header_ops);
+        parts.headers = header_map(headers);
+    }
+    let limit = state.engine.body_limit;
+    let ctype = header_str(&parts.headers, "content-type")
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
     // gRPC 正文是二进制帧，不能按文本 Content-Type 判断；gRPC-Web 是另一套
     // 分帧/编码，先排除，避免误把 base64 或 web 帧当 protobuf。
     let grpc_body =
@@ -1089,23 +1221,29 @@ async fn copy_response(
                 .iter()
                 .any(|t| ctype.contains(t)));
     // gRPC 只接受 Surge 的 protobuf 字段改写；Loon 的文本/JSON 动作不碰二进制帧。
-    let script_url = super::match_url(host, port, path);
     let binary_response_scripts = state
         .engine
         .scripts
-        .has_binary_phase(&script_url, ScriptPhase::Response);
-    let response_body_rewrite =
-        !body_rules.is_empty() || (!grpc_body && !response_body_ops.is_empty());
-    let response_scripts = !response_body_rewrite
-        && (binary_response_scripts || !grpc_body)
+        .has_binary_phase(script_url, ScriptPhase::Response);
+    let allow_loon_body = !grpc_body && !matches!(parts.status.as_u16(), 204 | 205 | 304);
+    let body_rules = if parts.status == http::StatusCode::OK {
+        body_rules
+    } else {
+        &[]
+    };
+    if !allow_loon_body {
+        response_body_ops.clear();
+    }
+    let response_body_rewrite = !body_rules.is_empty() || !response_body_ops.is_empty();
+    let scripts_for_url = (binary_response_scripts || !grpc_body)
         && state
             .engine
             .scripts
-            .has_phase(&script_url, ScriptPhase::Response);
-    let wants_rewrite = (response_body_rewrite || response_scripts)
-        && !streaming
-        && !is_head
-        && (parts.status == http::StatusCode::OK || response_scripts);
+            .has_phase(script_url, ScriptPhase::Response);
+    let response_scripts = !response_body_rewrite && scripts_for_url;
+    let defer_until_body = deferred_rules && allow_loon_body;
+    let wants_rewrite =
+        (response_body_rewrite || response_scripts || defer_until_body) && !streaming && !is_head;
     let bypass = |reason| {
         ctx.stats.mitm_body_bypassed.fetch_add(1, Ordering::Relaxed);
         logging::info(
@@ -1140,7 +1278,10 @@ async fn copy_response(
                 } else {
                     rewrite_reservation(content_length, &encoding, limit)
                 };
-                let permit = state.rewrite_budget.try_acquire(reservation);
+                let permit = state
+                    .rewrite_budget
+                    .acquire_within(reservation, H2_REWRITE_BUDGET_WAIT)
+                    .await;
                 if permit.is_none() {
                     bypass("并行改写内存预算不足");
                 }
@@ -1151,7 +1292,24 @@ async fn copy_response(
         None
     };
     let Some(rewrite_permit) = rewrite_permit else {
-        let head = response_head(parts.status, &parts.headers)?;
+        // 正文不进脚本（304 / 二进制 / 超限 / 预算不足），但「只改头」的响应脚本
+        // 仍要跑：它不看正文，跳过会让整条规则在刷新或大响应上失效。
+        let mut headers = parts.headers.clone();
+        if scripts_for_url {
+            let mut hs = header_values(&headers);
+            state
+                .run_response_header_scripts(
+                    script_url,
+                    &req.method,
+                    parts.status.as_u16(),
+                    &mut hs,
+                    req,
+                    request_body_for_rules,
+                )
+                .await;
+            headers = header_map(hs);
+        }
+        let head = response_head(parts.status, &headers)?;
         let mut send = responder.send(head, false)?;
         stream_response_body(body, &mut send).await?;
         return Ok(());
@@ -1179,7 +1337,22 @@ async fn copy_response(
         // 已决定回退流式透传，立即释放改写额度，别让长响应占着预算。
         drop(rewrite_permit);
         bypass("原始正文超限");
-        let head = response_head(parts.status, &parts.headers)?;
+        let mut headers = parts.headers.clone();
+        if scripts_for_url {
+            let mut hs = header_values(&headers);
+            state
+                .run_response_header_scripts(
+                    script_url,
+                    &req.method,
+                    parts.status.as_u16(),
+                    &mut hs,
+                    req,
+                    request_body_for_rules,
+                )
+                .await;
+            headers = header_map(hs);
+        }
+        let head = response_head(parts.status, &headers)?;
         let mut send = responder.send(head, false)?;
         send_chunked(&mut send, Bytes::from(raw)).await?;
         stream_response_body(body, &mut send).await?;
@@ -1227,20 +1400,21 @@ async fn copy_response(
             // 的「成功响应」，客户端能解压却解析失败。这里跳过改写，把完整的原始
             // 压缩字节按原头有界转发（raw 已受 limit 约束，不会无界缓存）。
             drop(rewrite_permit);
-            logging::info(
-                "mitm",
-                format!(
-                    "#{} {} {} h2 解压后正文超过 {} 字节，跳过改写并原样转发压缩正文",
-                    conn_id,
-                    host,
-                    http1_redact(path),
-                    limit
-                ),
-            );
+            bypass(&format!("解压后正文超过 {} 字节", limit));
             let head = response_head(parts.status, &parts.headers)?;
             let mut send = responder.send(head, false)?;
             send_buffered(&mut send, Bytes::from(raw), trailers).await?;
             return Ok(());
+        }
+        if defer_until_body {
+            let (ops, body_ops, _) =
+                plan.response_ops(req, parts.status.as_u16(), &input_headers, request_body_for_rules, Some(&plain));
+            if !ops.is_empty() {
+                let mut headers = input_headers;
+                loon::apply_header_ops(&mut headers, &ops);
+                parts.headers = header_map(headers);
+            }
+            response_body_ops = body_ops;
         }
         let Some((new_body, changed)) =
             super::rewrite_response_body(plain, body_rules, &response_body_ops, limit)
@@ -1255,23 +1429,26 @@ async fn copy_response(
         (new_body, changed, false)
     };
     let mut status_out = parts.status;
+    // 正文是否真的变过：只有变过才需要丢掉原 ETag/Last-Modified。
+    let mut body_changed = changed;
     let mut script_headers = parts.headers.clone();
-    if response_scripts {
+    if scripts_for_url && body_rules.is_empty() && response_body_ops.is_empty() {
         let msg_in = super::response_script_message(
-            &script_url,
+            script_url,
+            &req.method,
             status_out.as_u16(),
-            &script_headers
-                .iter()
-                .filter_map(|(k, v)| {
-                    v.to_str()
-                        .ok()
-                        .map(|v| (k.as_str().to_string(), v.to_string()))
-                })
-                .collect::<Vec<_>>(),
+            &header_values(&script_headers),
             &new_body,
         );
+        let request = super::request_script_message(script_url, req, request_script_body);
         let batch = state
-            .run_scripts(ScriptPhase::Response, &script_url, &msg_in)
+            .run_scripts_with_context(
+                ScriptPhase::Response,
+                script_url,
+                &msg_in,
+                Some(request),
+                true,
+            )
             .await;
         if !batch.errors.is_empty() {
             logging::warn(
@@ -1301,6 +1478,7 @@ async fn copy_response(
             if body_bytes != new_body {
                 new_body = body_bytes;
                 changed = true;
+                body_changed = true;
             }
             if batch.message.status >= 100 && batch.message.status <= 599 {
                 if let Ok(st) = http::StatusCode::from_u16(batch.message.status) {
@@ -1344,14 +1522,35 @@ async fn copy_response(
     }
 
     let mut headers = script_headers;
-    let (new_body, gzip) = encode_rewritten_response(
-        &mut headers,
-        new_body,
-        &encoding,
-        client_accepts_gzip,
-        grpc_rewrite,
-    )
-    .await?;
+    // 脚本把状态改成 204/304 时按 RFC 不得带正文，长度与校验头一并清掉；
+    // 与 h1 共用同一条判断，避免两种协议一边清一边发。
+    let bodyless = status_out == http::StatusCode::NO_CONTENT
+        || status_out == http::StatusCode::NOT_MODIFIED;
+    let (new_body, gzip) = if bodyless {
+        new_body.clear();
+        for name in ["content-length", "transfer-encoding", "content-encoding"] {
+            headers.remove(name);
+        }
+        if body_changed {
+            headers.remove("etag");
+            headers.remove("last-modified");
+        }
+        (new_body, false)
+    } else {
+        let (body, gzip) = encode_rewritten_response(
+            &mut headers,
+            new_body,
+            &encoding,
+            client_accepts_gzip,
+            grpc_rewrite,
+        )
+        .await?;
+        if body_changed {
+            headers.remove("etag");
+            headers.remove("last-modified");
+        }
+        (body, gzip)
+    };
     let rewritten_len = new_body.len();
     let head = response_head(status_out, &headers)?;
     let mut send = responder.send(head, false)?;
@@ -1480,6 +1679,31 @@ fn response_head(status: http::StatusCode, headers: &HeaderMap) -> Result<Respon
         .map_err(|e| format!("h2 客户端响应构造失败: {}", e))
 }
 
+fn header_values(headers: &HeaderMap) -> super::http1::Headers {
+    headers
+        .iter()
+        .filter_map(|(name, value)| {
+            value
+                .to_str()
+                .ok()
+                .map(|value| (name.as_str().to_string(), value.to_string()))
+        })
+        .collect()
+}
+
+fn header_map(headers: super::http1::Headers) -> HeaderMap {
+    let mut result = HeaderMap::new();
+    for (name, value) in headers {
+        if let (Ok(name), Ok(value)) = (
+            HeaderName::from_bytes(name.as_bytes()),
+            HeaderValue::from_str(&value),
+        ) {
+            result.append(name, value);
+        }
+    }
+    result
+}
+
 async fn send_buffered(
     send: &mut SendStream<Bytes>,
     data: Bytes,
@@ -1525,145 +1749,24 @@ async fn drain(mut body: RecvStream) {
 fn send_terminal(
     responder: &mut Responder,
     term: &super::Terminal,
-    header_ops: &[HeaderOp],
+    plan: &super::LoonRequestPlan<'_>,
+    req: &RequestHead,
     mock_base_dir: &str,
 ) -> Result<(), String> {
-    use super::Terminal;
-    if matches!(term, Terminal::Reject(super::RejectKind::Drop)) {
-        // Loon `reject` = 直接断开；h2 用 RST_STREAM 终止该流，不伪造 204。
+    if matches!(term, super::Terminal::Reject(super::RejectKind::Drop)) {
+        // Loon reject 只关闭当前 h2 流。
         responder.reset(h2::Reason::CANCEL);
         return Ok(());
     }
-    let (status, reason, mut headers, body): (u16, _, HeaderMap, Vec<u8>) = match term {
-        Terminal::Reject(kind) => match kind {
-            super::RejectKind::Drop => unreachable!(),
-            super::RejectKind::Status200 => (200, "", HeaderMap::new(), Vec::new()),
-            super::RejectKind::TinyGif => {
-                let mut h = HeaderMap::new();
-                h.insert(
-                    http::header::CONTENT_TYPE,
-                    HeaderValue::from_static("image/gif"),
-                );
-                (200, "", h, super::http1::TINY_GIF.to_vec())
-            }
-            super::RejectKind::JsonObject => {
-                let mut h = HeaderMap::new();
-                h.insert(
-                    http::header::CONTENT_TYPE,
-                    HeaderValue::from_static("application/json"),
-                );
-                (200, "", h, b"{}".to_vec())
-            }
-            super::RejectKind::JsonArray => {
-                let mut h = HeaderMap::new();
-                h.insert(
-                    http::header::CONTENT_TYPE,
-                    HeaderValue::from_static("application/json"),
-                );
-                (200, "", h, b"[]".to_vec())
-            }
-            super::RejectKind::Mp4 => {
-                let mut h = HeaderMap::new();
-                h.insert(
-                    http::header::CONTENT_TYPE,
-                    HeaderValue::from_static("video/mp4"),
-                );
-                (200, "", h, super::EMPTY_MP4.to_vec())
-            }
-        },
-        Terminal::Redirect { status, url } => {
-            let mut h = HeaderMap::new();
-            h.insert(
-                http::header::LOCATION,
-                HeaderValue::from_str(url).map_err(|e| e.to_string())?,
-            );
-            (*status, "", h, Vec::new())
-        }
-        Terminal::Mock(spec) => {
-            let mut h = HeaderMap::new();
-            h.insert(
-                http::header::CONTENT_TYPE,
-                HeaderValue::from_str(&spec.content_type).map_err(|e| e.to_string())?,
-            );
-            for (name, value) in &spec.headers {
-                let Ok(n) = http::header::HeaderName::from_bytes(name.as_bytes()) else {
-                    continue;
-                };
-                let Ok(v) = HeaderValue::from_str(value) else {
-                    continue;
-                };
-                h.insert(n, v);
-            }
-            match super::read_mock_file(spec, mock_base_dir) {
-                Ok(body) => (spec.status, "", h, body),
-                Err(e) => {
-                    super::logging::warn("mitm", format!("Map Local 文件读取失败: {e}"));
-                    (
-                        404,
-                        "",
-                        h,
-                        format!("Map Local 文件不可读: {e}").into_bytes(),
-                    )
-                }
-            }
-        }
+    let (status, _, headers, body) =
+        super::terminal_response(term, plan, req, false, mock_base_dir);
+    let status = http::StatusCode::from_u16(status).map_err(|e| e.to_string())?;
+    let response = response_head(status, &header_map(headers))?;
+    let body = if req.method == "HEAD" {
+        Vec::new()
+    } else {
+        body
     };
-    headers.insert(
-        http::header::CACHE_CONTROL,
-        HeaderValue::from_static("no-store"),
-    );
-    if status != 204 {
-        headers.insert(
-            http::header::CONTENT_LENGTH,
-            HeaderValue::from_str(&body.len().to_string()).map_err(|e| e.to_string())?,
-        );
-    }
-    for op in header_ops {
-        match op {
-            HeaderOp::Add { name, value } => {
-                let Ok(n) = HeaderName::from_bytes(name.as_bytes()) else {
-                    continue;
-                };
-                let Ok(v) = HeaderValue::from_str(value) else {
-                    continue;
-                };
-                headers.append(n, v);
-            }
-            HeaderOp::Del { name } => {
-                headers.remove(name.as_str());
-            }
-            HeaderOp::Replace { name, value } => {
-                let Ok(n) = HeaderName::from_bytes(name.as_bytes()) else {
-                    continue;
-                };
-                let Ok(v) = HeaderValue::from_str(value) else {
-                    continue;
-                };
-                headers.insert(n, v);
-            }
-            HeaderOp::ReplaceRegex {
-                name,
-                re,
-                replacement,
-            } => {
-                let Ok(n) = HeaderName::from_bytes(name.as_bytes()) else {
-                    continue;
-                };
-                if let Some(v) = headers.get(&n).and_then(|v| v.to_str().ok()) {
-                    let new = re.replace_all(v, replacement.as_str()).into_owned();
-                    if let Ok(v) = HeaderValue::from_str(&new) {
-                        headers.insert(n, v);
-                    }
-                }
-            }
-        }
-    }
-    let _ = reason;
-    let response = Response::builder()
-        .status(status)
-        .version(Version::HTTP_2)
-        .body(())
-        .map_err(|e| format!("h2 本地响应构造失败: {}", e))?;
     let mut send = responder.send(response, body.is_empty())?;
     if !body.is_empty() {
         send.send_data(Bytes::from(body), true)
@@ -1672,21 +1775,50 @@ fn send_terminal(
     Ok(())
 }
 
-async fn read_h2_body_limited(body: &mut RecvStream, limit: usize) -> Result<Vec<u8>, String> {
+/// Return the complete body, or a bounded prefix with the first frame that exceeded the cap.
+async fn read_h2_request_prefix(
+    body: &mut RecvStream,
+    limit: usize,
+) -> Result<(Vec<u8>, Option<Bytes>), String> {
     let mut out = Vec::new();
     while let Some(chunk) = body.data().await {
         let chunk = chunk.map_err(|e| format!("h2 请求体读取失败: {}", e))?;
-        let len = chunk.len();
-        let next = out.len().saturating_add(len);
-        out.extend_from_slice(&chunk);
         body.flow_control()
-            .release_capacity(len)
+            .release_capacity(chunk.len())
             .map_err(|e| format!("h2 请求体流控失败: {}", e))?;
-        if next > limit {
-            return Err("h2 请求体超过改写上限".into());
+        if chunk.len() > limit.saturating_sub(out.len()) {
+            return Ok((out, Some(chunk)));
         }
+        out.extend_from_slice(&chunk);
     }
-    Ok(out)
+    Ok((out, None))
+}
+
+/// 带截止时间的预读：双向流客户端发完一段就等回包，不能无限等正文收齐。
+/// 超时返回已读到的字节与 `complete=false`，调用方把前缀转给流式转发任务，
+/// 依赖完整正文的规则按「未收齐」跳过。取消点只落在 `data()`，不会丢掉已读块。
+async fn read_h2_request_prefix_until(
+    body: &mut RecvStream,
+    limit: usize,
+    wait: Duration,
+) -> Result<(Vec<u8>, Option<Bytes>, bool), String> {
+    let deadline = tokio::time::Instant::now() + wait;
+    let mut out = Vec::new();
+    loop {
+        let chunk = match tokio::time::timeout_at(deadline, body.data()).await {
+            Err(_) => return Ok((out, None, false)),
+            Ok(None) => return Ok((out, None, true)),
+            Ok(Some(Ok(chunk))) => chunk,
+            Ok(Some(Err(e))) => return Err(format!("h2 请求体读取失败: {}", e)),
+        };
+        body.flow_control()
+            .release_capacity(chunk.len())
+            .map_err(|e| format!("h2 请求体流控失败: {}", e))?;
+        if chunk.len() > limit.saturating_sub(out.len()) {
+            return Ok((out, Some(chunk), false));
+        }
+        out.extend_from_slice(&chunk);
+    }
 }
 
 fn send_grpc_reject(responder: &mut Responder) -> Result<(), String> {

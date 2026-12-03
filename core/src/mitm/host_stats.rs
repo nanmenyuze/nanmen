@@ -16,7 +16,12 @@ pub const MAX_HOSTS: usize = 256;
 pub enum Metric {
     Conn,
     Request,
+    /// 合计失败；保留给旧口径，新代码请用下面两个细分。
     Failed,
+    /// 本地 TLS 握手失败（证书不受信等，可能触发域名放行）。
+    SigFailed,
+    /// h2 单流出错（回 502 / reset），不影响域名解密。
+    StreamFailed,
     Canceled,
     NoRule,
     Rewritten,
@@ -27,6 +32,8 @@ pub struct HostCounters {
     pub conns: AtomicU64,
     pub reqs: AtomicU64,
     pub failed: AtomicU64,
+    pub sig_failed: AtomicU64,
+    pub stream_failed: AtomicU64,
     pub canceled: AtomicU64,
     pub no_rule: AtomicU64,
     pub rewritten: AtomicU64,
@@ -39,6 +46,14 @@ impl HostCounters {
             Metric::Conn => self.conns.fetch_add(1, Ordering::Relaxed),
             Metric::Request => self.reqs.fetch_add(1, Ordering::Relaxed),
             Metric::Failed => self.failed.fetch_add(1, Ordering::Relaxed),
+            Metric::SigFailed => {
+                self.failed.fetch_add(1, Ordering::Relaxed);
+                self.sig_failed.fetch_add(1, Ordering::Relaxed)
+            }
+            Metric::StreamFailed => {
+                self.failed.fetch_add(1, Ordering::Relaxed);
+                self.stream_failed.fetch_add(1, Ordering::Relaxed)
+            }
             Metric::Canceled => self.canceled.fetch_add(1, Ordering::Relaxed),
             Metric::NoRule => self.no_rule.fetch_add(1, Ordering::Relaxed),
             Metric::Rewritten => self.rewritten.fetch_add(1, Ordering::Relaxed),
@@ -123,6 +138,8 @@ impl HostStats {
                 conns: c.conns.load(Ordering::Relaxed),
                 reqs: c.reqs.load(Ordering::Relaxed),
                 failed: c.failed.load(Ordering::Relaxed),
+                sig_failed: c.sig_failed.load(Ordering::Relaxed),
+                stream_failed: c.stream_failed.load(Ordering::Relaxed),
                 canceled: c.canceled.load(Ordering::Relaxed),
                 no_rule: c.no_rule.load(Ordering::Relaxed),
                 rewritten: c.rewritten.load(Ordering::Relaxed),
@@ -171,7 +188,12 @@ pub struct HostRow {
     pub host: String,
     pub conns: u64,
     pub reqs: u64,
+    /// 握手失败 + h2 流失败。
     pub failed: u64,
+    /// 本地 TLS 握手失败。
+    pub sig_failed: u64,
+    /// h2 单流出错。
+    pub stream_failed: u64,
     pub canceled: u64,
     pub no_rule: u64,
     pub rewritten: u64,
@@ -184,11 +206,13 @@ impl serde::Serialize for HostRow {
         S: serde::Serializer,
     {
         use serde::ser::SerializeStruct;
-        let mut st = serializer.serialize_struct("HostRow", 7)?;
+        let mut st = serializer.serialize_struct("HostRow", 9)?;
         st.serialize_field("host", &self.host)?;
         st.serialize_field("conns", &self.conns)?;
         st.serialize_field("reqs", &self.reqs)?;
         st.serialize_field("failed", &self.failed)?;
+        st.serialize_field("sigFailed", &self.sig_failed)?;
+        st.serialize_field("streamFailed", &self.stream_failed)?;
         st.serialize_field("canceled", &self.canceled)?;
         st.serialize_field("noRule", &self.no_rule)?;
         st.serialize_field("rewritten", &self.rewritten)?;

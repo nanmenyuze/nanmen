@@ -202,9 +202,6 @@ pub struct CompiledScriptRule {
     pub legacy_chain: bool,
     /// `enable=${name}` 的参数名；空 = 不看参数（静态启用）。
     pub enable_param: String,
-    /// 规则驱动的 MITM 作用域推导用：原始 pattern + 条件表达式全文。
-    /// 条件树里常写着真正的域名，而预筛正则被放宽成 `.*`，只看正则推不出域名。
-    pub scope_text: String,
 }
 
 /// 已编译脚本集合；非法正则/阶段/空源码不会进入执行列表。
@@ -345,7 +342,6 @@ impl ScriptEngine {
                 meta: c.meta.clone(),
                 legacy_chain: c.legacy_chain,
                 enable_param: c.enable_param.trim().to_string(),
-                scope_text: format!("{} {}", c.pattern.trim(), c.condition.trim()),
             });
         }
         let mut overrides = HashMap::new();
@@ -435,49 +431,100 @@ impl ScriptEngine {
         phase: ScriptPhase,
         message: &ScriptMessage,
     ) -> Vec<&CompiledScriptRule> {
-        self.rules
-            .iter()
-            .filter(|r| {
-                if r.phase != phase || !r.url.is_match(url) || !self.rule_enabled(r) {
-                    return false;
-                }
-                let Some(cond) = &r.cond else { return true };
-                let mut args = r.arguments.clone();
-                for (k, v) in &r.argument_values {
-                    if args.contains_key(k) || r.argument_types.contains_key(k) {
-                        args.insert(k.clone(), v.clone());
-                    }
-                }
-                let empty: [(String, String); 0] = [];
-                let ctx = crate::mitm::loon::LoonMatch {
-                    url,
-                    method: &message.method,
-                    status: message.status,
-                    request_headers: if phase == ScriptPhase::Request {
-                        &message.headers
-                    } else {
-                        &empty
-                    },
-                    response_headers: if phase == ScriptPhase::Response {
-                        &message.headers
-                    } else {
-                        &empty
-                    },
-                    request_body: if phase == ScriptPhase::Request {
-                        message.body.as_bytes()
-                    } else {
-                        &[]
-                    },
-                    response_body: if phase == ScriptPhase::Response {
-                        message.body.as_bytes()
-                    } else {
-                        &[]
-                    },
-                    arguments: &args,
-                };
-                cond.matches_ctx(&ctx)
+        self.hits_with_context(url, phase, message, &[], true)
+    }
+
+    pub(crate) fn hits_with_context(
+        &self,
+        url: &str,
+        phase: ScriptPhase,
+        message: &ScriptMessage,
+        request_headers: &[(String, String)],
+        body_known: bool,
+    ) -> Vec<&CompiledScriptRule> {
+        let request = phase == ScriptPhase::Request;
+        let response = phase == ScriptPhase::Response;
+        let context = crate::mitm::loon::LoonMatch {
+            url,
+            method: &message.method,
+            status: message.status,
+            request_headers: if request {
+                &message.headers
+            } else {
+                request_headers
+            },
+            response_headers: if response { &message.headers } else { &[] },
+            request_body: if request { message.body_bytes() } else { &[] },
+            response_body: if response { message.body_bytes() } else { &[] },
+            ..Default::default()
+        };
+        self.hits(url, phase)
+            .into_iter()
+            .filter(|rule| {
+                // 正文不可用时（304 / 二进制 / 超限 / 流式未收齐）不跑依赖正文的脚本，
+                // 只放行纯头部脚本；正文可用的阶段照旧不看这两个标记。
+                (body_known || (!rule.requires_body && !rule.binary_body_mode))
+                    && self.match_condition(
+                        rule,
+                        &context,
+                        request && body_known,
+                        response && body_known,
+                    ) == Some(true)
             })
             .collect()
+    }
+
+    fn match_condition(
+        &self,
+        rule: &CompiledScriptRule,
+        context: &crate::mitm::loon::LoonMatch<'_>,
+        request_body_known: bool,
+        response_body_known: bool,
+    ) -> Option<bool> {
+        let Some(cond) = &rule.cond else {
+            return Some(true);
+        };
+        let mut args = rule.arguments.clone();
+        for (key, value) in self.effective_argument_values(rule) {
+            if args.contains_key(&key) || rule.argument_types.contains_key(&key) {
+                args.insert(key, value);
+            }
+        }
+        let context = crate::mitm::loon::LoonMatch {
+            arguments: &args,
+            ..*context
+        };
+        cond.matches_available(&context, request_body_known, response_body_known)
+    }
+
+    pub(crate) fn request_needs_body(
+        &self,
+        url: &str,
+        method: &str,
+        headers: &[(String, String)],
+    ) -> bool {
+        let context = crate::mitm::loon::LoonMatch {
+            url,
+            method,
+            request_headers: headers,
+            ..Default::default()
+        };
+        let mut first = true;
+        for rule in self.hits(url, ScriptPhase::Request) {
+            match self.match_condition(rule, &context, false, false) {
+                Some(false) => continue,
+                None => return true,
+                Some(true) => {}
+            }
+            if rule.requires_body || rule.binary_body_mode {
+                return true;
+            }
+            if first && !rule.legacy_chain {
+                return false;
+            }
+            first = false;
+        }
+        false
     }
 
     pub fn needs_request_body(&self, url: &str) -> bool {
@@ -487,6 +534,18 @@ impl ScriptEngine {
                 || r.cond
                     .as_ref()
                     .map(|c| c.needs_request_body())
+                    .unwrap_or(false)
+        })
+    }
+
+    /// 该 URL 的响应阶段是否有规则要读正文；有就必须绕开源站缓存校验。
+    pub fn needs_response_body(&self, url: &str) -> bool {
+        self.hits(url, ScriptPhase::Response).iter().any(|r| {
+            r.requires_body
+                || r.binary_body_mode
+                || r.cond
+                    .as_ref()
+                    .map(|c| c.needs_response_body())
                     .unwrap_or(false)
         })
     }
@@ -503,6 +562,8 @@ impl ScriptEngine {
 
 #[derive(Clone, Default)]
 pub struct ScriptOptions {
+    /// 实际请求快照，供响应脚本独立构建 `$request`。
+    pub request_context: Option<Arc<ScriptMessage>>,
     pub timeout_ms: u64,
     pub allow_private_network: bool,
     pub arguments: HashMap<String, String>,
@@ -1428,7 +1489,12 @@ fn run_script_with_runtime(
     // （rquickjs 的 Runtime 与 Context 共享 safe_ref，闭包内调 rt 方法会重复借用 panic）。
     let setup_res = context.with(|ctx| {
         let globals = ctx.globals();
-        let req_obj = js_request(&ctx, message, options.binary_body_mode)?;
+        let request = if phase == ScriptPhase::Response {
+            options.request_context.as_deref().unwrap_or(message)
+        } else {
+            message
+        };
+        let req_obj = js_request(&ctx, request, options.binary_body_mode)?;
         let resp_obj = if phase == ScriptPhase::Response {
             Some(js_response(&ctx, message, options.binary_body_mode)?)
         } else {
@@ -3051,5 +3117,62 @@ mod tests {
             2,
             "legacy-chain 保留旧链式行为"
         );
+    }
+}
+
+#[cfg(test)]
+mod body_known_tests {
+    use super::*;
+
+    fn msg() -> ScriptMessage {
+        ScriptMessage {
+            url: "https://api.example.com/r".into(),
+            method: "GET".into(),
+            status: 200,
+            headers: Vec::new(),
+            body: String::new(),
+            body_bytes: Some(Vec::new()),
+        }
+    }
+
+    /// 正文不可用（304/二进制/超限）时只剩只改头脚本可跑，依赖正文的必须跳过。
+    #[test]
+    fn unknown_body_skips_body_scripts_but_keeps_header_only() {
+        let needs_body = ScriptRuleConf {
+            name: "needs-body".into(),
+            phase: "response".into(),
+            pattern: r"^https://api\.example\.com/".into(),
+            source: "$done({ body: 'x' });".into(),
+            requires_body: true,
+            ..Default::default()
+        };
+        let header_only = ScriptRuleConf {
+            name: "header-only".into(),
+            phase: "response".into(),
+            pattern: r"^https://api\.example\.com/".into(),
+            source: "$done({ headers: { 'X-A': '1' } });".into(),
+            ..Default::default()
+        };
+        let engine = ScriptEngine::from_config(&[needs_body, header_only], "");
+        let m = msg();
+
+        let unknown = engine.hits_with_context(
+            "https://api.example.com/r",
+            ScriptPhase::Response,
+            &m,
+            &[],
+            false,
+        );
+        let names: Vec<_> = unknown.iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(names, vec!["header-only"]);
+
+        let known = engine.hits_with_context(
+            "https://api.example.com/r",
+            ScriptPhase::Response,
+            &m,
+            &[],
+            true,
+        );
+        assert_eq!(known.len(), 2);
     }
 }

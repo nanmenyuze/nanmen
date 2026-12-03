@@ -24,9 +24,8 @@ pub use loon::{LoonAction, LoonPhase, LoonRule};
 pub use rewrite::{MitmConfig, MitmEngine, MitmRuleConf, RewriteAction, RewriteRule};
 
 use crate::config::Target;
-use crate::engine::Action;
 use crate::logging;
-use crate::netstack::Ctx;
+use crate::netstack::{Ctx, MitmRoute};
 use crate::outbound;
 use ca::MitmCa;
 use http1::{Buffered, Framing, Headers, RequestHead, TINY_GIF};
@@ -111,6 +110,7 @@ pub struct ConnTrace {
 pub struct RewriteBudget {
     total: usize,
     used: AtomicUsize,
+    available: tokio::sync::Notify,
 }
 
 impl RewriteBudget {
@@ -118,7 +118,29 @@ impl RewriteBudget {
         Arc::new(Self {
             total,
             used: AtomicUsize::new(0),
+            available: tokio::sync::Notify::new(),
         })
+    }
+
+    pub async fn acquire_within(
+        self: &Arc<Self>,
+        amount: usize,
+        wait: Duration,
+    ) -> Option<RewritePermit> {
+        if amount == 0 || amount > self.total {
+            return None;
+        }
+        tokio::time::timeout(wait, async {
+            loop {
+                let available = self.available.notified();
+                if let Some(permit) = self.try_acquire(amount) {
+                    return permit;
+                }
+                available.await;
+            }
+        })
+        .await
+        .ok()
     }
 
     pub fn try_acquire(self: &Arc<Self>, amount: usize) -> Option<RewritePermit> {
@@ -155,6 +177,7 @@ pub struct RewritePermit {
 impl Drop for RewritePermit {
     fn drop(&mut self) {
         self.budget.used.fetch_sub(self.amount, Ordering::Relaxed);
+        self.budget.available.notify_waiters();
     }
 }
 
@@ -291,6 +314,7 @@ impl MitmState {
         msg.url = format!("cron://{}", rule.name);
         msg.method = "CRON".to_string();
         let opts = crate::script::ScriptOptions {
+            request_context: None,
             timeout_ms: rule.timeout_ms,
             allow_private_network: false,
             arguments: rule.arguments.clone(),
@@ -339,10 +363,26 @@ impl MitmState {
         url: &str,
         message: &ScriptMessage,
     ) -> ScriptBatchResult {
+        self.run_scripts_with_context(phase, url, message, None, true)
+            .await
+    }
+
+    async fn run_scripts_with_context(
+        &self,
+        phase: ScriptPhase,
+        url: &str,
+        message: &ScriptMessage,
+        request: Option<ScriptMessage>,
+        body_known: bool,
+    ) -> ScriptBatchResult {
+        let request_headers = request
+            .as_ref()
+            .map(|request| request.headers.as_slice())
+            .unwrap_or_default();
         let mut hits: Vec<_> = self
             .engine
             .scripts
-            .hits_with_message(url, phase, message)
+            .hits_with_context(url, phase, message, request_headers, body_known)
             .into_iter()
             .cloned()
             .map(|mut r| {
@@ -408,6 +448,7 @@ impl MitmState {
             }
         };
         let base = message.clone();
+        let request_context = request.map(Arc::new);
         let body_limit = self.engine.body_limit;
         let store = self.engine.scripts.store.clone();
         let environment = self.engine.environment.clone();
@@ -422,6 +463,7 @@ impl MitmState {
             for (idx, rule) in hits.iter().enumerate() {
                 out.matched += 1;
                 let opts = crate::script::ScriptOptions {
+                    request_context: request_context.clone(),
                     timeout_ms: rule.timeout_ms,
                     allow_private_network: false,
                     arguments: rule.arguments.clone(),
@@ -494,6 +536,40 @@ impl MitmState {
         }
         result
     }
+
+    /// 无正文可用（304 / 204 / 二进制 / 超限 / 流式未收齐）时只跑「只改头」脚本：
+    /// 依赖正文的脚本被 `body_known=false` 过滤掉，正文原样由调用方转发。
+    /// 返回是否真的应用了脚本头。
+    async fn run_response_header_scripts(
+        &self,
+        url: &str,
+        method: &str,
+        status: u16,
+        headers: &mut Headers,
+        req: &RequestHead,
+        request_body: Option<&[u8]>,
+    ) -> bool {
+        let msg_in = response_script_message(url, method, status, headers, &[]);
+        let request = request_script_message(url, req, request_body.unwrap_or_default());
+        let batch = self
+            .run_scripts_with_context(ScriptPhase::Response, url, &msg_in, Some(request), false)
+            .await;
+        if !batch.errors.is_empty() {
+            logging::warn(
+                "mitm",
+                format!(
+                    "响应头脚本 {} 条，问题: {}",
+                    batch.matched,
+                    batch.errors.join("; ")
+                ),
+            );
+        }
+        if batch.matched == 0 || batch.aborted {
+            return false;
+        }
+        *headers = merge_script_headers(headers, &batch.message.headers);
+        true
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -503,14 +579,69 @@ enum Terminal {
     Mock(MockSpec),
 }
 
-struct LoonRequestPlan {
+struct LoonRequestPlan<'a> {
+    needs_request_body: bool,
     host: String,
     target: Target,
     terminal: Option<Terminal>,
     request_mock: Option<MockSpec>,
     request_body_ops: Vec<BodyOp>,
     response_headers: Vec<HeaderOp>,
-    response_body_ops: Vec<BodyOp>,
+    response_rules: Vec<(&'a LoonRule, String)>,
+}
+
+impl LoonRequestPlan<'_> {
+    fn has_response_body_rules(&self) -> bool {
+        self.response_rules
+            .iter()
+            .any(|(rule, _)| matches!(rule.action, LoonAction::ResponseBody(_)))
+    }
+
+    fn response_ops(
+        &self,
+        req: &RequestHead,
+        status: u16,
+        headers: &Headers,
+        request_body: Option<&[u8]>,
+        response_body: Option<&[u8]>,
+    ) -> (Vec<&HeaderOp>, Vec<BodyOp>, bool) {
+        let mut header_ops = Vec::new();
+        let mut body_ops = Vec::new();
+        let mut needs_body = false;
+        for (rule, url) in &self.response_rules {
+            if let Some(cond) = &rule.cond {
+                let context = loon::LoonMatch {
+                    url,
+                    method: &req.method,
+                    status,
+                    request_headers: &req.headers,
+                    response_headers: headers,
+                    request_body: request_body.unwrap_or_default(),
+                    response_body: response_body.unwrap_or_default(),
+                    ..Default::default()
+                };
+                match cond.matches_available(
+                    &context,
+                    req.body == http1::BodyKind::None || request_body.is_some(),
+                    response_body.is_some(),
+                ) {
+                    Some(true) => {}
+                    Some(false) => continue,
+                    None => {
+                        needs_body |= response_body.is_none() && cond.needs_response_body();
+                        continue;
+                    }
+                }
+            }
+            match &rule.action {
+                LoonAction::ResponseHeader(op) => header_ops.push(op),
+                LoonAction::ResponseBody(op) => body_ops.push(op.clone()),
+                _ => {}
+            }
+        }
+        header_ops.extend(self.response_headers.iter());
+        (header_ops, body_ops, needs_body)
+    }
 }
 
 /// 拆出 host 里自带的端口（`app.bilibili.com:443` / `[::1]:8443`）。
@@ -588,30 +719,72 @@ pub fn script_disable_flags(
     (request, response)
 }
 
+fn loon_request_before_preview(hits: &[&LoonRule], req: &RequestHead) -> Option<RequestHead> {
+    (req.body != http1::BodyKind::None
+        && hits.iter().any(|rule| {
+            !matches!(
+                rule.action,
+                LoonAction::ResponseHeader(_) | LoonAction::ResponseBody(_)
+            ) && rule
+                .cond
+                .as_ref()
+                .is_some_and(loon::LoonCond::needs_request_body)
+        }))
+    .then(|| req.clone())
+}
+
 /// 只对请求阶段执行 URL/头/mock 动作；响应动作收集起来等上游响应回来再应用。
-fn plan_loon_request(
-    hits: &[&LoonRule],
+fn plan_loon_request<'a>(
+    hits: &[&'a LoonRule],
     host: &str,
     target: &Target,
     req: &mut RequestHead,
-) -> LoonRequestPlan {
+    request_body: Option<&[u8]>,
+) -> LoonRequestPlan<'a> {
     let mut host_now = host.to_string();
     let mut target_now = target.clone();
     let mut url_now = match_url(&host_now, target.port, &req.path);
     let mut plan = LoonRequestPlan {
+        needs_request_body: false,
         host: host_now.clone(),
         target: target_now.clone(),
         terminal: None,
         request_mock: None,
         request_body_ops: Vec::new(),
         response_headers: Vec::new(),
-        response_body_ops: Vec::new(),
+        response_rules: Vec::new(),
     };
-    for rule in hits {
+    for &rule in hits {
+        if matches!(
+            rule.action,
+            LoonAction::ResponseHeader(_) | LoonAction::ResponseBody(_)
+        ) {
+            if rule.url.is_match(&url_now) {
+                plan.response_rules.push((rule, url_now.clone()));
+            }
+            continue;
+        }
         // 新版 Loon 条件可引用请求头/参数；旧规则 cond=None，行为不变。
         // URL 可能被前一条 url.replace 改写，所以每条都用当前 url 重新求值。
-        if !rule.applies(&url_now, &req.headers) {
+        if !rule.url.is_match(&url_now) {
             continue;
+        }
+        if let Some(cond) = &rule.cond {
+            let context = loon::LoonMatch {
+                url: &url_now,
+                method: &req.method,
+                request_headers: &req.headers,
+                request_body: request_body.unwrap_or_default(),
+                ..Default::default()
+            };
+            match cond.matches_available(&context, request_body.is_some(), false) {
+                Some(true) => {}
+                Some(false) => continue,
+                None => {
+                    plan.needs_request_body |= cond.needs_request_body() && request_body.is_none();
+                    continue;
+                }
+            }
         }
         match &rule.action {
             LoonAction::UrlReplace(template) => {
@@ -654,12 +827,7 @@ fn plan_loon_request(
             LoonAction::RequestMock(spec) => plan.request_mock = Some(spec.clone()),
             LoonAction::RequestHeader(op) => loon::apply_header_ops(&mut req.headers, &[op]),
             LoonAction::RequestBody(op) => plan.request_body_ops.push(op.clone()),
-            LoonAction::ResponseHeader(op) => plan.response_headers.push(op.clone()),
-            LoonAction::ResponseBody(op) => plan.response_body_ops.push(op.clone()),
-        }
-        if rule.phase == LoonPhase::Response {
-            // 响应阶段规则不应在请求阶段修改请求；上面只处理了请求动作。
-            continue;
+            LoonAction::ResponseHeader(_) | LoonAction::ResponseBody(_) => unreachable!(),
         }
     }
     plan.host = host_now;
@@ -680,18 +848,59 @@ fn request_script_message(url: &str, req: &RequestHead, body: &[u8]) -> ScriptMe
 
 fn response_script_message(
     url: &str,
+    method: &str,
     status: u16,
     headers: &Headers,
     body: &[u8],
 ) -> ScriptMessage {
     ScriptMessage {
         url: url.to_string(),
-        method: "GET".into(),
+        method: method.to_string(),
         status,
         headers: headers.clone(),
         body: String::from_utf8_lossy(body).into_owned(),
         body_bytes: Some(body.to_vec()),
     }
+}
+
+/// 脚本侧的头是无序键值视图：同名多值头（典型是 Set-Cookie）会被折叠成一条。
+/// 合并规则：脚本对某个名字给出的值序列与原始完全一致时保留原始全部条目；
+/// 只有脚本真的替换或删除时，才按脚本的结果写回。
+fn merge_script_headers(original: &Headers, scripted: &Headers) -> Headers {
+    fn values_of(headers: &Headers, name: &str) -> Vec<String> {
+        headers
+            .iter()
+            .filter(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.clone())
+            .collect()
+    }
+    let mut out: Headers = Vec::with_capacity(scripted.len().max(original.len()));
+    let mut emitted: Vec<String> = Vec::new();
+    for (name, _) in scripted {
+        let lower = name.to_ascii_lowercase();
+        if emitted.contains(&lower) {
+            continue;
+        }
+        emitted.push(lower);
+        let orig = values_of(original, name);
+        let script = values_of(scripted, name);
+        if !orig.is_empty() && orig == script {
+            for (k, v) in original
+                .iter()
+                .filter(|(k, _)| k.eq_ignore_ascii_case(name))
+            {
+                out.push((k.clone(), v.clone()));
+            }
+        } else {
+            for (k, v) in scripted
+                .iter()
+                .filter(|(k, _)| k.eq_ignore_ascii_case(name))
+            {
+                out.push((k.clone(), v.clone()));
+            }
+        }
+    }
+    out
 }
 
 /// 把脚本结果写回请求。只允许同 host 的 URL 变化；跨域脚本改写不支持，
@@ -701,7 +910,11 @@ fn apply_request_script(
     msg: &ScriptMessage,
     host: &str,
     base_url: &str,
+    body_available: bool,
 ) -> Result<bool, String> {
+    if !body_available && !msg.body_bytes().is_empty() {
+        return Err("修改流式请求体的脚本需启用 requires-body".into());
+    }
     let mut changed = false;
     if !msg.method.trim().is_empty() && msg.method != req.method {
         let m = msg.method.trim();
@@ -744,13 +957,30 @@ fn apply_request_script(
         }
         headers.push((name.to_string(), v.clone()));
     }
-    if headers != req.headers {
-        req.headers = headers;
+    if !body_available {
+        // 脚本只改 URL／请求头时，原始流的长度和编码必须一起保留。
+        for key in ["content-length", "transfer-encoding", "content-encoding"] {
+            let before = req
+                .headers
+                .iter()
+                .filter(|(name, _)| name.eq_ignore_ascii_case(key));
+            let after = headers
+                .iter()
+                .filter(|(name, _)| name.eq_ignore_ascii_case(key));
+            if !before.clone().eq(after) {
+                http1::remove_header(&mut headers, key);
+                headers.extend(before.cloned());
+            }
+        }
+    }
+    let merged = merge_script_headers(&req.headers, &headers);
+    if merged != req.headers {
+        req.headers = merged;
         changed = true;
     }
     let desired = msg.body_bytes();
     let is_no_body = desired.is_empty() && req.body == http1::BodyKind::None;
-    if !is_no_body {
+    if body_available && !is_no_body {
         http1::remove_header(&mut req.headers, "content-encoding");
         http1::remove_header(&mut req.headers, "transfer-encoding");
         http1::set_header(
@@ -844,7 +1074,8 @@ const EMPTY_MP4: &[u8] = b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isom\x00\
 
 fn terminal_response(
     term: &Terminal,
-    header_ops: &[HeaderOp],
+    plan: &LoonRequestPlan<'_>,
+    req: &RequestHead,
     keep_alive: bool,
     mock_base_dir: &str,
 ) -> (u16, String, Headers, Vec<u8>) {
@@ -904,7 +1135,8 @@ fn terminal_response(
     if matches!(term, Terminal::Reject(RejectKind::Mp4)) {
         headers.push(("Content-Type".into(), "video/mp4".into()));
     }
-    loon::apply_header_ops(&mut headers, &header_ops.iter().collect::<Vec<_>>());
+    let (header_ops, _, _) = plan.response_ops(req, status, &headers, None, Some(&body));
+    loon::apply_header_ops(&mut headers, &header_ops);
     if status != 204 {
         // 用户规则可能删掉 Content-Length；本地响应必须有确定长度，最后补回。
         http1::set_header(&mut headers, "Content-Length", &body.len().to_string());
@@ -933,12 +1165,71 @@ fn reject_response(action: &RewriteAction, keep_alive: bool) -> Vec<u8> {
     http1::serialize_response(status, reason, &headers, body)
 }
 
+fn request_body_is_encoded(headers: &Headers) -> bool {
+    http1::get_header(headers, "content-encoding")
+        .map(str::trim)
+        .is_some_and(|value| !value.is_empty() && !value.eq_ignore_ascii_case("identity"))
+}
+
+async fn send_continue<S>(cio: &mut Buffered<S>, req: &mut RequestHead) -> io::Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    if http1::get_header(&req.headers, "expect")
+        .is_some_and(|v| v.eq_ignore_ascii_case("100-continue"))
+    {
+        cio.stream
+            .write_all(b"HTTP/1.1 100 Continue\r\n\r\n")
+            .await?;
+        cio.stream.flush().await?;
+        http1::remove_header(&mut req.headers, "expect");
+    }
+    Ok(())
+}
+
+/// 用有界正文检查 Loon 条件，再把原始组帧放回读取缓冲。
+/// 超限时正常透传已读分块和余下数据，保持请求尾部字段。
+async fn preview_h1_request_body<S>(
+    cio: &mut Buffered<S>,
+    req: &mut RequestHead,
+    limit: usize,
+) -> io::Result<Option<Vec<u8>>>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    if request_body_is_encoded(&req.headers)
+        || matches!(req.body, http1::BodyKind::Length(n) if n > limit as u64)
+    {
+        return Ok(None);
+    }
+    send_continue(cio, req).await?;
+    let (body, mut wire) = match req.body {
+        http1::BodyKind::None => return Ok(Some(Vec::new())),
+        http1::BodyKind::Length(n) => {
+            let wire = cio.read_n(n as usize).await?;
+            (Some(wire.clone()), wire)
+        }
+        http1::BodyKind::Chunked => {
+            let (wire, remainder) = cio.read_chunked_raw_limit(limit).await?;
+            let body = if remainder.is_none() {
+                http1::decode_chunked(&wire)
+            } else {
+                None
+            };
+            (body, wire)
+        }
+    };
+    wire.append(&mut cio.buf);
+    cio.buf = wire;
+    Ok(body)
+}
+
 /// 请求体规则命中时先缓冲请求体；返回 Some(缓冲后的正文) 表示上游必须写这份字节，
 /// 不能再从客户端流式读取。返回 Err 表示超过上限，调用方应回 413 并断开。
 async fn prepare_request_body<S>(
     cio: &mut Buffered<S>,
     req: &mut RequestHead,
-    plan: &LoonRequestPlan,
+    plan: &LoonRequestPlan<'_>,
     limit: usize,
     force: bool,
 ) -> io::Result<Option<Vec<u8>>>
@@ -951,22 +1242,9 @@ where
     if req.body == http1::BodyKind::None && plan.request_mock.is_none() {
         return Ok(None);
     }
-    let expect = http1::get_header(&req.headers, "expect")
-        .map(|v| v.eq_ignore_ascii_case("100-continue"))
-        .unwrap_or(false);
-    if expect {
-        cio.stream
-            .write_all(b"HTTP/1.1 100 Continue\r\n\r\n")
-            .await?;
-        cio.stream.flush().await?;
-        http1::remove_header(&mut req.headers, "expect");
-    }
-    // 压缩请求体不猜测语义：保留原样，跳过正文改写。
-    let enc = http1::get_header(&req.headers, "content-encoding")
-        .unwrap_or("")
-        .trim()
-        .to_ascii_lowercase();
-    let encoded = !enc.is_empty() && enc != "identity";
+    send_continue(cio, req).await?;
+    // 压缩请求体不猜测语义，保留原样。
+    let encoded = request_body_is_encoded(&req.headers);
     let original_kind = req.body;
     let original = match original_kind {
         http1::BodyKind::None => Vec::new(),
@@ -1113,7 +1391,7 @@ fn log_conn_summary(conn_id: u64, host: &str, trace: &ConnTrace, t0: Instant) {
     logging::info(
         "mitm",
         format!(
-            "#{} {} MITM 结束：请求 {}，无规则 {}，耗时 {}s",
+            "#{} {} MITM 结束：请求 {}，无规则 {}，连接存活 {}s",
             conn_id,
             host,
             reqs,
@@ -1128,13 +1406,14 @@ pub async fn handle<S>(
     client: S,
     host: String,
     target: Target,
-    action: Action,
+    route: impl Into<MitmRoute> + Send,
     ctx: Arc<Ctx>,
     state: Arc<MitmState>,
     conn_id: u64,
 ) where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
+    let route = route.into();
     let Some(ca) = state.ca.clone() else { return };
     let server_cfg = match ca.server_config_async(&host).await {
         Ok(c) => c,
@@ -1163,7 +1442,8 @@ pub async fn handle<S>(
                 return;
             }
             ctx.stats.mitm_failed.fetch_add(1, Ordering::Relaxed);
-            host_stats::record(&host, host_stats::Metric::Failed);
+            // 握手失败与 h2 单流失败分开记：前者可能触发域名放行，后者与解密无关。
+            host_stats::record(&host, host_stats::Metric::SigFailed);
             // 单条握手失败不直接封域名：实测 api.bilibili.com 在 73 个连接里只失败 5 次
             // （CertificateUnknown），一次失败就放行 300s，会让其后 41 个连接全部不解密，
             // 表现为「改写一阵失效、过一阵又好了」。只有短时间连续失败才认定该域名
@@ -1212,7 +1492,7 @@ pub async fn handle<S>(
             tls,
             host.clone(),
             target,
-            action,
+            route,
             ctx.clone(),
             state,
             conn_id,
@@ -1230,19 +1510,33 @@ pub async fn handle<S>(
         return;
     }
     let mut cio = Buffered::new(tls);
+    let reload = ctx.wait_for_mitm_reload(&state);
+    tokio::pin!(reload);
     loop {
-        let req =
-            match tokio::time::timeout(Duration::from_secs(60), http1::read_request_head(&mut cio))
-                .await
-            {
-                Ok(Ok(Some(r))) => r,
-                Ok(Ok(None)) => break,
-                Ok(Err(e)) => {
-                    logging::warn("mitm", format!("#{} {} 请求解析失败: {}", conn_id, host, e));
-                    break;
-                }
-                Err(_) => break, // 空闲超时
-            };
+        let request = tokio::select! {
+            biased;
+            _ = &mut reload => {
+                logging::info("mitm", format!("#{} {} HTTP/1.1 旧规则连接回收", conn_id, host));
+                break;
+            }
+            result = tokio::time::timeout(Duration::from_secs(60), http1::read_request_head(&mut cio)) => result,
+        };
+        let req = match request {
+            Ok(Ok(Some(r))) => r,
+            Ok(Ok(None)) => break,
+            Ok(Err(e)) if cio.buf.is_empty() && is_client_tls_abort(&e) => {
+                logging::info(
+                    "mitm",
+                    format!("#{} {} HTTP/1.1 客户端关闭空闲连接", conn_id, host),
+                );
+                break;
+            }
+            Ok(Err(e)) => {
+                logging::warn("mitm", format!("#{} {} 请求解析失败: {}", conn_id, host, e));
+                break;
+            }
+            Err(_) => break, // 空闲超时
+        };
         let url = match_url(&host, target.port, &req.path);
         let hits = state.engine.rules_for(&url);
         if let Some(r) = hits.iter().find(|r| {
@@ -1284,7 +1578,25 @@ pub async fn handle<S>(
             .copied()
             .collect();
         let loon_hits = state.engine.loon_rules_for(&url);
-        let mut plan = plan_loon_request(&loon_hits, &host, &target, &mut req);
+        let mut original = loon_request_before_preview(&loon_hits, &req);
+        let request_body = (req.body == http1::BodyKind::None).then_some(&[][..]);
+        let mut plan = plan_loon_request(&loon_hits, &host, &target, &mut req, request_body);
+        if let Some(original) = original.as_mut().filter(|_| plan.needs_request_body) {
+            let preview = preview_h1_request_body(
+                &mut cio,
+                original,
+                state.engine.body_limit.min(BODY_PASSTHROUGH_LIMIT),
+            );
+            let preview = match tokio::time::timeout(Duration::from_secs(30), preview).await {
+                Ok(Ok(preview)) => preview,
+                _ => {
+                    logging::warn("mitm", format!("#{} Loon 请求正文读取失败", conn_id));
+                    break;
+                }
+            };
+            req = original.clone();
+            plan = plan_loon_request(&loon_hits, &host, &target, &mut req, preview.as_deref());
+        }
         // Surge [Header Rewrite] 默认语义是响应头；请求侧 set_header 已执行，
         // 这里再把同一条规则追加到响应侧，保持现有模块靠它改请求头的兼容行为。
         for r in hits.iter().filter(|r| r.action == RewriteAction::Header) {
@@ -1298,15 +1610,18 @@ pub async fn handle<S>(
             plan.terminal.is_some(),
             plan.request_mock.is_some(),
             !plan.request_body_ops.is_empty(),
-            !plan.response_body_ops.is_empty() || !body_rules.is_empty(),
+            plan.has_response_body_rules() || !body_rules.is_empty(),
         );
         let request_scripts = !script_disabled_req
             && state
                 .engine
                 .scripts
                 .has_phase(&script_url, ScriptPhase::Request);
-        let script_needs_body =
-            request_scripts && state.engine.scripts.needs_request_body(&script_url);
+        let script_needs_body = request_scripts
+            && state
+                .engine
+                .scripts
+                .request_needs_body(&script_url, &req.method, &req.headers);
         trace.reqs.fetch_add(1, Ordering::Relaxed);
         ctx.stats.mitm_reqs.fetch_add(1, Ordering::Relaxed);
         host_stats::record(&host, host_stats::Metric::Request);
@@ -1321,7 +1636,7 @@ pub async fn handle<S>(
             || request_scripts
             || response_scripts
             || !plan.response_headers.is_empty()
-            || !plan.response_body_ops.is_empty()
+            || !plan.response_rules.is_empty()
             || plan.request_mock.is_some()
             || plan.terminal.is_some();
         if !matched {
@@ -1357,12 +1672,8 @@ pub async fn handle<S>(
             }
             // 请求可能还在上传：终端响应后不复用连接，避免残留正文污染下一请求。
             let keep_alive = req.keep_alive && req.body == http1::BodyKind::None;
-            let (status, reason, headers, body) = terminal_response(
-                term,
-                &plan.response_headers,
-                keep_alive,
-                &state.engine.mock_base_dir,
-            );
+            let (status, reason, headers, body) =
+                terminal_response(term, &plan, &req, keep_alive, &state.engine.mock_base_dir);
             if cio
                 .stream
                 .write_all(&http1::serialize_response(status, &reason, &headers, &body))
@@ -1419,93 +1730,96 @@ pub async fn handle<S>(
             }
         };
         if request_scripts {
-            if script_needs_body && buffered_body.is_none() {
+            let body_available = req.body == http1::BodyKind::None || buffered_body.is_some();
+            let body_now = buffered_body.as_deref().unwrap_or(&[]);
+            let msg_in = request_script_message(&script_url, &req, body_now);
+            let batch = state
+                .run_scripts_with_context(
+                    ScriptPhase::Request,
+                    &script_url,
+                    &msg_in,
+                    None,
+                    body_available,
+                )
+                .await;
+            if !batch.errors.is_empty() {
+                logging::warn(
+                    "mitm",
+                    format!(
+                        "#{} 请求脚本 {} 条，问题: {}",
+                        conn_id,
+                        batch.matched,
+                        batch.errors.join("; ")
+                    ),
+                );
+            }
+            if batch.aborted {
                 logging::info(
                     "mitm",
                     format!(
-                        "#{} MITM {} {} 脚本需要正文但正文超限/带编码，跳过请求脚本",
+                        "#{} MITM {} {} -> 脚本 $done() 放弃请求并断开",
                         conn_id,
                         host,
                         http1::redact_path(&req.path)
                     ),
                 );
-            } else {
-                let body_now = buffered_body.as_deref().unwrap_or(&[]);
-                let msg_in = request_script_message(&script_url, &req, body_now);
-                let batch = state
-                    .run_scripts(ScriptPhase::Request, &script_url, &msg_in)
-                    .await;
-                if !batch.errors.is_empty() {
-                    logging::warn(
-                        "mitm",
-                        format!(
-                            "#{} 请求脚本 {} 条，问题: {}",
-                            conn_id,
-                            batch.matched,
-                            batch.errors.join("; ")
-                        ),
-                    );
+                break;
+            }
+            if batch.short_circuit {
+                let keep_alive = req.keep_alive
+                    && (req.body == http1::BodyKind::None || buffered_body.is_some());
+                if send_script_response(&mut cio, &batch.message, keep_alive)
+                    .await
+                    .is_ok()
+                {
+                    let _ = cio.stream.flush().await;
                 }
-                if batch.aborted {
-                    logging::info(
-                        "mitm",
-                        format!(
-                            "#{} MITM {} {} -> 脚本 $done() 放弃请求并断开",
-                            conn_id,
-                            host,
-                            http1::redact_path(&req.path)
-                        ),
-                    );
+                ctx.stats.mitm_rewritten.fetch_add(1, Ordering::Relaxed);
+                host_stats::record(&host, host_stats::Metric::Rewritten);
+                logging::info(
+                    "mitm",
+                    format!(
+                        "#{} MITM {} {} -> 脚本本地响应 {}",
+                        conn_id,
+                        host,
+                        http1::redact_path(&req.path),
+                        batch.message.status
+                    ),
+                );
+                if !keep_alive {
                     break;
                 }
-                if batch.short_circuit {
-                    let keep_alive = req.keep_alive
-                        && (req.body == http1::BodyKind::None || buffered_body.is_some());
-                    if send_script_response(&mut cio, &batch.message, keep_alive)
-                        .await
-                        .is_ok()
-                    {
-                        let _ = cio.stream.flush().await;
-                    }
-                    ctx.stats.mitm_rewritten.fetch_add(1, Ordering::Relaxed);
-                    host_stats::record(&host, host_stats::Metric::Rewritten);
-                    logging::info(
-                        "mitm",
-                        format!(
-                            "#{} MITM {} {} -> 脚本本地响应 {}",
-                            conn_id,
-                            host,
-                            http1::redact_path(&req.path),
-                            batch.message.status
-                        ),
-                    );
-                    if !keep_alive {
-                        break;
-                    }
-                    continue;
-                }
-                let mut req_try = req.clone();
-                match apply_request_script(&mut req_try, &batch.message, &plan.host, &script_url) {
-                    Ok(changed) => {
-                        req = req_try;
-                        if changed {
+                continue;
+            }
+            let mut req_try = req.clone();
+            match apply_request_script(
+                &mut req_try,
+                &batch.message,
+                &plan.host,
+                &script_url,
+                body_available,
+            ) {
+                Ok(changed) => {
+                    req = req_try;
+                    if changed {
+                        if body_available {
                             buffered_body = Some(batch.message.body_bytes().to_vec());
-                            ctx.stats.mitm_rewritten.fetch_add(1, Ordering::Relaxed);
-                            host_stats::record(&host, host_stats::Metric::Rewritten);
-                            logging::info(
-                                "mitm",
-                                format!(
-                                    "#{} MITM {} {} -> 请求脚本已修改",
-                                    conn_id,
-                                    host,
-                                    http1::redact_path(&req.path)
-                                ),
-                            );
                         }
+                        ctx.stats.mitm_rewritten.fetch_add(1, Ordering::Relaxed);
+                        host_stats::record(&host, host_stats::Metric::Rewritten);
+                        logging::info(
+                            "mitm",
+                            format!(
+                                "#{} MITM {} {} -> 请求脚本已修改",
+                                conn_id,
+                                host,
+                                http1::redact_path(&req.path)
+                            ),
+                        );
                     }
-                    Err(e) => {
-                        logging::warn("mitm", format!("#{} 请求脚本结果丢弃: {}", conn_id, e));
-                    }
+                }
+                Err(e) => {
+                    logging::warn("mitm", format!("#{} 请求脚本结果丢弃: {}", conn_id, e));
                 }
             }
         }
@@ -1513,14 +1827,13 @@ pub async fn handle<S>(
             &mut cio,
             &plan.host,
             &plan.target,
-            &action,
+            &route,
             &ctx,
             &state,
             &mut req,
             &body_rules,
             buffered_body.as_deref(),
-            &plan.response_headers,
-            &plan.response_body_ops,
+            &plan,
             conn_id,
         )
         .await
@@ -1567,32 +1880,36 @@ async fn forward<S>(
     cio: &mut Buffered<S>,
     host: &str,
     target: &Target,
-    action: &Action,
+    route: &MitmRoute,
     ctx: &Arc<Ctx>,
     state: &Arc<MitmState>,
     req: &mut RequestHead,
     body_rules: &[&RewriteRule],
     buffered_body: Option<&[u8]>,
-    response_headers: &[HeaderOp],
-    response_body_ops: &[BodyOp],
+    plan: &LoonRequestPlan<'_>,
     conn_id: u64,
 ) -> io::Result<bool>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let nodes = ctx.nodes_snapshot();
-    let selected = ctx.selected_snapshot();
+    let route = ctx.mitm_route_snapshot(route);
     let dns = ctx.dns();
     let websocket = http1::is_upgrade_request(&req.headers);
-    let pool_key = pool::h1_key(host, target, action, state.engine.upstream_insecure);
+    let pool_key = pool::h1_key(
+        host,
+        target,
+        &route.action,
+        state.engine.upstream_insecure,
+        route.generation,
+    );
     let pooled = state.pool.take_h1(&pool_key);
     let conn = match pooled {
         Some(conn) => conn,
         None => {
             let raw = outbound::connect(
-                action,
-                &nodes,
-                selected.as_deref(),
+                &route.action,
+                &route.nodes,
+                route.selected.as_deref(),
                 target.clone(),
                 Some(&dns),
             )
@@ -1669,8 +1986,17 @@ where
             ),
         );
     }
-    let has_body_rewrite = !body_rules.is_empty() || !response_body_ops.is_empty();
+    let has_body_rewrite = !body_rules.is_empty()
+        || plan.has_response_body_rules()
+        || state
+            .engine
+            .scripts
+            .needs_response_body(&match_url(host, target.port, &req.path));
     if has_body_rewrite && !websocket {
+        // 正文要改写时绕开源站缓存校验：带 If-None-Match/If-Modified-Since 时
+        // 源站回 304，正文规则就拿不到数据，客户端只会继续用旧正文。
+        http1::remove_header(&mut headers, "If-None-Match");
+        http1::remove_header(&mut headers, "If-Modified-Since");
         // 改写路径只要可解码的编码，但**不能替客户端协商**：空 Accept-Encoding
         // 的语义是「不要压缩」，只列 br/zstd 的客户端也未必吃 gzip。按它原本
         // 声明的列表剥离后协商，全剥光/为空时退回 identity。
@@ -1719,9 +2045,25 @@ where
     }
     up.stream.flush().await?;
 
-    let head = tokio::time::timeout(Duration::from_secs(30), http1::read_response_head(up))
-        .await
-        .map_err(|_| outbound::io_err("上游响应头超时"))??;
+    let head = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let head = http1::read_response_head(up).await?;
+            if !(100..200).contains(&head.status) || head.status == 101 {
+                break Ok::<_, io::Error>(head);
+            }
+            cio.stream
+                .write_all(&http1::serialize_response(
+                    head.status,
+                    &head.reason,
+                    &head.headers,
+                    &[],
+                ))
+                .await?;
+            cio.stream.flush().await?;
+        }
+    })
+    .await
+    .map_err(|_| outbound::io_err("上游响应头超时"))??;
 
     // WebSocket/HTTP Upgrade：101 后不再按 HTTP 解析，客户端与上游双向搬运。
     if head.status == 101 && http1::is_upgrade_response(&head.headers) {
@@ -1794,11 +2136,10 @@ where
         && !http1::get_header(&head.headers, "connection")
             .map(|v| v.to_ascii_lowercase().contains("close"))
             .unwrap_or(false);
+    let (header_ops, mut response_body_ops, deferred_rules) =
+        plan.response_ops(req, head.status, &head.headers, buffered_body, None);
     let mut resp_headers = head.headers.clone();
-    {
-        let refs: Vec<&HeaderOp> = response_headers.iter().collect();
-        loon::apply_header_ops(&mut resp_headers, &refs);
-    }
+    loon::apply_header_ops(&mut resp_headers, &header_ops);
     let limit = state.engine.body_limit;
     let ctype = http1::get_header(&resp_headers, "content-type")
         .unwrap_or("")
@@ -1808,15 +2149,25 @@ where
             .iter()
             .any(|t| ctype.contains(t));
     let script_url = match_url(host, target.port, &req.path);
-    let binary_response_scripts = state
-        .engine
-        .scripts
-        .has_binary_phase(&script_url, ScriptPhase::Response);
-    let response_scripts = state
+    let response_body_rewrite = !body_rules.is_empty() || !response_body_ops.is_empty();
+    // 响应阶段被端正 (mock/body_ops/规则) 关掉时，无正文路径也不再补跑头脚本。
+    let (_, script_disabled_resp) = script_disable_flags(
+        plan.terminal.is_some(),
+        plan.request_mock.is_some(),
+        !plan.request_body_ops.is_empty(),
+        plan.has_response_body_rules() || !body_rules.is_empty(),
+    );
+    let scripts_for_url = state
         .engine
         .scripts
         .has_phase(&script_url, ScriptPhase::Response);
-    let has_body_work = !body_rules.is_empty() || !response_body_ops.is_empty() || response_scripts;
+    let response_scripts = !response_body_rewrite && scripts_for_url;
+    let binary_response_scripts = response_scripts
+        && state
+            .engine
+            .scripts
+            .has_binary_phase(&script_url, ScriptPhase::Response);
+    let has_body_work = response_body_rewrite || response_scripts || deferred_rules;
     let content_length = match framing {
         Framing::Length(n) => Some(n as usize),
         _ => None,
@@ -1846,6 +2197,20 @@ where
                     .unwrap_or_else(|| "chunked".into())
             ),
         );
+        // 正文不进脚本，但「只改头」的响应脚本仍要跑：它不依赖正文，
+        // 跳过会让二进制/超限响应整条规则失效。依赖正文的脚本由 body_known=false 过滤。
+        if scripts_for_url && !script_disabled_resp {
+            state
+                .run_response_header_scripts(
+                    &script_url,
+                    &req.method,
+                    head.status,
+                    &mut resp_headers,
+                    req,
+                    buffered_body,
+                )
+                .await;
+        }
         let mut h = resp_headers.clone();
         match framing {
             Framing::Length(n) => http1::set_header(&mut h, "Content-Length", &n.to_string()),
@@ -1887,6 +2252,7 @@ where
 
     if can_rewrite {
         // 先按原始组帧收字节（不解码），超限可无缝转透传。
+        let mut chunk_remainder = None;
         let (raw_body, exceeded) = match framing {
             Framing::Length(n) if n <= limit as u64 => {
                 let b = tokio::time::timeout(Duration::from_secs(120), up.read_n(n as usize))
@@ -1895,22 +2261,40 @@ where
                 (b, false)
             }
             Framing::Chunked => {
-                let (b, exceeded) = tokio::time::timeout(
+                let (b, remainder) = tokio::time::timeout(
                     Duration::from_secs(120),
                     up.read_chunked_raw_limit(limit),
                 )
                 .await
                 .map_err(|_| outbound::io_err("上游响应体超时"))??;
-                (b, exceeded)
+                chunk_remainder = remainder;
+                (b, chunk_remainder.is_some())
             }
             _ => tokio::time::timeout(Duration::from_secs(120), up.read_to_end_limit(limit))
                 .await
                 .map_err(|_| outbound::io_err("上游响应体超时"))??,
         };
         if exceeded {
-            // 超过改写上限：原样透传剩余字节，保持原始组帧
+            // 超过改写上限：正文不进脚本，但「只改头」的响应脚本仍要跑。
+            if scripts_for_url && !script_disabled_resp {
+                state
+                    .run_response_header_scripts(
+                        &script_url,
+                        &req.method,
+                        head.status,
+                        &mut resp_headers,
+                        req,
+                        buffered_body,
+                    )
+                    .await;
+            }
+            // 原样透传剩余字节，保持原始组帧
             let mut h = resp_headers.clone();
             http1::set_header(&mut h, "Connection", "close");
+            if chunk_remainder.is_some() {
+                http1::remove_header(&mut h, "Content-Length");
+                http1::set_header(&mut h, "Transfer-Encoding", "chunked");
+            }
             ctx.stats.mitm_body_bypassed.fetch_add(1, Ordering::Relaxed);
             cio.stream
                 .write_all(&http1::serialize_response(
@@ -1922,14 +2306,32 @@ where
                 .await?;
             cio.stream.write_all(&raw_body).await?;
             cio.stream.flush().await?;
-            up.pipe_rest(&mut cio.stream).await?;
+            match chunk_remainder {
+                Some(http1::ChunkedRemainder::Chunks) => up.pipe_chunked(&mut cio.stream).await?,
+                Some(http1::ChunkedRemainder::Trailers) => {
+                    up.pipe_chunked_trailers(&mut cio.stream).await?
+                }
+                None => up.pipe_rest(&mut cio.stream).await?,
+            }
             return Ok(false);
         }
         let decoded = if framing == Framing::Chunked {
             match http1::decode_chunked(&raw_body) {
                 Some(d) => d,
                 None => {
-                    // chunked 不完整：原样透传
+                    // chunked 不完整：正文不进脚本，只改头的脚本照常执行后再透传。
+                    if scripts_for_url && !script_disabled_resp {
+                        state
+                            .run_response_header_scripts(
+                                &script_url,
+                                &req.method,
+                                head.status,
+                                &mut resp_headers,
+                                req,
+                                buffered_body,
+                            )
+                            .await;
+                    }
                     ctx.stats.mitm_body_bypassed.fetch_add(1, Ordering::Relaxed);
                     let mut h = resp_headers.clone();
                     http1::set_header(&mut h, "Connection", "close");
@@ -1952,8 +2354,15 @@ where
         match http1::decode_content_limited(&decoded, enc, limit) {
             Some(plain) => {
                 let original_len = plain.len();
+                if deferred_rules {
+                    let (ops, body_ops, _) =
+                        plan.response_ops(req, head.status, &head.headers, buffered_body, Some(&plain));
+                    resp_headers = head.headers.clone();
+                    loon::apply_header_ops(&mut resp_headers, &ops);
+                    response_body_ops = body_ops;
+                }
                 let Some((new_body, body_changed)) =
-                    rewrite_response_body(plain, body_rules, response_body_ops, limit)
+                    rewrite_response_body(plain, body_rules, &response_body_ops, limit)
                 else {
                     // 改写后超过上限：不能把放大后的正文发给客户端，回退原始响应。
                     ctx.stats.mitm_body_bypassed.fetch_add(1, Ordering::Relaxed);
@@ -1983,11 +2392,24 @@ where
                 let mut headers_out = resp_headers.clone();
                 let mut body_out = new_body;
                 let mut script_changed = false;
-                if response_scripts {
-                    let msg_in =
-                        response_script_message(&script_url, status_out, &headers_out, &body_out);
+                if body_rules.is_empty() && response_body_ops.is_empty() && scripts_for_url {
+                    let msg_in = response_script_message(
+                        &script_url,
+                        &req.method,
+                        status_out,
+                        &headers_out,
+                        &body_out,
+                    );
+                    let request =
+                        request_script_message(&script_url, req, buffered_body.unwrap_or_default());
                     let batch = state
-                        .run_scripts(ScriptPhase::Response, &script_url, &msg_in)
+                        .run_scripts_with_context(
+                            ScriptPhase::Response,
+                            &script_url,
+                            &msg_in,
+                            Some(request),
+                            true,
+                        )
                         .await;
                     if !batch.errors.is_empty() {
                         logging::warn(
@@ -2030,27 +2452,43 @@ where
                     http1::remove_header(&mut h, k);
                 }
                 if changed {
-                    // 改写后是明文正文：上游原本是 gzip/deflate 且客户端接受 gzip 时必须重压，
-                    // 否则这次改写会把响应从压缩态变成明文，大 JSON 白涨 30–60% 流量。
-                    // 压缩在 spawn_blocking 里做，不占主循环。
-                    let upstream_compressed =
-                        enc.eq_ignore_ascii_case("gzip") || enc.eq_ignore_ascii_case("deflate");
-                    let client_gzip = req
-                        .headers
-                        .iter()
-                        .filter(|(k, _)| k.eq_ignore_ascii_case("accept-encoding"))
-                        .any(|(_, v)| http1::accepts_gzip_value(v));
-                    if upstream_compressed && client_gzip && !body_out.is_empty() {
-                        let src = body_out.clone();
-                        let joined = tokio::task::spawn_blocking(move || http1::gzip_encode(&src))
-                            .await;
-                        if let Ok(Ok(z)) = joined {
-                            body_out = z;
-                            http1::set_header(&mut h, "Content-Encoding", "gzip");
-                            re_gzipped = true;
+                    // 脚本把状态改成 204/304 时按 RFC 不得带正文；长度字段也要清，
+                    // 否则 h1/h2 都会把原正文发出去。两种协议共用这条判断。
+                    let bodyless_status = status_out == 204 || status_out == 304;
+                    if bodyless_status {
+                        body_out.clear();
+                        for k in ["content-length", "transfer-encoding", "content-encoding"] {
+                            http1::remove_header(&mut h, k);
                         }
+                    } else {
+                        // 改写后是明文正文：上游原本是 gzip/deflate 且客户端接受 gzip 时必须重压，
+                        // 否则这次改写会把响应从压缩态变成明文，大 JSON 白涨 30–60% 流量。
+                        // 压缩在 spawn_blocking 里做，不占主循环。
+                        let upstream_compressed =
+                            enc.eq_ignore_ascii_case("gzip") || enc.eq_ignore_ascii_case("deflate");
+                        let client_gzip = req
+                            .headers
+                            .iter()
+                            .filter(|(k, _)| k.eq_ignore_ascii_case("accept-encoding"))
+                            .any(|(_, v)| http1::accepts_gzip_value(v));
+                        if upstream_compressed && client_gzip && !body_out.is_empty() {
+                            let src = body_out.clone();
+                            let joined =
+                                tokio::task::spawn_blocking(move || http1::gzip_encode(&src)).await;
+                            if let Ok(Ok(z)) = joined {
+                                body_out = z;
+                                http1::set_header(&mut h, "Content-Encoding", "gzip");
+                                re_gzipped = true;
+                            }
+                        }
+                        http1::set_header(&mut h, "Content-Length", &body_out.len().to_string());
                     }
-                    http1::set_header(&mut h, "Content-Length", &body_out.len().to_string());
+                    // 正文实际变了，原来的 ETag/Last-Modified 不再代表这份内容，
+                    // 留着会让客户端拿旧校验值换回旧正文。
+                    if body_changed {
+                        http1::remove_header(&mut h, "ETag");
+                        http1::remove_header(&mut h, "Last-Modified");
+                    }
                 } else {
                     // Keep the original encoding and wire framing on a no-op.
                     body_out = raw_body;
@@ -2124,6 +2562,18 @@ where
                         decoded.len()
                     ),
                 );
+                if scripts_for_url && !script_disabled_resp {
+                    state
+                        .run_response_header_scripts(
+                            &script_url,
+                            &req.method,
+                            head.status,
+                            &mut resp_headers,
+                            req,
+                            buffered_body,
+                        )
+                        .await;
+                }
                 let mut h = resp_headers.clone();
                 let keep = framing != Framing::Eof;
                 http1::set_header(
@@ -2153,6 +2603,19 @@ where
     }
 
     // 透传路径：不碰正文，按原始组帧搬运。
+    // 无正文响应（304/204）同样要跑「只改头」脚本，否则刷新时响应头脚本整条失效。
+    if scripts_for_url && !script_disabled_resp {
+        state
+            .run_response_header_scripts(
+                &script_url,
+                &req.method,
+                head.status,
+                &mut resp_headers,
+                req,
+                buffered_body,
+            )
+            .await;
+    }
     // 用户响应头动作可能删掉 Content-Length/Transfer-Encoding；协议组帧头必须补回，
     // 否则 keep-alive 客户端无法判断正文结束。
     let mut h = resp_headers.clone();
@@ -2462,5 +2925,60 @@ mod match_url_tests {
         assert_eq!(split_host_port("[::1]"), ("[::1]", None));
         // 冒号后面不是端口（例如非法值）时整体当 host，不能吃掉。
         assert_eq!(split_host_port("a.com:abc"), ("a.com:abc", None));
+    }
+}
+
+#[cfg(test)]
+mod header_merge_tests {
+    use super::merge_script_headers;
+
+    fn h(pairs: &[(&str, &str)]) -> super::Headers {
+        pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
+    }
+
+    /// 脚本只加自定义头时，源站两条 Set-Cookie 必须都保留。
+    #[test]
+    fn keeps_multi_value_set_cookie_when_script_only_adds_header() {
+        let original = h(&[
+            ("Set-Cookie", "a=1; Path=/"),
+            ("Set-Cookie", "b=2; Path=/"),
+            ("Content-Type", "text/html"),
+        ]);
+        let scripted = h(&[
+            ("set-cookie", "a=1; Path=/"),
+            ("set-cookie", "b=2; Path=/"),
+            ("content-type", "text/html"),
+            ("X-Test", "1"),
+        ]);
+        let out = merge_script_headers(&original, &scripted);
+        let cookies: Vec<_> = out
+            .iter()
+            .filter(|(k, _)| k.eq_ignore_ascii_case("set-cookie"))
+            .map(|(_, v)| v.as_str())
+            .collect();
+        assert_eq!(cookies, vec!["a=1; Path=/", "b=2; Path=/"]);
+        assert!(out.iter().any(|(k, v)| k == "X-Test" && v == "1"));
+    }
+
+    /// 脚本显式替换同名头时按脚本写回，不能被原始多值盖住。
+    #[test]
+    fn replaces_header_when_script_changes_value() {
+        let original = h(&[("Set-Cookie", "a=1"), ("Set-Cookie", "b=2")]);
+        let scripted = h(&[("Set-Cookie", "a=1")]);
+        let out = merge_script_headers(&original, &scripted);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].1, "a=1");
+    }
+
+    /// 脚本删掉的头不能从原始里补回来。
+    #[test]
+    fn drops_header_absent_from_script_view() {
+        let original = h(&[("Content-Type", "text/html"), ("X-Powered-By", "php")]);
+        let scripted = h(&[("Content-Type", "text/html")]);
+        let out = merge_script_headers(&original, &scripted);
+        assert!(!out.iter().any(|(k, _)| k == "X-Powered-By"));
     }
 }

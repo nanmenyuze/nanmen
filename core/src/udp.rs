@@ -13,7 +13,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum UdpMode {
     Direct,
     Ss(Node),
@@ -27,6 +27,24 @@ pub enum UdpMode {
     /// Hysteria2 UDP relay：QUIC DATAGRAM 承载 UDPMessage。
     Hysteria2(Node),
     Unsupported(String),
+}
+
+pub type UdpReply = (u64, IpEndpoint, IpEndpoint, Vec<u8>);
+
+pub struct ReplySender {
+    pub generation: u64,
+    pub tx: mpsc::Sender<UdpReply>,
+}
+
+impl ReplySender {
+    async fn send(
+        &self,
+        client: IpEndpoint,
+        remote: IpEndpoint,
+        data: Vec<u8>,
+    ) -> Result<(), mpsc::error::SendError<UdpReply>> {
+        self.tx.send((self.generation, client, remote, data)).await
+    }
 }
 
 /// 带上限的映射表：满了按插入顺序淘汰最旧一条，绝不整表清空。
@@ -77,7 +95,7 @@ pub async fn run(
     client: IpEndpoint,
     mode: UdpMode,
     rx: mpsc::Receiver<(Target, Vec<u8>)>,
-    resp: mpsc::Sender<(IpEndpoint, IpEndpoint, Vec<u8>)>,
+    resp: ReplySender,
     dns: Arc<DnsEngine>,
 ) {
     match mode {
@@ -111,7 +129,7 @@ fn target_key(target: &Target) -> String {
 async fn direct(
     client: IpEndpoint,
     mut rx: mpsc::Receiver<(Target, Vec<u8>)>,
-    resp: mpsc::Sender<(IpEndpoint, IpEndpoint, Vec<u8>)>,
+    resp: ReplySender,
     dns: Arc<DnsEngine>,
 ) {
     let socket = match UdpSocket::bind(unspecified(client.addr)).await {
@@ -160,7 +178,7 @@ async fn direct(
                         let Some(original) = sent_targets.get(&from).copied() else {
                             continue;
                         };
-                        if resp.send((client, original, buf[..n].to_vec())).await.is_err() {
+                        if resp.send(client, original, buf[..n].to_vec()).await.is_err() {
                             break;
                         }
                     }
@@ -175,7 +193,7 @@ async fn ss_udp(
     client: IpEndpoint,
     node: Node,
     mut rx: mpsc::Receiver<(Target, Vec<u8>)>,
-    resp: mpsc::Sender<(IpEndpoint, IpEndpoint, Vec<u8>)>,
+    resp: ReplySender,
 ) {
     let cipher = match SsUdpCipher::new(&node) {
         Ok(c) => c,
@@ -227,7 +245,7 @@ async fn ss_udp(
                                 .copied()
                                 .or(last_target)
                                 .unwrap_or_else(|| IpEndpoint::new(IpAddress::from(target.ip), target.port));
-                            if resp.send((client, remote, payload)).await.is_err() {
+                            if resp.send(client, remote, payload).await.is_err() {
                                 break;
                             }
                         }
@@ -243,7 +261,7 @@ async fn socks_udp(
     client: IpEndpoint,
     node: Node,
     mut rx: mpsc::Receiver<(Target, Vec<u8>)>,
-    resp: mpsc::Sender<(IpEndpoint, IpEndpoint, Vec<u8>)>,
+    resp: ReplySender,
 ) {
     let mut s = match socks::udp_associate(&node).await {
         Ok(s) => s,
@@ -291,7 +309,7 @@ async fn socks_udp(
                                     .copied()
                                     .or(last_target)
                                     .unwrap_or_else(|| IpEndpoint::new(IpAddress::from(ip), port));
-                                if resp.send((client, remote, buf[offset..n].to_vec())).await.is_err() {
+                                if resp.send(client, remote, buf[offset..n].to_vec()).await.is_err() {
                                     break;
                                 }
                             }
@@ -409,7 +427,7 @@ async fn trojan_udp(
     client: IpEndpoint,
     node: Node,
     mut rx: mpsc::Receiver<(Target, Vec<u8>)>,
-    resp: mpsc::Sender<(IpEndpoint, IpEndpoint, Vec<u8>)>,
+    resp: ReplySender,
 ) {
     // 会话按「源端口 + 目标」建键，所以第一条包就确定了唯一出口目标；
     // 用它填 UDP ASSOCIATE 请求里的地址（服务器忽略该字段时也完全兼容）。
@@ -465,7 +483,7 @@ async fn trojan_udp(
                             rbuf.drain(..used);
                             // 会话只对应一个目标，回包源地址统一还原成客户端请求的原始地址
                             // （Fake-IP 场景下必须是它，否则内核会因源地址不匹配丢弃）。
-                            if resp.send((client, original, payload)).await.is_err() {
+                            if resp.send(client, original, payload).await.is_err() {
                                 return;
                             }
                         }
@@ -486,7 +504,7 @@ async fn vless_udp(
     client: IpEndpoint,
     node: Node,
     mut rx: mpsc::Receiver<(Target, Vec<u8>)>,
-    resp: mpsc::Sender<(IpEndpoint, IpEndpoint, Vec<u8>)>,
+    resp: ReplySender,
 ) {
     let Some((first_target, first_data)) = rx.recv().await else {
         return;
@@ -543,7 +561,7 @@ async fn vless_udp(
                     match parse_vless_udp(&rbuf) {
                         Ok(Some((payload, used))) => {
                             rbuf.drain(..used);
-                            if resp.send((client, original, payload)).await.is_err() {
+                            if resp.send(client, original, payload).await.is_err() {
                                 return;
                             }
                         }
@@ -563,7 +581,7 @@ async fn tuic_udp(
     client: IpEndpoint,
     node: Node,
     mut rx: mpsc::Receiver<(Target, Vec<u8>)>,
-    resp: mpsc::Sender<(IpEndpoint, IpEndpoint, Vec<u8>)>,
+    resp: ReplySender,
 ) {
     let assoc = match tuic::connect_udp(&node, client.port).await {
         Ok(a) => a,
@@ -596,7 +614,7 @@ async fn tuic_udp(
                             .get(&target_key(&target))
                             .copied()
                             .unwrap_or_else(|| IpEndpoint::new(IpAddress::from(target.ip), target.port));
-                        if resp.send((client, remote, payload)).await.is_err() {
+                        if resp.send(client, remote, payload).await.is_err() {
                             break;
                         }
                     }
@@ -615,7 +633,7 @@ async fn hysteria2_udp(
     client: IpEndpoint,
     node: Node,
     mut rx: mpsc::Receiver<(Target, Vec<u8>)>,
-    resp: mpsc::Sender<(IpEndpoint, IpEndpoint, Vec<u8>)>,
+    resp: ReplySender,
 ) {
     let mut assoc = match hysteria2::connect_udp(&node).await {
         Ok(a) => a,
@@ -648,7 +666,7 @@ async fn hysteria2_udp(
                             .get(&target_key(&target))
                             .copied()
                             .unwrap_or_else(|| IpEndpoint::new(IpAddress::from(target.ip), target.port));
-                        if resp.send((client, remote, payload)).await.is_err() {
+                        if resp.send(client, remote, payload).await.is_err() {
                             break;
                         }
                     }
@@ -756,17 +774,19 @@ mod udp_proto_tests {
 
         let node = test_node("trojan", port);
         let (tx, rx) = mpsc::channel::<(Target, Vec<u8>)>(8);
-        let (resp_tx, mut resp_rx) = mpsc::channel::<(IpEndpoint, IpEndpoint, Vec<u8>)>(8);
+        let (resp_tx, mut resp_rx) = mpsc::channel::<UdpReply>(8);
         let client = IpEndpoint::new(IpAddress::v4(10, 0, 0, 1), 5555);
-        let task = tokio::spawn(trojan_udp(client, node, rx, resp_tx));
+        let reply = ReplySender { generation: 1, tx: resp_tx };
+        let task = tokio::spawn(trojan_udp(client, node, rx, reply));
         tx.send((target(), b"ping".to_vec())).await.unwrap();
         let got = tokio::time::timeout(std::time::Duration::from_secs(5), resp_rx.recv())
             .await
             .expect("5s 内应收到回包")
             .expect("回包通道应打开");
-        assert_eq!(got.0, client);
-        assert_eq!(got.1, IpEndpoint::new(IpAddress::v4(93, 184, 216, 34), 443));
-        assert_eq!(got.2, b"pong");
+        assert_eq!(got.0, 1);
+        assert_eq!(got.1, client);
+        assert_eq!(got.2, IpEndpoint::new(IpAddress::v4(93, 184, 216, 34), 443));
+        assert_eq!(got.3, b"pong");
         drop(tx);
         let _ = tokio::time::timeout(std::time::Duration::from_secs(2), task).await;
     }
@@ -795,16 +815,18 @@ mod udp_proto_tests {
 
         let node = test_node("vless", port);
         let (tx, rx) = mpsc::channel::<(Target, Vec<u8>)>(8);
-        let (resp_tx, mut resp_rx) = mpsc::channel::<(IpEndpoint, IpEndpoint, Vec<u8>)>(8);
+        let (resp_tx, mut resp_rx) = mpsc::channel::<UdpReply>(8);
         let client = IpEndpoint::new(IpAddress::v4(10, 0, 0, 1), 5556);
-        let task = tokio::spawn(vless_udp(client, node, rx, resp_tx));
+        let reply = ReplySender { generation: 2, tx: resp_tx };
+        let task = tokio::spawn(vless_udp(client, node, rx, reply));
         tx.send((target(), b"ping".to_vec())).await.unwrap();
         let got = tokio::time::timeout(std::time::Duration::from_secs(5), resp_rx.recv())
             .await
             .expect("5s 内应收到回包")
             .expect("回包通道应打开");
-        assert_eq!(got.0, client);
-        assert_eq!(got.2, b"pong");
+        assert_eq!(got.0, 2);
+        assert_eq!(got.1, client);
+        assert_eq!(got.3, b"pong");
         drop(tx);
         let _ = tokio::time::timeout(std::time::Duration::from_secs(2), task).await;
     }

@@ -366,7 +366,7 @@ impl Default for DnsConfig {
     }
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
 pub struct Node {
     /// 全局节点库永久身份；旧配置缺省时回退名称匹配。
     #[serde(default, alias = "nodeId")]

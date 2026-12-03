@@ -371,7 +371,12 @@ private fun HostTopRows(
     rows.forEachIndexed { index, row ->
         SettingsRow(
             title = row.host,
-            value = "无规则 ${row.noRule}/${row.reqs}（${noRulePercent(row)}） · 失败 ${row.failed}",
+            value = buildString {
+                append("无规则 ${row.noRule}/${row.reqs}（${noRulePercent(row)}）")
+                if (row.failed > 0) {
+                    append(" · 失败 ${row.failed}（握手 ${row.sigFailed} / 流 ${row.streamFailed}）")
+                }
+            },
             subtitle = "连接 ${row.conns} · 取消 ${row.canceled} · 改写 ${row.rewritten}",
             showDivider = index != rows.lastIndex,
             rightContent = {

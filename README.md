@@ -1,14 +1,18 @@
-# 南门 DNS 4.3.2（内核 1.17.24，versionCode 224）
+# 南门 DNS 4.4（内核 1.18.0，versionCode 232）
 
-> **最新版下载**：[APK](https://github.com/nanmenyuze/nanmen/releases/download/v4.3.2/NanmenDNS-4.3.2-official.apk) · [完整源码](https://github.com/nanmenyuze/nanmen/releases/download/v4.3.2/NanmenDNS-4.3.2-source.zip) · [mapping](https://github.com/nanmenyuze/nanmen/releases/download/v4.3.2/NanmenDNS-4.3.2-mapping.zip) · [Release 说明](https://github.com/nanmenyuze/nanmen/releases/tag/v4.3.2)
+> **最新版下载**：[APK](https://github.com/nanmenyuze/nanmen/releases/download/v4.4/NanmenDNS-4.4-official.apk) · [完整源码](https://github.com/nanmenyuze/nanmen/releases/download/v4.4/NanmenDNS-4.4-source.zip) · [mapping](https://github.com/nanmenyuze/nanmen/releases/download/v4.4/NanmenDNS-4.4-mapping.zip) · [Release 说明](https://github.com/nanmenyuze/nanmen/releases/tag/v4.4)
 >
-> **历史版本**：[4.3.1](https://github.com/nanmenyuze/nanmen/releases/tag/v4.3.1) · [4.3](https://github.com/nanmenyuze/nanmen/releases/tag/v4.3) · [4.2.4](https://github.com/nanmenyuze/nanmen/releases/tag/v4.2.4) · [4.2](https://github.com/nanmenyuze/nanmen/releases/tag/v4.2) · [全部 Release](https://github.com/nanmenyuze/nanmen/releases)
+> **历史版本**：[4.3.9](https://github.com/nanmenyuze/nanmen/releases/tag/v4.3.9) · [4.3.2](https://github.com/nanmenyuze/nanmen/releases/tag/v4.3.2) · [4.3.1](https://github.com/nanmenyuze/nanmen/releases/tag/v4.3.1) · [4.3](https://github.com/nanmenyuze/nanmen/releases/tag/v4.3) · [4.2.4](https://github.com/nanmenyuze/nanmen/releases/tag/v4.2.4) · [全部 Release](https://github.com/nanmenyuze/nanmen/releases)
 
-> 2026-12-02 4.3.2 正式版。MITM 临时放行的触发条件收紧，处理「改写一阵失效、过一阵又好了」：
-> ① **TLS alert 不再一票否决**：`is_client_tls_abort` 原来把 `HandshakeFailure`、`ProtocolVersion`、`NoApplicationProtocol` 都算证书失败，一次参数不兼容就 `mark_bypass`，域名在 `fail_open_ttl`（默认 300s）内完全不解密。现在只把「对端判定我们的证书不可信」当放行理由（`UnknownCA`、`BadCertificate`、`CertificateUnknown`、`UnsupportedCertificate`、`CertificateExpired`），协议或版本不兼容按单连接回收——客户端会换参数重试并成功。
-> ② **连续失败才封域名**：单次握手失败只跳过当前连接；同一域名 120 秒内连续 3 次真失败才放行。实测 `api.bilibili.com` 在 73 个连接里只有 5 次 `CertificateUnknown` 且分散出现，一次失败封 300 秒会让其后 41 个连接全部不解密。
-> ③ **成功握手清零**：社区补丁只加了计数、握手成功从不重置，会出现「失败 2 次 → 成功 50 次 → 再失败 1 次」照样封禁，把偶发失败攒成封禁。本版新增 `clear_host_streak`，握手成功即删除该域名的失败计数，让「连续」名副其实。
-> 内核 1.17.24；Rust 467 项、壳层 393 项全部通过。
+> 2026-12-03 4.4 正式版。MITM 改写链路七项收尾，全部是「规则该生效却没生效」类问题：
+> ① **HTTP/2 双向流卡住**：预读请求正文时最多等 30 秒收齐，双向流客户端发完首段等回包，两边互等到超时。现在预读带 250 ms 窗口，超时把已读前缀交给流式转发、按「正文未读取」重算规则（依赖正文的条件跳过），不等上传结束就能拿到响应。取消点只落在 `data()`，不会丢已读块。
+> ② **响应条件拿不到请求正文**：`response_ops` 原来给响应条件传 `None`，已缓冲的请求正文没被认作已知，`$request.body` 与原 Loon 正文条件都是空。现在五参数化，h1/h2 都把缓冲正文传进去，区分「正文为空」和「正文未读取」。
+> ③ **304 跳过响应头脚本**：304 无正文，原来直接走透传分支，只应用了头部动作，响应脚本整条不执行。现在无正文路径单独跑「只改头」脚本通道，304 状态与缓存校验语义保留。
+> ④ **改成 204 后仍发正文**：脚本把状态改成 204 后，原正文和 `Content-Length` 照发。现在按脚本输出的最终状态码重新决定：204/304 清正文、清长度与编码字段，h1/h2 共用同一条判断。
+> ⑤ **改一个普通响应头丢 Set-Cookie**：脚本侧头是键值视图，同名多值头被折叠，全量替换后源站两条 Set-Cookie 只剩一条。现在按字段合并：脚本没动的同名头保留原始全部条目，只有值序列真的变了才按脚本写回。
+> ⑥ **304 缓存校验让正文规则拿不到数据**：请求带 `If-None-Match`/`If-Modified-Since` 时源站回 304，正文规则没数据可改，客户端继续用旧正文。现在确认要改正文（正文规则 / 响应正文脚本）时剥掉条件请求头；正文真的变了再移除原 `ETag`/`Last-Modified`。
+> ⑦ **只改头脚本在二进制/超限响应上被跳过**：非文本、超过 2 MiB、chunked 超限这几条直通路径原来完全不跑脚本。现在这些路径都跑头部脚本通道，依赖正文的脚本按 `body_known=false` 过滤，正文继续流式转发。
+> 内核 1.18.0；Rust 486 项、壳层单测与 lintVital 全部通过。
 
 > 2026-12-02 4.3.1 正式版。合并社区 PR（BIGGGJerry）并做了两处修正：
 > ① **Hysteria2 分享链接丢掉端口跳跃**：`shareLink()` 原来不写 `mport`，导出再导入会丢 `20000-30000`。原 PR 的写法是「authority 保留范围 + 追加 mport」，会让链接里端口范围出现两次，而且 `host:20000-20005,30000` 这段标准客户端的 `url.Parse` 直接失败。本版改为标准写法：authority 只放单端口，范围走 `?mport=`。解析端本来就同时支持 authority 与 mport，自解析不受影响。

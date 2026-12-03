@@ -489,6 +489,10 @@ data class MitmHostRow(
     val conns: Long = 0,
     val reqs: Long = 0,
     val failed: Long = 0,
+    /** 本地 TLS 握手失败。 */
+    val sigFailed: Long = 0,
+    /** h2 单流出错。 */
+    val streamFailed: Long = 0,
     val canceled: Long = 0,
     val noRule: Long = 0,
     val rewritten: Long = 0,
@@ -1463,6 +1467,8 @@ private fun parseMitmHosts(arr: JSONArray?): List<MitmHostRow> {
             conns = o.optLong("conns"),
             reqs = o.optLong("reqs"),
             failed = o.optLong("failed"),
+            sigFailed = o.optLong("sigFailed"),
+            streamFailed = o.optLong("streamFailed"),
             canceled = o.optLong("canceled"),
             noRule = o.optLong("noRule"),
             rewritten = o.optLong("rewritten"),

@@ -1001,7 +1001,40 @@ struct DecisionKey {
     sniffed_domain: bool,
 }
 
-type DecisionResult = (Action, String, Option<crate::hits::RuleIdentity>);
+pub(crate) type DecisionResult = (Action, String, Option<crate::hits::RuleIdentity>);
+
+pub(crate) fn connection_filter_overlay(
+    decision: DecisionResult,
+    domain: Option<&str>,
+    filter: &FilterEngine,
+) -> DecisionResult {
+    let (action, detail, identity) = decision;
+    // 用户明确添加的本地直连规则可覆盖连接层拦截。通用分流规则
+    // （国内 IP、订阅规则集等）只选出口，不具备过滤白名单语义。
+    let local_allow = matches!(action, Action::Direct)
+        && identity
+            .as_ref()
+            .is_some_and(|meta| meta.source_id.as_ref() == "__local_rules__");
+    if matches!(action, Action::Block) || local_allow {
+        return (action, detail, identity);
+    }
+    let Some(host) = domain else {
+        return (action, detail, identity);
+    };
+    let filtered = filter.match_detail(host);
+    if !filtered.is_block() {
+        return (action, detail, identity);
+    }
+    (
+        Action::Block,
+        format!(
+            "模块/DNS 过滤在连接层拦截：{} → REJECT\n来源：{}",
+            host, filtered.meta.source_name,
+        ),
+        Some(filtered.meta.identity()),
+    )
+}
+
 
 pub struct RuleEngine {
     rules: Vec<RouteRule>,
@@ -1467,6 +1500,24 @@ impl RuleEngine {
         input: &MatchInput<'_>,
     ) -> (Action, String, Option<crate::hits::RuleIdentity>) {
         self.decide_input_attributed_with_sniff(input, false)
+    }
+
+    /// TCP / UDP 共用的模式入口。全局模式只对局域网目标评估规则，
+    /// 让局域网兜底生效，同时保留用户指定的远端内网出口。
+    pub(crate) fn decide_connection(
+        &self,
+        mode: &str,
+        input: &MatchInput<'_>,
+        sniffed_domain: bool,
+        base_domain: Option<&str>,
+    ) -> DecisionResult {
+        match mode {
+            "global" if !self.lan_direct || !Self::is_lan_or_reserved(&input.ip) => {
+                (Action::Proxy, "全局模式：流量走节点".into(), None)
+            }
+            "dns_only" => (Action::Direct, "仅 DNS 接管：流量直连".into(), None),
+            _ => self.decide_input_attributed_with_sources(input, sniffed_domain, base_domain),
+        }
     }
 
     /// `sniffed_domain` 表示域名来自 TLS SNI / HTTP Host；仅扩展匹配规则消费该来源。
@@ -2078,7 +2129,7 @@ fn compile_rule(
         },
     };
     let value = normalize_leaf_value(&kind, &rc.value);
-    let action_name = rc.action.split(',').next().unwrap_or("").trim();
+    let action_name = rule_action_name(&rc.action);
     let extended_match = rc
         .action
         .split(',')
@@ -2359,12 +2410,12 @@ fn proxy_to_direct(a: Action) -> Action {
     }
 }
 
+fn rule_action_name(action: &str) -> &str {
+    action.split(',').next().unwrap_or("").trim()
+}
+
 fn action_is_block(action: &str) -> bool {
-    let a = action.trim().to_ascii_lowercase();
-    // Loon/Surge 的拦截策略有一整个家族：REJECT / REJECT-DROP / REJECT-TINYGIF /
-    // REJECT-NO-DROP。DNS-only 模式下拦截必须并进 DNS 过滤索引，漏认任何一个
-    // 都会让该条规则在 DNS 层静默失效。
-    a == "block" || a == "deny" || a.starts_with("reject")
+    matches!(Action::parse(rule_action_name(action)), Action::Block)
 }
 
 pub fn build_filter(cfg: &Config) -> FilterEngine {
@@ -2395,7 +2446,9 @@ pub fn build_filter(cfg: &Config) -> FilterEngine {
                 rc.no_resolve,
             );
             for erc in &report.rules {
-                if filter.add_route_block(&erc.kind, &erc.value, erc.meta.as_ref()) {
+                if action_is_block(&erc.action)
+                    && filter.add_route_block(&erc.kind, &erc.value, erc.meta.as_ref())
+                {
                     route_blocked += 1;
                 }
             }
@@ -2888,6 +2941,21 @@ mod tests {
         cfg.mode = "global".into();
         cfg.final_policy = "proxy".into();
         let engine = RuleEngine::from_config(&cfg);
+        let decide = |ip: &str, kind| {
+            engine.decide_connection(
+                &cfg.mode,
+                &MatchInput {
+                    domain: None,
+                    ip: ip.parse().unwrap(),
+                    port: 80,
+                    source_port: None,
+                    kind,
+                    uid: None,
+                },
+                false,
+                None,
+            )
+        };
         for ip in [
             "192.168.1.1",
             "10.10.10.53",
@@ -2896,7 +2964,7 @@ mod tests {
             "127.0.0.1",
             "224.0.0.251",
         ] {
-            let (action, why) = engine.decide_detail(None, ip.parse().unwrap(), 80, ConnKind::Tcp);
+            let (action, why, _) = decide(ip, ConnKind::Tcp);
             assert!(
                 matches!(action, Action::Direct),
                 "{} 在全局模式下应走局域网直连基线，实际 {:?}（{}）",
@@ -2907,7 +2975,7 @@ mod tests {
             assert!(why.contains("局域网直连基线"), "归因应写明基线：{}", why);
         }
         for ip in ["fc00::1", "fe80::1", "::1", "ff02::fb"] {
-            let (action, _) = engine.decide_detail(None, ip.parse().unwrap(), 80, ConnKind::Tcp);
+            let (action, _, _) = decide(ip, ConnKind::Udp);
             assert!(
                 matches!(action, Action::Direct),
                 "{} 应直连，实际 {:?}",
@@ -2916,7 +2984,7 @@ mod tests {
             );
         }
         // 公网地址不受基线影响。
-        let (public, _) = engine.decide_detail(None, "1.2.3.4".parse().unwrap(), 80, ConnKind::Tcp);
+        let (public, _, _) = decide("1.2.3.4", ConnKind::Tcp);
         assert!(matches!(public, Action::Proxy), "公网地址应继续走节点");
     }
 
@@ -3111,7 +3179,7 @@ mod tests {
             crate::config::RuleConf {
                 kind: "DOMAIN".into(),
                 value: "ad.example.com".into(),
-                action: "block".into(),
+                action: "block,extended-matching,pre-matching".into(),
                 source: None,
                 meta: None,
                 no_resolve: false,
@@ -3151,7 +3219,7 @@ mod tests {
             crate::config::RuleConf {
                 kind: "DOMAIN".into(),
                 value: "allow.example.com".into(),
-                action: "direct".into(),
+                action: "direct,extended-matching".into(),
                 source: None,
                 meta: None,
                 no_resolve: false,

@@ -244,6 +244,51 @@ impl LoonCond {
         }
     }
 
+    /// Preserve uncertainty until the body has been read. A missing body must not make a negated predicate true.
+    pub(crate) fn matches_available(
+        &self,
+        ctx: &LoonMatch<'_>,
+        request_body_known: bool,
+        response_body_known: bool,
+    ) -> Option<bool> {
+        let matches =
+            |cond: &Self| cond.matches_available(ctx, request_body_known, response_body_known);
+        match self {
+            Self::BodyRegex { response, .. }
+                if if *response {
+                    !response_body_known
+                } else {
+                    !request_body_known
+                } =>
+            {
+                None
+            }
+            Self::And(children) | Self::Or(children) => {
+                let short_circuit = matches!(self, Self::Or(_));
+                let mut unknown = false;
+                for child in children {
+                    match matches(child) {
+                        Some(value) if value == short_circuit => return Some(value),
+                        None => unknown = true,
+                        _ => {}
+                    }
+                }
+                (!unknown).then_some(!short_circuit)
+            }
+            Self::Not(child) => matches(child).map(|value| !value),
+            _ => Some(self.matches_ctx(ctx)),
+        }
+    }
+
+    pub(crate) fn needs_response_body(&self) -> bool {
+        match self {
+            Self::BodyRegex { response, .. } => *response,
+            Self::And(v) | Self::Or(v) => v.iter().any(Self::needs_response_body),
+            Self::Not(c) => c.needs_response_body(),
+            _ => false,
+        }
+    }
+
     /// 条件是否依赖请求正文；脚本缓冲正文前用它判断。
     pub fn needs_request_body(&self) -> bool {
         match self {

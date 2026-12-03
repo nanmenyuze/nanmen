@@ -4,19 +4,32 @@
 //! 实测 B 站 api/app 共用同一批 CDN IP，反查永远 ambiguous，迫降门从不打开，
 //! App 走 HTTP/3 时整条连接绕过 MITM，改写间歇性失效。
 //!
-//! 这里直接在客户端 Initial 包里解出 TLS ClientHello 的 SNI：QUIC v1 的 Initial
-//! 密钥由 DCID + 固定 salt 派生（RFC 9001 §5.2），无需要证书/会话即可解密。
+//! 从 QUIC v1／v2 的客户端 Initial 读取 TLS ClientHello 中的 SNI。
 //! 只对「SNI 命中 MITM 清单」的 Initial 丢包，共享 IP 上的其他域名不受影响；
 //! 客户端 Initial 收不到回应会按 Happy Eyeballs 回落 TCP，改写恢复。
 //!
-//! 只支持 v1（版本号 1）；v2/0-RTT/分片 ClientHello 返回 None，走原有路径，
-//! 不会误伤：宁可不迫降，也不猜错域名。
+//! CRYPTO 片段按流与 Initial 目的连接 ID 有界拼接。只使用读到的完整域名。
 
+use crate::sniff::{client_hello_len, client_hello_sni};
 use aes::cipher::{BlockEncrypt, KeyInit};
 use aes_gcm::aead::{Aead, Payload};
 use aes_gcm::{Aes128Gcm, Nonce};
 use hkdf::Hkdf;
 use sha2::Sha256;
+use std::collections::HashMap;
+use std::hash::Hash;
+use std::time::{Duration, Instant};
+
+const MAX_INITIAL_HELLO: usize = 8192;
+const MAX_PENDING_HELLOS: usize = 128;
+const MAX_KNOWN_HOSTS: usize = 4096;
+const KNOWN_HOST_TTL: Duration = Duration::from_secs(120);
+const PENDING_HELLO_TTL: Duration = Duration::from_secs(3);
+const VERSION_2: u32 = 0x6b33_43cf;
+const SALT_V2: [u8; 20] = [
+    0x0d, 0xed, 0xe3, 0xde, 0xf7, 0x00, 0xa6, 0xdb, 0x81, 0x93, 0x81, 0xbe, 0x6e, 0x26, 0x9d, 0xcb,
+    0xf9, 0xbd, 0x2e, 0xd9,
+];
 
 /// RFC 9001 §5.2 规定的 QUIC v1 Initial salt。
 const SALT_V1: [u8; 20] = [
@@ -24,55 +37,84 @@ const SALT_V1: [u8; 20] = [
     0xcc, 0xbb, 0x7f, 0x0a,
 ];
 
-/// 从 UDP 载荷里取 QUIC Initial 的 SNI；不是可解的 v1 Initial 就返回 None。
-pub fn initial_sni(payload: &[u8]) -> Option<String> {
-    // 长包头 + 固定位；type bits（0x30）=0 才是 Initial。
+// RFC 9001 §5.2：通过 TLS 1.3 的 HKDF-Expand-Label 先派生客户端 secret。
+fn expand_label(hkdf: &Hkdf<Sha256>, label: &[u8], out: &mut [u8]) -> Option<()> {
+    let mut info = Vec::with_capacity(10 + label.len());
+    info.extend_from_slice(&(out.len() as u16).to_be_bytes());
+    info.push((6 + label.len()) as u8);
+    info.extend_from_slice(b"tls13 ");
+    info.extend_from_slice(label);
+    info.push(0); // 空 context
+    hkdf.expand(&info, out).ok()
+}
+
+fn initial_client_keys(version: u32, dcid: &[u8]) -> Option<([u8; 16], [u8; 12], [u8; 16])> {
+    let (salt, key_label, iv_label, hp_label): (&[u8], &[u8], &[u8], &[u8]) = match version {
+        1 => (&SALT_V1, b"quic key", b"quic iv", b"quic hp"),
+        VERSION_2 => (&SALT_V2, b"quicv2 key", b"quicv2 iv", b"quicv2 hp"),
+        _ => return None,
+    };
+    let initial = Hkdf::<Sha256>::new(Some(salt), dcid);
+    let mut secret = [0; 32];
+    expand_label(&initial, b"client in", &mut secret)?;
+    let client = Hkdf::<Sha256>::from_prk(&secret).ok()?;
+    let (mut key, mut iv, mut hp) = ([0; 16], [0; 12], [0; 16]);
+    expand_label(&client, key_label, &mut key)?;
+    expand_label(&client, iv_label, &mut iv)?;
+    expand_label(&client, hp_label, &mut hp)?;
+    Some((key, iv, hp))
+}
+
+struct InitialPacket<'a> {
+    version: u32,
+    dcid: &'a [u8],
+    consumed: usize,
+    plain: Vec<u8>,
+}
+
+fn decrypt_initial(payload: &[u8]) -> Option<InitialPacket<'_>> {
     let b0 = *payload.first()?;
-    if b0 & 0x80 == 0 || b0 & 0x30 != 0x00 {
-        return None;
-    }
-    let version = u32::from_be_bytes([
-        *payload.get(1)?,
-        *payload.get(2)?,
-        *payload.get(3)?,
-        *payload.get(4)?,
-    ]);
-    if version != 1 {
+    let version = u32::from_be_bytes(payload.get(1..5)?.try_into().ok()?);
+    let initial_type = match version {
+        1 => 0xc0,
+        VERSION_2 => 0xd0,
+        _ => return None,
+    };
+    if b0 & 0xf0 != initial_type {
         return None;
     }
     let mut pos = 5usize;
     let dcid_len = *payload.get(pos)? as usize;
     pos += 1;
+    if dcid_len > 20 {
+        return None;
+    }
     let dcid = payload.get(pos..pos + dcid_len)?;
     pos += dcid_len;
     let scid_len = *payload.get(pos)? as usize;
     pos += 1;
+    if scid_len > 20 {
+        return None;
+    }
     let _scid = payload.get(pos..pos + scid_len)?;
     pos += scid_len;
     // Initial 有 token 长度字段（通常 0）。
-    let token_len = read_varint(payload, &mut pos)? as usize;
+    let token_len = usize::try_from(read_varint(payload, &mut pos)?).ok()?;
     let _token = payload.get(pos..pos.checked_add(token_len)?)?;
     pos += token_len;
-    let length = read_varint(payload, &mut pos)? as usize;
+    let length = usize::try_from(read_varint(payload, &mut pos)?).ok()?;
     let pn_offset = pos;
 
-    // 头部保护采样：PN 偏移后 4 字节起取 16 字节（RFC 9001 §5.4.2）。
+    // 头部保护采样必须落在当前 Initial 包内。
+    let packet_end = pn_offset.checked_add(length)?;
+    let packet = payload.get(..packet_end)?;
     let sample_off = pn_offset.checked_add(4)?;
-    let sample = payload.get(sample_off..sample_off.checked_add(16)?)?;
+    let sample = packet.get(sample_off..sample_off.checked_add(16)?)?;
+    let (key, iv, hp) = initial_client_keys(version, dcid)?;
 
-    let hk = Hkdf::<Sha256>::new(Some(&SALT_V1), dcid);
-    let mut key = [0u8; 16];
-    hk.expand(b"quic key", &mut key).ok()?;
-    let mut iv = [0u8; 12];
-    hk.expand(b"quic iv", &mut iv).ok()?;
-    let mut hp = [0u8; 16];
-    hk.expand(b"quic hp", &mut hp).ok()?;
-
-    // 头部保护：AES-128-ECB(hp_key, sample) 前 5 字节做掩码。
     let hp_cipher = aes::Aes128::new_from_slice(&hp).ok()?;
-    let mut block = aes::Block::clone_from_slice(sample);
-    hp_cipher.encrypt_block(&mut block);
-    let mask = block;
+    let mut mask = aes::Block::clone_from_slice(sample);
+    hp_cipher.encrypt_block(&mut mask);
 
     // 长包头第一字节只掩 0x0f；PN 长度在低 2 位。
     let first = b0 ^ (mask[0] & 0x0f);
@@ -80,22 +122,13 @@ pub fn initial_sni(payload: &[u8]) -> Option<String> {
     if pn_len > 4 {
         return None;
     }
-    let header_end = pn_offset.checked_add(pn_len)?;
-    if header_end > payload.len() {
-        return None;
-    }
-    let mut header: Vec<u8> = payload[..header_end].to_vec();
+    let header_end = pn_offset + pn_len;
+    let mut header = packet.get(..header_end)?.to_vec();
     header[0] = first;
-    let mut pn: u64 = 0;
     for i in 0..pn_len {
-        let v = payload[pn_offset + i] ^ mask[1 + i];
-        header[pn_offset + i] = v;
-        pn = (pn << 8) | v as u64;
+        header[pn_offset + i] = packet[pn_offset + i] ^ mask[1 + i];
     }
-
-    // Length 覆盖「PN + 密文」，从 PN 起点算起。
-    let packet_end = pn_offset.checked_add(length)?;
-    let ct = payload.get(header_end..packet_end)?;
+    let ct = packet.get(header_end..)?;
 
     let mut nonce = iv;
     for i in 0..pn_len {
@@ -111,108 +144,238 @@ pub fn initial_sni(payload: &[u8]) -> Option<String> {
             },
         )
         .ok()?;
-    parse_frames(&plain)
+    Some(InitialPacket {
+        version,
+        dcid,
+        consumed: packet_end,
+        plain,
+    })
 }
 
-/// 解析 Initial 明文里的帧，找 CRYPTO 帧并抽 ClientHello 的 SNI。
-fn parse_frames(plain: &[u8]) -> Option<String> {
-    let mut pos = 0usize;
-    while pos < plain.len() {
-        let ty = plain[pos];
-        pos += 1;
-        match ty {
-            // padding / ping：无长度字段。
-            0x00 | 0x01 => continue,
-            // CRYPTO：长度 varint + 数据（可能包含多个握手记录）。
-            0x06 => {
-                let len = read_varint(plain, &mut pos)? as usize;
-                let data = plain.get(pos..pos.checked_add(len)?)?;
-                pos += len;
-                if let Some(sni) = hello_sni(data) {
-                    return Some(sni);
-                }
-            }
-            // 其余帧格式不确定，停止解析，避免误读。
-            _ => return None,
-        }
-    }
-    None
-}
-
-/// 从 CRYPTO 帧数据里找 TLS ClientHello（可能有多条记录）并抽 SNI。
-fn hello_sni(data: &[u8]) -> Option<String> {
-    let mut pos = 0usize;
-    while pos + 5 <= data.len() {
-        // TLS handshake record：0x16 + legacy version + 2 字节长度。
-        if data[pos] != 0x16 {
-            pos += 1;
-            continue;
-        }
-        let rec_len = u16::from_be_bytes([data[pos + 3], data[pos + 4]]) as usize;
-        let start = pos + 5;
-        let end = start.checked_add(rec_len)?;
-        let rec = data.get(start..end)?;
-        if let Some(sni) = client_hello_sni(rec) {
-            return Some(sni);
-        }
-        pos = end;
-    }
-    None
-}
-
-/// 解析 ClientHello（不含记录头）的 extensions，取 server_name。
-fn client_hello_sni(hs: &[u8]) -> Option<String> {
-    if hs.first().copied()? != 0x01 {
+fn skip_ack_frame(plain: &[u8], pos: &mut usize, ecn: bool) -> Option<()> {
+    read_varint(plain, pos)?; // Largest Acknowledged
+    read_varint(plain, pos)?; // ACK Delay
+    let ranges = usize::try_from(read_varint(plain, pos)?).ok()?;
+    read_varint(plain, pos)?; // First ACK Range
+    if ranges > (plain.len() - *pos) / 2 {
         return None;
     }
-    let hs_len = u24(hs.get(1..4)?) as usize;
-    let body = hs.get(4..4usize.checked_add(hs_len)?)?;
-    let mut pos = 0usize;
-    // legacy_version(2) + random(32)
-    pos = pos.checked_add(34)?;
-    // session_id
-    let sid_len = *body.get(pos)? as usize;
-    pos = pos.checked_add(1 + sid_len)?;
-    // cipher_suites
-    let cs_len = u16::from_be_bytes([*body.get(pos)?, *body.get(pos + 1)?]) as usize;
-    pos = pos.checked_add(2 + cs_len)?;
-    // compression_methods
-    let comp_len = *body.get(pos)? as usize;
-    pos = pos.checked_add(1 + comp_len)?;
-    // extensions
-    let ext_len = u16::from_be_bytes([*body.get(pos)?, *body.get(pos + 1)?]) as usize;
-    pos = pos.checked_add(2)?;
-    let ext_end = pos.checked_add(ext_len)?;
-    let mut p = pos;
-    while p + 4 <= ext_end {
-        let ty = u16::from_be_bytes([*body.get(p)?, *body.get(p + 1)?]);
-        let len = u16::from_be_bytes([*body.get(p + 2)?, *body.get(p + 3)?]) as usize;
-        p += 4;
-        let end = p.checked_add(len)?;
-        let ext = body.get(p..end)?;
-        p = end;
-        if ty == 0x0000 {
-            // server_name_list：长度(2) + 条目(类型1 + 长度2 + 名字)
-            let list_len = u16::from_be_bytes([*ext.first()?, *ext.get(1)?]) as usize;
-            let list = ext.get(2..2usize.checked_add(list_len)?)?;
-            let name_type = *list.first()?;
-            let name_len = u16::from_be_bytes([*list.get(1)?, *list.get(2)?]) as usize;
-            let name = list.get(3..3usize.checked_add(name_len)?)?;
-            if name_type != 0 {
-                return None;
-            }
-            let host = std::str::from_utf8(name).ok()?.trim().to_ascii_lowercase();
-            if host.is_empty() || host.len() > 253 {
-                return None;
-            }
-            return Some(host);
+    for _ in 0..ranges {
+        read_varint(plain, pos)?; // Gap
+        read_varint(plain, pos)?; // ACK Range
+    }
+    if ecn {
+        for _ in 0..3 {
+            read_varint(plain, pos)?;
         }
     }
-    None
+    Some(())
 }
 
-fn u24(b: &[u8]) -> u32 {
-    ((b[0] as u32) << 16) | ((b[1] as u32) << 8) | b[2] as u32
+fn crypto_fragments(plain: &[u8]) -> Vec<(usize, &[u8])> {
+    let mut fragments = Vec::new();
+    let mut pos = 0usize;
+    while let Some(kind) = read_varint(plain, &mut pos) {
+        match kind {
+            0x00 | 0x01 => continue,
+            0x02 | 0x03 => {
+                if skip_ack_frame(plain, &mut pos, kind == 0x03).is_none() {
+                    break;
+                }
+            }
+            0x06 => {
+                let Some(offset) =
+                    read_varint(plain, &mut pos).and_then(|n| usize::try_from(n).ok())
+                else {
+                    break;
+                };
+                let Some(len) = read_varint(plain, &mut pos).and_then(|n| usize::try_from(n).ok())
+                else {
+                    break;
+                };
+                let Some(bytes) = pos.checked_add(len).and_then(|end| plain.get(pos..end)) else {
+                    break;
+                };
+                pos += len;
+                if !bytes.is_empty() && offset < MAX_INITIAL_HELLO {
+                    fragments.push((offset, &bytes[..len.min(MAX_INITIAL_HELLO - offset)]));
+                }
+            }
+            _ => break,
+        }
+    }
+    fragments
+}
+
+struct PendingHello {
+    version: u32,
+    dcid: Vec<u8>,
+    expires: Instant,
+    data: Vec<u8>,
+    present: Vec<bool>,
+}
+
+impl PendingHello {
+    fn add(&mut self, offset: usize, bytes: &[u8]) -> bool {
+        let end = offset + bytes.len();
+        if self.data.len() < end {
+            self.data.resize(end, 0);
+            self.present.resize(end, false);
+        }
+        for (idx, byte) in (offset..end).zip(bytes) {
+            if self.present[idx] && self.data[idx] != *byte {
+                return false;
+            }
+            self.data[idx] = *byte;
+            self.present[idx] = true;
+        }
+        true
+    }
+}
+
+struct KnownHost {
+    version: u32,
+    dcid: Vec<u8>,
+    host: String,
+    expires: Instant,
+}
+
+pub(crate) struct SniffedHost<'a> {
+    pub host: &'a str,
+    pub fresh: bool,
+}
+
+pub(crate) struct InitialSniffer<K> {
+    pending: HashMap<K, PendingHello>,
+    known: HashMap<K, KnownHost>,
+}
+
+impl<K: Eq + Hash + Copy> InitialSniffer<K> {
+    pub fn new() -> Self {
+        Self {
+            pending: HashMap::new(),
+            known: HashMap::new(),
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.pending.clear();
+        self.known.clear();
+    }
+
+    pub fn sniff(&mut self, flow: K, mut payload: &[u8]) -> Option<SniffedHost<'_>> {
+        let now = Instant::now();
+        let mut fresh = false;
+        while let Some(packet) = decrypt_initial(payload) {
+            if self
+                .known
+                .get(&flow)
+                .is_some_and(|entry| entry.version != packet.version || entry.dcid != packet.dcid)
+            {
+                // 同一 UDP 四元组上的新 Initial 尚未读到 SNI 时，不继承上一条握手。
+                self.known.remove(&flow);
+            }
+            if let Some(host) = self.sniff_packet(flow, &packet) {
+                if self.known.len() >= MAX_KNOWN_HOSTS && !self.known.contains_key(&flow) {
+                    self.known.retain(|_, entry| entry.expires > now);
+                    if self.known.len() >= MAX_KNOWN_HOSTS {
+                        let oldest = self
+                            .known
+                            .iter()
+                            .min_by_key(|(_, entry)| entry.expires)
+                            .map(|(key, _)| *key);
+                        if let Some(oldest) = oldest {
+                            self.known.remove(&oldest);
+                        }
+                    }
+                }
+                self.known.insert(
+                    flow,
+                    KnownHost {
+                        version: packet.version,
+                        dcid: packet.dcid.to_vec(),
+                        host,
+                        expires: now + KNOWN_HOST_TTL,
+                    },
+                );
+                fresh = true;
+                break;
+            }
+            payload = &payload[packet.consumed..];
+        }
+        self.known
+            .get(&flow)
+            .filter(|entry| entry.expires > now)
+            .map(|entry| SniffedHost {
+                host: &entry.host,
+                fresh,
+            })
+    }
+
+    fn sniff_packet(&mut self, flow: K, packet: &InitialPacket<'_>) -> Option<String> {
+        let fragments = crypto_fragments(&packet.plain);
+        for (offset, bytes) in &fragments {
+            if *offset == 0 {
+                if let Some(host) = client_hello_sni(bytes) {
+                    self.pending.remove(&flow);
+                    return Some(host);
+                }
+                if bytes.first() != Some(&1)
+                    || client_hello_len(bytes).is_some_and(|len| bytes.len() >= len)
+                {
+                    self.pending.remove(&flow);
+                    return None;
+                }
+            }
+        }
+        if fragments.is_empty() {
+            return None;
+        }
+
+        let now = Instant::now();
+        if self.pending.get(&flow).is_some_and(|entry| {
+            entry.expires <= now || entry.version != packet.version || entry.dcid != packet.dcid
+        }) {
+            self.pending.remove(&flow);
+        }
+        if self.pending.len() >= MAX_PENDING_HELLOS && !self.pending.contains_key(&flow) {
+            self.pending.retain(|_, entry| entry.expires > now);
+            if self.pending.len() >= MAX_PENDING_HELLOS {
+                return None;
+            }
+        }
+        let entry = self.pending.entry(flow).or_insert_with(|| PendingHello {
+            version: packet.version,
+            dcid: packet.dcid.to_vec(),
+            expires: now + PENDING_HELLO_TTL,
+            data: Vec::new(),
+            present: Vec::new(),
+        });
+        if !fragments
+            .into_iter()
+            .all(|(offset, bytes)| entry.add(offset, bytes))
+        {
+            self.pending.remove(&flow);
+            return None;
+        }
+        let contiguous = entry
+            .present
+            .iter()
+            .position(|present| !present)
+            .unwrap_or(entry.data.len());
+        let prefix = &entry.data[..contiguous];
+        let host = client_hello_sni(prefix);
+        if host.is_some() || client_hello_len(prefix).is_some_and(|len| contiguous >= len) {
+            self.pending.remove(&flow);
+        }
+        host
+    }
+}
+
+pub fn initial_sni(payload: &[u8]) -> Option<String> {
+    InitialSniffer::new()
+        .sniff((), payload)
+        .map(|sniffed| sniffed.host.to_owned())
 }
 
 /// QUIC varint（RFC 9000 §4.1）：2 位长度前缀，支持 1/2/4/8 字节。
@@ -268,11 +431,7 @@ mod tests {
         ]);
         hs.extend(&hello);
 
-        let mut rec = Vec::new();
-        rec.extend([0x16, 0x03, 0x01]);
-        rec.extend((hs.len() as u16).to_be_bytes());
-        rec.extend(&hs);
-        rec
+        hs
     }
 
     fn put_varint(out: &mut Vec<u8>, v: usize) {
@@ -289,19 +448,31 @@ mod tests {
         }
     }
 
-    /// 用与解析侧相同的 RFC 9001 派生，构造一个真实的 v1 Initial 包。
+    /// 构造测试用 Initial。另用 Quinn 和 RFC 密钥向量做独立验证。
     fn build_initial(sni: &str, dcid: &[u8], scid: &[u8]) -> Vec<u8> {
         let hello = build_client_hello(sni);
-        let mut frames = Vec::new();
-        frames.push(0x06); // CRYPTO
-        put_varint(&mut frames, hello.len());
-        frames.extend(&hello);
+        build_initial_fragment(1, dcid, scid, 7, 0, &hello)
+    }
+
+    fn build_initial_fragment(
+        version: u32,
+        dcid: &[u8],
+        scid: &[u8],
+        packet_number: u16,
+        offset: usize,
+        fragment: &[u8],
+    ) -> Vec<u8> {
+        let mut frames = vec![0x06];
+        put_varint(&mut frames, offset);
+        put_varint(&mut frames, fragment.len());
+        frames.extend_from_slice(fragment);
 
         let pn_len = 2usize;
-        let pn = [0x00u8, 0x07];
+        let pn = packet_number.to_be_bytes();
         let mut header = Vec::new();
-        header.push(0xC0 | ((pn_len - 1) as u8)); // long header, fixed bit, Initial
-        header.extend((1u32).to_be_bytes());
+        let tag = if version == VERSION_2 { 0xd0 } else { 0xc0 };
+        header.push(tag | ((pn_len - 1) as u8));
+        header.extend(version.to_be_bytes());
         header.push(dcid.len() as u8);
         header.extend(dcid);
         header.push(scid.len() as u8);
@@ -309,13 +480,7 @@ mod tests {
         put_varint(&mut header, 0); // token length
         put_varint(&mut header, pn_len + frames.len() + 16); // length = PN + 密文（含 16 字节 tag）
         header.extend(pn);
-        let hk = Hkdf::<Sha256>::new(Some(&SALT_V1), dcid);
-        let mut key = [0u8; 16];
-        hk.expand(b"quic key", &mut key).unwrap();
-        let mut iv = [0u8; 12];
-        hk.expand(b"quic iv", &mut iv).unwrap();
-        let mut hp = [0u8; 16];
-        hk.expand(b"quic hp", &mut hp).unwrap();
+        let (key, iv, hp) = initial_client_keys(version, dcid).unwrap();
         let mut nonce = iv;
         nonce[12 - pn_len] ^= pn[0];
         nonce[12 - pn_len + 1] ^= pn[1];
@@ -346,8 +511,8 @@ mod tests {
 
     #[test]
     fn extracts_sni_from_client_hello() {
-        let rec = build_client_hello("app.bilibili.com");
-        assert_eq!(hello_sni(&rec).as_deref(), Some("app.bilibili.com"));
+        let hello = build_client_hello("example.test");
+        assert_eq!(client_hello_sni(&hello).as_deref(), Some("example.test"));
     }
 
     #[test]
@@ -356,6 +521,139 @@ mod tests {
         let scid = [0x22u8; 4];
         let pkt = build_initial("app.bilibili.com", &dcid, &scid);
         assert_eq!(initial_sni(&pkt).as_deref(), Some("app.bilibili.com"));
+    }
+
+    #[test]
+    fn reads_v2_initial_with_rfc_keys() {
+        let dcid = [0x83, 0x94, 0xc8, 0xf0, 0x3e, 0x51, 0x57, 0x08];
+        let (key, iv, hp) = initial_client_keys(VERSION_2, &dcid).unwrap();
+        assert_eq!(
+            key,
+            [
+                0x8b, 0x1a, 0x0b, 0xc1, 0x21, 0x28, 0x42, 0x90, 0xa2, 0x9e, 0x09, 0x71, 0xb5, 0xcd,
+                0x04, 0x5d
+            ]
+        );
+        assert_eq!(
+            iv,
+            [0x91, 0xf7, 0x3e, 0x23, 0x51, 0xd8, 0xfa, 0x91, 0x66, 0x0e, 0x90, 0x9f]
+        );
+        assert_eq!(
+            hp,
+            [
+                0x45, 0xb9, 0x5e, 0x15, 0x23, 0x5d, 0x6f, 0x45, 0xa6, 0xb1, 0x9c, 0xbc, 0xb0, 0x29,
+                0x4b, 0xa9
+            ]
+        );
+        let hello = build_client_hello("example.test");
+        let initial = build_initial_fragment(VERSION_2, &dcid, &[0x22; 4], 1, 0, &hello);
+        assert_eq!(initial_sni(&initial).as_deref(), Some("example.test"));
+    }
+
+    #[test]
+    fn reassembles_initial_crypto_only_within_the_same_flow_and_dcid() {
+        let hello = build_client_hello("example.test");
+        let dcid = [0x11; 8];
+        let other_dcid = [0x33; 8];
+        let scid = [0x22; 4];
+        let cut = 30;
+        let first = build_initial_fragment(1, &dcid, &scid, 0, 0, &hello[..cut]);
+        let tail = build_initial_fragment(1, &dcid, &scid, 1, cut, &hello[cut..]);
+        let other = build_initial_fragment(1, &other_dcid, &scid, 1, cut, &hello[cut..]);
+        let mut sniff = InitialSniffer::new();
+        assert!(sniff.sniff(1, &tail).is_none());
+        assert!(sniff.sniff(2, &first).is_none());
+        assert!(sniff.sniff(2, &other).is_none(), "不同 DCID 不能拼接");
+        assert_eq!(
+            sniff.sniff(1, &first).map(|value| value.host),
+            Some("example.test")
+        );
+    }
+
+    #[test]
+    fn retains_host_for_one_initial_id_only() {
+        let mut sniff = InitialSniffer::new();
+        let old = build_initial("old.example.test", &[0x11; 8], &[0x22; 4]);
+        let hello = build_client_hello("new.example.test");
+        let dcid = [0x33; 8];
+        let scid = [0x22; 4];
+        let first = build_initial_fragment(1, &dcid, &scid, 0, 0, &hello[..30]);
+        let tail = build_initial_fragment(1, &dcid, &scid, 1, 30, &hello[30..]);
+        assert_eq!(
+            sniff.sniff(1, &old).map(|entry| (entry.host, entry.fresh)),
+            Some(("old.example.test", true))
+        );
+        assert_eq!(
+            sniff
+                .sniff(1, &[0x40])
+                .map(|entry| (entry.host, entry.fresh)),
+            Some(("old.example.test", false))
+        );
+        assert!(sniff.sniff(1, &first).is_none());
+        assert_eq!(
+            sniff.sniff(1, &tail).map(|entry| entry.host),
+            Some("new.example.test")
+        );
+        sniff.clear();
+        assert!(sniff.sniff(1, &[0x40]).is_none());
+    }
+
+    #[test]
+    fn skips_ack_ranges_and_ecn_before_crypto() {
+        let crypto = [0x06, 0, 3, b'a', b'b', b'c'];
+        let mut packet = vec![0x02, 10, 0, 1, 3, 0, 2];
+        packet.extend_from_slice(&crypto);
+        assert_eq!(crypto_fragments(&packet), vec![(0, &b"abc"[..])]);
+
+        let mut ecn = vec![0x03, 10, 0, 0, 3, 1, 2, 3];
+        ecn.extend_from_slice(&crypto);
+        assert_eq!(crypto_fragments(&ecn), vec![(0, &b"abc"[..])]);
+        assert!(crypto_fragments(&[0x02, 10, 0, 0x3f, 0, 0x06]).is_empty());
+    }
+
+    #[test]
+    fn reads_sni_across_tls_handshake_records() {
+        let hello = build_client_hello("example.test");
+        let (first, tail) = hello.split_at(37);
+        let mut wire = Vec::new();
+        for fragment in [first, tail] {
+            wire.extend_from_slice(&[0x16, 3, 3]);
+            wire.extend_from_slice(&(fragment.len() as u16).to_be_bytes());
+            wire.extend_from_slice(fragment);
+        }
+        assert!(crate::sniff::sniff_domain(&wire[..42]).is_none());
+        assert_eq!(
+            crate::sniff::sniff_domain(&wire).as_deref(),
+            Some("example.test")
+        );
+    }
+
+    #[tokio::test]
+    async fn extracts_sni_from_quinn_client_initial() {
+        let peer = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut endpoint = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+        let mut provider = rustls::crypto::ring::default_provider();
+        provider.kx_groups = vec![rustls::crypto::ring::kx_group::X25519];
+        let tls = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(provider))
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .with_root_certificates(rustls::RootCertStore::empty())
+            .with_no_client_auth();
+        let crypto = quinn::crypto::rustls::QuicClientConfig::try_from(tls).unwrap();
+        endpoint.set_default_client_config(quinn::ClientConfig::new(std::sync::Arc::new(crypto)));
+        let _connecting = endpoint
+            .connect(peer.local_addr().unwrap(), "example.test")
+            .unwrap();
+
+        let mut packet = [0; 1500];
+        let (len, _) = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            peer.recv_from(&mut packet),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(initial_sni(&packet[..len]).as_deref(), Some("example.test"));
     }
 
     #[test]

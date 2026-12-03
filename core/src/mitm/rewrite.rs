@@ -8,7 +8,7 @@
 //! hostname 语义与 Surge 一致：`*.example.com` 匹配 example.com 及其全部子域，
 //! 裸域名只精确匹配。握手失败的域名进入临时放行名单（fail-open），不断网。
 
-use crate::mitm::loon::LoonRule;
+use crate::mitm::loon::{LoonCond, LoonRule};
 use crate::script::{ScriptEngine, ScriptRuleConf};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -362,7 +362,26 @@ pub fn scope_dropped_count() -> u64 {
 /// `.*` 之类），调用方必须按「全域」处理——绝不能因此把域名从 MITM 名单里剔掉。
 fn host_pattern_from_url_regex(pat: &str) -> Option<String> {
     let p = pat.trim();
-    let p = p.strip_prefix('^').unwrap_or(p);
+    let p = p.strip_prefix('^')?;
+    // 只从覆盖整条 URL 的前缀推导主机。顶层选择分支可能有完全不同的主机。
+    let mut escaped = false;
+    let mut classes = 0usize;
+    let mut groups = 0usize;
+    for ch in p.chars() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match ch {
+            '\\' => escaped = true,
+            '[' => classes += 1,
+            ']' if classes != 0 => classes -= 1,
+            '(' if classes == 0 => groups += 1,
+            ')' if classes == 0 => groups = groups.saturating_sub(1),
+            '|' if classes == 0 && groups == 0 => return None,
+            _ => {}
+        }
+    }
     // scheme 分隔符可能是 `://`、`:\/\/` 或 `:\\/\\/`（不同模块转义层级不同）。
     let mut start = None;
     for (i, b) in p.bytes().enumerate() {
@@ -383,7 +402,12 @@ fn host_pattern_from_url_regex(pat: &str) -> Option<String> {
             break;
         }
     }
-    let seg = &p[start?..];
+    let start = start?;
+    let scheme = p[..start].split(':').next()?;
+    if !matches!(scheme, "http" | "https" | "https?") {
+        return None;
+    }
+    let seg = &p[start..];
     // 主机段到第一个未转义的 `/` 为止。`?` 在主机段里只会是量词
     // （`(www\.)?x.com`），查询串在路径之后、已被 `/` 截断，所以不当分隔符。
     let mut end = seg.len();
@@ -487,30 +511,19 @@ fn host_segment_to_pattern(seg: &str) -> Option<String> {
     Some(t.to_ascii_lowercase())
 }
 
-fn domain_hints(text: &str) -> Vec<String> {
-    let cleaned: String = text.replace("\\.", ".").replace("\\/", "/");
-    let Ok(re) = regex::Regex::new(r"[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)+") else {
-        return Vec::new();
-    };
-    let mut out = Vec::new();
-    for m in re.find_iter(&cleaned) {
-        let tok = m.as_str();
-        // 纯数字（IPv4/IPv6 片段）与超长串不是域名
-        if tok.len() < 5 || tok.len() > 253 {
-            continue;
+fn condition_host_patterns(cond: &LoonCond) -> Option<Vec<String>> {
+    match cond {
+        LoonCond::Url(re) => host_pattern_from_url_regex(re.as_str()).map(|host| vec![host]),
+        LoonCond::And(children) => children.iter().find_map(condition_host_patterns),
+        LoonCond::Or(children) => {
+            let mut hosts = Vec::new();
+            for child in children {
+                hosts.extend(condition_host_patterns(child)?);
+            }
+            Some(hosts)
         }
-        if tok.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
-            continue;
-        }
-        let Some(last) = tok.rsplit('.').next() else {
-            continue;
-        };
-        if last.len() < 2 {
-            continue;
-        }
-        out.push(tok.to_ascii_lowercase());
+        _ => None,
     }
-    out
 }
 
 /// 规则驱动的域名作用域。
@@ -533,40 +546,33 @@ fn rule_host_scope(
     let mut global = false;
     let mut total = 0usize;
 
-    let mut push = |text: &str, extra: &str, patterns: &mut Vec<String>, global: &mut bool| {
+    let mut push = |url: &str, cond: Option<&LoonCond>| {
         total += 1;
-        match host_pattern_from_url_regex(text) {
-            Some(p) => patterns.push(p),
-            None => {
-                // 正则里没写域名：退到「文本里的域名片段」（脚本条件树常写在 extra），
-                // 再不行就按全域
-                let mut hints = domain_hints(text);
-                hints.extend(domain_hints(extra));
-                if hints.is_empty() {
-                    *global = true;
-                } else {
-                    patterns.extend(hints);
-                }
-            }
+        let hosts = match cond {
+            Some(cond) => condition_host_patterns(cond),
+            None => host_pattern_from_url_regex(url).map(|host| vec![host]),
+        };
+        match hosts {
+            Some(hosts) => patterns.extend(hosts),
+            None => global = true,
         }
     };
 
     for r in rules {
-        push(r.url.as_str(), "", &mut patterns, &mut global);
+        push(r.url.as_str(), None);
     }
     for r in loon {
-        push(r.url.as_str(), "", &mut patterns, &mut global);
+        push(r.url.as_str(), r.cond.as_ref());
     }
     for r in &ws.rules {
-        push(r.url.as_str(), "", &mut patterns, &mut global);
+        push(r.url.as_str(), None);
     }
     for r in &scripts.rules {
         // 定时/事件脚本不参与 HTTP 命中，与域名无关
         if r.phase == crate::script::ScriptPhase::Cron {
             continue;
         }
-        // 预筛正则被放宽成 `.*` 时，真正的域名写在条件树里
-        push(r.url.as_str(), &r.scope_text, &mut patterns, &mut global);
+        push(r.url.as_str(), r.cond.as_ref());
     }
 
     patterns.sort();
@@ -1511,6 +1517,47 @@ mod tests {
         assert!(!engine.scope_global);
         assert!(engine.should_mitm("api.site.cn"));
         assert!(!engine.should_mitm("other.site.cn"));
+    }
+
+    #[test]
+    fn script_method_and_mixed_or_conditions_keep_configured_hosts() {
+        for condition in [
+            r#"${request.method} == "POST""#,
+            r#"${url} ~= /^https:\/\/first\.site\.cn\// || ${request.method} == "POST""#,
+        ] {
+            let engine = MitmEngine::from_config(&MitmConfig {
+                enabled: true,
+                hostnames: vec!["first.site.cn".into(), "second.site.cn".into()],
+                scripts: vec![crate::script::ScriptRuleConf {
+                    phase: "response".into(),
+                    condition: condition.into(),
+                    source: "$done({});".into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            });
+            assert_eq!(engine.scripts.rules.len(), 1, "{condition}");
+            assert!(engine.scope_global, "{condition}");
+            assert!(engine.should_mitm("first.site.cn"));
+            assert!(engine.should_mitm("second.site.cn"));
+        }
+    }
+
+    #[test]
+    fn top_level_regex_alternatives_keep_both_configured_hosts() {
+        let engine = MitmEngine::from_config(&MitmConfig {
+            enabled: true,
+            hostnames: vec!["first.site.cn".into(), "second.site.cn".into()],
+            scripts: vec![crate::script::ScriptRuleConf {
+                phase: "response".into(),
+                pattern: r"^https://first\.site\.cn/one$|^https://second\.site\.cn/two$".into(),
+                source: "$done({});".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        assert!(engine.should_mitm("first.site.cn"));
+        assert!(engine.should_mitm("second.site.cn"));
     }
 
     #[test]

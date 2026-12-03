@@ -24,6 +24,12 @@ pub fn looks_like_http(data: &[u8]) -> bool {
             .any(|method| method.len() > data.len() && method.starts_with(data))
 }
 
+pub(crate) fn looks_like_tls_client_hello(data: &[u8]) -> bool {
+    data.first() == Some(&0x16)
+        && data.get(1).is_none_or(|version| *version == 3)
+        && data.get(5).is_none_or(|kind| *kind == 1)
+}
+
 fn clean_host(host: &str) -> Option<String> {
     let mut h = host.trim();
     if h.starts_with('[') {
@@ -46,80 +52,99 @@ fn clean_host(host: &str) -> Option<String> {
     Some(h)
 }
 
-fn tls_sni(d: &[u8]) -> Option<String> {
-    // TLS record(5) + handshake header(4) + ClientHello version/random(34)
-    if d.len() < 43 || d[0] != 0x16 || d[5] != 0x01 {
+/// 获取一条 TLS 握手 record 的已到达载荷，以及完整 record 后的剩余字节。
+fn handshake_record(data: &[u8]) -> Option<(&[u8], Option<&[u8]>)> {
+    let [0x16, 3, _, high, low, rest @ ..] = data else {
+        return None;
+    };
+    let len = u16::from_be_bytes([*high, *low]) as usize;
+    if len == 0 {
         return None;
     }
-    let hs_len = ((d[6] as usize) << 16) | ((d[7] as usize) << 8) | d[8] as usize;
-    let end = (9usize + hs_len).min(d.len());
-    let mut p = 9usize;
-    if p + 34 > end {
-        return None;
-    }
-    p += 34;
+    Some((&rest[..len.min(rest.len())], rest.get(len..)))
+}
 
-    let session_len = *d.get(p)? as usize;
-    p += 1;
-    if p + session_len > end {
+fn tls_sni(data: &[u8]) -> Option<String> {
+    let (first, rest) = handshake_record(data)?;
+    if first.first() != Some(&1) {
         return None;
     }
-    p += session_len;
+    if let Some(host) = client_hello_sni(first) {
+        return Some(host);
+    }
 
-    if p + 2 > end {
+    // 首条 record 里的 ClientHello 尚未结束时，拼接已到达的后续握手 record。
+    let mut rest = rest?;
+    if rest.is_empty() || client_hello_len(first).is_some_and(|end| end <= first.len()) {
         return None;
     }
-    let cipher_len = u16::from_be_bytes([d[p], d[p + 1]]) as usize;
-    p += 2;
-    if p + cipher_len > end {
-        return None;
+    let mut hello = first.to_vec();
+    while let Some((part, tail)) = handshake_record(rest) {
+        hello.extend_from_slice(part);
+        if let Some(host) = client_hello_sni(&hello) {
+            return Some(host);
+        }
+        if client_hello_len(&hello).is_some_and(|end| end <= hello.len()) {
+            break;
+        }
+        rest = tail?;
     }
-    p += cipher_len;
+    None
+}
 
-    let comp_len = *d.get(p)? as usize;
-    p += 1;
-    if p + comp_len > end {
+pub(crate) fn client_hello_len(data: &[u8]) -> Option<usize> {
+    let [1, high, mid, low, ..] = data else {
+        return None;
+    };
+    Some(4 + ((*high as usize) << 16 | (*mid as usize) << 8 | *low as usize))
+}
+
+/// 解析 ClientHello（不含记录头）的 extensions，取 server_name。
+pub(crate) fn client_hello_sni(hs: &[u8]) -> Option<String> {
+    let hello_end = client_hello_len(hs)?;
+    let body = hs.get(4..hello_end.min(hs.len()))?;
+    let mut pos = 0usize;
+    // legacy_version(2) + random(32)
+    pos = pos.checked_add(34)?;
+    // session_id
+    let sid_len = *body.get(pos)? as usize;
+    pos = pos.checked_add(1 + sid_len)?;
+    // cipher_suites
+    let cs_len = u16::from_be_bytes([*body.get(pos)?, *body.get(pos + 1)?]) as usize;
+    pos = pos.checked_add(2 + cs_len)?;
+    // compression_methods
+    let comp_len = *body.get(pos)? as usize;
+    pos = pos.checked_add(1 + comp_len)?;
+    // extensions
+    let ext_len = u16::from_be_bytes([*body.get(pos)?, *body.get(pos + 1)?]) as usize;
+    pos = pos.checked_add(2)?;
+    let ext_end = pos.checked_add(ext_len)?;
+    if ext_end > hello_end - 4 {
         return None;
     }
-    p += comp_len;
-
-    if p + 2 > end {
-        return None;
-    }
-    let ext_total = u16::from_be_bytes([d[p], d[p + 1]]) as usize;
-    p += 2;
-    let ext_end = (p + ext_total).min(end);
-
+    let mut p = pos;
     while p + 4 <= ext_end {
-        let ext_type = u16::from_be_bytes([d[p], d[p + 1]]);
-        let ext_len = u16::from_be_bytes([d[p + 2], d[p + 3]]) as usize;
+        let ty = u16::from_be_bytes([*body.get(p)?, *body.get(p + 1)?]);
+        let len = u16::from_be_bytes([*body.get(p + 2)?, *body.get(p + 3)?]) as usize;
         p += 4;
-        if p + ext_len > ext_end {
+        let end = p.checked_add(len)?;
+        if end > ext_end {
             return None;
         }
-        if ext_type == 0 {
-            let ext = &d[p..p + ext_len];
-            if ext.len() < 2 {
+        let ext = body.get(p..end)?;
+        p = end;
+        if ty == 0x0000 {
+            // server_name_list：长度(2) + 条目(类型1 + 长度2 + 名字)
+            let list_len = u16::from_be_bytes([*ext.first()?, *ext.get(1)?]) as usize;
+            let list = ext.get(2..2usize.checked_add(list_len)?)?;
+            let name_type = *list.first()?;
+            let name_len = u16::from_be_bytes([*list.get(1)?, *list.get(2)?]) as usize;
+            let name = list.get(3..3usize.checked_add(name_len)?)?;
+            if name_type != 0 {
                 return None;
             }
-            let list_len = u16::from_be_bytes([ext[0], ext[1]]) as usize;
-            let list_end = (2 + list_len).min(ext.len());
-            let mut q = 2usize;
-            while q + 3 <= list_end {
-                let name_type = ext[q];
-                let name_len = u16::from_be_bytes([ext[q + 1], ext[q + 2]]) as usize;
-                q += 3;
-                if q + name_len > list_end {
-                    return None;
-                }
-                if name_type == 0 {
-                    return clean_host(std::str::from_utf8(&ext[q..q + name_len]).ok()?);
-                }
-                q += name_len;
-            }
-            return None;
+            return clean_host(std::str::from_utf8(name).ok()?);
         }
-        p += ext_len;
     }
     None
 }

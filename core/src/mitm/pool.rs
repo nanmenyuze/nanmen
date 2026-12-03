@@ -14,7 +14,7 @@ use crate::mitm::http1::Buffered;
 use crate::outbound::BoxStream;
 use bytes::Bytes;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -22,9 +22,14 @@ const MAX_H1_IDLE: usize = 64;
 /// h2 全池条目上限：单键 4 条只限同域，跨域仍可能累积；全池按最旧空闲淘汰。
 const MAX_H2_IDLE: usize = 128;
 
-/// 池键：host+port+scheme+ALPN+SNI+insecure，再带 target/线路，
-/// 防止配置热更或策略切换后把请求复用到错误的节点。
-pub fn h1_key(host: &str, target: &Target, action: &Action, insecure: bool) -> String {
+/// 池键包含实际拨号配置的代际，防止相同 PROXY 或节点名称串用旧出口。
+pub fn h1_key(
+    host: &str,
+    target: &Target,
+    action: &Action,
+    insecure: bool,
+    route_generation: u64,
+) -> String {
     let route = match action {
         Action::Direct => "direct".to_string(),
         Action::Proxy => "proxy".to_string(),
@@ -34,14 +39,15 @@ pub fn h1_key(host: &str, target: &Target, action: &Action, insecure: bool) -> S
         Action::Missing(m) => format!("missing:{}", m),
     };
     format!(
-        "h1|{}|{}|{}|{}|{}|{}|{}",
+        "h1|{}|{}|{}|{}|{}|{}|{}|{}",
         host.trim_end_matches('.').to_ascii_lowercase(),
         target.port,
         target.domain.as_deref().unwrap_or(""),
         target.ip,
         route,
         insecure,
-        "https+http/1.1"
+        "https+http/1.1",
+        route_generation,
     )
 }
 
@@ -57,6 +63,15 @@ impl H1Conn {
             last_used: Instant::now(),
         }
     }
+}
+
+/// h1 取连接失败的原因：区分「首连」「空闲过期」「并发抢占」，
+/// 否则只看命中率无法判断该不该调大池容量或 idle。
+#[derive(Clone, Copy)]
+enum MissKind {
+    New,
+    Idle,
+    Busy,
 }
 
 pub struct MitmPool {
@@ -93,9 +108,15 @@ impl MitmPool {
         }
         let mut g = self.h1.lock().unwrap_or_else(|p| p.into_inner());
         let Some(list) = g.get_mut(key) else {
-            self.bump_miss();
+            self.bump_miss(MissKind::New);
             return None;
         };
+        // 列表为空但 key 还在：连接已被并发请求取走，重新建连不可避免。
+        if list.is_empty() {
+            g.remove(key);
+            self.bump_miss(MissKind::Busy);
+            return None;
+        }
         while let Some(conn) = list.pop() {
             if conn.last_used.elapsed() <= self.idle() {
                 if let Some(st) = &self.stats {
@@ -106,7 +127,7 @@ impl MitmPool {
             self.bump_evict();
         }
         g.remove(key);
-        self.bump_miss();
+        self.bump_miss(MissKind::Idle);
         None
     }
 
@@ -137,10 +158,14 @@ impl MitmPool {
         });
     }
 
-    fn bump_miss(&self) {
-        if let Some(st) = &self.stats {
-            st.mitm_pool_h1_miss.fetch_add(1, Ordering::Relaxed);
-        }
+    fn bump_miss(&self, kind: MissKind) {
+        let Some(st) = &self.stats else { return };
+        st.mitm_pool_h1_miss.fetch_add(1, Ordering::Relaxed);
+        match kind {
+            MissKind::New => st.mitm_pool_h1_miss_new.fetch_add(1, Ordering::Relaxed),
+            MissKind::Idle => st.mitm_pool_h1_miss_idle.fetch_add(1, Ordering::Relaxed),
+            MissKind::Busy => st.mitm_pool_h1_miss_busy.fetch_add(1, Ordering::Relaxed),
+        };
     }
 
     fn bump_evict(&self) {
@@ -150,12 +175,21 @@ impl MitmPool {
     }
 }
 
+struct H2State {
+    active: usize,
+    closed: bool,
+    idle_since: Instant,
+}
+
+enum H2Eviction {
+    Closed,
+    Idle,
+}
+
 pub struct H2Entry {
     pub send: ::h2::client::SendRequest<Bytes>,
     max_streams: usize,
-    active: AtomicUsize,
-    closed: AtomicBool,
-    last_used: Mutex<Instant>,
+    state: Mutex<H2State>,
 }
 
 impl H2Entry {
@@ -163,47 +197,58 @@ impl H2Entry {
         Self {
             send,
             max_streams: max_streams.max(1),
-            active: AtomicUsize::new(0),
-            closed: AtomicBool::new(false),
-            last_used: Mutex::new(Instant::now()),
+            state: Mutex::new(H2State {
+                active: 0,
+                closed: false,
+                idle_since: Instant::now(),
+            }),
         }
     }
 
     pub fn mark_closed(&self) {
-        self.closed.store(true, Ordering::Relaxed);
+        self.state.lock().unwrap_or_else(|p| p.into_inner()).closed = true;
     }
 
     pub fn reserve_unbounded(self: &Arc<Self>) -> Option<H2Lease> {
-        if self.closed.load(Ordering::Relaxed) {
+        self.reserve_with_limit(usize::MAX)
+    }
+
+    pub fn reserve(self: &Arc<Self>) -> Option<H2Lease> {
+        self.reserve_with_limit(self.max_streams)
+    }
+
+    fn reserve_with_limit(self: &Arc<Self>, limit: usize) -> Option<H2Lease> {
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        if state.closed || state.active >= limit {
             return None;
         }
-        self.active.fetch_add(1, Ordering::Relaxed);
+        state.active += 1;
         Some(H2Lease {
             entry: self.clone(),
         })
     }
 
-    pub fn reserve(self: &Arc<Self>) -> Option<H2Lease> {
-        if self.closed.load(Ordering::Relaxed) {
-            return None;
+    fn evict_if_expired(&self, idle: Duration) -> Option<H2Eviction> {
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        if state.closed {
+            return Some(H2Eviction::Closed);
         }
-        loop {
-            let active = self.active.load(Ordering::Relaxed);
-            if active >= self.max_streams {
-                return None;
-            }
-            if self
-                .active
-                .compare_exchange(active, active + 1, Ordering::AcqRel, Ordering::Relaxed)
-                .is_ok()
-            {
-                if let Ok(mut t) = self.last_used.lock() {
-                    *t = Instant::now();
-                }
-                return Some(H2Lease {
-                    entry: self.clone(),
-                });
-            }
+        if state.active == 0 && state.idle_since.elapsed() > idle {
+            state.closed = true;
+            return Some(H2Eviction::Idle);
+        }
+        None
+    }
+
+    fn eviction_priority(&self) -> (bool, Instant) {
+        let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        (state.active != 0 && !state.closed, state.idle_since)
+    }
+
+    fn close_if_idle(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        if state.active == 0 {
+            state.closed = true;
         }
     }
 }
@@ -220,7 +265,11 @@ impl H2Lease {
 
 impl Drop for H2Lease {
     fn drop(&mut self) {
-        self.entry.active.fetch_sub(1, Ordering::Relaxed);
+        let mut state = self.entry.state.lock().unwrap_or_else(|p| p.into_inner());
+        state.active -= 1;
+        if state.active == 0 {
+            state.idle_since = Instant::now();
+        }
     }
 }
 
@@ -241,18 +290,13 @@ impl MitmPool {
         let mut kept = Vec::with_capacity(entries.len());
         let mut lease = None;
         for entry in entries.drain(..) {
-            if entry.closed.load(Ordering::Relaxed) {
+            if let Some(reason) = entry.evict_if_expired(self.idle()) {
                 self.bump_h2_evict();
-                continue;
-            }
-            let idle = entry
-                .last_used
-                .lock()
-                .map(|t| t.elapsed())
-                .unwrap_or_default();
-            if idle > self.idle() {
-                entry.mark_closed();
-                self.bump_h2_evict();
+                if matches!(reason, H2Eviction::Idle) {
+                    if let Some(st) = &self.stats {
+                        st.mitm_pool_h2_evict_idle.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
                 continue;
             }
             if lease.is_none() {
@@ -284,30 +328,44 @@ impl MitmPool {
             return;
         }
         let mut g = self.h2.lock().unwrap_or_else(|p| p.into_inner());
-        // 全池上限：先腾位置。淘汰只从池中摘除并 mark_closed，已有流的 lease 仍持有 Arc，
-        // 会继续收尾；当前请求刚拿到的 lease 也不受影响。
+        // 全池上限：优先摘除空闲连接。满载只能摘除活跃条目时保留它的本地复用能力。
         while h2_total(&g) >= MAX_H2_IDLE {
             if !evict_oldest_h2(&mut g, self.stats.as_ref()) {
                 return;
             }
         }
         let list = g.entry(key).or_default();
+        if list.len() >= 4 {
+            if let Some((idx, _)) = list
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, item)| item.eviction_priority())
+            {
+                list.remove(idx);
+                self.bump_h2_evict();
+            }
+        }
         if let Some(st) = &self.stats {
             st.mitm_pool_h2_reuse.fetch_add(1, Ordering::Relaxed);
         }
         list.push(entry);
-        while list.len() > 4 {
-            list.remove(0);
-            self.bump_h2_evict();
-        }
     }
 
     pub fn evict_h2(&self, entry: &Arc<H2Entry>) {
         entry.mark_closed();
-        if self.enabled {
-            if let Some(st) = &self.stats {
-                st.mitm_pool_h2_evict.fetch_add(1, Ordering::Relaxed);
-            }
+        if !self.enabled {
+            return;
+        }
+        let mut pool = self.h2.lock().unwrap_or_else(|p| p.into_inner());
+        let mut removed = false;
+        pool.retain(|_, list| {
+            let len = list.len();
+            list.retain(|candidate| !Arc::ptr_eq(candidate, entry));
+            removed |= list.len() != len;
+            !list.is_empty()
+        });
+        if removed {
+            self.bump_h2_evict();
         }
     }
 
@@ -328,47 +386,43 @@ fn h2_total(g: &HashMap<String, Vec<Arc<H2Entry>>>) -> usize {
     g.values().map(Vec::len).sum()
 }
 
-/// 跨键淘汰最久未使用的 h2 条目；只 mark_closed，已有流继续收尾。
+/// 跨键压力下优先摘除空闲条目，繁忙时只摘共享池中的引用。
 fn evict_oldest_h2(
-    g: &mut HashMap<String, Vec<Arc<H2Entry>>>,
+    pool: &mut HashMap<String, Vec<Arc<H2Entry>>>,
     stats: Option<&Arc<crate::stats::Stats>>,
 ) -> bool {
-    let mut victim: Option<(String, usize, Instant)> = None;
-    for (key, list) in g.iter() {
-        for (idx, entry) in list.iter().enumerate() {
-            let used = entry
-                .last_used
-                .lock()
-                .map(|t| *t)
-                .unwrap_or_else(|p| *p.into_inner());
-            if victim
-                .as_ref()
-                .map(|(_, _, oldest)| used < *oldest)
-                .unwrap_or(true)
-            {
-                victim = Some((key.clone(), idx, used));
-            }
-        }
-    }
-    let Some((key, idx, _)) = victim else {
+    let Some((key, idx, _)) = pool
+        .iter()
+        .flat_map(|(key, entries)| {
+            entries
+                .iter()
+                .enumerate()
+                .map(move |(idx, entry)| (key, idx, entry))
+        })
+        .min_by_key(|(_, _, entry)| entry.eviction_priority())
+    else {
         return false;
     };
-    let Some(list) = g.get_mut(&key) else {
-        return false;
-    };
-    if idx >= list.len() {
-        return false;
+    let key = key.clone();
+    let entries = pool.get_mut(&key).expect("h2 池在同一把锁下选中条目");
+    entries.remove(idx).close_if_idle();
+    if entries.is_empty() {
+        pool.remove(&key);
     }
-    let entry = list.remove(idx);
-    entry.mark_closed();
     if let Some(st) = stats {
         st.mitm_pool_h2_evict.fetch_add(1, Ordering::Relaxed);
     }
     true
 }
 
-pub fn h2_key(host: &str, target: &Target, action: &Action, insecure: bool) -> String {
-    h1_key(host, target, action, insecure)
+pub fn h2_key(
+    host: &str,
+    target: &Target,
+    action: &Action,
+    insecure: bool,
+    route_generation: u64,
+) -> String {
+    h1_key(host, target, action, insecure, route_generation)
         .replacen("h1|", "h2|", 1)
         .replace("https+http/1.1", "https+h2")
 }
@@ -425,20 +479,31 @@ mod tests {
 
     #[test]
     fn pool_key_separates_route_and_security() {
-        let a = h1_key("api.example.com", &target(), &Action::Direct, false);
+        let a = h1_key("api.example.com", &target(), &Action::Direct, false, 0);
         let b = h1_key(
             "api.example.com",
             &target(),
             &Action::Node("hk".into()),
             false,
+            1,
         );
-        let c = h1_key("api.example.com", &target(), &Action::Direct, true);
+        let c = h1_key("api.example.com", &target(), &Action::Direct, true, 0);
         assert_ne!(a, b);
         assert_ne!(a, c);
         assert_eq!(
             a,
-            h1_key("API.EXAMPLE.COM.", &target(), &Action::Direct, false)
+            h1_key("API.EXAMPLE.COM.", &target(), &Action::Direct, false, 0)
         );
+    }
+
+    #[test]
+    fn pool_keys_separate_proxy_route_generations() {
+        let t = target();
+        for key in [h1_key, h2_key] {
+            let before = key("api.example.com", &t, &Action::Proxy, false, 11);
+            let after = key("api.example.com", &t, &Action::Proxy, false, 12);
+            assert_ne!(before, after);
+        }
     }
 
     #[tokio::test]
@@ -447,6 +512,95 @@ mod tests {
         let stream = Box::new(tokio::io::duplex(16).0) as BoxStream;
         pool.release_h1("k".into(), Buffered::new(stream));
         assert!(pool.take_h1("k").is_none());
+    }
+
+    #[tokio::test]
+    async fn h1_miss_is_attributed() {
+        let stats = Arc::new(crate::stats::Stats::new());
+        let pool = MitmPool::new(true, 30, Some(stats.clone()));
+        // 未建过连接：首连
+        assert!(pool.take_h1("k1").is_none());
+        assert_eq!(stats.mitm_pool_h1_miss_new.load(Ordering::Relaxed), 1);
+        // 放回后被取走：同一 key 第二次取必然空列表，归为并发
+        let stream = Box::new(tokio::io::duplex(16).0) as BoxStream;
+        pool.release_h1("k1".into(), Buffered::new(stream));
+        assert!(pool.take_h1("k1").is_some());
+        assert!(pool.take_h1("k1").is_none());
+        assert_eq!(stats.mitm_pool_h1_miss_busy.load(Ordering::Relaxed), 1);
+    }
+
+    async fn h2_entry() -> Arc<H2Entry> {
+        let (client, _server) = tokio::io::duplex(1024);
+        let (send, _connection) = ::h2::client::handshake(client).await.unwrap();
+        Arc::new(H2Entry::new(send, 2))
+    }
+
+    #[tokio::test]
+    async fn h2_active_stream_is_not_evicted_by_idle_budget() {
+        let stats = Arc::new(crate::stats::Stats::new());
+        let pool = MitmPool::new(true, 30, Some(stats.clone()));
+        let entry = h2_entry().await;
+        let first = entry.reserve().unwrap();
+        entry.state.lock().unwrap().idle_since = Instant::now() - Duration::from_secs(60);
+        pool.offer_h2("k".into(), entry.clone());
+
+        let second = pool
+            .take_h2("k")
+            .expect("长流仍在使用，另一流可以复用这条连接");
+        assert!(Arc::ptr_eq(&entry, &second.entry));
+        assert!(pool.take_h2("k").is_none(), "满流只返回未命中");
+        assert_eq!(stats.mitm_pool_h2_evict.load(Ordering::Relaxed), 0);
+        drop(first);
+        assert!(pool.take_h2("k").is_some());
+    }
+
+    #[tokio::test]
+    async fn h2_idle_budget_starts_after_last_stream_releases() {
+        let stats = Arc::new(crate::stats::Stats::new());
+        let pool = MitmPool::new(true, 30, Some(stats.clone()));
+        let entry = h2_entry().await;
+        let first = entry.reserve().unwrap();
+        let second = entry.reserve().unwrap();
+        let before = Instant::now() - Duration::from_secs(60);
+        entry.state.lock().unwrap().idle_since = before;
+        pool.offer_h2("k".into(), entry.clone());
+
+        drop(first);
+        assert_eq!(entry.state.lock().unwrap().idle_since, before);
+        drop(second);
+        assert!(
+            pool.take_h2("k").is_some(),
+            "长流结束后应重新获得完整空闲窗口"
+        );
+
+        entry.state.lock().unwrap().idle_since = before;
+        assert!(pool.take_h2("k").is_none(), "真正空闲超时才关闭");
+        assert!(entry.reserve().is_none());
+        assert_eq!(stats.mitm_pool_h2_evict.load(Ordering::Relaxed), 1);
+        assert_eq!(stats.mitm_pool_h2_evict_idle.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn h2_pool_capacity_preserves_active_local_handle() {
+        let active = h2_entry().await;
+        let idle = h2_entry().await;
+        let held = active.reserve().unwrap();
+        let mut pool = HashMap::from([
+            ("active".to_owned(), vec![active.clone()]),
+            ("idle".to_owned(), vec![idle.clone()]),
+        ]);
+
+        assert!(evict_oldest_h2(&mut pool, None));
+        assert!(!pool.contains_key("idle"));
+        assert!(pool.contains_key("active"));
+        assert!(idle.reserve().is_none());
+        assert!(evict_oldest_h2(&mut pool, None));
+        assert!(pool.is_empty());
+        assert!(
+            active.reserve().is_some(),
+            "活跃连接摘池后仍可被原 slot 借用"
+        );
+        drop(held);
     }
 
     #[tokio::test]

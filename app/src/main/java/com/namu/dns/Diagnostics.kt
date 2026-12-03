@@ -179,9 +179,14 @@ object Diagnostics {
             )
             sb.appendLine(
                 "MITM 上游池：h1 命中 ${statsJson.optLong("mitmPoolH1Hit")} / 未命中 ${statsJson.optLong("mitmPoolH1Miss")}，" +
-                    "放回 ${statsJson.optLong("mitmPoolH1Reuse")} / 淘汰 ${statsJson.optLong("mitmPoolH1Evict")}；" +
-                    "h2 命中 ${statsJson.optLong("mitmPoolH2Hit")} / 未命中 ${statsJson.optLong("mitmPoolH2Miss")}，" +
-                    "复用 ${statsJson.optLong("mitmPoolH2Reuse")} / 淘汰 ${statsJson.optLong("mitmPoolH2Evict")}",
+                    "（首连 ${statsJson.optLong("mitmPoolH1MissNew")} / 过期 ${statsJson.optLong("mitmPoolH1MissIdle")} / 并发 ${statsJson.optLong("mitmPoolH1MissBusy")}），" +
+                    "放回 ${statsJson.optLong("mitmPoolH1Reuse")} / 淘汰 ${statsJson.optLong("mitmPoolH1Evict")}",
+            )
+            sb.appendLine(
+                "MITM h2 上游池 · 本地复用 ${statsJson.optLong("mitmPoolH2LocalHit")}，" +
+                    "跨连接命中 ${statsJson.optLong("mitmPoolH2Hit")} / 未命中 ${statsJson.optLong("mitmPoolH2Miss")}，" +
+                    "入池 ${statsJson.optLong("mitmPoolH2Reuse")} / 淘汰 ${statsJson.optLong("mitmPoolH2Evict")}" +
+                    "（空闲过期 ${statsJson.optLong("mitmPoolH2EvictIdle")}）",
             )
             sb.appendLine(
                 "MITM 证书缓存：命中 ${statsJson.optLong("mitmLeafCacheHit")} / 未命中 ${statsJson.optLong("mitmLeafCacheMiss")}，" +
