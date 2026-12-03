@@ -1,10 +1,18 @@
-# 南门 DNS 4.4.3（内核 1.18.3，versionCode 235）
+# 南门 DNS 4.4.4（内核 1.18.4，versionCode 236）
 
-> **最新版下载**：[APK](https://github.com/nanmenyuze/nanmen/releases/download/v4.4.3/NanmenDNS-4.4.3-official.apk) · [完整源码](https://github.com/nanmenyuze/nanmen/releases/download/v4.4.3/NanmenDNS-4.4.3-source.zip) · [mapping](https://github.com/nanmenyuze/nanmen/releases/download/v4.4.3/NanmenDNS-4.4.3-mapping.zip) · [Release 说明](https://github.com/nanmenyuze/nanmen/releases/tag/v4.4.3)
+> **最新版下载**：[APK](https://github.com/nanmenyuze/nanmen/releases/download/v4.4.4/NanmenDNS-4.4.4-official.apk) · [完整源码](https://github.com/nanmenyuze/nanmen/releases/download/v4.4.4/NanmenDNS-4.4.4-source.zip) · [mapping](https://github.com/nanmenyuze/nanmen/releases/download/v4.4.4/NanmenDNS-4.4.4-mapping.zip) · [Release 说明](https://github.com/nanmenyuze/nanmen/releases/tag/v4.4.4)
 >
-> **历史版本**：[4.4.2](https://github.com/nanmenyuze/nanmen/releases/tag/v4.4.2) · [4.4](https://github.com/nanmenyuze/nanmen/releases/tag/v4.4) · [4.3.9](https://github.com/nanmenyuze/nanmen/releases/tag/v4.3.9) · [4.3.2](https://github.com/nanmenyuze/nanmen/releases/tag/v4.3.2) · [4.3.1](https://github.com/nanmenyuze/nanmen/releases/tag/v4.3.1) · [全部 Release](https://github.com/nanmenyuze/nanmen/releases)
+> **历史版本**：[4.4.3](https://github.com/nanmenyuze/nanmen/releases/tag/v4.4.3) · [4.4.2](https://github.com/nanmenyuze/nanmen/releases/tag/v4.4.2) · [4.4](https://github.com/nanmenyuze/nanmen/releases/tag/v4.4) · [4.3.9](https://github.com/nanmenyuze/nanmen/releases/tag/v4.3.9) · [4.3.2](https://github.com/nanmenyuze/nanmen/releases/tag/v4.3.2) · [全部 Release](https://github.com/nanmenyuze/nanmen/releases)
 
-> 2026-12-03 4.4.3 正式版。4.4.2 实测问题 10 项 + 诊断报告里的 2 项确证问题，全部落到代码：
+> 2026-12-03 4.4.4 正式版。MITM 本地响应与流式路径 5 项实测问题：
+> ① **gRPC 响应脚本卡住双向流**（`mitm/h2.rs`）：请求体还在上传时不再为执行「依赖完整正文」的脚本而等待整个响应，先放行响应头与首帧，正文脚本退化为只改头；trailers（grpc-status）照常透传。
+> ② **H1 脚本本地返回的 HEAD/204 带正文**（`mitm/mod.rs`）：本地响应按请求方法与最终状态码统一生成——HEAD 只发头，204/205/304 清掉正文与长度头；Loon 本地响应同口径。
+> ③ **H2 脚本本地返回的二进制被改坏**：改用 `body_bytes()` 原始字节，不再走 lossy 文本镜像（4 字节非 UTF-8 不再变 8 字节），长度按实际字节设置。
+> ④ **脚本改状态码在直通分支丢失**（`mitm/mod.rs`、`h2.rs`）：`run_response_header_scripts` 返回合法状态码，二进制/超限/304 等无正文直通分支一并应用，不再出现「头改了、状态码还是源站的」。
+> ⑤ **H1 NDJSON 首条被缓冲**：流式媒体类型判断抽成 H1/H2 共用函数（SSE、NDJSON、JSONL、JSON-SEQ、multipart、stream+json），纯头脚本执行完即逐块转发，源站未结束客户端就能收到首条记录。
+> 内核 1.18.4；Rust 499 项、集成测试全过。
+
+> 2026-12-03 4.4.3 正式版。4.4.2 实测问题 10 项 + 诊断报告里的 2 项确证问题，全部落到代码。
 > ① **H1 上一条正文串进下一条请求**（`mitm/mod.rs`）：chunked 分支改写成功时仍把组帧字节回填连接缓冲，`prepare_request_body` 不再消费它，残留被下一条请求当成正文读走（同连接 POST 后 GET，源站收到 GET + 旧正文）。现在只有「超限跳过改写」才回填。回归用例 `h1_chunked_body_rewrite_does_not_leak_into_next_request` 覆盖同连接 POST→GET。
 > ② **H1 分块上传漏判响应条件**：可预览正文的白名单原先只放行 `BodyKind::None` 和定长且未超限的请求，chunked 一律不采集，导致响应条件看不到 5 字节正文。chunked 现在也进有界采集。
 > ③ **H2 缓存判定时机**（`mitm/h2.rs`、`script.rs`）：判定挪到最终上游请求成型之后，用脚本改头后的 headers 重建 `final_request_headers`；`response_body_possible` 遇到 `depends_on_response()` 的条件按「未知」处理，不再在收到响应前用默认值把 `status == 200` 判成不命中。H1 同步改用同一判定，规则明确不命中时保留 304，不再无谓地摘校验头变 200 全量重传。

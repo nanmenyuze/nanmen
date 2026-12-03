@@ -1227,6 +1227,7 @@ async fn handle_stream(
         conn_id,
         ctx,
         &trace,
+        upload_task.is_some(),
     )
     .await;
     // 响应已结束（客户端可能还在上传）：停止继续向已结束的请求流写数据。
@@ -1298,6 +1299,7 @@ async fn copy_response(
     conn_id: u64,
     ctx: &Arc<Ctx>,
     trace: &Arc<ConnTrace>,
+    request_still_uploading: bool,
 ) -> Result<(), String> {
     let (mut parts, mut body) = response.into_parts();
     let input_headers = header_values(&parts.headers);
@@ -1329,10 +1331,7 @@ async fn copy_response(
     // 分帧/编码，先排除，避免误把 base64 或 web 帧当 protobuf。
     let grpc_body =
         ctype.starts_with("application/grpc") && !ctype.starts_with("application/grpc-web");
-    let streaming = !grpc_body
-        && (ctype.contains("text/event-stream")
-            || ctype.starts_with("multipart/")
-            || ctype.contains("application/x-ndjson"));
+    let streaming = !grpc_body && super::is_streaming_content_type(&ctype);
     let text_like = !streaming
         && !grpc_body
         && (ctype.is_empty()
@@ -1371,10 +1370,15 @@ async fn copy_response(
     // 206 的正文与 Content-Range 绑定（脚本改字节数会让分段/续传拼错）：
     // 正文一律不进改写，响应头脚本仍照常执行。
     let partial_content = parts.status.as_u16() == 206;
+    // gRPC 双向流：请求体还在上传时不能为「读完整个响应」而卡住，
+    // 否则客户端发完首帧等返回、MITM 等响应结束，双边互等直到上传结束。
+    // 这类连接先放行响应头与首帧，依赖完整正文的脚本退化为只改头。
+    let grpc_bidi = grpc_body && request_still_uploading;
     let wants_rewrite = (response_body_rewrite || response_scripts || defer_until_body)
         && !streaming
         && !is_head
-        && !partial_content;
+        && !partial_content
+        && !grpc_bidi;
     let bypass = |reason| {
         ctx.stats.mitm_body_bypassed.fetch_add(1, Ordering::Relaxed);
         logging::info(
@@ -1434,9 +1438,10 @@ async fn copy_response(
         // 正文不进脚本（304 / 二进制 / 超限 / 预算不足），但「只改头」的响应脚本
         // 仍要跑：它不看正文，跳过会让整条规则在刷新或大响应上失效。
         let mut headers = parts.headers.clone();
+        let mut status = parts.status;
         if scripts_for_url {
             let mut hs = header_values(&headers);
-            state
+            if let Some(s) = state
                 .run_response_header_scripts(
                     script_url,
                     &req.method,
@@ -1445,10 +1450,15 @@ async fn copy_response(
                     req,
                     request_body_for_rules,
                 )
-                .await;
+                .await
+            {
+                if let Ok(s) = http::StatusCode::from_u16(s) {
+                    status = s;
+                }
+            }
             headers = header_map(hs);
         }
-        let head = response_head(parts.status, &headers)?;
+        let head = response_head(status, &headers)?;
         let mut send = responder.send(head, false)?;
         stream_response_body(body, &mut send).await?;
         return Ok(());
@@ -1477,9 +1487,10 @@ async fn copy_response(
         drop(rewrite_permit);
         bypass("原始正文超限");
         let mut headers = parts.headers.clone();
+        let mut status = parts.status;
         if scripts_for_url {
             let mut hs = header_values(&headers);
-            state
+            if let Some(s) = state
                 .run_response_header_scripts(
                     script_url,
                     &req.method,
@@ -1488,10 +1499,15 @@ async fn copy_response(
                     req,
                     request_body_for_rules,
                 )
-                .await;
+                .await
+            {
+                if let Ok(s) = http::StatusCode::from_u16(s) {
+                    status = s;
+                }
+            }
             headers = header_map(hs);
         }
-        let head = response_head(parts.status, &headers)?;
+        let head = response_head(status, &headers)?;
         let mut send = responder.send(head, false)?;
         send_chunked(&mut send, Bytes::from(raw)).await?;
         stream_response_body(body, &mut send).await?;
@@ -1509,7 +1525,7 @@ async fn copy_response(
             None => {
                 drop(rewrite_permit);
                 bypass("无法改写 gRPC 帧或改写后超限");
-                let headers = headers_only_scripts(
+                let (headers, status) = headers_only_scripts(
                     state,
                     scripts_for_url,
                     script_url,
@@ -1519,7 +1535,7 @@ async fn copy_response(
                     request_body_for_rules,
                 )
                 .await;
-                let head = response_head(parts.status, &headers)?;
+                let head = response_head(status, &headers)?;
                 let mut send = responder.send(head, false)?;
                 send_buffered(&mut send, Bytes::from(raw), trailers).await?;
                 return Ok(());
@@ -1538,7 +1554,7 @@ async fn copy_response(
                     if encoding.is_empty() { "identity" } else { &encoding },
                     raw.len()
                 ));
-                let headers = headers_only_scripts(
+                let (headers, status) = headers_only_scripts(
                     state,
                     scripts_for_url,
                     script_url,
@@ -1548,7 +1564,7 @@ async fn copy_response(
                     request_body_for_rules,
                 )
                 .await;
-                let head = response_head(parts.status, &headers)?;
+                let head = response_head(status, &headers)?;
                 let mut send = responder.send(head, false)?;
                 send_buffered(&mut send, Bytes::from(raw), trailers).await?;
                 return Ok(());
@@ -1560,7 +1576,7 @@ async fn copy_response(
             // 压缩字节按原头有界转发（raw 已受 limit 约束，不会无界缓存）。
             drop(rewrite_permit);
             bypass(&format!("解压后正文超过 {} 字节", limit));
-            let headers = headers_only_scripts(
+            let (headers, status) = headers_only_scripts(
                 state,
                 scripts_for_url,
                 script_url,
@@ -1570,7 +1586,7 @@ async fn copy_response(
                 request_body_for_rules,
             )
             .await;
-            let head = response_head(parts.status, &headers)?;
+            let head = response_head(status, &headers)?;
             let mut send = responder.send(head, false)?;
             send_buffered(&mut send, Bytes::from(raw), trailers).await?;
             return Ok(());
@@ -1590,7 +1606,7 @@ async fn copy_response(
         else {
             drop(rewrite_permit);
             bypass("改写后正文超限");
-            let headers = headers_only_scripts(
+            let (headers, status) = headers_only_scripts(
                 state,
                 scripts_for_url,
                 script_url,
@@ -1600,7 +1616,7 @@ async fn copy_response(
                 request_body_for_rules,
             )
             .await;
-            let head = response_head(parts.status, &headers)?;
+            let head = response_head(status, &headers)?;
             let mut send = responder.send(head, false)?;
             send_buffered(&mut send, Bytes::from(raw), trailers).await?;
             return Ok(());
@@ -1923,12 +1939,12 @@ async fn headers_only_scripts(
     status: http::StatusCode,
     headers: &HeaderMap,
     request_body: Option<&[u8]>,
-) -> HeaderMap {
+) -> (HeaderMap, http::StatusCode) {
     if !scripts_for_url {
-        return headers.clone();
+        return (headers.clone(), status);
     }
     let mut hs = header_values(headers);
-    if !state
+    let changed_status = state
         .run_response_header_scripts(
             script_url,
             &req.method,
@@ -1937,11 +1953,13 @@ async fn headers_only_scripts(
             req,
             request_body,
         )
-        .await
-    {
-        return headers.clone();
-    }
-    header_map(hs)
+        .await;
+    // 直通/二进制分支也必须应用脚本的合法状态码，否则头改了、状态码还是源站的。
+    let applied = changed_status
+        .and_then(|s| http::StatusCode::from_u16(s).ok())
+        .filter(|s| (200..=599).contains(&s.as_u16()))
+        .unwrap_or(status);
+    (header_map(hs), applied)
 }
 
 fn header_map(headers: super::http1::Headers) -> HeaderMap {
@@ -2014,12 +2032,13 @@ fn send_terminal(
     let (status, _, headers, body) =
         super::terminal_response(term, plan, req, false, mock_base_dir);
     let status = http::StatusCode::from_u16(status).map_err(|e| e.to_string())?;
-    let response = response_head(status, &header_map(headers))?;
-    let body = if req.method == "HEAD" {
-        Vec::new()
-    } else {
-        body
-    };
+    let bodyless = req.method == "HEAD" || matches!(status.as_u16(), 204 | 205 | 304);
+    let mut headers = header_map(headers);
+    if matches!(status.as_u16(), 204 | 205 | 304) {
+        headers.remove("content-length");
+    }
+    let response = response_head(status, &headers)?;
+    let body = if bodyless { Vec::new() } else { body };
     let mut send = responder.send(response, body.is_empty())?;
     if !body.is_empty() {
         send.send_data(Bytes::from(body), true)
@@ -2128,21 +2147,27 @@ fn send_http_reject(responder: &mut Responder, action: &RewriteAction) -> Result
     Ok(())
 }
 
+/// 脚本本地响应的正文：必须走原始字节。`msg.body` 是 lossy 文本镜像，
+/// 非 UTF-8 字节会变成 U+FFFD（实测 4 字节变 8 字节）；HEAD/204/205/304 无正文。
+fn script_local_body(msg: &ScriptMessage, status: u16, is_head: bool) -> Vec<u8> {
+    if is_head || matches!(status, 204 | 205 | 304) {
+        Vec::new()
+    } else {
+        msg.body_bytes().to_vec()
+    }
+}
+
 async fn send_script_h2(
     responder: &mut Responder,
     msg: &ScriptMessage,
     is_head: bool,
 ) -> Result<(), String> {
-    let status = if (100..=599).contains(&msg.status) {
+    let status = if (200..=599).contains(&msg.status) {
         msg.status
     } else {
         200
     };
-    let body = if is_head || status == 204 {
-        Vec::new()
-    } else {
-        msg.body.as_bytes().to_vec()
-    };
+    let body = script_local_body(msg, status, is_head);
     let mut builder = Response::builder().status(status).version(Version::HTTP_2);
     for (name, value) in &msg.headers {
         let Ok(n) = HeaderName::from_bytes(name.as_bytes()) else {
@@ -2157,7 +2182,7 @@ async fn send_script_h2(
         builder = builder.header(n, v);
     }
     builder = builder.header("cache-control", "no-store");
-    if status != 204 {
+    if !matches!(status, 204 | 205 | 304) {
         builder = builder.header("content-length", body.len().to_string());
     }
     let response = builder
@@ -2189,6 +2214,19 @@ fn http1_redact(path: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn script_local_body_preserves_non_utf8_bytes() {
+        let mut msg = super::ScriptMessage {
+            status: 200,
+            ..Default::default()
+        };
+        msg.set_body_bytes(vec![0xff, 0x00, 0xfe, 0x01]);
+        let body = super::script_local_body(&msg, 200, false);
+        assert_eq!(body, vec![0xff, 0x00, 0xfe, 0x01], "H2 不能把二进制替换成 U+FFFD");
+        assert_eq!(super::script_local_body(&msg, 204, false), Vec::<u8>::new());
+        assert_eq!(super::script_local_body(&msg, 200, true), Vec::<u8>::new());
+    }
+
     use super::*;
 
     /// 客户端 RST 后再发响应头会得到 unexpected frame type，属弃流不是协议错。

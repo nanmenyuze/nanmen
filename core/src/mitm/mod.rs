@@ -62,6 +62,19 @@ pub enum BodyBypass {
     PartialContent,
 }
 
+/// 逐条推送/长连接媒体类型：这类正文必须边收边转，缓冲到结束等于扣住首条消息。
+/// H1 与 H2 共用同一判断，避免只在一边补类型（NDJSON 曾经只在 H2 被识别）。
+pub fn is_streaming_content_type(ctype: &str) -> bool {
+    let ctype = ctype.trim().to_ascii_lowercase();
+    ctype.contains("text/event-stream")
+        || ctype.starts_with("multipart/")
+        || ctype.contains("application/x-ndjson")
+        || ctype.contains("application/ndjson")
+        || ctype.contains("application/jsonl")
+        || ctype.contains("application/json-seq")
+        || ctype.contains("application/stream+json")
+}
+
 /// 大响应提前直通判定（纯函数，便于单测）。
 /// 只有本来会命中正文规则时才调用；`binary_response_scripts` 存在时允许二进制
 /// 正文进入脚本路径，否则 video/audio/octet-stream 等直接透传。
@@ -576,7 +589,8 @@ impl MitmState {
 
     /// 无正文可用（304 / 204 / 二进制 / 超限 / 流式未收齐）时只跑「只改头」脚本：
     /// 依赖正文的脚本被 `body_known=false` 过滤掉，正文原样由调用方转发。
-    /// 返回是否真的应用了脚本头。
+    /// 返回脚本给出的合法状态码；头已原地应用。直通/二进制分支必须一并应用它，
+    /// 否则会出现「头改了、状态码还是源站的」这种半套结果。
     async fn run_response_header_scripts(
         &self,
         url: &str,
@@ -585,7 +599,7 @@ impl MitmState {
         headers: &mut Headers,
         req: &RequestHead,
         request_body: Option<&[u8]>,
-    ) -> bool {
+    ) -> Option<u16> {
         let msg_in = response_script_message(url, method, status, headers, &[]);
         let request = request_script_message(url, req, request_body.unwrap_or_default());
         let body_known = request_body.is_some();
@@ -610,10 +624,15 @@ impl MitmState {
             );
         }
         if batch.matched == 0 || batch.aborted {
-            return false;
+            return None;
         }
         *headers = merge_script_headers(headers, &batch.message.headers);
-        true
+        // 1xx 不进最终响应（h1/h2 组帧都不接受），其余合法码交给调用方应用。
+        if (200..=599).contains(&batch.message.status) {
+            Some(batch.message.status)
+        } else {
+            None
+        }
     }
 }
 
@@ -1047,6 +1066,7 @@ async fn send_script_response<S>(
     cio: &mut Buffered<S>,
     msg: &ScriptMessage,
     keep_alive: bool,
+    is_head: bool,
 ) -> io::Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -1079,7 +1099,15 @@ where
         })
         .cloned()
         .collect();
-    headers.push(("Content-Length".into(), msg.body_len().to_string()));
+    // HEAD 只发头；204/304 按 RFC 不得带正文与长度头。旧实现无条件写入
+    // Content-Length 并发送 body，HEAD/204 都会把 hello 发出去。
+    let bodyless = is_head || status == 204 || status == 304;
+    if !bodyless {
+        headers.push(("Content-Length".into(), msg.body_len().to_string()));
+    } else if status != 204 && status != 304 {
+        // HEAD 允许声明 GET 会返回的长度，但不发正文，边界仍由头确定。
+        headers.push(("Content-Length".into(), msg.body_len().to_string()));
+    }
     headers.push((
         "Connection".into(),
         if keep_alive {
@@ -1088,13 +1116,9 @@ where
             "close".into()
         },
     ));
+    let body: &[u8] = if bodyless { &[] } else { msg.body_bytes() };
     cio.stream
-        .write_all(&http1::serialize_response(
-            status,
-            reason,
-            &headers,
-            msg.body_bytes(),
-        ))
+        .write_all(&http1::serialize_response(status, reason, &headers, body))
         .await
 }
 
@@ -1757,8 +1781,15 @@ pub async fn handle<S>(
             }
             // 请求可能还在上传：终端响应后不复用连接，避免残留正文污染下一请求。
             let keep_alive = req.keep_alive && req.body == http1::BodyKind::None;
-            let (status, reason, headers, body) =
+            let (status, reason, mut headers, mut body) =
                 terminal_response(term, &plan, &req, keep_alive, &state.engine.mock_base_dir);
+            // 与脚本本地响应同一口径：HEAD 不发正文，204/205/304 连长度头一起清掉。
+            if matches!(status, 204 | 205 | 304) {
+                body.clear();
+                http1::remove_header(&mut headers, "Content-Length");
+            } else if req.method.eq_ignore_ascii_case("HEAD") {
+                body.clear();
+            }
             if cio
                 .stream
                 .write_all(&http1::serialize_response(status, &reason, &headers, &body))
@@ -1898,9 +1929,14 @@ pub async fn handle<S>(
             if batch.short_circuit {
                 let keep_alive = req.keep_alive
                     && (req.body == http1::BodyKind::None || buffered_body.is_some());
-                if send_script_response(&mut cio, &batch.message, keep_alive)
-                    .await
-                    .is_ok()
+                if send_script_response(
+                    &mut cio,
+                    &batch.message,
+                    keep_alive,
+                    req.method.eq_ignore_ascii_case("HEAD"),
+                )
+                .await
+                .is_ok()
                 {
                     let _ = cio.stream.flush().await;
                 }
@@ -2181,7 +2217,7 @@ where
     }
     up.stream.flush().await?;
 
-    let head = tokio::time::timeout(Duration::from_secs(30), async {
+    let mut head = tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             let head = http1::read_response_head(up).await?;
             if !(100..200).contains(&head.status) || head.status == 101 {
@@ -2310,7 +2346,7 @@ where
     };
     // 事件流必须逐块转发：把 SSE 正文缓冲到连接结束，等于让客户端到最后才
     // 收到第一条消息（只加响应头的脚本也会命中这条路径）。
-    let event_stream = ctype.contains("text/event-stream");
+    let event_stream = is_streaming_content_type(&ctype);
     // 206 的正文与 Content-Range 绑定：改字节数会让分段/续传拼错，
     // 只保留原始字节，头脚本仍可跑。
     let partial_content = head.status == 206;
@@ -2350,7 +2386,7 @@ where
         // 正文不进脚本，但「只改头」的响应脚本仍要跑：它不依赖正文，
         // 跳过会让二进制/超限响应整条规则失效。依赖正文的脚本由 body_known=false 过滤。
         if scripts_for_url && !script_disabled_resp {
-            state
+            if let Some(status) = state
                 .run_response_header_scripts(
                     &script_url,
                     &req.method,
@@ -2359,7 +2395,10 @@ where
                     req,
                     buffered_body,
                 )
-                .await;
+                .await
+            {
+                head.status = status;
+            }
         }
         let mut h = resp_headers.clone();
         match framing {
@@ -2427,7 +2466,7 @@ where
         if exceeded {
             // 超过改写上限：正文不进脚本，但「只改头」的响应脚本仍要跑。
             if scripts_for_url && !script_disabled_resp {
-                state
+                if let Some(status) = state
                     .run_response_header_scripts(
                         &script_url,
                         &req.method,
@@ -2436,7 +2475,10 @@ where
                         req,
                         buffered_body,
                     )
-                    .await;
+                    .await
+                {
+                    head.status = status;
+                }
             }
             // 原样透传剩余字节，保持原始组帧
             let mut h = resp_headers.clone();
@@ -3142,5 +3184,62 @@ mod header_merge_tests {
         let scripted = h(&[("Content-Type", "text/html")]);
         let out = merge_script_headers(&original, &scripted);
         assert!(!out.iter().any(|(k, _)| k == "X-Powered-By"));
+    }
+}
+
+
+#[cfg(test)]
+mod local_response_tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, duplex};
+
+    fn msg(status: u16, body: &[u8]) -> ScriptMessage {
+        let mut m = ScriptMessage {
+            status,
+            ..Default::default()
+        };
+        m.set_body_bytes(body.to_vec());
+        m
+    }
+
+    async fn send_and_read(msg: &ScriptMessage, keep_alive: bool, is_head: bool) -> Vec<u8> {
+        let (client, mut peer) = duplex(8192);
+        let mut cio = http1::Buffered::new(client);
+        send_script_response(&mut cio, msg, keep_alive, is_head)
+            .await
+            .expect("本地响应应写入成功");
+        drop(cio);
+        let mut out = Vec::new();
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_millis(200),
+            peer.read_to_end(&mut out),
+        )
+        .await;
+        out
+    }
+
+    #[tokio::test]
+    async fn head_local_response_has_no_body() {
+        let out = send_and_read(&msg(200, b"hello"), true, true).await;
+        let text = String::from_utf8_lossy(&out);
+        assert!(text.starts_with("HTTP/1.1 200 OK"), "{text}");
+        assert!(!text.contains("\r\n\r\nhello"), "HEAD 不应发送正文: {text}");
+    }
+
+    #[tokio::test]
+    async fn no_content_local_response_drops_body_and_length() {
+        let out = send_and_read(&msg(204, b"hello"), true, false).await;
+        let text = String::from_utf8_lossy(&out);
+        assert!(text.starts_with("HTTP/1.1 204 No Content"), "{text}");
+        assert!(!text.to_ascii_lowercase().contains("content-length"), "{text}");
+        assert!(!text.contains("hello"), "204 不应带正文: {text}");
+    }
+
+    #[tokio::test]
+    async fn local_response_keeps_body_boundary_for_next_request() {
+        let out = send_and_read(&msg(200, b"hello"), true, false).await;
+        let text = String::from_utf8_lossy(&out);
+        assert!(text.contains("Content-Length: 5"), "{text}");
+        assert!(text.ends_with("hello"), "正文必须完整且只出现一次: {text}");
     }
 }
