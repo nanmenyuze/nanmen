@@ -592,10 +592,6 @@ impl ScriptEngine {
             let Some(cond) = rule.cond.as_ref() else {
                 return true;
             };
-            // 响应还没到：依赖状态码/响应头的条件一律未知，不能按默认值判成不命中。
-            if cond.depends_on_response() {
-                return true;
-            }
             let ctx = crate::mitm::loon::LoonMatch {
                 url,
                 method,
@@ -603,9 +599,11 @@ impl ScriptEngine {
                 request_body,
                 ..Default::default()
             };
-            // 只有「确定不命中」才算排除；未知（依赖响应侧）仍按需要正文处理。
+            // 响应还没到：三值求值，请求侧条件按实际值，响应侧条件未知。
+            // 只有「确定不命中」才算排除——`method == POST && $status == 200`
+            // 在 GET 上应直接排除，而不是因为引用了状态码就被当成可能命中。
             !matches!(
-                cond.matches_available(&ctx, request_body_known, false),
+                cond.matches_before_response(&ctx, request_body_known),
                 Some(false)
             )
         })

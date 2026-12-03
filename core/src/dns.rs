@@ -102,6 +102,13 @@ impl Cache {
             dirty: false,
         }
     }
+    /// 作废单条缓存（规则变更后旧答案不再可信时使用）。
+    fn remove(&mut self, key: &str) {
+        if self.map.remove(key).is_some() {
+            self.dirty = true;
+        }
+    }
+
     /// 返回 (应答, 是否过期条目)。过期条目在窗口内保留，供后台刷新。
     fn get(&mut self, key: &str, id: u16) -> Option<(Vec<u8>, bool)> {
         let now = Instant::now();
@@ -1037,6 +1044,15 @@ impl DnsEngine {
                 logging::warn("dns", format!("rebind 防护拦截(直连解析) {}", key));
                 continue;
             }
+            // Fake-IP 直连同样要查 CNAME 链：查询名正常、链上目标命中拦截时
+            // 不能给出可拨号地址，否则 TCP/UDP 直连会绕过 DNS 拦截。
+            if let Some((target, _meta)) = blocked_cname_target(&resp, &filter, *qtype) {
+                logging::info(
+                    "dns",
+                    format!("CNAME 伪装拦截(直连解析) {} -> {}", key, target),
+                );
+                continue;
+            }
             let Ok(rmsg) = Message::from_vec(&resp) else {
                 continue;
             };
@@ -1146,7 +1162,32 @@ impl DnsEngine {
                 .and_then(|c| c.get(&key).cloned())
                 .filter(|(_, exp)| *exp > Instant::now());
             let resp = match cached {
-                Some((resp, _)) => resp,
+                // 缓存放的是上一次的整包，ID/问题段/请求标志都属于旧请求。
+                // 直接原样回发会让客户端按 ID 不匹配丢弃第二个应答，
+                // 内核却已计入拦截。这里按当前请求重建外壳，只复用答案体。
+                Some((resp, _)) => match Message::from_vec(&resp) {
+                    Ok(old) => {
+                        let mut fresh = Message::new();
+                        fresh
+                            .set_id(req.id())
+                            .set_message_type(MessageType::Response)
+                            .set_op_code(req.op_code())
+                            .set_recursion_desired(req.recursion_desired())
+                            .set_recursion_available(true)
+                            .set_response_code(old.response_code());
+                        for q in req.queries() {
+                            fresh.add_query(q.clone());
+                        }
+                        for ans in old.answers() {
+                            fresh.add_answer(ans.clone());
+                        }
+                        for ns in old.name_servers() {
+                            fresh.add_name_server(ns.clone());
+                        }
+                        fresh.to_vec().unwrap_or(resp)
+                    }
+                    Err(_) => resp,
+                },
                 None => {
                     let resp = self.blocked_response(&req, qtype);
                     if let Ok(mut c) = self.blocked_cache.lock() {
@@ -1278,7 +1319,24 @@ impl DnsEngine {
         }
 
         self.stats.dns_cache_lookups.fetch_add(1, Ordering::Relaxed);
-        let cached = self.cache.lock().ok().and_then(|mut c| c.get(&key, id));
+        let mut cached = self.cache.lock().ok().and_then(|mut c| c.get(&key, id));
+        // 旧规则下写入的缓存可能包含现在已被拦截的 CNAME 目标。
+        // 放行前用当前规则复查答案链，命中就作废该键、重新解析，
+        // 不能让旧地址在规则热加载后继续生效。
+        let cached_blocked = cached
+            .as_ref()
+            .and_then(|(resp, _)| blocked_cname_target(resp, &filter, qtype));
+        if let Some((target, _meta)) = cached_blocked {
+            logging::info(
+                "dns",
+                format!("CNAME 伪装拦截(缓存复查) {} -> {}", qname, target),
+            );
+            self.stats.dns_cname_blocked.fetch_add(1, Ordering::Relaxed);
+            if let Ok(mut c) = self.cache.lock() {
+                c.remove(&key);
+            }
+            cached = None;
+        }
         let cache_hit_now = cached.as_ref().map(|(_, stale)| !*stale).unwrap_or(false);
         self.stats.hits.record_cache_lookup(cache_hit_now);
         if let Some((cached, stale)) = cached {
@@ -1601,6 +1659,11 @@ impl DnsEngine {
                         "dns",
                         format!("CNAME 伪装拦截(刷新) {} -> {}", qname2, target),
                     );
+                    // 刷新已确认该键命中拦截：立即作废旧地址，
+                    // 下一次查询不能继续拿刷新前的缓存放行。
+                    if let Ok(mut c) = engine.cache.lock() {
+                        c.remove(&key2);
+                    }
                 } else {
                     engine.cache_and_reverse(&key2, &qname2, &r);
                 }

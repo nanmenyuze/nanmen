@@ -156,6 +156,7 @@ async fn spawn_origin() -> (u16, Arc<rcgen::KeyPair>) {
                             (200, "application/json", http1::gzip_encode(plain).unwrap())
                         }
                         "/plain" | "/early-hints" => (200, "text/plain", b"hello".to_vec()),
+                        "/bin204" => (200, "application/octet-stream", b"\x00\xff\x01ab".to_vec()),
                         "/noclen" => (200, "text/plain", b"hello".to_vec()),
                         "/echo" => (200, "application/json", req.body.clone()),
                         "/big" => (200, "text/plain", vec![b'x'; 3 * 1024 * 1024]),
@@ -1059,6 +1060,47 @@ async fn mitm_h2_grpc_reject_uses_trailers() {
     assert_eq!(trailers.get("grpc-status").unwrap(), "7");
     assert_eq!(stats.mitm_conns.load(Ordering::Relaxed), 1);
     assert_eq!(stats.mitm_rejected.load(Ordering::Relaxed), 1);
+    let _ = std::fs::remove_file(&ca_path);
+}
+
+/// 4.4.5：未命中的正文规则不能挡掉纯头脚本；脚本把状态改成 204 后
+/// 二进制响应也必须只发头，不能带原正文与 Content-Length。
+#[tokio::test]
+async fn h1_header_only_script_turns_binary_response_into_bodyless_204() {
+    let ca_path = tmp_ca("e2e_h1_204_bodyless.pem");
+    let (port, _key) = spawn_origin().await;
+    let cfg = MitmConfig {
+        enabled: true,
+        ca_file: ca_path.clone(),
+        hostnames: vec!["api.test.local".into()],
+        // 这条正文规则的替换串在响应里不存在，等于「条件明确为假」。
+        rules: vec![rule(
+            r"^https://api\.test\.local/bin204$",
+            "body",
+            "never-present",
+            "x",
+        )],
+        scripts: vec![ScriptRuleConf {
+            phase: "response".into(),
+            pattern: r"^https://api\.test\.local/bin204$".into(),
+            source: "$done({status:204});".into(),
+            ..Default::default()
+        }],
+        upstream_insecure: true,
+        ..Default::default()
+    };
+    let mut tls = start_h1_mitm(&ca_path, port, cfg).await;
+    let (status, body, headers) =
+        client_request_headers(&mut tls, "GET", "/bin204", &[], None).await;
+    assert_eq!(status, 204);
+    assert!(body.is_empty(), "204 不得带正文，实际 {} 字节", body.len());
+    assert!(
+        !headers
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case("content-length")),
+        "204 不得带 Content-Length: {:?}",
+        headers
+    );
     let _ = std::fs::remove_file(&ca_path);
 }
 
@@ -3115,6 +3157,81 @@ async fn h1_chunked_body_rewrite_does_not_leak_into_next_request() {
             .unwrap_or(0);
         assert_eq!(len2, 0, "GET 不该带回上一条的正文");
         assert_eq!(io.read_n(len2).await.unwrap(), b"");
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn h1_request_body_preview_keeps_framing_and_next_request_clean() {
+    // 回归：预览只给规则读正文，不能改变实际转发的组帧，也不能让正文残留到下一请求。
+    // 定长 POST 后同连接 GET 必须干净；chunked POST 必须仍以 chunked 组帧上传。
+    fn config(ca: &str, host: &str) -> MitmConfig {
+        let host_pattern = regex::escape(host);
+        MitmConfig {
+            body_limit: 4096,
+            loon_rewrites: vec![format!(
+                r#"response if ${{url}} ~= /^https:\/\/{host_pattern}\/echo$/ && ${{request.body}} ~= /hello/ then response.header.add("X-Rb", "1")"#
+            )],
+            ..rule_context_config(ca, host)
+        }
+    }
+
+    let (p1, _) = spawn_origin().await;
+    let ca = tmp_ca("h1_preview_framing.pem");
+    let h1 = start_h1_mitm(&ca, p1, config(&ca, "api.test.local")).await;
+    let mut io = Buffered::new(h1);
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        // 定长 POST：响应条件需要正文，触发预览。
+        io.stream
+            .write_all(b"POST /echo HTTP/1.1\r\nHost: api.test.local\r\nContent-Length: 5\r\n\r\nhello")
+            .await
+            .unwrap();
+        io.stream.flush().await.unwrap();
+        eprintln!("[dbg] fixed POST sent");
+        let head = http1::read_response_head(&mut io).await.unwrap();
+        eprintln!("[dbg] fixed POST resp {}", head.status);
+        assert_eq!(head.status, 200);
+        assert_eq!(
+            http1::get_header(&head.headers, "x-rb"),
+            Some("1"),
+            "响应条件应读到预览的请求正文"
+        );
+        let len: usize = http1::get_header(&head.headers, "content-length")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
+        assert_eq!(io.read_n(len).await.unwrap(), b"hello");
+
+        // 同连接 GET：定长正文不能串进这一条。
+        io.stream
+            .write_all(b"GET /echo HTTP/1.1\r\nHost: api.test.local\r\n\r\n")
+            .await
+            .unwrap();
+        io.stream.flush().await.unwrap();
+        eprintln!("[dbg] GET sent");
+        let head2 = http1::read_response_head(&mut io).await.unwrap();
+        eprintln!("[dbg] GET resp {}", head2.status);
+        assert_eq!(head2.status, 200, "定长 POST 后同连接 GET 必须正常");
+        let len2: usize = http1::get_header(&head2.headers, "content-length")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
+        assert_eq!(len2, 0, "GET 不该带回上一条的正文");
+
+        // 分块 POST：预览后必须仍按 chunked 组帧转发，源站才能解析并回包。
+        io.stream
+            .write_all(b"POST /echo HTTP/1.1\r\nHost: api.test.local\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n")
+            .await
+            .unwrap();
+        io.stream.flush().await.unwrap();
+        eprintln!("[dbg] chunked POST sent");
+        let head3 = http1::read_response_head(&mut io).await.unwrap();
+        eprintln!("[dbg] chunked POST resp {}", head3.status);
+        assert_eq!(head3.status, 200, "chunked POST 必须收到响应");
+        assert_eq!(http1::get_header(&head3.headers, "x-rb"), Some("1"));
+        let len3: usize = http1::get_header(&head3.headers, "content-length")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
+        assert_eq!(io.read_n(len3).await.unwrap(), b"hello");
     })
     .await
     .unwrap();

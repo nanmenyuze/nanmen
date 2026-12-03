@@ -817,13 +817,25 @@ pub fn gzip_encode(body: &[u8]) -> io::Result<Vec<u8>> {
 }
 
 pub fn serialize_response(status: u16, reason: &str, headers: &Headers, body: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(256 + body.len());
+    // 兜底：204/205/304 不得带正文。即使某个分支漏了状态码判断，
+    // 这里也不会把正文和长度头写出去（RFC 9110 §8.6 / §15.3.5）。
+    let bodyless = crate::mitm::h1_bodyless(status);
+    let mut out = Vec::with_capacity(256 + if bodyless { 0 } else { body.len() });
     out.extend_from_slice(format!("HTTP/1.1 {} {}\r\n", status, reason).as_bytes());
     for (k, v) in headers {
+        if bodyless
+            && (k.eq_ignore_ascii_case("content-length")
+                || k.eq_ignore_ascii_case("transfer-encoding")
+                || k.eq_ignore_ascii_case("content-encoding"))
+        {
+            continue;
+        }
         out.extend_from_slice(format!("{}: {}\r\n", k, v).as_bytes());
     }
     out.extend_from_slice(b"\r\n");
-    out.extend_from_slice(body);
+    if !bodyless {
+        out.extend_from_slice(body);
+    }
     out
 }
 

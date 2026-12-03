@@ -439,8 +439,11 @@ internal object RuleContentGuard {
             val dollar = line.indexOf('$')
             if (dollar >= 0) {
                 val mods = line.substring(dollar + 1)
-                val important = mods.split(',').any { it.trim() == "important" }
-                if (!line.startsWith("@@") && !important) continue
+                // $important 只提升优先级：若同一行还有 third-party/document 等
+                // DNS 无法判断的条件，内核会整条跳过，这里必须同样不计。
+                val parts = mods.split(',').map { it.trim() }.filter { it.isNotEmpty() }
+                val importantOnly = parts.isNotEmpty() && parts.all { it == "important" }
+                if (!line.startsWith("@@") && !importantOnly) continue
             }
             var probe = line.substringBefore('$')
             probe = probe.removePrefix("@@").trimStart('|').trimEnd('|')
@@ -675,10 +678,12 @@ internal object DnsRuleContent {
             if (!line.startsWith('/')) {
                 val dollar = line.indexOf('$')
                 if (dollar >= 0) {
-                    // @@ 例外与 $important 内核认；其它 $ 条件 DNS 层无法判断，跳过。
+                    // @@ 例外与「仅 $important」内核认；带其它 $ 条件 DNS 层无法判断，
+                    // 内核整条跳过，这里也必须不计。
                     val mods = line.substring(dollar + 1)
-                    val important = mods.split(',').any { it.trim() == "important" }
-                    if (line.startsWith("@@") || important) {
+                    val parts = mods.split(',').map { it.trim() }.filter { it.isNotEmpty() }
+                    val importantOnly = parts.isNotEmpty() && parts.all { it == "important" }
+                    if (line.startsWith("@@") || importantOnly) {
                         if (strip(line.substring(0, dollar)).isNotEmpty()) n++
                     }
                     continue

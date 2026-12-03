@@ -34,7 +34,7 @@ use jni::sys::{jboolean, jint, jlong, jstring};
 use jni::JNIEnv;
 use once_cell::sync::Lazy;
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -53,6 +53,7 @@ fn stop_engine() {
         Err(p) => p.into_inner(),
     };
     if let Some(engine) = guard.take() {
+        ENGINE_SESSION.fetch_add(1, Ordering::Relaxed);
         logging::info("core", "正在停止：通知协议栈释放 TUN");
         engine.shutdown.store(true, Ordering::Relaxed);
         engine
@@ -485,6 +486,7 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeStart<'local>(
             ctx: ctx.clone(),
         });
         *ENGINE_STATS.lock().unwrap_or_else(|p| p.into_inner()) = stats;
+        ENGINE_SESSION.fetch_add(1, Ordering::Relaxed);
         logging::info("core", "服务已启动");
         true
     }));
@@ -1032,8 +1034,13 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeSelectNode<'local>(
 /// 规则热重载（sing-box serviceReload 同款）：只换过滤/分流引擎，TUN 与连接不中断。
 /// 同一份配置在短时间内的重复应用（保存动作触发的两次热重载）只解析一次。
 /// 规则集内容未变时还会命中 `ruleset::load_shared` 的进程内缓存。
-static LAST_RELOAD: std::sync::Mutex<Option<(u64, std::time::Instant)>> =
+static LAST_RELOAD: std::sync::Mutex<Option<(u64, std::time::Instant, u64)>> =
     std::sync::Mutex::new(None);
+
+/// 内核会话代际：每次启动/停止自增。
+/// 热重载去重必须绑定会话——否则「应用 A → 重启启用 B → 2 秒内再提交 A」
+/// 会命中上一会话的记录，返回成功但内核仍跑 B。
+static ENGINE_SESSION: AtomicU64 = AtomicU64::new(0);
 
 #[no_mangle]
 pub extern "system" fn Java_com_namu_dns_NativeCore_nativeReloadRules<'local>(
@@ -1053,14 +1060,25 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeReloadRules<'local>(
             json.hash(&mut h);
             h.finish()
         };
-        if let Ok(last) = LAST_RELOAD.lock() {
-            if let Some((d, at)) = last.as_ref() {
-                if *d == digest && at.elapsed() < std::time::Duration::from_millis(2000) {
-                    logging::info(
-                        "core",
-                        "热重载合并：同一配置在 2 秒内重复提交，复用上次应用结果",
-                    );
-                    return 1;
+        let session = ENGINE_SESSION.load(Ordering::Relaxed);
+        // 先确认内核确实在运行：停止后提交不能复用「上次应用结果」。
+        let running = ENGINE
+            .lock()
+            .map(|g| g.is_some())
+            .unwrap_or_else(|p| p.into_inner().is_some());
+        if running {
+            if let Ok(last) = LAST_RELOAD.lock() {
+                if let Some((d, at, s)) = last.as_ref() {
+                    if *d == digest
+                        && *s == session
+                        && at.elapsed() < std::time::Duration::from_millis(2000)
+                    {
+                        logging::info(
+                            "core",
+                            "热重载合并：同一会话、同一配置在 2 秒内重复提交，复用上次应用结果",
+                        );
+                        return 1;
+                    }
                 }
             }
         }
@@ -1228,7 +1246,7 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeReloadRules<'local>(
             *c = cfg;
         }
         if let Ok(mut last) = LAST_RELOAD.lock() {
-            *last = Some((digest, std::time::Instant::now()));
+            *last = Some((digest, std::time::Instant::now(), session));
         }
         logging::info("core", "配置热重载完成，TUN 保持运行");
         1
@@ -1592,13 +1610,13 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeVersion<'local>(
     mut env: JNIEnv<'local>,
     _class: JClass<'local>,
 ) -> jstring {
-    to_jstring(&mut env, "1.18.4".into())
+    to_jstring(&mut env, "1.18.5".into())
 }
 
 /// 给发布产物做独立校验用：即使 JNI 入口被裁剪，`llvm-strings` 仍能在
 /// libnanmen_core.so 里读到 `nanmen_core-1.18.2`，不必只信清单文件。
 #[no_mangle]
-pub static NAMU_CORE_VERSION: [u8; 18] = *b"nanmen_core-1.18.4";
+pub static NAMU_CORE_VERSION: [u8; 18] = *b"nanmen_core-1.18.5";
 
 #[cfg(test)]
 mod rule_test_transport_tests {

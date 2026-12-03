@@ -1026,26 +1026,8 @@ async fn handle_stream(
     let method = http::Method::from_bytes(rh.method.as_bytes())
         .map_err(|e| format!("h2 请求方法非法: {}", e))?;
 
-    // 请求体动作可能改了 Content-Type/Content-Length，必须在读取后再构造上游请求头。
-    let mut builder = Request::builder()
-        .method(method)
-        .uri(uri)
-        .version(Version::HTTP_2);
-    for (name, value) in headers.iter() {
-        if is_hop_by_hop(name.as_str()) || name == http::header::HOST {
-            continue;
-        }
-        if name == http::header::ACCEPT_ENCODING {
-            // 剥掉解不了的 br/zstd，让上游回 gzip/deflate，正文可进改写。
-            let stripped = super::http1::strip_unsupported_accept_encoding(
-                value.to_str().unwrap_or(""),
-            );
-            builder = builder.header(name, stripped);
-            continue;
-        }
-        builder = builder.header(name, value);
-    }
-    // 缓存校验头：在最终上游请求（含脚本改头结果）上统一判定。
+    // 缓存校验头：必须在构造最终上游请求之前处理。
+    // 旧顺序是先按 headers 建好 builder 再删，源站仍收到旧校验头，304 照样命中。
     // 规则/脚本明确不可能改写正文时保留 304；只要可能拿正文，才绕开缓存校验。
     let final_request_headers: Vec<(String, String)> = headers
         .iter()
@@ -1068,6 +1050,27 @@ async fn handle_stream(
     if has_body_rewrite {
         headers.remove("if-none-match");
         headers.remove("if-modified-since");
+    }
+
+    // 请求体动作可能改了 Content-Type/Content-Length，必须在读取后再构造上游请求头；
+    // 校验头已在上一步删掉，这里遍历到的就是真正发给源站的最终头。
+    let mut builder = Request::builder()
+        .method(method)
+        .uri(uri)
+        .version(Version::HTTP_2);
+    for (name, value) in headers.iter() {
+        if is_hop_by_hop(name.as_str()) || name == http::header::HOST {
+            continue;
+        }
+        if name == http::header::ACCEPT_ENCODING {
+            // 剥掉解不了的 br/zstd，让上游回 gzip/deflate，正文可进改写。
+            let stripped = super::http1::strip_unsupported_accept_encoding(
+                value.to_str().unwrap_or(""),
+            );
+            builder = builder.header(name, stripped);
+            continue;
+        }
+        builder = builder.header(name, value);
     }
 
     let out_req = builder
@@ -1227,7 +1230,10 @@ async fn handle_stream(
         conn_id,
         ctx,
         &trace,
-        upload_task.is_some(),
+        // 「还在上传」只能用实际完成状态：任务对象在 join 后仍留在 Option 里，
+        // 用 is_some() 会把「源站已收齐上传才响应」的普通 POST 误判成双向流，
+        // 二进制响应脚本因此被跳过。
+        !upload_done,
     )
     .await;
     // 响应已结束（客户端可能还在上传）：停止继续向已结束的请求流写数据。
@@ -1458,9 +1464,7 @@ async fn copy_response(
             }
             headers = header_map(hs);
         }
-        let head = response_head(status, &headers)?;
-        let mut send = responder.send(head, false)?;
-        stream_response_body(body, &mut send).await?;
+        send_final(responder, status, &headers, is_head, None, Some(body), None).await?;
         return Ok(());
     };
     let limit = limit.min(super::BODY_PASSTHROUGH_LIMIT);
@@ -1507,10 +1511,16 @@ async fn copy_response(
             }
             headers = header_map(hs);
         }
-        let head = response_head(status, &headers)?;
-        let mut send = responder.send(head, false)?;
-        send_chunked(&mut send, Bytes::from(raw)).await?;
-        stream_response_body(body, &mut send).await?;
+        send_final(
+            responder,
+            status,
+            &headers,
+            is_head,
+            Some(Bytes::from(raw)),
+            Some(body),
+            None,
+        )
+        .await?;
         return Ok(());
     }
 
@@ -1535,9 +1545,16 @@ async fn copy_response(
                     request_body_for_rules,
                 )
                 .await;
-                let head = response_head(status, &headers)?;
-                let mut send = responder.send(head, false)?;
-                send_buffered(&mut send, Bytes::from(raw), trailers).await?;
+                send_final(
+                    responder,
+                    status,
+                    &headers,
+                    is_head,
+                    Some(Bytes::from(raw)),
+                    None,
+                    trailers,
+                )
+                .await?;
                 return Ok(());
             }
         }
@@ -1564,9 +1581,16 @@ async fn copy_response(
                     request_body_for_rules,
                 )
                 .await;
-                let head = response_head(status, &headers)?;
-                let mut send = responder.send(head, false)?;
-                send_buffered(&mut send, Bytes::from(raw), trailers).await?;
+                send_final(
+                    responder,
+                    status,
+                    &headers,
+                    is_head,
+                    Some(Bytes::from(raw)),
+                    None,
+                    trailers,
+                )
+                .await?;
                 return Ok(());
             }
         };
@@ -1586,9 +1610,16 @@ async fn copy_response(
                 request_body_for_rules,
             )
             .await;
-            let head = response_head(status, &headers)?;
-            let mut send = responder.send(head, false)?;
-            send_buffered(&mut send, Bytes::from(raw), trailers).await?;
+            send_final(
+                responder,
+                status,
+                &headers,
+                is_head,
+                Some(Bytes::from(raw)),
+                None,
+                trailers,
+            )
+            .await?;
             return Ok(());
         }
         if defer_until_body {
@@ -1616,9 +1647,16 @@ async fn copy_response(
                 request_body_for_rules,
             )
             .await;
-            let head = response_head(status, &headers)?;
-            let mut send = responder.send(head, false)?;
-            send_buffered(&mut send, Bytes::from(raw), trailers).await?;
+            send_final(
+                responder,
+                status,
+                &headers,
+                is_head,
+                Some(Bytes::from(raw)),
+                None,
+                trailers,
+            )
+            .await?;
             return Ok(());
         };
         (new_body, changed, false)
@@ -1753,9 +1791,16 @@ async fn copy_response(
     }
     if !changed {
         drop(rewrite_permit);
-        let head = response_head(status_out, &parts.headers)?;
-        let mut send = responder.send(head, false)?;
-        send_buffered(&mut send, Bytes::from(raw), trailers).await?;
+        send_final(
+            responder,
+            status_out,
+            &parts.headers,
+            is_head,
+            Some(Bytes::from(raw)),
+            None,
+            trailers,
+        )
+        .await?;
         return Ok(());
     }
 
@@ -1905,9 +1950,19 @@ fn header_str<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
 }
 
 fn response_head(status: http::StatusCode, headers: &HeaderMap) -> Result<Response<()>, String> {
+    // RFC 9110：204/304 不得带正文，长度/分块/编码头必须一并去掉，
+    // 否则客户端会等一个永远不会来的正文（或把下一帧当正文）。
+    let bodyless = super::h1_bodyless(status.as_u16());
     let mut builder = Response::builder().status(status).version(Version::HTTP_2);
     for (name, value) in headers.iter() {
         if is_hop_by_hop(name.as_str()) {
+            continue;
+        }
+        if bodyless
+            && (name.as_str().eq_ignore_ascii_case("content-length")
+                || name.as_str().eq_ignore_ascii_case("transfer-encoding")
+                || name.as_str().eq_ignore_ascii_case("content-encoding"))
+        {
             continue;
         }
         builder = builder.header(name, value);
@@ -2014,6 +2069,41 @@ async fn drain(mut body: RecvStream) {
     while let Some(Ok(chunk)) = body.data().await {
         let len = chunk.len();
         let _ = body.flow_control().release_capacity(len);
+    }
+}
+
+/// 应用最终状态码后统一决定组帧。
+/// 204/205/304 与 HEAD 一律不带正文：已收的字节丢弃、未读完的上游数据排空，
+/// 下游立即 END_STREAM。否则「直通 + 只改头脚本把状态改成 204」会发出
+/// 204 + Content-Length: 3 + 3 字节正文，客户端按 RFC 解析即错位。
+async fn send_final(
+    responder: &mut Responder,
+    status: http::StatusCode,
+    headers: &HeaderMap,
+    is_head: bool,
+    buffered: Option<Bytes>,
+    body: Option<RecvStream>,
+    trailers: Option<HeaderMap>,
+) -> Result<(), String> {
+    let head = response_head(status, headers)?;
+    if is_head || super::h1_bodyless(status.as_u16()) {
+        if let Some(body) = body {
+            drain(body).await;
+        }
+        responder.send(head, true)?;
+        return Ok(());
+    }
+    let mut send = responder.send(head, false)?;
+    match body {
+        Some(body) => {
+            if let Some(buffered) = buffered {
+                if !buffered.is_empty() {
+                    send_chunked(&mut send, buffered).await?;
+                }
+            }
+            stream_response_body(body, &mut send).await
+        }
+        None => send_buffered(&mut send, buffered.unwrap_or_default(), trailers).await,
     }
 }
 

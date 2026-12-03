@@ -298,6 +298,65 @@ impl LoonCond {
         }
     }
 
+    /// 响应未到达时的三值求值：请求侧条件按实际值，响应侧条件一律未知。
+    /// 与 `depends_on_response` 的整体短路不同：`method == "POST" && $status == 200`
+    /// 在 GET 上应判「确定不命中」，而不是因为引用了状态码就当成可能命中。
+    pub(crate) fn matches_before_response(
+        &self,
+        ctx: &LoonMatch<'_>,
+        request_body_known: bool,
+    ) -> Option<bool> {
+        match self {
+            Self::StatusEq(_)
+            | Self::StatusNe(_)
+            | Self::ResponseHeaderEq { .. }
+            | Self::ResponseHeaderRegex { .. } => None,
+            Self::BodyRegex { response, .. } => {
+                if *response {
+                    None
+                } else if request_body_known {
+                    Some(self.matches_ctx(ctx))
+                } else {
+                    None
+                }
+            }
+            Self::And(children) => {
+                let mut unknown = false;
+                for child in children {
+                    match child.matches_before_response(ctx, request_body_known) {
+                        Some(false) => return Some(false),
+                        None => unknown = true,
+                        Some(true) => {}
+                    }
+                }
+                if unknown {
+                    None
+                } else {
+                    Some(true)
+                }
+            }
+            Self::Or(children) => {
+                let mut unknown = false;
+                for child in children {
+                    match child.matches_before_response(ctx, request_body_known) {
+                        Some(true) => return Some(true),
+                        None => unknown = true,
+                        Some(false) => {}
+                    }
+                }
+                if unknown {
+                    None
+                } else {
+                    Some(false)
+                }
+            }
+            Self::Not(child) => child
+                .matches_before_response(ctx, request_body_known)
+                .map(|value| !value),
+            _ => Some(self.matches_ctx(ctx)),
+        }
+    }
+
     pub(crate) fn needs_response_body(&self) -> bool {
         match self {
             Self::BodyRegex { response, .. } => *response,

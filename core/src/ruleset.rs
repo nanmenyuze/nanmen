@@ -422,8 +422,10 @@ pub fn load_shared(
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
         .map(|d| d.as_nanos())
         .unwrap_or(0);
+    // 缓存键必须绑定来源身份（source_id/类型），否则同一份文件换绑来源后
+    // 会命中旧条目、把旧 source_id 带回给规则诊断。
     let key = format!(
-        "{}\u{0}{}\u{0}{}\u{0}{}\u{0}{}\u{0}{}\u{0}{}\u{0}{}",
+        "{}\u{0}{}\u{0}{}\u{0}{}\u{0}{}\u{0}{}\u{0}{}\u{0}{}\u{0}{}\u{0}{}",
         path,
         stamp,
         domain_set as u8,
@@ -433,14 +435,23 @@ pub fn load_shared(
         no_resolve as u8,
         base_meta
             .map(|m| format!("{}:{}", m.source_name, m.order))
-            .unwrap_or_default()
+            .unwrap_or_default(),
+        base_meta.map(|m| m.source_id.as_str()).unwrap_or(""),
+        base_meta.map(|m| m.source_type.as_str()).unwrap_or("")
     );
     if let Ok(cache) = cache().lock() {
         if let Some(hit) = cache.get(&key) {
-            return hit.clone();
+            // 命中缓存也按本次调用重新绑定来源身份与排序槽位：
+            // 规则内容来自缓存，来源归属永远以当前加载参数为准。
+            return rebind(hit.clone(), action, source, base_meta, slot);
         }
     }
     let report = load(path, domain_set, action, source, base_meta, slot, no_resolve);
+    if report.format == "missing" {
+        // 读取失败（权限/文件暂不可读）不写缓存：恢复可读后必须能重新加载，
+        // 不能一直返回 0 条。
+        return report;
+    }
     if let Ok(mut cache) = cache().lock() {
         // 一次热重载会读 10 个规则集，两次相邻重载（保存/回滚）解析的是同一批文件。
         // 旧实现容量 8 且按插入顺序淘汰，10 个规则集会互相挤出，第二次全部重读重解析。
@@ -449,6 +460,31 @@ pub fn load_shared(
             cache.clear();
         }
         cache.insert(key, report.clone());
+    }
+    report
+}
+
+/// 把缓存命中的解析结果重新绑定到本次调用的来源身份。
+fn rebind(
+    mut report: LoadReport,
+    action: &str,
+    source: Option<String>,
+    base_meta: Option<&RuleMeta>,
+    slot: i64,
+) -> LoadReport {
+    for (i, rule) in report.rules.iter_mut().enumerate() {
+        let order = slot
+            .saturating_mul(1_000_000)
+            .saturating_add(i as i64);
+        rule.action = action.to_string();
+        rule.source = source.clone();
+        rule.meta = Some(meta_for(
+            base_meta,
+            &rule.kind,
+            &rule.value,
+            action,
+            order,
+        ));
     }
     report
 }
@@ -544,6 +580,47 @@ fn file_name(path: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cache_rebinds_source_identity_on_reuse() {
+        let dir = std::env::temp_dir().join(format!("nm-ruleset-rebind-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("set.txt");
+        std::fs::write(&path, "a.example\nb.example\n").unwrap();
+        let p = path.to_str().unwrap();
+        let first = load_shared(p, false, "proxy", Some("mod_a".into()), None, 7, false);
+        assert_eq!(first.rules.len(), 2);
+        assert_eq!(first.rules[0].source.as_deref(), Some("mod_a"));
+        // 同一份文件换绑来源：命中缓存也必须按当前来源重建身份，
+        // 否则规则诊断会显示旧 source。
+        let second = load_shared(p, false, "proxy", Some("mod_b".into()), None, 7, false);
+        assert_eq!(second.rules.len(), 2);
+        assert_eq!(second.rules[0].source.as_deref(), Some("mod_b"));
+        assert_eq!(second.rules[1].source.as_deref(), Some("mod_b"));
+        assert_eq!(
+            second.rules[1].meta.as_ref().unwrap().order,
+            7_000_001,
+            "排序槽位按本次 slot 重新绑定"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn missing_file_is_not_cached() {
+        let dir = std::env::temp_dir().join(format!("nm-ruleset-miss-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("late.txt");
+        let p = path.to_str().unwrap();
+        let missing = load_shared(p, false, "proxy", Some("mod_a".into()), None, 3, false);
+        assert_eq!(missing.format, "missing");
+        assert!(missing.rules.is_empty());
+        // 文件变得可读后必须重新加载：读取失败的结果不能留在缓存里。
+        std::fs::write(&path, "one.example\n").unwrap();
+        let recovered = load_shared(p, false, "proxy", Some("mod_a".into()), None, 3, false);
+        assert_eq!(recovered.format, "text");
+        assert_eq!(recovered.rules.len(), 1, "恢复后应读到 1 条规则");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn surge_text_with_regex_comma_and_no_resolve() {

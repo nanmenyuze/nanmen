@@ -56,6 +56,15 @@ impl FilterMatch {
     }
 }
 
+/// 一条按顺序求值的分流规则（DNS 侧）。
+#[derive(Clone)]
+struct DnsOrderRule {
+    suffix: bool,
+    value: String,
+    block: bool,
+    meta: crate::hits::RuleIdentity,
+}
+
 /// 域名集合：精确匹配 + 后缀匹配（`||example.com^`、`.example.com`）
 #[derive(Default, Clone)]
 pub struct DomainSet {
@@ -135,6 +144,9 @@ pub struct FilterEngine {
     allow_meta: HashMap<String, crate::hits::RuleIdentity>,
     keyword_meta: Vec<crate::hits::RuleIdentity>,
     regex_meta: Vec<crate::hits::RuleIdentity>,
+    /// 分流规则（仅凭域名可判断的 DOMAIN / DOMAIN-SUFFIX）按配置顺序求值。
+    /// 顺序优先于集合优先级：精确 DIRECT 在前时不能被后面的后缀 REJECT 盖掉。
+    route_rules: Vec<DnsOrderRule>,
     /// 原始规则行 → 身份；模块聚合文件里的行靠它找回模块名。
     line_meta: HashMap<String, crate::hits::RuleIdentity>,
     current_meta: Option<crate::hits::RuleIdentity>,
@@ -497,9 +509,26 @@ impl FilterEngine {
         if !line.starts_with('/') {
             if let Some(i) = line.find('$') {
                 let mods = &line[i + 1..];
-                let important = mods.split(',').any(|m| m.trim() == "important");
+                let mut important = false;
+                let mut other_condition = false;
+                for m in mods.split(',') {
+                    let m = m.trim();
+                    if m.is_empty() {
+                        continue;
+                    }
+                    if m == "important" {
+                        important = true;
+                    } else {
+                        other_condition = true;
+                    }
+                }
                 if line.starts_with("@@") {
                     self.add_allow(&line[..i], &meta);
+                } else if other_condition {
+                    // $important 只提升优先级，不能把「还有 third-party/document 等
+                    // DNS 无法判断的条件」的规则变成无条件整域拦截。
+                    self.skipped += 1;
+                    self.skipped_conditional += 1;
                 } else if important {
                     self.add_important(&line[..i], &meta);
                 } else {
@@ -620,6 +649,44 @@ impl FilterEngine {
     ///
     /// 优先级用 `important`：手写的 REJECT 是明确指令，应该压过订阅广告源里
     /// 的 `@@` 例外，否则会出现「规则明明写了却拦不住」的困惑。
+    /// 分流规则入有序表：仅凭域名即可判断的 DOMAIN / DOMAIN-SUFFIX。
+    /// 求值时按配置顺序取首个命中，DIRECT 与 REJECT 的先后因此得以保留。
+    pub fn add_route_order(
+        &mut self,
+        kind: &str,
+        value: &str,
+        block: bool,
+        meta: Option<&RuleMeta>,
+    ) -> bool {
+        let k = kind.trim().to_ascii_uppercase();
+        let v = value.trim();
+        let suffix = match k.as_str() {
+            "DOMAIN" => false,
+            "DOMAIN-SUFFIX" => true,
+            _ => return false,
+        };
+        let d = if suffix {
+            v.trim_start_matches('.').to_ascii_lowercase()
+        } else {
+            normalize_domain(v)
+        };
+        if !valid_host(&d) {
+            return false;
+        }
+        let meta_id = match meta {
+            Some(m) => m.identity(),
+            None => crate::hits::RuleIdentity::config_fallback("route", kind, self.lines as i64),
+        };
+        self.route_rules.push(DnsOrderRule {
+            suffix,
+            value: d,
+            block,
+            meta: meta_id,
+        });
+        self.lines += 1;
+        true
+    }
+
     pub fn add_route_block(&mut self, kind: &str, value: &str, meta: Option<&RuleMeta>) -> bool {
         let k = kind.trim().to_ascii_uppercase();
         let v = value.trim();
@@ -730,6 +797,27 @@ impl FilterEngine {
         if domain.is_empty() {
             return none;
         }
+        // 分流规则按配置顺序优先：首个命中的 DIRECT/REJECT 决定结果。
+        for r in &self.route_rules {
+            let hit = if r.suffix {
+                domain == r.value
+                    || (domain.len() > r.value.len()
+                        && domain.ends_with(&r.value)
+                        && domain.as_bytes()[domain.len() - r.value.len() - 1] == b'.')
+            } else {
+                domain == r.value
+            };
+            if hit {
+                return FilterMatch {
+                    decision: if r.block {
+                        FilterDecision::Important
+                    } else {
+                        FilterDecision::Allow
+                    },
+                    meta: r.meta.clone(),
+                };
+            }
+        }
         if let Some(key) = self.important.lookup(&domain) {
             let meta = self
                 .important_meta
@@ -814,7 +902,14 @@ impl FilterEngine {
     }
 
     pub fn rule_count(&self) -> usize {
-        self.block.len() + self.allow.len()
+        // 来源计数必须覆盖所有真正参与拦截的集合：$important、关键词、正则
+        // 都不进 block/allow。旧口径下「只含 $important / DOMAIN-KEYWORD」
+        // 的文件会被计成 0 条，壳层再把这个 0 回写到界面。
+        self.block.len()
+            + self.allow.len()
+            + self.important.len()
+            + self.keywords.len()
+            + self.regexes.len()
     }
 }
 
@@ -2425,36 +2520,43 @@ pub fn build_filter(cfg: &Config) -> FilterEngine {
     // 它是分流语义（用户明确要求拦截），不是广告过滤。DNS-only 模式下连接层
     // 对所有非 DNS 连接直接直连，route 层没有机会拦截，只有 DNS 层能兜住。
     let mut route_blocked = 0usize;
+    // 分流规则按配置顺序求值：只对「仅凭域名即可判断」的 DOMAIN / DOMAIN-SUFFIX
+    // 保留 DIRECT 与 REJECT 的先后，同一个键先出现者生效。旧实现只抽 REJECT，
+    // 前面的精确 DIRECT 会被后面的后缀 REJECT 盖掉：分流返回 Direct，DNS 却 NXDOMAIN。
+    let mut decided: std::collections::HashMap<String, bool> = std::collections::HashMap::new();
     for rc in &cfg.rules {
-        if !action_is_block(&rc.action) {
+        let kind_upper = rc.kind.to_ascii_uppercase();
+        if kind_upper == "RULE-SET" || kind_upper == "DOMAIN-SET" {
+            // 模块规则集的 REJECT 不再额外生成一份无条件 DNS 拦截副本：
+            // 重复展开会绕过前面的 DIRECT 顺序，拦截语义交给规则本身求值。
             continue;
         }
-        let kind_upper = rc.kind.to_ascii_uppercase();
-        if (kind_upper == "RULE-SET" || kind_upper == "DOMAIN-SET") && rc.value.starts_with('/') {
-            // 规则集直读后，引用行的 value 是文件路径而不是域名，直接 add_route_block
-            // 什么也加不进去 —— DNS-only 模式下连接层没有机会拦，这些 REJECT 域名
-            // 就整个漏掉了。这里展开同一份文件（走 load_shared 缓存，与分流引擎共用
-            // 一次解析结果）只补 DNS 侧的拦截索引，分流匹配逻辑不受影响。
-            let slot = rc.meta.as_ref().map(|m| m.order).unwrap_or(0);
-            let report = crate::ruleset::load_shared(
-                &rc.value,
-                kind_upper == "DOMAIN-SET",
-                &rc.action,
-                rc.source.clone(),
-                rc.meta.as_ref(),
-                slot,
-                rc.no_resolve,
-            );
-            for erc in &report.rules {
-                if action_is_block(&erc.action)
-                    && filter.add_route_block(&erc.kind, &erc.value, erc.meta.as_ref())
-                {
-                    route_blocked += 1;
-                }
+        let is_block = action_is_block(&rc.action);
+        let is_direct = matches!(
+            Action::parse(rule_action_name(&rc.action)),
+            Action::Direct
+        );
+        if !is_block && !is_direct {
+            continue;
+        }
+        // 关键词/正则/通配仍按原口径并入拦截：它们没有「精确 vs 后缀」的
+        // 覆盖关系，不参与顺序决策。
+        if kind_upper != "DOMAIN" && kind_upper != "DOMAIN-SUFFIX" {
+            if is_block && filter.add_route_block(&rc.kind, &rc.value, rc.meta.as_ref()) {
+                route_blocked += 1;
             }
             continue;
         }
-        if filter.add_route_block(&rc.kind, &rc.value, rc.meta.as_ref()) {
+        let key = format!(
+            "{}|{}",
+            kind_upper,
+            rc.value.trim().trim_start_matches('.').to_ascii_lowercase()
+        );
+        if decided.contains_key(&key) {
+            continue;
+        }
+        decided.insert(key, is_block);
+        if filter.add_route_order(&rc.kind, &rc.value, is_block, rc.meta.as_ref()) {
             route_blocked += 1;
         }
     }
@@ -2517,6 +2619,43 @@ mod tests {
         important.load_text("||ads.example.com^$important\n");
         assert_eq!(important.lines, 1, "只含 $important 的源不能被计 0 条误拒");
         assert!(important.is_blocked("ads.example.com"));
+    }
+
+    #[test]
+    fn important_with_extra_condition_is_not_expanded_to_domain_block() {
+        let mut f = FilterEngine::new();
+        // $important 只提升优先级，不能把 third-party 等条件抹掉变成整域拦截。
+        f.load_text("||metrics.example.test^$third-party,important\n");
+        assert!(!f.is_blocked("metrics.example.test"));
+        assert_eq!(f.lines, 0);
+
+        // 单独的 $important 仍然生效。
+        let mut g = FilterEngine::new();
+        g.load_text("||metrics.example.test^$important\n");
+        assert!(g.is_blocked("metrics.example.test"));
+    }
+
+    #[test]
+    fn source_count_covers_important_keyword_and_regex() {
+        let dir = std::env::temp_dir().join(format!("nm-engine-count-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("set.txt");
+        std::fs::write(
+            &path,
+            "||ads.example.com^$important\nDOMAIN-KEYWORD,tracker\nDOMAIN-REGEX,^promo[0-9]+\\.example\\.com\n",
+        )
+        .unwrap();
+        let mut f = FilterEngine::new();
+        f.load_file_labeled(path.to_str().unwrap(), Some("test-source"));
+        assert_eq!(
+            f.loaded_by_file.get(path.to_str().unwrap()).copied(),
+            Some(3),
+            "来源计数必须包含 $important / 关键词 / 正则"
+        );
+        assert!(f.is_blocked("ads.example.com"));
+        assert!(f.is_blocked("cdn.tracker.example"));
+        assert!(f.is_blocked("promo7.example.com"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -3240,6 +3379,29 @@ mod tests {
             !f.is_blocked("allow.example.com"),
             "DIRECT 规则不能被当成拦截"
         );
+    }
+
+    #[test]
+    fn route_direct_before_suffix_reject_keeps_dns_allow() {
+        let mut cfg = Config::default();
+        let rc = |kind: &str, value: &str, action: &str| crate::config::RuleConf {
+            kind: kind.into(),
+            value: value.into(),
+            action: action.into(),
+            source: None,
+            meta: None,
+            no_resolve: false,
+        };
+        cfg.rules = vec![
+            rc("DOMAIN", "direct.example.com", "DIRECT"),
+            rc("DOMAIN-SUFFIX", "example.com", "REJECT"),
+        ];
+        let f = build_filter(&cfg);
+        assert!(
+            !f.is_blocked("direct.example.com"),
+            "精确 DIRECT 在前时不能被后缀 REJECT 盖掉"
+        );
+        assert!(f.is_blocked("other.example.com"), "同后缀其他域名仍拦截");
     }
 
     #[test]

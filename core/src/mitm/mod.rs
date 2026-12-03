@@ -64,6 +64,12 @@ pub enum BodyBypass {
 
 /// 逐条推送/长连接媒体类型：这类正文必须边收边转，缓冲到结束等于扣住首条消息。
 /// H1 与 H2 共用同一判断，避免只在一边补类型（NDJSON 曾经只在 H2 被识别）。
+/// RFC 9110：204/205/304 一律不得携带正文（H1 与 H2 共用同一判定，
+/// 避免两种协议一边清长度一边照发）。
+pub(crate) fn h1_bodyless(status: u16) -> bool {
+    matches!(status, 204 | 205 | 304)
+}
+
 pub fn is_streaming_content_type(ctype: &str) -> bool {
     let ctype = ctype.trim().to_ascii_lowercase();
     ctype.contains("text/event-stream")
@@ -1101,7 +1107,7 @@ where
         .collect();
     // HEAD 只发头；204/304 按 RFC 不得带正文与长度头。旧实现无条件写入
     // Content-Length 并发送 body，HEAD/204 都会把 hello 发出去。
-    let bodyless = is_head || status == 204 || status == 304;
+    let bodyless = is_head || h1_bodyless(status);
     if !bodyless {
         headers.push(("Content-Length".into(), msg.body_len().to_string()));
     } else if status != 204 && status != 304 {
@@ -1701,11 +1707,14 @@ pub async fn handle<S>(
             });
         }
         let script_url = match_url(&plan.host, plan.target.port, &req.path);
+        // 第 4 参不能用「存在正文规则」：surge/RewriteRule 进了 hits 只说明 URL 命中，
+        // 正文条件可能明确为假。预先禁用会把纯头脚本一起挡掉（H1 二进制响应尤其明显）。
+        // 真正的互斥放到正文阶段按本次是否真的改了正文决定。
         let (script_disabled_req, script_disabled_resp) = script_disable_flags(
             plan.terminal.is_some(),
             plan.request_mock.is_some(),
             !plan.request_body_ops.is_empty(),
-            plan.has_response_body_rules() || !body_rules.is_empty(),
+            false,
         );
         let request_scripts = !script_disabled_req
             && state
@@ -1998,7 +2007,8 @@ pub async fn handle<S>(
             &state,
             &mut req,
             &body_rules,
-            buffered_body.as_deref().or(preview_body.as_deref()),
+            buffered_body.as_deref(),
+            preview_body.as_deref(),
             &plan,
             conn_id,
         )
@@ -2051,7 +2061,11 @@ async fn forward<S>(
     state: &Arc<MitmState>,
     req: &mut RequestHead,
     body_rules: &[&RewriteRule],
+    // 规则改写后的正文：上游必须写这份字节，且组帧按 req.body（已更新为 Length）。
     buffered_body: Option<&[u8]>,
+    // 只读预览的正文：仅供响应条件/脚本判定，绝不能当作转发字节
+    // （chunked 原始组帧仍在连接缓冲里，用解码正文替换会与 TE 头冲突）。
+    body_preview: Option<&[u8]>,
     plan: &LoonRequestPlan<'_>,
     conn_id: u64,
 ) -> io::Result<bool>
@@ -2155,14 +2169,15 @@ where
     // 与 h2 同口径：只按 URL 静态判断「脚本可能要正文」会把规则明确不命中
     // （例如只在 $status==200 时才改）的 GET 也剥掉缓存校验，304 变 200 全量重传。
     // 先按已知请求条件排除确定不命中的规则，未知仍按需要正文处理。
+    let known_body = buffered_body.or(body_preview);
     let has_body_rewrite = !body_rules.is_empty()
         || plan.has_response_body_rules()
         || state.engine.scripts.response_body_possible(
             &match_url(host, target.port, &req.path),
             &req.method,
             &req.headers,
-            buffered_body.unwrap_or(&[]),
-            buffered_body.is_some() || req.body == http1::BodyKind::None,
+            known_body.unwrap_or(&[]),
+            known_body.is_some() || req.body == http1::BodyKind::None,
         );
     if has_body_rewrite && !websocket {
         // 正文要改写时绕开源站缓存校验：带 If-None-Match/If-Modified-Since 时
@@ -2309,7 +2324,7 @@ where
             .map(|v| v.to_ascii_lowercase().contains("close"))
             .unwrap_or(false);
     let (header_ops, mut response_body_ops, deferred_rules) =
-        plan.response_ops(req, head.status, &head.headers, buffered_body, None);
+        plan.response_ops(req, head.status, &head.headers, known_body, None);
     let mut resp_headers = head.headers.clone();
     loon::apply_header_ops(&mut resp_headers, &header_ops);
     let limit = state.engine.body_limit;
@@ -2322,18 +2337,22 @@ where
             .any(|t| ctype.contains(t));
     let script_url = match_url(host, target.port, &req.path);
     let response_body_rewrite = !body_rules.is_empty() || !response_body_ops.is_empty();
-    // 响应阶段被端正 (mock/body_ops/规则) 关掉时，无正文路径也不再补跑头脚本。
+    // 注意：response_body_rewrite 只用于「要不要缓冲正文」；
+    // 它不代表本次真的改写了正文，因此不能再用来关掉响应脚本。
+    // 响应阶段被端正 (mock) 关掉时，无正文路径也不再补跑头脚本。
+    // 正文规则/正文动作不能预先禁用脚本：规则进了 hits 只说明 URL 命中，
+    // 正文条件可能明确为假，真正的互斥放到正文阶段按 body_changed 决定。
     let (_, script_disabled_resp) = script_disable_flags(
         plan.terminal.is_some(),
         plan.request_mock.is_some(),
         !plan.request_body_ops.is_empty(),
-        plan.has_response_body_rules() || !body_rules.is_empty(),
+        false,
     );
     let scripts_for_url = state
         .engine
         .scripts
         .has_phase(&script_url, ScriptPhase::Response);
-    let response_scripts = !response_body_rewrite && scripts_for_url;
+    let response_scripts = scripts_for_url;
     let binary_response_scripts = response_scripts
         && state
             .engine
@@ -2393,12 +2412,33 @@ where
                     head.status,
                     &mut resp_headers,
                     req,
-                    buffered_body,
+                    known_body,
                 )
                 .await
             {
                 head.status = status;
             }
+        }
+        if h1_bodyless(head.status) {
+            // 脚本把状态改成了 204/205/304：头已改，正文一律不发。
+            // 源站剩余字节不读、上游连接不复用（不 mark_reusable），
+            // 避免旧正文串进同一上游连接的下一条响应。
+            let mut h = resp_headers.clone();
+            http1::set_header(
+                &mut h,
+                "Connection",
+                if req.keep_alive { "keep-alive" } else { "close" },
+            );
+            cio.stream
+                .write_all(&http1::serialize_response(
+                    head.status,
+                    &head.reason,
+                    &h,
+                    &[],
+                ))
+                .await?;
+            cio.stream.flush().await?;
+            return Ok(req.keep_alive);
         }
         let mut h = resp_headers.clone();
         match framing {
@@ -2473,12 +2513,27 @@ where
                         head.status,
                         &mut resp_headers,
                         req,
-                        buffered_body,
+                        known_body,
                     )
                     .await
                 {
                     head.status = status;
                 }
+            }
+            if h1_bodyless(head.status) {
+                // 状态被改成 204/205/304：raw_body 与剩余分块全部丢弃。
+                let mut h = resp_headers.clone();
+                http1::set_header(&mut h, "Connection", "close");
+                cio.stream
+                    .write_all(&http1::serialize_response(
+                        head.status,
+                        &head.reason,
+                        &h,
+                        &[],
+                    ))
+                    .await?;
+                cio.stream.flush().await?;
+                return Ok(false);
             }
             // 原样透传剩余字节，保持原始组帧
             let mut h = resp_headers.clone();
@@ -2513,16 +2568,19 @@ where
                 None => {
                     // chunked 不完整：正文不进脚本，只改头的脚本照常执行后再透传。
                     if scripts_for_url && !script_disabled_resp {
-                        state
+                        if let Some(status) = state
                             .run_response_header_scripts(
                                 &script_url,
                                 &req.method,
                                 head.status,
                                 &mut resp_headers,
                                 req,
-                                buffered_body,
+                                known_body,
                             )
-                            .await;
+                            .await
+                        {
+                            head.status = status;
+                        }
                     }
                     ctx.stats.mitm_body_bypassed.fetch_add(1, Ordering::Relaxed);
                     let mut h = resp_headers.clone();
@@ -2548,7 +2606,7 @@ where
                 let original_len = plain.len();
                 if deferred_rules {
                     let (ops, body_ops, _) =
-                        plan.response_ops(req, head.status, &head.headers, buffered_body, Some(&plain));
+                        plan.response_ops(req, head.status, &head.headers, known_body, Some(&plain));
                     resp_headers = head.headers.clone();
                     loon::apply_header_ops(&mut resp_headers, &ops);
                     response_body_ops = body_ops;
@@ -2585,7 +2643,8 @@ where
                 let mut body_out = new_body;
                 let mut body_changed = body_changed;
                 let mut script_changed = false;
-                if body_rules.is_empty() && response_body_ops.is_empty() && scripts_for_url {
+                // 只有本次真的改写了正文才跳过脚本；未命中的正文规则不应连累纯头脚本。
+                if !body_changed && scripts_for_url {
                     let msg_in = response_script_message(
                         &script_url,
                         &req.method,
@@ -2594,9 +2653,9 @@ where
                         &body_out,
                     );
                     let request =
-                        request_script_message(&script_url, req, buffered_body.unwrap_or_default());
+                        request_script_message(&script_url, req, known_body.unwrap_or_default());
                     let request_body_known =
-                        buffered_body.is_some() || req.body == http1::BodyKind::None;
+                        known_body.is_some() || req.body == http1::BodyKind::None;
                     let batch = state
                         .run_scripts_with_context(
                             ScriptPhase::Response,
@@ -2658,7 +2717,7 @@ where
                 if changed {
                     // 脚本把状态改成 204/304 时按 RFC 不得带正文；长度字段也要清，
                     // 否则 h1/h2 都会把原正文发出去。两种协议共用这条判断。
-                    let bodyless_status = status_out == 204 || status_out == 304;
+                    let bodyless_status = h1_bodyless(status_out);
                     if bodyless_status {
                         body_out.clear();
                         for k in ["content-length", "transfer-encoding", "content-encoding"] {
@@ -2767,16 +2826,19 @@ where
                     ),
                 );
                 if scripts_for_url && !script_disabled_resp {
-                    state
+                    if let Some(status) = state
                         .run_response_header_scripts(
                             &script_url,
                             &req.method,
                             head.status,
                             &mut resp_headers,
                             req,
-                            buffered_body,
+                            known_body,
                         )
-                        .await;
+                        .await
+                    {
+                        head.status = status;
+                    }
                 }
                 let mut h = resp_headers.clone();
                 let keep = framing != Framing::Eof;
@@ -2809,16 +2871,38 @@ where
     // 透传路径：不碰正文，按原始组帧搬运。
     // 无正文响应（304/204）同样要跑「只改头」脚本，否则刷新时响应头脚本整条失效。
     if scripts_for_url && !script_disabled_resp {
-        state
+        if let Some(status) = state
             .run_response_header_scripts(
                 &script_url,
                 &req.method,
                 head.status,
                 &mut resp_headers,
                 req,
-                buffered_body,
+                known_body,
             )
-            .await;
+            .await
+        {
+            head.status = status;
+        }
+    }
+    if h1_bodyless(head.status) {
+        // 只改头脚本把状态改成 204/205/304：正文一律不发，上游连接不复用。
+        let mut h = resp_headers.clone();
+        http1::set_header(
+            &mut h,
+            "Connection",
+            if req.keep_alive { "keep-alive" } else { "close" },
+        );
+        cio.stream
+            .write_all(&http1::serialize_response(
+                head.status,
+                &head.reason,
+                &h,
+                &[],
+            ))
+            .await?;
+        cio.stream.flush().await?;
+        return Ok(req.keep_alive);
     }
     // 用户响应头动作可能删掉 Content-Length/Transfer-Encoding；协议组帧头必须补回，
     // 否则 keep-alive 客户端无法判断正文结束。
