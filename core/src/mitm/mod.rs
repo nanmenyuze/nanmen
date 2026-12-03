@@ -3400,6 +3400,19 @@ mod tests {
     }
 
     #[test]
+    fn rewrite_budget_released_per_frame() {
+        // 长流回归：预算必须「用完即释放」，否则两条 gRPC 长流会把额度持到结束，
+        // 普通请求等满 100ms 还拿不到就原样放行（改写失效）。
+        let budget = RewriteBudget::new(30);
+        for _ in 0..200 {
+            let permit = budget.try_acquire(30).expect("上一帧释放后必须还能申请整帧");
+            assert!(budget.try_acquire(1).is_none(), "满额时第二次申请必须失败");
+            drop(permit);
+        }
+        assert!(budget.try_acquire(31).is_none(), "超过总量的申请必须直接失败");
+    }
+
+    #[test]
     fn response_rules_match_final_rewritten_url() {
         let rules = vec![
             compact_rule(

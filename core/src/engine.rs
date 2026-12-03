@@ -56,11 +56,19 @@ impl FilterMatch {
     }
 }
 
+/// DNS 侧可判定的分流匹配类型。
+#[derive(Clone)]
+enum DnsMatcher {
+    Exact(String),
+    Suffix(String),
+    Keyword(String),
+    Regex(std::sync::Arc<Regex>),
+}
+
 /// 一条按顺序求值的分流规则（DNS 侧）。
 #[derive(Clone)]
 struct DnsOrderRule {
-    suffix: bool,
-    value: String,
+    matcher: DnsMatcher,
     block: bool,
     meta: crate::hits::RuleIdentity,
 }
@@ -144,9 +152,16 @@ pub struct FilterEngine {
     allow_meta: HashMap<String, crate::hits::RuleIdentity>,
     keyword_meta: Vec<crate::hits::RuleIdentity>,
     regex_meta: Vec<crate::hits::RuleIdentity>,
-    /// 分流规则（仅凭域名可判断的 DOMAIN / DOMAIN-SUFFIX）按配置顺序求值。
-    /// 顺序优先于集合优先级：精确 DIRECT 在前时不能被后面的后缀 REJECT 盖掉。
+    /// 分流规则（DNS 可判定的 DOMAIN / DOMAIN-SUFFIX / KEYWORD / REGEX / WILDCARD）
+    /// 按配置顺序求值。顺序优先于集合优先级：精确 DIRECT 在前时不能被后面的
+    /// 后缀 REJECT 盖掉；关键词在前的 REJECT 也不能被后面的后缀 DIRECT 盖掉。
     route_rules: Vec<DnsOrderRule>,
+    /// 顺序表索引：查询时取「最小序号」的命中，保证顺序语义又不线性扫十万条。
+    route_exact: std::collections::HashMap<String, usize>,
+    route_suffix: std::collections::HashMap<String, usize>,
+    route_keywords: Vec<(usize, String)>,
+    route_keywords_ac: once_cell::sync::OnceCell<Option<aho_corasick::AhoCorasick>>,
+    route_regexes: Vec<(usize, std::sync::Arc<Regex>)>,
     /// 原始规则行 → 身份；模块聚合文件里的行靠它找回模块名。
     line_meta: HashMap<String, crate::hits::RuleIdentity>,
     current_meta: Option<crate::hits::RuleIdentity>,
@@ -660,26 +675,67 @@ impl FilterEngine {
     ) -> bool {
         let k = kind.trim().to_ascii_uppercase();
         let v = value.trim();
-        let suffix = match k.as_str() {
-            "DOMAIN" => false,
-            "DOMAIN-SUFFIX" => true,
+        let matcher = match k.as_str() {
+            "DOMAIN" => {
+                let d = normalize_domain(v);
+                if !valid_host(&d) {
+                    return false;
+                }
+                DnsMatcher::Exact(d)
+            }
+            "DOMAIN-SUFFIX" => {
+                let d = v.trim_start_matches('.').to_ascii_lowercase();
+                if !valid_host(&d) {
+                    return false;
+                }
+                DnsMatcher::Suffix(d)
+            }
+            "DOMAIN-KEYWORD" => {
+                let kw = v.to_ascii_lowercase();
+                if kw.is_empty() {
+                    return false;
+                }
+                DnsMatcher::Keyword(kw)
+            }
+            "DOMAIN-REGEX" if v.is_empty() => {
+                logging::warn("filter", "分流 REJECT 空正则已跳过（会匹配一切）".to_string());
+                return false;
+            }
+            "DOMAIN-REGEX" => match Regex::new(v) {
+                Ok(re) => DnsMatcher::Regex(std::sync::Arc::new(re)),
+                Err(e) => {
+                    logging::warn("filter", format!("分流 REJECT 正则无效已跳过 {}: {}", v, e));
+                    return false;
+                }
+            },
+            "DOMAIN-WILDCARD" => match wildcard_regex(v) {
+                Ok(re) => DnsMatcher::Regex(std::sync::Arc::new(re)),
+                Err(_) => return false,
+            },
             _ => return false,
         };
-        let d = if suffix {
-            v.trim_start_matches('.').to_ascii_lowercase()
-        } else {
-            normalize_domain(v)
-        };
-        if !valid_host(&d) {
-            return false;
-        }
         let meta_id = match meta {
             Some(m) => m.identity(),
             None => crate::hits::RuleIdentity::config_fallback("route", kind, self.lines as i64),
         };
+        let idx = self.route_rules.len();
+        match &matcher {
+            DnsMatcher::Exact(d) => {
+                self.route_exact.entry(d.clone()).or_insert(idx);
+            }
+            DnsMatcher::Suffix(d) => {
+                self.route_suffix.entry(d.clone()).or_insert(idx);
+            }
+            DnsMatcher::Keyword(kw) => {
+                self.route_keywords.push((idx, kw.clone()));
+                self.route_keywords_ac = once_cell::sync::OnceCell::new();
+            }
+            DnsMatcher::Regex(re) => {
+                self.route_regexes.push((idx, re.clone()));
+            }
+        }
         self.route_rules.push(DnsOrderRule {
-            suffix,
-            value: d,
+            matcher,
             block,
             meta: meta_id,
         });
@@ -687,75 +743,63 @@ impl FilterEngine {
         true
     }
 
-    pub fn add_route_block(&mut self, kind: &str, value: &str, meta: Option<&RuleMeta>) -> bool {
-        let k = kind.trim().to_ascii_uppercase();
-        let v = value.trim();
-        // 分流 REJECT 条数少（配置级），逐条保留 order/rule_id，源常量随 identity 共享。
-        let meta_id = match meta {
-            Some(m) => m.identity(),
-            None => crate::hits::RuleIdentity::config_fallback("route", kind, self.lines as i64),
-        };
-        match k.as_str() {
-            "DOMAIN" => {
-                let d = normalize_domain(v);
-                if valid_host(&d) {
-                    self.important_exact(&d, meta_id);
-                    self.lines += 1;
-                    true
-                } else {
-                    false
+    /// 返回顺序最靠前的分流命中（序号，规则）。
+    fn first_route_hit(&self, domain: &str) -> Option<(usize, &DnsOrderRule)> {
+        let mut best: Option<usize> = self.route_exact.get(domain).copied();
+        // 后缀：从完整域名逐级去掉最左标签；同一后缀只存首个序号。
+        let mut tail = domain;
+        loop {
+            if let Some(&idx) = self.route_suffix.get(tail) {
+                if best.map(|b| idx < b).unwrap_or(true) {
+                    best = Some(idx);
                 }
             }
-            "DOMAIN-SUFFIX" => {
-                let d = v.trim_start_matches('.').to_ascii_lowercase();
-                if valid_host(&d) {
-                    self.important_suffix(&d, meta_id);
-                    self.lines += 1;
-                    true
-                } else {
-                    false
-                }
+            let Some(pos) = tail.find('.') else {
+                break;
+            };
+            tail = &tail[pos + 1..];
+            if tail.is_empty() {
+                break;
             }
-            "DOMAIN-KEYWORD" => {
-                let kw = v.to_ascii_lowercase();
-                if kw.is_empty() {
-                    false
-                } else {
-                    self.keywords.push(kw);
-                    self.keyword_meta.push(meta_id);
-                    // OnceCell 可能已在之前的判定里初始化，重置它让新关键词进入自动机。
-                    self.keywords_ac = once_cell::sync::OnceCell::new();
-                    self.lines += 1;
-                    true
-                }
-            }
-            "DOMAIN-REGEX" if v.trim().is_empty() => {
-                logging::warn("filter", "分流 REJECT 空正则已跳过（会匹配一切）".to_string());
-                false
-            }
-            "DOMAIN-REGEX" => match Regex::new(v) {
-                Ok(re) => {
-                    self.regexes.push(re);
-                    self.regex_meta.push(meta_id);
-                    self.lines += 1;
-                    true
-                }
-                Err(e) => {
-                    logging::warn("filter", format!("分流 REJECT 正则无效已跳过 {}: {}", v, e));
-                    false
-                }
-            },
-            "DOMAIN-WILDCARD" => match wildcard_regex(v) {
-                Ok(re) => {
-                    self.regexes.push(re);
-                    self.regex_meta.push(meta_id);
-                    self.lines += 1;
-                    true
-                }
-                Err(_) => false,
-            },
-            _ => false,
         }
+        if !self.route_keywords.is_empty() {
+            let ac = self.route_keywords_ac.get_or_init(|| {
+                aho_corasick::AhoCorasick::builder()
+                    .ascii_case_insensitive(true)
+                    .build(self.route_keywords.iter().map(|(_, k)| k.as_str()))
+                    .ok()
+            });
+            match ac {
+                Some(ac) => {
+                    for m in ac.find_iter(domain.as_bytes()) {
+                        let idx = self.route_keywords[m.pattern().as_usize()].0;
+                        if best.map(|b| idx < b).unwrap_or(true) {
+                            best = Some(idx);
+                        }
+                    }
+                }
+                None => {
+                    for (idx, kw) in &self.route_keywords {
+                        if domain.contains(kw.as_str())
+                            && best.map(|b| *idx < b).unwrap_or(true)
+                        {
+                            best = Some(*idx);
+                        }
+                    }
+                }
+            }
+        }
+        for (idx, re) in &self.route_regexes {
+            if re.is_match(domain) && best.map(|b| *idx < b).unwrap_or(true) {
+                best = Some(*idx);
+            }
+        }
+        best.map(|i| (i, &self.route_rules[i]))
+    }
+
+    /// 分流 REJECT：与 DIRECT 共用同一张顺序表，只有 block 标志不同。
+    pub fn add_route_block(&mut self, kind: &str, value: &str, meta: Option<&RuleMeta>) -> bool {
+        self.add_route_order(kind, value, true, meta)
     }
 
     fn add_allow(&mut self, rest: &str, meta: &crate::hits::RuleIdentity) {
@@ -797,26 +841,23 @@ impl FilterEngine {
         if domain.is_empty() {
             return none;
         }
-        // 分流规则按配置顺序优先：首个命中的 DIRECT/REJECT 决定结果。
-        for r in &self.route_rules {
-            let hit = if r.suffix {
-                domain == r.value
-                    || (domain.len() > r.value.len()
-                        && domain.ends_with(&r.value)
-                        && domain.as_bytes()[domain.len() - r.value.len() - 1] == b'.')
-            } else {
-                domain == r.value
+        // 分流规则按配置顺序取最靠前的命中：REJECT 直接拦截；
+        // DIRECT 只结束「分流规则匹配」，不结束广告匹配——否则配置里一条
+        // 后缀 DIRECT 会把同订阅内的普通规则与 $important 广告全部放行。
+        let mut route_direct: Option<FilterMatch> = None;
+        if let Some((_, r)) = self.first_route_hit(&domain) {
+            let hit = FilterMatch {
+                decision: if r.block {
+                    FilterDecision::Important
+                } else {
+                    FilterDecision::Allow
+                },
+                meta: r.meta.clone(),
             };
-            if hit {
-                return FilterMatch {
-                    decision: if r.block {
-                        FilterDecision::Important
-                    } else {
-                        FilterDecision::Allow
-                    },
-                    meta: r.meta.clone(),
-                };
+            if r.block {
+                return hit;
             }
+            route_direct = Some(hit);
         }
         if let Some(key) = self.important.lookup(&domain) {
             let meta = self
@@ -897,6 +938,10 @@ impl FilterEngine {
                 decision: FilterDecision::Block,
                 meta,
             };
+        }
+        // 广告源没有命中：分流表的 DIRECT 生效（归因仍是那条分流规则）。
+        if let Some(hit) = route_direct {
+            return hit;
         }
         none
     }
@@ -2524,13 +2569,30 @@ pub fn build_filter(cfg: &Config) -> FilterEngine {
     // 保留 DIRECT 与 REJECT 的先后，同一个键先出现者生效。旧实现只抽 REJECT，
     // 前面的精确 DIRECT 会被后面的后缀 REJECT 盖掉：分流返回 Direct，DNS 却 NXDOMAIN。
     let mut decided: std::collections::HashMap<String, bool> = std::collections::HashMap::new();
+    // 规则集在「引用所在位置」展开：DNS-only 模式连接层直连，规则集里的
+    // REJECT 只有 DNS 层能兜住；跳过引用会让同一份规则集在全量模式能拦、
+    // 切 DNS-only 就放行。展开后仍按原顺序、原归因进入顺序表。
+    let mut expanded: Vec<crate::config::RuleConf> = Vec::with_capacity(cfg.rules.len());
     for rc in &cfg.rules {
         let kind_upper = rc.kind.to_ascii_uppercase();
-        if kind_upper == "RULE-SET" || kind_upper == "DOMAIN-SET" {
-            // 模块规则集的 REJECT 不再额外生成一份无条件 DNS 拦截副本：
-            // 重复展开会绕过前面的 DIRECT 顺序，拦截语义交给规则本身求值。
+        if (kind_upper == "RULE-SET" || kind_upper == "DOMAIN-SET") && rc.value.starts_with('/') {
+            let slot = rc.meta.as_ref().map(|m| m.order).unwrap_or(0);
+            let report = crate::ruleset::load_shared(
+                &rc.value,
+                kind_upper == "DOMAIN-SET",
+                &rc.action,
+                rc.source.clone(),
+                rc.meta.as_ref(),
+                slot,
+                rc.no_resolve,
+            );
+            expanded.extend(report.rules.iter().cloned());
             continue;
         }
+        expanded.push(rc.clone());
+    }
+    for rc in &expanded {
+        let kind_upper = rc.kind.to_ascii_uppercase();
         let is_block = action_is_block(&rc.action);
         let is_direct = matches!(
             Action::parse(rule_action_name(&rc.action)),
@@ -2539,10 +2601,10 @@ pub fn build_filter(cfg: &Config) -> FilterEngine {
         if !is_block && !is_direct {
             continue;
         }
-        // 关键词/正则/通配仍按原口径并入拦截：它们没有「精确 vs 后缀」的
-        // 覆盖关系，不参与顺序决策。
+        // 关键词/正则/通配同样进顺序表：配置里在前面的 DOMAIN-KEYWORD,REJECT
+        // 不能被后面的 DOMAIN-SUFFIX,DIRECT 盖掉（此前它们在 DNS 层被重排）。
         if kind_upper != "DOMAIN" && kind_upper != "DOMAIN-SUFFIX" {
-            if is_block && filter.add_route_block(&rc.kind, &rc.value, rc.meta.as_ref()) {
+            if filter.add_route_order(&rc.kind, &rc.value, is_block, rc.meta.as_ref()) {
                 route_blocked += 1;
             }
             continue;
@@ -2563,7 +2625,7 @@ pub fn build_filter(cfg: &Config) -> FilterEngine {
     if route_blocked > 0 {
         logging::info(
             "filter",
-            format!("分流 REJECT 已并入 DNS 拦截 {} 条", route_blocked),
+            format!("分流规则已并入 DNS 顺序表 {} 条（含规则集展开）", route_blocked),
         );
     }
     if !cfg.block_enabled {
@@ -3309,6 +3371,89 @@ mod tests {
             "filter_only 应降级直连，实际 {:?}",
             a
         );
+    }
+
+    #[test]
+    fn dns_only_expands_rule_set_reject() {
+        let path = std::env::temp_dir().join("nm45_dns_only_set.rule");
+        std::fs::write(&path, "adset.example.com\ntrack.example.net\n").unwrap();
+        let cfg = crate::config::Config {
+            mode: "dns_only".into(),
+            block_enabled: false,
+            rules: vec![crate::config::RuleConf {
+                kind: "DOMAIN-SET".into(),
+                value: path.to_string_lossy().into_owned(),
+                action: "REJECT".into(),
+                source: None,
+                meta: None,
+                no_resolve: false,
+            }],
+            ..Default::default()
+        };
+        let f = build_filter(&cfg);
+        // DNS-only 下连接层一律直连，规则集的 REJECT 必须由 DNS 层兜住。
+        assert!(f.is_blocked("adset.example.com"), "规则集精确条目必须生效");
+        assert!(f.is_blocked("track.example.net"), "规则集第二条也必须生效");
+        assert!(!f.is_blocked("other.example.org"), "未列出的域名不能被误拦");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn dns_direct_does_not_shadow_ad_rules() {
+        let ads = std::env::temp_dir().join("nm45_ads_example.txt");
+        std::fs::write(
+            &ads,
+            "||ads.example.test^\n||imp.example.test^$important\n",
+        )
+        .unwrap();
+        let cfg = crate::config::Config {
+            block_enabled: true,
+            ads_files: vec![ads.to_string_lossy().into_owned()],
+            rules: vec![crate::config::RuleConf {
+                kind: "DOMAIN-SUFFIX".into(),
+                value: "example.test".into(),
+                action: "DIRECT".into(),
+                source: None,
+                meta: None,
+                no_resolve: false,
+            }],
+            ..Default::default()
+        };
+        let f = build_filter(&cfg);
+        assert!(f.is_blocked("ads.example.test"), "后缀 DIRECT 不能放行广告订阅");
+        assert!(f.is_blocked("imp.example.test"), "$important 也不能被 DIRECT 盖掉");
+        assert!(!f.is_blocked("plain.example.test"), "无广告命中的走 DIRECT");
+        let _ = std::fs::remove_file(&ads);
+    }
+
+    #[test]
+    fn dns_keyword_before_suffix_keeps_config_order() {
+        let cfg = crate::config::Config {
+            block_enabled: false,
+            rules: vec![
+                crate::config::RuleConf {
+                    kind: "DOMAIN-KEYWORD".into(),
+                    value: "ads".into(),
+                    action: "REJECT".into(),
+                    source: None,
+                    meta: None,
+                    no_resolve: false,
+                },
+                crate::config::RuleConf {
+                    kind: "DOMAIN-SUFFIX".into(),
+                    value: "example.test".into(),
+                    action: "DIRECT".into(),
+                    source: None,
+                    meta: None,
+                    no_resolve: false,
+                },
+            ],
+            ..Default::default()
+        };
+        let f = build_filter(&cfg);
+        // 前面的关键词 REJECT 必须先于后面的后缀 DIRECT 生效。
+        assert!(f.is_blocked("x.ads.example.test"), "关键词 REJECT 在前必须拦截");
+        assert!(!f.is_blocked("plain.example.test"), "后缀 DIRECT 仍放行其它域名");
     }
 
     #[test]

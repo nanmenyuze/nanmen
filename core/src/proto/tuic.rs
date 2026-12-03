@@ -162,7 +162,8 @@ async fn authenticate(
         .map_err(|e| io_err(format!("TUIC QUIC TLS 配置失败: {}", e)))?;
     let mut client_config = quinn::ClientConfig::new(Arc::new(crypto));
     let mut transport = quinn::TransportConfig::default();
-    transport.keep_alive_interval(Some(Duration::from_secs(5)));
+    // 同 Hysteria2：5s 保活在多连接时持续唤醒 radio，放宽到 15s（idle 30s）。
+    transport.keep_alive_interval(Some(Duration::from_secs(15)));
     transport.max_idle_timeout(Some(
         Duration::from_secs(30)
             .try_into()

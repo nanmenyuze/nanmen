@@ -174,6 +174,9 @@ pub struct Stats {
     pub loop_cpu_us_max: AtomicU64,
     /// 主循环所在 worker 线程 CPU 占比（每秒采样，含同 worker 其他任务）。
     pub loop_thread_cpu_pct: AtomicU64,
+    /// 主循环累计轮数 / 其中「完全空闲」轮数：配合 uptime 可算出后台平均唤醒频率。
+    pub loop_rounds: AtomicU64,
+    pub loop_rounds_idle: AtomicU64,
     /// 直连拨号熔断：冷却期内被抑制拨号的连接数。
     pub dial_breaker_rejected: AtomicU64,
     /// IP 级熔断：同一地址多端口轮番超时后被整体抑制的拨号数。
@@ -458,6 +461,8 @@ impl Stats {
             "loopCpuUsLast": self.loop_cpu_us_last.load(Ordering::Relaxed),
             "loopCpuUsMax": self.loop_cpu_us_max.load(Ordering::Relaxed),
             "loopThreadCpuPct": self.loop_thread_cpu_pct.load(Ordering::Relaxed),
+            "loopRounds": self.loop_rounds.load(Ordering::Relaxed),
+            "loopRoundsIdle": self.loop_rounds_idle.load(Ordering::Relaxed),
             "uptime": uptime,
         });
         v["mitmBypassHosts"] = json!(bypass_hosts);

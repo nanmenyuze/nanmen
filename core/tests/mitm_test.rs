@@ -408,6 +408,41 @@ async fn spawn_h2_origin_with_body(
                         });
                         continue;
                     }
+                    // /grpc-bidi：请求体仍在上传时先回一条消息，用于验证双向流逐帧改写。
+                    if path == "/grpc-bidi" {
+                        tokio::spawn(async move {
+                            let mut req_body = req.into_body();
+                            let first = match req_body.data().await {
+                                Some(Ok(chunk)) => chunk,
+                                _ => return,
+                            };
+                            let len = first.len();
+                            let _ = req_body.flow_control().release_capacity(len);
+                            let inner = proto_string_field(1, "inner ad");
+                            let mut payload = proto_string_field(1, "top ad");
+                            payload.extend_from_slice(&proto_bytes_field(2, &inner));
+                            let response = http::Response::builder()
+                                .status(200)
+                                .header("content-type", "application/grpc")
+                                .body(())
+                                .unwrap();
+                            let Ok(mut send) = respond.send_response(response, false) else {
+                                return;
+                            };
+                            if send
+                                .send_data(bytes::Bytes::from(grpc_frame(&payload)), false)
+                                .is_err()
+                            {
+                                return;
+                            }
+                            while let Some(Ok(chunk)) = req_body.data().await {
+                                let len = chunk.len();
+                                let _ = req_body.flow_control().release_capacity(len);
+                            }
+                            let _ = send.send_data(bytes::Bytes::new(), true);
+                        });
+                        continue;
+                    }
                     // /grpc-stream：不写 content-length，先发首条消息，停 1s 再发第二条并结束。
                     // 用于验证 gRPC 正文改写是逐条消息下发的，而不是等 END_STREAM 才发。
                     if path == "/grpc-stream" {
@@ -2202,6 +2237,116 @@ async fn mitm_h2_grpc_streaming_sends_first_message_before_end() {
         "第二条消息同样应改写: {:?}",
         String::from_utf8_lossy(&rest)
     );
+    let _ = std::fs::remove_file(&ca_path);
+}
+
+#[tokio::test]
+async fn grpc_bidi_first_message_is_rewritten_while_upload_open() {
+    let ca_path = tmp_ca("e2e_h2_grpc_bidi.pem");
+    let (origin_port, _origin_key, _origin_accepts) = spawn_h2_origin().await;
+    let cfg = MitmConfig {
+        enabled: true,
+        ca_file: ca_path.clone(),
+        hostnames: vec!["grpc.test.local".into()],
+        rules: vec![rule(r"^https://grpc\.test\.local/grpc-bidi", "body", "ad", "x")],
+        upstream_insecure: true,
+        body_limit: 4096,
+        ..Default::default()
+    };
+    let (_, _, tls) = start_h2_mitm(&ca_path, origin_port, cfg).await;
+    let (mut send, conn) = h2::client::handshake(tls).await.unwrap();
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+
+    let req = http::Request::builder()
+        .method("POST")
+        .uri("https://grpc.test.local/grpc-bidi")
+        .header("content-type", "application/grpc")
+        .body(())
+        .unwrap();
+    let (resp_fut, mut req_body) = send.send_request(req, false).unwrap();
+    // 发一个合法空 gRPC 帧，只为触发源站「收到首段请求体」；不结束上传。
+    req_body
+        .send_data(bytes::Bytes::from_static(&[0, 0, 0, 0, 0]), false)
+        .unwrap();
+
+    let resp = tokio::time::timeout(std::time::Duration::from_secs(5), resp_fut)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let mut body = resp.into_body();
+    let first = tokio::time::timeout(std::time::Duration::from_millis(400), body.data())
+        .await
+        .expect("上传未结束时源站首条消息也必须流式到达")
+        .unwrap()
+        .unwrap();
+    assert!(
+        first.windows(5).any(|w| w == b"top x"),
+        "双向流的首条消息必须被改写: {:?}",
+        String::from_utf8_lossy(&first)
+    );
+    let _ = body.flow_control().release_capacity(first.len());
+
+    req_body.send_data(bytes::Bytes::new(), true).unwrap();
+    while let Some(chunk) = body.data().await {
+        let chunk = chunk.unwrap();
+        let len = chunk.len();
+        let _ = body.flow_control().release_capacity(len);
+    }
+    let _ = std::fs::remove_file(&ca_path);
+}
+
+#[tokio::test]
+async fn grpc_header_only_script_does_not_buffer_stream() {
+    let ca_path = tmp_ca("e2e_h2_grpc_hdrscript.pem");
+    let (origin_port, _origin_key, _origin_accepts) = spawn_h2_origin().await;
+    let cfg = MitmConfig {
+        enabled: true,
+        ca_file: ca_path.clone(),
+        hostnames: vec!["grpc.test.local".into()],
+        rules: vec![rule(r"^https://grpc\.test\.local/grpc-stream", "body", "ad", "x")],
+        scripts: vec![ScriptRuleConf {
+            name: "gRPC header only".into(),
+            phase: "response".into(),
+            pattern: r"/grpc-stream$".into(),
+            source: r#"$done({headers:{"x-audit":"1"}});"#.into(),
+            ..Default::default()
+        }],
+        upstream_insecure: true,
+        body_limit: 4096,
+        ..Default::default()
+    };
+    let (_, _, tls) = start_h2_mitm(&ca_path, origin_port, cfg).await;
+    let (mut send, conn) = h2::client::handshake(tls).await.unwrap();
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+
+    let req = http::Request::builder()
+        .method("GET")
+        .uri("https://grpc.test.local/grpc-stream")
+        .body(())
+        .unwrap();
+    let (resp_fut, _req_body) = send.send_request(req, true).unwrap();
+    let resp = tokio::time::timeout(std::time::Duration::from_secs(5), resp_fut)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        resp.headers().get("x-audit").and_then(|v| v.to_str().ok()),
+        Some("1"),
+        "仅改头的脚本必须在发头前执行"
+    );
+    let mut body = resp.into_body();
+    let first = tokio::time::timeout(std::time::Duration::from_millis(400), body.data())
+        .await
+        .expect("仅改头脚本不应把 gRPC 流拖成整包缓冲")
+        .unwrap()
+        .unwrap();
+    assert!(first.windows(5).any(|w| w == b"top x"));
+    let _ = body.flow_control().release_capacity(first.len());
     let _ = std::fs::remove_file(&ca_path);
 }
 

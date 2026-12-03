@@ -948,6 +948,11 @@ fn b64_decode(s: &str) -> String {
         .unwrap_or_default()
 }
 
+/// 多脚本可能同时完成，串行化写入避免行交错；每次重新 open 而不缓存句柄，
+/// 这样 Android 端 rename(drain) 之后的新通知会落到新建文件，不会写进已删 inode。
+static NOTIFY_WRITE_LOCK: once_cell::sync::Lazy<std::sync::Mutex<()>> =
+    once_cell::sync::Lazy::new(|| std::sync::Mutex::new(()));
+
 fn append_notification_queue(options: &ScriptOptions, items: &[ScriptNotification]) {
     let path = options.notification_file.trim();
     if path.is_empty() || items.is_empty() {
@@ -958,11 +963,17 @@ fn append_notification_queue(options: &ScriptOptions, items: &[ScriptNotificatio
     if let Some(parent) = p.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
+    let _guard = NOTIFY_WRITE_LOCK.lock();
     let rotate = std::fs::metadata(p)
         .map(|m| m.len() > 256 * 1024)
         .unwrap_or(false);
+    // 超限时截断同一 inode（不重建文件），消费端即使正在读旧文件也不会互相踩。
     let mut f = if rotate {
-        std::fs::File::create(p)
+        std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(p)
     } else {
         std::fs::OpenOptions::new()
             .create(true)

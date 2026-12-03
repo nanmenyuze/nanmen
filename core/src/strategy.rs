@@ -1462,7 +1462,31 @@ pub async fn run_health_loop(
                     .remove(&target_for_group.group);
             });
         }
-        tokio::time::sleep(Duration::from_secs(1)).await;
+        // 后台省电：没有测速目标时挂起等配置变化/停机；有目标时睡到最近到期。
+        // 原来固定 1s 醒一次，空表也每秒扫两把锁。
+        let targets = set.health_targets();
+        if targets.is_empty() {
+            tokio::select! {
+                _ = crate::cron::SCHED_STOP.notified() => break,
+                _ = crate::cron::SCHED_WAKE.notified() => {}
+            }
+            continue;
+        }
+        let mut wait = Duration::from_secs(30);
+        for t in &targets {
+            let due_in = match last_run.get(&t.group) {
+                Some(at) => t.interval.saturating_sub(at.elapsed()),
+                None => Duration::from_millis(0),
+            };
+            if due_in < wait {
+                wait = due_in;
+            }
+        }
+        tokio::select! {
+            _ = crate::cron::SCHED_STOP.notified() => break,
+            _ = crate::cron::SCHED_WAKE.notified() => {}
+            _ = tokio::time::sleep(wait.max(Duration::from_millis(1))) => {}
+        }
     }
 }
 

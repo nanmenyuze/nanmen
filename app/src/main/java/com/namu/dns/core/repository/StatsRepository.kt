@@ -54,7 +54,7 @@ class DefaultStatsRepository(
     private val source: StatsSource = NativeStatsSource,
     private val now: () -> Long = { SystemClock.elapsedRealtime() },
     private val pollIntervalMs: Long = 1000L,
-    private val backgroundPollIntervalMs: Long = 5000L,
+    private val backgroundPollIntervalMs: Long = 15_000L,
     autoPoll: Boolean = true,
 ) : StatsRepository {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -71,7 +71,8 @@ class DefaultStatsRepository(
             scope.launch {
                 while (isActive) {
                     if (runtime.current().connected) poll()
-                    // A1 自适应：前台 1s 保 UI 流畅，后台 5s 降 JNI/序列化/耗电。
+                    // A1 自适应：前台 1s 保 UI 流畅，后台 15s 降 JNI/序列化/耗电
+                    // （后台通知不显示速率，不需要秒级统计）。
                     // 速率在 poll() 内按实际采样间隔差分，间隔变化不影响口径。
                     delay(if (AppForeground.state.value) pollIntervalMs else backgroundPollIntervalMs)
                 }

@@ -1481,6 +1481,69 @@ async fn copy_response(
             ),
         );
     };
+    // gRPC 逐条消息流式：纯字段改写（不需要正文的脚本可以在发头前跑完）、
+    // 无 Loon 响应规则时，按「收一条完整消息就改写下发」处理。
+    // 收齐再改会让「源站先发首条、再等客户端信号」的双向流互相等死；
+    // 双向流（请求体仍在上传）同样适用——逐帧不依赖响应结束。
+    // 声明 content-length 的响应长度固定，改写后头要写回新长度，仍走收齐路径。
+    let response_scripts_need_body = state.engine.scripts.needs_response_body(script_url);
+    let grpc_streamable = grpc_body
+        && content_length.is_none()
+        && !body_rules.is_empty()
+        && !response_scripts_need_body
+        && plan.response_rules.is_empty()
+        && !is_head
+        && !super::h1_bodyless(parts.status.as_u16());
+    if grpc_streamable {
+        let mut headers = parts.headers.clone();
+        let mut status = parts.status;
+        // 只改头的响应脚本必须在发响应头前执行，否则流已经逐帧出去了，
+        // 头再也改不了（此前这类脚本会把整条流拖成整包缓冲）。
+        if scripts_for_url {
+            let mut hs = header_values(&headers);
+            if let Some(s) = state
+                .run_response_header_scripts(
+                    script_url,
+                    &req.method,
+                    status.as_u16(),
+                    &mut hs,
+                    req,
+                    request_body_for_rules,
+                )
+                .await
+            {
+                if let Ok(s) = http::StatusCode::from_u16(s) {
+                    status = s;
+                }
+                headers = header_map(hs);
+            }
+        }
+        // 正文会被逐帧改写，长度与摘要必然失效；压缩在消息级（grpc-encoding），
+        // 不需要动 content-encoding，但 content-length 必须删掉。
+        for name in [
+            "content-length",
+            "content-digest",
+            "digest",
+            "content-md5",
+            "etag",
+            "last-modified",
+            "content-encoding",
+        ] {
+            headers.remove(name);
+        }
+        return stream_grpc_frames(
+            responder,
+            status,
+            &headers,
+            body,
+            body_rules,
+            limit,
+            &grpc_encoding,
+            &state.rewrite_budget,
+        )
+        .await;
+    }
+
     let rewrite_permit = if wants_rewrite {
         match super::body_bypass_reason(
             text_like || grpc_body,
@@ -1551,45 +1614,6 @@ async fn copy_response(
         return Ok(());
     };
     let limit = limit.min(super::BODY_PASSTHROUGH_LIMIT);
-
-    // gRPC 逐条消息流式：命中的是纯 gRPC 字段改写、没有响应脚本要读全文、
-    // 也没有 Loon 响应规则时，按「收一条完整消息就改写下发」处理。
-    // 收齐再改会让「源站先发首条、再等客户端信号」的双向流互相等死。
-    // 声明了 content-length 的响应说明长度固定，头部要写回改写后的新长度，
-    // 仍走收齐路径；只有 trailer 结尾（无 content-length）的流才逐帧下发。
-    let grpc_streamable = grpc_body
-        && content_length.is_none()
-        && !body_rules.is_empty()
-        && !scripts_for_url
-        && plan.response_rules.is_empty()
-        && !is_head
-        && !super::h1_bodyless(parts.status.as_u16());
-    if grpc_streamable {
-        let mut headers = parts.headers.clone();
-        // 正文会被逐帧改写，长度与摘要必然失效；压缩在消息级（grpc-encoding），
-        // 不需要动 content-encoding，但 content-length 必须删掉。
-        for name in [
-            "content-length",
-            "content-digest",
-            "digest",
-            "content-md5",
-            "etag",
-            "last-modified",
-            "content-encoding",
-        ] {
-            headers.remove(name);
-        }
-        return stream_grpc_frames(
-            responder,
-            parts.status,
-            &headers,
-            body,
-            body_rules,
-            limit,
-            &grpc_encoding,
-        )
-        .await;
-    }
 
     // DATA 帧重组：只对命中 body 规则的小响应缓冲，超过 limit 立即
     // 回退为「已收原始字节 + 剩余流式转发」，不把正文读进无界内存。
@@ -2214,6 +2238,7 @@ async fn stream_grpc_frames(
     body_rules: &[&RewriteRule],
     limit: usize,
     grpc_encoding: &str,
+    budget: &std::sync::Arc<super::RewriteBudget>,
 ) -> Result<(), String> {
     let mut send = responder.send(response_head(status, headers)?, false)?;
     let mut pending: Vec<u8> = Vec::new();
@@ -2234,10 +2259,21 @@ async fn stream_grpc_frames(
                 break;
             };
             let frame: Vec<u8> = pending.drain(..total).collect();
-            match super::grpc::rewrite_grpc_body(&frame, body_rules, limit, grpc_encoding) {
+            // 逐帧申请、发完即释放：长流不再从开始到结束占着整份额度，
+            // 普通请求不会因为两条 gRPC 长流而拿不到预算被原样放行。
+            let need = frame.len().saturating_mul(super::REWRITE_BUFFER_COPIES);
+            let permit = if need == 0 { None } else { budget.try_acquire(need) };
+            let rewritten = if need > 0 && permit.is_none() {
+                // 预算被其他流占满：这一帧原样发，不能为了改写把流卡住。
+                None
+            } else {
+                super::grpc::rewrite_grpc_body(&frame, body_rules, limit, grpc_encoding)
+            };
+            drop(permit);
+            match rewritten {
                 Some((out, _)) => send_chunked(&mut send, Bytes::from(out)).await?,
                 None => {
-                    // 单帧改写失败：原样发出这一帧，后续继续按帧处理。
+                    // 单帧改写失败或预算不足：原样发出这一帧，后续继续按帧处理。
                     send_chunked(&mut send, Bytes::from(frame)).await?;
                 }
             }

@@ -2505,10 +2505,11 @@ pub async fn run(fd: RawFd, ctx: Arc<Ctx>) -> io::Result<()> {
         {
             Duration::from_millis(1)
         } else if idle {
-            // 空闲兜底 250ms，但嗅探窗口更近时按窗口醒。
+            // 无任何连接时的兜底：新报文/新事件都由 readable 立即唤醒，这里只防漏唤醒。
+            // 250ms → 1s，后台息屏时少 3/4 的空轮（每轮都要读 TUN + poll）。
             match app_deadline {
-                Some(d) => Duration::from_millis(d.as_millis().clamp(1, 250) as u64),
-                None => Duration::from_millis(250),
+                Some(d) => Duration::from_millis(d.as_millis().clamp(1, 1000) as u64),
+                None => Duration::from_millis(1000),
             }
         } else {
             // 空闲长连接不再每 20ms 空转：按 smoltcp 给出的最近截止时间醒，
@@ -2558,6 +2559,11 @@ pub async fn run(fd: RawFd, ctx: Arc<Ctx>) -> io::Result<()> {
             _ = tokio::time::sleep(wait) => {}
         }
 
+        // 唤醒计数：配合 uptime 可算出后台平均每秒轮数（省电验收用）。
+        ctx.stats.loop_rounds.fetch_add(1, Ordering::Relaxed);
+        if idle {
+            ctx.stats.loop_rounds_idle.fetch_add(1, Ordering::Relaxed);
+        }
         round_started = Some(Instant::now());
         round_cpu = thread_cpu_ns().map(|c| (current_tid(), c));
         claimed.clear();

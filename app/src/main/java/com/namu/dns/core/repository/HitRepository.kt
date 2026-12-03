@@ -7,6 +7,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
@@ -357,8 +358,8 @@ class DefaultHitRepository(
     private val runtime: RuntimeRepository,
     private val facade: ShellFacade = ShellFacade(runtime = runtime),
     private val pollIntervalMs: Long = 2000L,
-    /** 退后台降到 10s：命中表整表读取要过 JNI，后台没人看就不该按 2s 拉。 */
-    private val backgroundPollIntervalMs: Long = 10_000L,
+    /** 退后台完全挂起：命中表整表读取要过 JNI，后台没人看不该定时拉；回前台补帧。 */
+    private val backgroundPollIntervalMs: Long = 0L,
     autoPoll: Boolean = true,
 ) : HitRepository {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -373,8 +374,12 @@ class DefaultHitRepository(
             scope.launch {
                 while (isActive) {
                     // 断开连接后没有新命中，继续按秒整表读取纯耗电。
-                    if (runtime.current().connected) poll()
-                    delay(if (AppForeground.state.value) pollIntervalMs else backgroundPollIntervalMs)
+                    if (AppForeground.state.value) {
+                        if (runtime.current().connected) poll()
+                        delay(pollIntervalMs)
+                    } else {
+                        AppForeground.state.first { it }
+                    }
                 }
             }
             // 回前台立即补一帧，从 10s 档切回来时 UI 不滞后。

@@ -294,8 +294,8 @@ class NamuVpnService : VpnService() {
     /** buildNotification() 顺带算出本次正文，避免为了比较再拼一遍字符串。 */
     private var builtNotifContent: String? = null
 
-    // B1 通知刷新：前台 2s 带实时速率；退后台 5s 且只在正文变化时才 notify，
-    // 避免息屏后每 2 秒重复一次跨进程通知更新（纯耗电）。
+    // B1 通知刷新：前台 2s 带实时速率；退后台 30s 且只在正文变化时才 notify，
+    // 避免息屏后反复重建通知与跨进程更新（纯耗电）。
     private val notifTick = object : Runnable {
         override fun run() {
             if (!running || stopping) return
@@ -309,8 +309,18 @@ class NamuVpnService : VpnService() {
                 } catch (_: SecurityException) {
                 }
             }
+            // 前台 2s 保速率实时；后台正文本身不含速率，30s 只为尽快反映节点/状态变化。
+            mainHandler.postDelayed(this, if (fg) 2000 else 30_000)
+        }
+    }
+
+    // 脚本通知投递独立于 VPN 状态通知：状态通知降到 30s 不能拖慢脚本 notify。
+    // 4.5 仍按 5s 检查队列（与 4.4.8 持平），避免引入新的高频轮询。
+    private val scriptTick = object : Runnable {
+        override fun run() {
+            if (!running || stopping) return
             drainScriptNotifications()
-            mainHandler.postDelayed(this, if (fg) 2000 else 5000)
+            mainHandler.postDelayed(this, 5000)
         }
     }
 
@@ -318,10 +328,13 @@ class NamuVpnService : VpnService() {
         if (!running || stopping) return
         mainHandler.removeCallbacks(notifTick)
         mainHandler.postDelayed(notifTick, 2000)
+        mainHandler.removeCallbacks(scriptTick)
+        mainHandler.postDelayed(scriptTick, 2000)
     }
 
     private fun stopNotifUpdates() {
         mainHandler.removeCallbacks(notifTick)
+        mainHandler.removeCallbacks(scriptTick)
     }
 
     /** 读取内核脚本写出的 JSONL 队列，转成真实系统通知；先 rename 再消费，避免并发重复。 */
@@ -338,12 +351,6 @@ class NamuVpnService : VpnService() {
             drain.delete()
             return
         }
-        val openIntent = PendingIntent.getActivity(
-            this,
-            3,
-            Intent(this, MainActivity::class.java),
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
-        )
         runCatching {
             drain.forEachLine { line ->
                 val o = runCatching { JSONObject(line) }.getOrNull() ?: return@forEachLine
@@ -357,7 +364,7 @@ class NamuVpnService : VpnService() {
                     .setContentTitle(title.take(80))
                     .setContentText(text.take(200))
                     .setStyle(NotificationCompat.BigTextStyle().bigText(text.take(1000)))
-                    .setContentIntent(openIntent)
+                    .setContentIntent(this@NamuVpnService.openIntent)
                     .setAutoCancel(true)
                     .setPriority(NotificationCompat.PRIORITY_DEFAULT)
                     .setSubText(script.ifBlank { "南门DNS 脚本" })
@@ -369,25 +376,33 @@ class NamuVpnService : VpnService() {
         drain.delete()
     }
 
-    private fun buildNotification(): Notification {
-        val openIntent = PendingIntent.getActivity(
+    // 三个 PendingIntent 内容固定：缓存复用，避免每次刷新通知都做三次跨进程 Binder 调用。
+    private val openIntent: PendingIntent by lazy {
+        PendingIntent.getActivity(
             this,
             0,
             Intent(this, MainActivity::class.java),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
-        val stopIntent = PendingIntent.getService(
+    }
+    private val stopIntent: PendingIntent by lazy {
+        PendingIntent.getService(
             this,
             1,
             Intent(this, NamuVpnService::class.java).setAction(ACTION_STOP),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
-        val nodesIntent = PendingIntent.getActivity(
+    }
+    private val nodesIntent: PendingIntent by lazy {
+        PendingIntent.getActivity(
             this,
             2,
             Intent(this, MainActivity::class.java).putExtra("open_nodes", true),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
+    }
+
+    private fun buildNotification(): Notification {
         // 后台不显示速率：既省一次 stats 读取，也让正文稳定下来，
         // 配合 notifTick 的「内容没变就不 notify」真正停机。
         val speedText = if (!stopping && running && com.namu.dns.core.repository.AppForeground.state.value) {

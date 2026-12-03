@@ -35,6 +35,9 @@ object Diagnostics {
         val cfg = container.settings.current()
         val runtime = container.runtime.current()
         val snapshot = container.stats.current().stats
+        // 日志轮询在后台已挂起：导出前同步补拉一次，保证报告包含缓冲区里
+        // 仍保留的最新日志（更早的被内核环形覆盖，无法补回）。
+        runCatching { container.logs.poll() }
         val logs = container.logs.current()
 
         sb.appendLine("南门DNS 诊断报告")
@@ -222,6 +225,13 @@ object Diagnostics {
             sb.appendLine(
                 "主循环 CPU：上轮 ${statsJson.optLong("loopCpuUsLast")} µs，峰值 ${statsJson.optLong("loopCpuUsMax")} µs；" +
                     "worker 线程占用 ${statsJson.optLong("loopThreadCpuPct")}%（墙钟远大于 CPU = 轮内阻塞，持续高位 = 算力瓶颈）",
+            )
+            val rounds = statsJson.optLong("loopRounds")
+            val roundsIdle = statsJson.optLong("loopRoundsIdle")
+            val upSec = statsJson.optLong("uptime").coerceAtLeast(1)
+            sb.appendLine(
+                "主循环轮数：累计 $rounds（空闲 $roundsIdle），平均 ${String.format("%.1f", rounds.toDouble() / upSec)} 轮/秒；" +
+                    "省电档：QUIC 保活 15s，cron 空闲 30s，池回收 15s，无连接兜底 1s",
             )
             sb.appendLine(
                 "半开小档入场 ${statsJson.optLong("tcpHalfOpenDowngrade")} 次（超预算32或堆积降档，上涨为预期），" +

@@ -75,6 +75,8 @@ fn stop_engine() {
         // 常驻 WireGuard runtime 不随内核停止：必须显式通知旧隧道退出，
         // 否则 VPN 已断开，旧隧道仍在 rekey/保活发包。
         crate::proto::wg_tunnel::shutdown_all();
+        // 调度循环可能正睡到下一个 cron 时刻，先唤醒再等运行时收尾。
+        crate::cron::SCHED_STOP.notify_one();
         engine.rt.shutdown_timeout(Duration::from_secs(3));
         logging::info("core", "已停止：运行时与 TUN 资源已释放");
     }
@@ -420,7 +422,8 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeStart<'local>(
         let pool_mitm = ctx.mitm.clone();
         rt.spawn(async move {
             loop {
-                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                // 15s 一次足够：sweep 只清理过期空闲连接，不影响在用连接。
+                tokio::time::sleep(std::time::Duration::from_secs(15)).await;
                 if pool_shutdown.load(Ordering::Relaxed) {
                     break;
                 }
@@ -1208,6 +1211,8 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeReloadRules<'local>(
         if let Ok(mut st) = engine.ctx.strategy.write() {
             *st = strategy;
         }
+        // 新增/改写的 cron 与测速组可能刚生效，唤醒调度循环重算时间表。
+        crate::cron::SCHED_WAKE.notify_one();
         // 运行配置/节点/选中线路一并热更：sniff、无节点策略、节点参数修改
         // 都走热重载路径，只换 DNS/规则引擎会让这些改动静默失效。
         let mut mitm_route_changed = false;
@@ -1630,13 +1635,13 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeVersion<'local>(
     mut env: JNIEnv<'local>,
     _class: JClass<'local>,
 ) -> jstring {
-    to_jstring(&mut env, "1.18.8".into())
+    to_jstring(&mut env, "1.19.0".into())
 }
 
 /// 给发布产物做独立校验用：即使 JNI 入口被裁剪，`llvm-strings` 仍能在
 /// libnanmen_core.so 里读到 `nanmen_core-1.18.2`，不必只信清单文件。
 #[no_mangle]
-pub static NAMU_CORE_VERSION: [u8; 18] = *b"nanmen_core-1.18.8";
+pub static NAMU_CORE_VERSION: [u8; 18] = *b"nanmen_core-1.19.0";
 
 #[cfg(test)]
 mod rule_test_transport_tests {

@@ -11,6 +11,13 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+/// 停止信号：调度循环平时可以睡到下一个 cron 时刻，停机时必须立刻醒，
+/// 否则 `shutdown_timeout(3s)` 会一直等到超时。`notify_one` 会保留 permit，
+/// 不会出现「通知早于等待」的丢唤醒。
+pub static SCHED_STOP: Lazy<tokio::sync::Notify> = Lazy::new(tokio::sync::Notify::new);
+/// 配置/策略热重载后唤醒调度循环，让新增或改写的 cron 规则立即生效。
+pub static SCHED_WAKE: Lazy<tokio::sync::Notify> = Lazy::new(tokio::sync::Notify::new);
+
 /// cron 与 network-changed/generic 共用的串行闸：同一脚本上一轮未完成时跳过。
 static INFLIGHT: Lazy<Mutex<std::collections::HashSet<String>>> =
     Lazy::new(|| Mutex::new(std::collections::HashSet::new()));
@@ -99,7 +106,27 @@ pub async fn run_cron_loop(
             let jitter = 5 + (now % 26);
             spawn_trigger(rule, shutdown.clone(), jitter as u64, mitm.clone());
         }
-        tokio::time::sleep(Duration::from_secs(1)).await;
+        // 后台省电：原来固定 1s 醒一次，空闲时等于每秒把 CPU 从 idle 拉出来。
+        // 有 cron 脚本时按最近到期时间醒（上限 30s），没有时 30s 扫一次即可；
+        // 新增/改写的 cron 规则由热重载路径直接唤醒，不受这 30s 影响。
+        // 空表不轮询：挂起等配置变化或停机；有任务时睡到最近到期（上限 30s，
+        // cron 精度是分钟级，30s 只影响「新加规则」的发现速度，热重载会主动唤醒）。
+        match next.values().min() {
+            Some(nearest) => {
+                let secs = nearest.saturating_sub(now_secs()).clamp(1, 30);
+                tokio::select! {
+                    _ = SCHED_STOP.notified() => break,
+                    _ = SCHED_WAKE.notified() => {}
+                    _ = tokio::time::sleep(Duration::from_secs(secs)) => {}
+                }
+            }
+            None => {
+                tokio::select! {
+                    _ = SCHED_STOP.notified() => break,
+                    _ = SCHED_WAKE.notified() => {}
+                }
+            }
+        }
     }
 }
 

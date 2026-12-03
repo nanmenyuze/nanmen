@@ -9,6 +9,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
@@ -84,8 +85,8 @@ class DefaultLogRepository(
     private val runtime: RuntimeRepository,
     private val source: LogSource = NativeLogSource,
     private val pollIntervalMs: Long = 1000L,
-    /** 退后台降到 5s：日志只在有人看时才有意义，后台按秒拉 JNI 是纯耗电。 */
-    private val backgroundPollIntervalMs: Long = 5_000L,
+    /** 退后台完全停轮询：日志只在有人看时才有意义，回前台由 AppForeground 补首帧。 */
+    private val backgroundPollIntervalMs: Long = 0L,
     private val maxEntries: Int = 300,
     /**
      * MITM 独立桶。内核环 600 条里 mitm 行在 400+ 连接下会只剩个位数，
@@ -111,8 +112,13 @@ class DefaultLogRepository(
         if (autoPoll) {
             scope.launch {
                 while (isActive) {
-                    if (runtime.current().connected) poll()
-                    delay(if (AppForeground.state.value) pollIntervalMs else backgroundPollIntervalMs)
+                    if (AppForeground.state.value) {
+                        if (runtime.current().connected) poll()
+                        delay(pollIntervalMs)
+                    } else {
+                        // 后台挂起，等回前台的信号再继续；不占定时器、不拉 JNI。
+                        AppForeground.state.first { it }
+                    }
                 }
             }
             scope.launch {
