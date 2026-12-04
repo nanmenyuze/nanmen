@@ -55,6 +55,9 @@ pub struct Ctx {
     /// 超时后进入短期负缓存，后续包不再逐包等待（否则一个 4 包突发
     /// 会被串行拖成 4 个预算，主循环跟着停摆）。
     pub uid_waits: Arc<Mutex<HashMap<String, UidWaitEntry>>>,
+    /// 壳层下发/更新归属表后唤醒主循环：UDP 待查报文不再靠 20ms 轮询，
+    /// 归属一到就立刻按序放行，主循环可以安心睡到截止时间。
+    pub uid_wake: Arc<Notify>,
     /// 活跃 TCP 连接快照，供壳层「实时连接」页轮询。
     pub conns: Arc<std::sync::RwLock<crate::conns::ConnTable>>,
     /// 壳层切网（蜂窝↔Wi-Fi）时置位：主循环下一轮清空 QUIC 黑洞判定。
@@ -151,6 +154,10 @@ impl MitmRoute {
 /// 新流归属查询的等待预算：只在该流真的依赖 UID（有 UID 规则、按 App MITM
 /// 或金融保护）且当前未知时使用。壳层待查询通道 200ms 一轮，预算覆盖一轮多一点。
 const UID_WAIT_TCP: Duration = Duration::from_millis(260);
+/// 未知 UDP 流暂存上限：按流 32 包、总流 128 条封顶。UID 等待只有 200ms，
+/// 正常突发远小于此；超限直接按未知放行，绝不为了等归属把流量无限堆在内存里。
+const UDP_UID_STASH_PER_FLOW: usize = 32;
+const UDP_UID_STASH_FLOWS: usize = 128;
 const UID_WAIT_UDP: Duration = Duration::from_millis(200);
 const UID_WAIT_STEP: Duration = Duration::from_millis(20);
 
@@ -628,25 +635,40 @@ const DIAL_BREAKER_CAP_SECS: u64 = 60;
 /// 的延迟探测类连接每条凭空加 180ms；60ms 足够覆盖正常 TLS ClientHello 到达。
 const SNI_WAIT_MS: u64 = 60;
 
+/// TCP 建连后 UID 查询的阶段。必须显式区分「未开始 / 等待中 / 已完成」：
+/// 旧逻辑用 `Option<Instant>` 表示等待，超时置 None 后下一轮又被当成「未开始」
+/// 重新排队，同一条连接会反复等 260ms、重复记 UID 超时。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UidPhase {
+    /// 还没查过归属。
+    Fresh,
+    /// 已登记查询，等到这个时刻为止。
+    Waiting(Instant),
+    /// 查询已结束（拿到归属，或到期确认未知）。不再重新发起。
+    Done,
+}
+
 /// 应用层最近的截止时间。主循环兜底等待必须取「协议截止」与这里的最小值：
 /// smoltcp 的 poll_delay 只覆盖重传/握手/keepalive，看不到半开连接还在等
 /// ClientHello 嗅探——ESTABLISHED 且对端未发数据时它给不出截止时间，
 /// 只看它就会把首包拖到兜底上限（2s）。
 fn app_deadline_in(
-    pending_accept: &[(IpAddress, u16, SocketHandle, Instant, Instant, Option<Instant>)],
+    pending_accept: &[(IpAddress, u16, SocketHandle, Instant, Instant, UidPhase)],
     now: Instant,
 ) -> Option<Duration> {
     let window = Duration::from_millis(SNI_WAIT_MS);
     pending_accept
         .iter()
-        .filter_map(|(_, _, _, _, sniff_at, uid_deadline)| {
+        .filter_map(|(_, _, _, _, sniff_at, uid_phase)| {
             // 还在等 UID 的连接不消耗 SNI 预算：主循环按 20ms 一步醒来查看
             // 归属是否回来，归属回来后才重新开始 SNI 计时。
-            let remain = match uid_deadline {
-                Some(deadline) => deadline
+            // Fresh 也要尽快醒一次去登记查询，不能先睡满 60ms 嗅探窗口。
+            let remain = match uid_phase {
+                UidPhase::Waiting(deadline) => deadline
                     .saturating_duration_since(now)
                     .min(UID_WAIT_STEP),
-                None => window.saturating_sub(now.duration_since(*sniff_at)),
+                UidPhase::Fresh => UID_WAIT_STEP,
+                UidPhase::Done => window.saturating_sub(now.duration_since(*sniff_at)),
             };
             if remain.is_zero() {
                 None
@@ -1583,6 +1605,13 @@ impl QuicPath {
     }
 }
 
+/// 未知归属的 UDP 报文暂存。等待移出 TUN 主循环：报文先按流堆在这里，
+/// UID 返回或到达该流截止时间后再按原序处理，已知流与本地 DNS 不受阻塞。
+struct UdpUidStash {
+    deadline: Instant,
+    packets: VecDeque<(IpEndpoint, IpEndpoint, Vec<u8>)>,
+}
+
 struct UdpClient {
     quic_path: Option<QuicPath>,
     /// 这条流已被识别为 QUIC（首包像 Initial，或后续包属于已知 QUIC 流）。
@@ -1950,7 +1979,7 @@ fn half_open_downgrade(half_open: usize, real_big_used: usize) -> bool {
 /// 入场时实时计算（而非读 500ms 前的采样），否则风暴前半秒预算形同虚设。
 fn half_open_big_count(
     sockets: &SocketSet<'_>,
-    pending: &[(IpAddress, u16, SocketHandle, Instant, Instant, Option<Instant>)],
+    pending: &[(IpAddress, u16, SocketHandle, Instant, Instant, UidPhase)],
 ) -> usize {
     // 两部分都要算，缺一段就会超发名额：
     // ①还在握手的（Listen / SynReceived）—— 旧口径完全看不到，同批次新建的
@@ -2731,11 +2760,15 @@ pub async fn run(fd: RawFd, ctx: Arc<Ctx>) -> io::Result<()> {
     // 只有「持续有上行、却一个回包都没见到」才算假活；纯空闲会话不判死，
     // 否则 keepalive 间隔长的 QUIC 会被误杀。
     let mut quic_probe: HashMap<QuicPath, (Instant, Instant, bool)> = HashMap::new();
+    let mut udp_uid_stash: HashMap<(IpAddress, u16, IpAddress, u16), UdpUidStash> = HashMap::new();
+    // 等满 200ms 仍未知的流进入短期负缓存：后续包直接按未知放行，
+    // 不能每 200ms 重新登记一次 UID 查询（无线程取队列时会白烧 CPU）。
+    let mut udp_uid_unknown: HashMap<(IpAddress, u16, IpAddress, u16), Instant> = HashMap::new();
     // 判为 UDP 黑洞的路径 + 判定时刻，有效期 10 分钟。
     let mut quic_blackhole: HashMap<QuicPath, Instant> = HashMap::new();
     let mut quic_initial = crate::quic::InitialSniffer::new();
     let mut sniff_buffer = [0u8; TLS_SNI_PEEK_MAX];
-    let mut pending_accept: Vec<(IpAddress, u16, SocketHandle, Instant, Instant, Option<Instant>)> =
+    let mut pending_accept: Vec<(IpAddress, u16, SocketHandle, Instant, Instant, UidPhase)> =
         Vec::new();
     let mut conns: Vec<TcpConn> = Vec::new();
     // 判别仪表节拍：每 500ms 扫一次连接队列水位。
@@ -2834,7 +2867,18 @@ pub async fn run(fd: RawFd, ctx: Arc<Ctx>) -> io::Result<()> {
         let read_starved = pending_out.len() >= device.pending_cap.saturating_mul(4);
         // 嗅探窗口的截止时间必须在分支之前算：空闲分支原来固定 250ms，
         // 「只有一条正在等 SNI 的连接」时会被误判成空闲，首包白等约 250ms。
-        let app_deadline = app_deadline_in(&pending_accept, Instant::now());
+        let now_deadline = Instant::now();
+        let udp_deadline = udp_uid_stash
+            .values()
+            .map(|st| st.deadline.saturating_duration_since(now_deadline))
+            .min();
+        let app_deadline = match (
+            app_deadline_in(&pending_accept, now_deadline),
+            udp_deadline,
+        ) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
         let wait = if write_blocked
             || !pending_out.is_empty()
             || !dns_pending.is_empty()
@@ -2894,6 +2938,7 @@ pub async fn run(fd: RawFd, ctx: Arc<Ctx>) -> io::Result<()> {
             // 这里醒来后紧接着的 drain 段把 channel 搬进 smoltcp。
             // Notify 会保留一个 permit，drain 与唤醒之间不会丢事件。
             _ = relay_wake.notified() => {}
+            _ = ctx.uid_wake.notified() => {}
             _ = tokio::time::sleep(wait) => {}
         }
 
@@ -3041,7 +3086,7 @@ pub async fn run(fd: RawFd, ctx: Arc<Ctx>) -> io::Result<()> {
                 );
                 release_tcp_socket(&mut sockets, h);
             }
-            pending_accept.push((addr, port, handle, accepted_at, Instant::now(), None));
+            pending_accept.push((addr, port, handle, accepted_at, Instant::now(), UidPhase::Fresh));
         }
         // 不再为已消费端口预建 standby listener：收包路径只在 SYN&&!ACK 时按需建，
         // 下一条新连接的 SYN 自己会拿到 socket。预建的 standby 每个白占 512K+256K 大档，
@@ -3051,7 +3096,7 @@ pub async fn run(fd: RawFd, ctx: Arc<Ctx>) -> io::Result<()> {
         let mut still_pending = Vec::new();
         let tier_tight =
             BIG_TIER_IN_USE.load(Ordering::Relaxed) >= TCP_BUFFER_HIGH_TIER_MAX * 3 / 4;
-        for (addr, port, handle, accepted_at, sniff_at, uid_deadline) in pending_accept.into_iter() {
+        for (addr, port, handle, accepted_at, sniff_at, uid_phase) in pending_accept.into_iter() {
             // 大档名额紧张（≥96/128）时快清陈旧半开：SNI 等待只有 60ms，
             // linger 到 5s 仍未完成握手/首包判定的基本是客户端已放弃的预连/弃连，
             // 回收它们把大档名额还给真实传输。名额宽裕时不动，仍走 180s 超时，
@@ -3139,44 +3184,66 @@ pub async fn run(fd: RawFd, ctx: Arc<Ctx>) -> io::Result<()> {
                         )
                     });
                     let mut sniff_at = sniff_at;
-                    let mut uid_deadline = uid_deadline;
-                    if let Some(uid) = client_uid {
-                        let _ = uid;
-                        ctx.stats.uid_resolved.fetch_add(1, Ordering::Relaxed);
-                        if uid_deadline.take().is_some() {
-                            // 等过归属才拿到的连接：SNI 计时从现在开始，
-                            // 不能把等待的 200ms 算进 60ms 嗅探窗口。
-                            sniff_at = Instant::now();
-                        }
-                    } else if ctx.uid_needed() {
-                        let now = Instant::now();
-                        let deadline = *uid_deadline.get_or_insert_with(|| {
-                            if let Some(r) = remote {
-                                ctx.note_uid_pending(UidPendingFlow {
-                                    proto: crate::uidmap::UidProto::Tcp,
-                                    client_ip: IpAddr::from(r.addr),
-                                    client_port: r.port,
-                                    server_ip: local_ip,
-                                    server_port: port,
-                                });
+                    let mut uid_phase = uid_phase;
+                    let now = Instant::now();
+                    let mut resolved_now = false;
+                    match uid_phase {
+                        UidPhase::Done => {}
+                        UidPhase::Fresh => {
+                            if client_uid.is_some() {
+                                uid_phase = UidPhase::Done;
+                                resolved_now = true;
+                            } else if ctx.uid_needed() {
+                                if let Some(r) = remote {
+                                    ctx.note_uid_pending(UidPendingFlow {
+                                        proto: crate::uidmap::UidProto::Tcp,
+                                        client_ip: IpAddr::from(r.addr),
+                                        client_port: r.port,
+                                        server_ip: local_ip,
+                                        server_port: port,
+                                    });
+                                }
+                                uid_phase = UidPhase::Waiting(now + UID_WAIT_TCP);
+                                still_pending.push((
+                                    addr,
+                                    port,
+                                    handle,
+                                    accepted_at,
+                                    sniff_at,
+                                    uid_phase,
+                                ));
+                                continue;
+                            } else {
+                                uid_phase = UidPhase::Done;
                             }
-                            now + UID_WAIT_TCP
-                        });
-                        if now < deadline {
-                            still_pending.push((
-                                addr,
-                                port,
-                                handle,
-                                accepted_at,
-                                sniff_at,
-                                Some(deadline),
-                            ));
-                            continue;
                         }
-                        // 到期仍未知：走明确的未知分支，不再让连接继续等。
-                        ctx.stats.uid_unknown.fetch_add(1, Ordering::Relaxed);
-                        sniff_at = now;
-                        uid_deadline = None;
+                        UidPhase::Waiting(deadline) => {
+                            if client_uid.is_some() {
+                                // 等过归属才拿到的连接：SNI 计时从现在开始，
+                                // 不能把等待的 200ms 算进 60ms 嗅探窗口。
+                                sniff_at = now;
+                                uid_phase = UidPhase::Done;
+                                resolved_now = true;
+                            } else if now < deadline {
+                                still_pending.push((
+                                    addr,
+                                    port,
+                                    handle,
+                                    accepted_at,
+                                    sniff_at,
+                                    uid_phase,
+                                ));
+                                continue;
+                            } else {
+                                // 到期仍未知：标成 Done，只从这里进入一次嗅探窗口。
+                                ctx.stats.uid_unknown.fetch_add(1, Ordering::Relaxed);
+                                sniff_at = now;
+                                uid_phase = UidPhase::Done;
+                            }
+                        }
+                    }
+                    if resolved_now {
+                        ctx.stats.uid_resolved.fetch_add(1, Ordering::Relaxed);
                     }
                     let mut domain = ctx
                         .dns()
@@ -3228,7 +3295,7 @@ pub async fn run(fd: RawFd, ctx: Arc<Ctx>) -> io::Result<()> {
                                 https_could_intercept,
                             )
                         {
-                            still_pending.push((addr, port, handle, accepted_at, sniff_at, uid_deadline));
+                            still_pending.push((addr, port, handle, accepted_at, sniff_at, uid_phase));
                             continue;
                         }
                         // 嗅探结果仅属于当前连接。写回 DNS 反查会让下一条
@@ -3311,11 +3378,11 @@ pub async fn run(fd: RawFd, ctx: Arc<Ctx>) -> io::Result<()> {
                             if !first[..n].windows(4).any(|w| w == b"\r\n\r\n")
                                 && sniff_at.elapsed() < Duration::from_millis(SNI_WAIT_MS)
                             {
-                                still_pending.push((addr, port, handle, accepted_at, sniff_at, uid_deadline));
+                                still_pending.push((addr, port, handle, accepted_at, sniff_at, uid_phase));
                                 continue;
                             }
                         } else if sniff_at.elapsed() < Duration::from_millis(SNI_WAIT_MS) {
-                            still_pending.push((addr, port, handle, accepted_at, sniff_at, uid_deadline));
+                            still_pending.push((addr, port, handle, accepted_at, sniff_at, uid_phase));
                             continue;
                         }
                     }
@@ -3792,7 +3859,7 @@ pub async fn run(fd: RawFd, ctx: Arc<Ctx>) -> io::Result<()> {
                     release_tcp_socket(&mut sockets, handle);
                 }
                 _ => {
-                    still_pending.push((addr, port, handle, accepted_at, sniff_at, uid_deadline));
+                    still_pending.push((addr, port, handle, accepted_at, sniff_at, uid_phase));
                 }
             }
         }
@@ -4178,70 +4245,93 @@ pub async fn run(fd: RawFd, ctx: Arc<Ctx>) -> io::Result<()> {
                     }
                 }
             }
-            // 先把本批所有未知归属的流一次性并发等待：整批只承受一个 200ms 预算，
-            // 多条新流不会按顺序各等一次；已识别的包随后排到队首优先处理。
-            if ctx.uid_needed() {
-                let mut flows: Vec<UidPendingFlow> = Vec::new();
-                for (dst, client, _) in &incoming {
-                    let flow = UidPendingFlow {
-                        proto: crate::uidmap::UidProto::Udp,
-                        client_ip: IpAddr::from(client.addr),
-                        client_port: client.port,
-                        server_ip: IpAddr::from(dst.addr),
-                        server_port: dst.port,
-                    };
-                    if ctx
-                        .peek_uid(
-                            flow.proto,
-                            flow.client_ip,
-                            flow.client_port,
-                            flow.server_ip,
-                            flow.server_port,
-                        )
-                        .is_none()
-                        && !flows.iter().any(|f| f.same(&flow))
-                    {
-                        flows.push(flow);
+            // 未知归属的 UDP 不再 await：先按流暂存，UID 返回或到期后再处理。
+            // 已识别流、本地 DNS 直接进入 ready，主循环不会被少数新流拖住。
+            let mut ready: Vec<(IpEndpoint, IpEndpoint, Vec<u8>, Option<u32>)> = Vec::new();
+            let now_udp = Instant::now();
+            let mut drained: Vec<(IpAddress, u16, IpAddress, u16)> = Vec::new();
+            for (key, st) in udp_uid_stash.iter_mut() {
+                let uid = ctx.peek_uid(
+                    crate::uidmap::UidProto::Udp,
+                    IpAddr::from(key.0),
+                    key.1,
+                    IpAddr::from(key.2),
+                    key.3,
+                );
+                if uid.is_some() || now_udp >= st.deadline {
+                    while let Some((dst, client, data)) = st.packets.pop_front() {
+                        ready.push((dst, client, data, uid));
+                    }
+                    if uid.is_none() {
+                        udp_uid_unknown.insert(*key, now_udp + UID_UNKNOWN_TTL);
+                    }
+                    drained.push(*key);
+                }
+            }
+            for key in drained {
+                udp_uid_stash.remove(&key);
+            }
+            for (dst, client, data) in incoming {
+                let key = (client.addr, client.port, dst.addr, dst.port);
+                let ip = IpAddr::from(dst.addr);
+                let uid = ctx.peek_uid(
+                    crate::uidmap::UidProto::Udp,
+                    IpAddr::from(client.addr),
+                    client.port,
+                    ip,
+                    dst.port,
+                );
+                let dns_local = dst.port == 53 && ctx.dns().hijack_enabled();
+                if let Some(until) = udp_uid_unknown.get(&key).copied() {
+                    if uid.is_some() || now_udp >= until {
+                        udp_uid_unknown.remove(&key);
+                    } else {
+                        ready.push((dst, client, data, None));
+                        continue;
                     }
                 }
-                ctx.prime_uid_waits(&flows).await;
-            }
-            incoming.sort_by_key(|(dst, client, _)| {
-                if ctx
-                    .peek_uid(
-                        crate::uidmap::UidProto::Udp,
-                        IpAddr::from(client.addr),
-                        client.port,
-                        IpAddr::from(dst.addr),
-                        dst.port,
-                    )
-                    .is_some()
-                {
-                    0u8
-                } else {
-                    1u8
+                // 同一流已有暂存：新包排在队尾，绝不越过旧包先走。
+                if let Some(mut st) = udp_uid_stash.remove(&key) {
+                    while let Some((d, c, p)) = st.packets.pop_front() {
+                        ready.push((d, c, p, uid));
+                    }
                 }
-            });
-            for (dst, client, data) in incoming {
+                if uid.is_some() || dns_local || !ctx.uid_needed() {
+                    ready.push((dst, client, data, uid));
+                    continue;
+                }
+                // 真正未知且需要 UID：只登记一次查询，报文留在暂存区。
+                if udp_uid_stash.len() >= UDP_UID_STASH_FLOWS {
+                    ready.push((dst, client, data, None));
+                    continue;
+                }
+                ctx.note_uid_pending(UidPendingFlow {
+                    proto: crate::uidmap::UidProto::Udp,
+                    client_ip: IpAddr::from(client.addr),
+                    client_port: client.port,
+                    server_ip: ip,
+                    server_port: dst.port,
+                });
+                let mut packets = VecDeque::new();
+                packets.push_back((dst, client, data));
+                udp_uid_stash.insert(
+                    key,
+                    UdpUidStash {
+                        deadline: now_udp + UID_WAIT_UDP,
+                        packets,
+                    },
+                );
+            }
+            if udp_uid_unknown.len() > 256 {
+                udp_uid_unknown.retain(|_, until| *until > now_udp);
+            }
+            for (dst, client, data, uid) in ready {
                 if let Some(target) = udp_dsts.get_mut(&(dst.addr, dst.port)) {
                     target.last = Instant::now();
                 }
                 let key = (client.addr, client.port, dst.addr, dst.port);
                 let ip = IpAddr::from(dst.addr);
-                // UDP 与 TCP 的端口空间独立：同样在首包选路前限时查一次归属，
-                // 避免首包先按「未知」发出去、后续包才被拦的半截效果。
-                let uid = ctx
-                    .lookup_uid_wait(
-                        crate::uidmap::UidProto::Udp,
-                        IpAddr::from(client.addr),
-                        client.port,
-                        ip,
-                        dst.port,
-                        UID_WAIT_UDP,
-                    )
-                    .await;
-                // 归属查询要在拿决策快照之前完成：RwLockReadGuard 不能跨 await
-                // （会让整个 run future 变成 !Send）。
+                // 归属查询已在暂存阶段完成：这里不再 await，RwLockReadGuard 不跨 await。
                 let decision_guard = ctx.decision.read().unwrap_or_else(|p| p.into_inner());
                 let dns = ctx.dns();
                 let (domain, outbound_domain) = dns
@@ -4992,12 +5082,26 @@ mod tests {
         assert!(app_deadline_in(&[], now).is_none());
         // 刚进入嗅探窗口：必须给出接近整窗的截止，主循环兜底不能把这个等待吃掉。
         let ip = IpAddress::v4(10, 0, 0, 1);
-        let row = (ip, 443, SocketHandle::default(), now, now, None);
+        let row = (
+            ip,
+            443,
+            SocketHandle::default(),
+            now,
+            now,
+            UidPhase::Done,
+        );
         let d = app_deadline_in(&[row], now).expect("应给出截止时间");
         assert!(d >= Duration::from_millis(50) && d <= Duration::from_millis(SNI_WAIT_MS));
         // 已过窗口：不必再为它额外唤醒。
         let old = now - Duration::from_millis(SNI_WAIT_MS + 5);
-        let expired = (ip, 443, SocketHandle::default(), old, old, None);
+        let expired = (
+            ip,
+            443,
+            SocketHandle::default(),
+            old,
+            old,
+            UidPhase::Done,
+        );
         assert!(app_deadline_in(&[expired], now).is_none());
     }
 
@@ -5013,7 +5117,7 @@ mod tests {
             SocketHandle::default(),
             now,
             now,
-            Some(now + UID_WAIT_TCP),
+            UidPhase::Waiting(now + UID_WAIT_TCP),
         );
         let d = app_deadline_in(&[row], now).expect("应给出 UID 轮询节拍");
         assert!(d > Duration::ZERO && d <= UID_WAIT_STEP);
@@ -5024,7 +5128,14 @@ mod tests {
         let now = Instant::now();
         let ip = IpAddress::v4(10, 0, 0, 1);
         let deadline = now + Duration::from_millis(260);
-        let row = (ip, 443, SocketHandle::default(), now, now, Some(deadline));
+        let row = (
+            ip,
+            443,
+            SocketHandle::default(),
+            now,
+            now,
+            UidPhase::Waiting(deadline),
+        );
         let d = app_deadline_in(&[row], now).expect("等 UID 时必须定期唤醒");
         assert!(d <= UID_WAIT_STEP && !d.is_zero());
     }

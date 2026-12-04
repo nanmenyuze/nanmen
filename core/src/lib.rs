@@ -48,6 +48,9 @@ struct Engine {
 static ENGINE: Lazy<Mutex<Option<Engine>>> = Lazy::new(|| Mutex::new(None));
 
 fn stop_engine() {
+    // 会话换代、待应用表、引擎安装/提交共用一把门锁：检查与提交之间
+    // 不允许插进一次 stop/start，否则旧会话的检查通过后仍能写进新会话。
+    let _gate = UID_GATE.lock().unwrap_or_else(|p| p.into_inner());
     // 归属记录绑定 VPN 会话：停止即换代并丢掉待应用表。
     UID_SESSION.fetch_add(1, Ordering::Relaxed);
     *UID_TABLE_PENDING.lock().unwrap_or_else(|p| p.into_inner()) = None;
@@ -87,9 +90,18 @@ fn stop_engine() {
 
 static ENGINE_STATS: Lazy<Mutex<Arc<Stats>>> = Lazy::new(|| Mutex::new(Arc::new(Stats::new())));
 
-/// 壳层最近一次下发的 UID 表（紧凑 JSON）。nativeSetUidMap 在没有运行中的
-/// 内核时先存这里，等 nativeStart 建好会话再应用，避免启动窗口期丢规则。
-static UID_TABLE_PENDING: Lazy<Mutex<Option<String>>> = Lazy::new(|| Mutex::new(None));
+/// 壳层最近一次下发的 UID 表（紧凑 JSON）及其会话号。
+/// nativeSetUidMap 在没有运行中的内核时先存这里，等 nativeStart 建好会话再应用；
+/// 会话号防止停止/重启窗口里旧线程的表被新会话误用。
+struct PendingUidTable {
+    session: u64,
+    json: String,
+}
+static UID_TABLE_PENDING: Lazy<Mutex<Option<PendingUidTable>>> = Lazy::new(|| Mutex::new(None));
+
+/// UID 会话门锁：会话换代、取待查队列、提交整表/覆盖层、安装引擎全部串行化。
+/// 锁顺序固定为 UID_GATE → ENGINE → UID_TABLE_PENDING，禁止反向持有。
+static UID_GATE: Lazy<Mutex<()>> = Lazy::new(|| Mutex::new(()));
 
 /// UID 归属表的会话代际：停止内核即 +1 并清空待应用表。
 /// 壳层轮询线程带上会话号，旧线程迟到的结果会被拒收，不会把已停止
@@ -359,22 +371,27 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeStart<'local>(
             set_start_error("MITM 证书加载失败：请重新生成或导入 CA");
             return false;
         }
-        // 壳层可能在 nativeStart 之前就下发过 UID 表（服务启动顺序不保证），
-        // 这里把最后一份 pending 表应用到新会话，避免刚启动的窗口期 UID 规则失效。
+        // 壳层可能在 nativeStart 之前就下发过 UID 表（服务启动顺序不保证）。
+        // 这里先留空，等引擎安装前在 UID_GATE + ENGINE 下重放 pending，
+        // 避免「先读 pending、后装引擎」窗口里新下发的表被覆盖。
         let uid_map = Arc::new(std::sync::RwLock::new(crate::uidmap::UidMap::default()));
-        if let Some(text) = UID_TABLE_PENDING
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .clone()
+        // 启动窗口内已经下发的表先应用一次，避免协议栈刚跑起来的一小段把
+        // 有 UID 规则的连接当未知；安装引擎前还会在 gate+ENGINE 下重放。
         {
-            let (rows, bad) = crate::uidmap::UidMap::parse_json(&text);
-            if bad > 0 {
-                logging::warn("uid", format!("UID 表启动应用：{} 条无效已跳过", bad));
-            }
-            uid_map
-                .write()
+            let _gate = UID_GATE.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(pending) = UID_TABLE_PENDING
+                .lock()
                 .unwrap_or_else(|p| p.into_inner())
-                .replace(rows);
+                .as_ref()
+            {
+                if pending.session == UID_SESSION.load(Ordering::Relaxed) {
+                    let (rows, _) = crate::uidmap::UidMap::parse_json(&pending.json);
+                    uid_map
+                        .write()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .replace(rows);
+                }
+            }
         }
         let ctx = Arc::new(Ctx {
             cfg: std::sync::RwLock::new(cfg),
@@ -393,6 +410,7 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeStart<'local>(
             uid_map: uid_map.clone(),
             uid_pending: Arc::new(Mutex::new(std::collections::VecDeque::new())),
             uid_waits: Arc::new(Mutex::new(std::collections::HashMap::new())),
+            uid_wake: Arc::new(tokio::sync::Notify::new()),
             conns: Arc::new(std::sync::RwLock::new(crate::conns::ConnTable::new())),
             quic_clear: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         });
@@ -489,10 +507,28 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeStart<'local>(
             }
         });
 
+        let _gate = UID_GATE.lock().unwrap_or_else(|p| p.into_inner());
         let mut guard = match ENGINE.lock() {
             Ok(g) => g,
             Err(p) => p.into_inner(),
         };
+        // 安装前重放启动窗口内下发的表；会话不符的旧表直接丢弃。
+        if let Some(pending) = UID_TABLE_PENDING
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+        {
+            if pending.session == UID_SESSION.load(Ordering::Relaxed) {
+                let (rows, bad) = crate::uidmap::UidMap::parse_json(&pending.json);
+                if bad > 0 {
+                    logging::warn("uid", format!("UID 表启动应用：{} 条无效已跳过", bad));
+                }
+                ctx.uid_map
+                    .write()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .replace(rows);
+            }
+        }
         *guard = Some(Engine {
             rt,
             shutdown,
@@ -856,6 +892,25 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeProbeNodes<'local>(
     to_jstring(&mut env, json)
 }
 
+/// 按内核分流规则同一套编译路径，返回这份文本真正能装入的条数。
+/// 壳层订阅覆盖前用它预检，避免「Kotlin 认为有效、内核只留 FINAL」。
+#[no_mangle]
+pub extern "system" fn Java_com_namu_dns_NativeCore_nativeCountRouteRules<'local>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    text: JString<'local>,
+    domain_set: jboolean,
+) -> jint {
+    catch_unwind(AssertUnwindSafe(|| -> i32 {
+        let raw = match read_string(&mut env, &text) {
+            Some(s) => s,
+            None => return 0,
+        };
+        crate::engine::count_route_rules(&raw, domain_set != 0)
+    }))
+    .unwrap_or(0)
+}
+
 /// 按内核 DNS 过滤器同一套解析口径，返回这份文本真正能装进拦截表的条数。
 ///
 /// 壳层（导入 / 换源 / 日常同步）各有一套 Kotlin 手工计数，正则与 `$` 条件
@@ -905,6 +960,10 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeSetUidMap<'local>(
             Some(s) => s,
             None => return -1,
         };
+        // JSON 解析放在锁外，校验与提交在同一把门锁内完成。
+        let (rows, bad) = crate::uidmap::UidMap::parse_json(&json);
+        let count = rows.len() as i32;
+        let _gate = UID_GATE.lock().unwrap_or_else(|p| p.into_inner());
         let current = UID_SESSION.load(Ordering::Relaxed) as i64;
         if session != current {
             logging::warn(
@@ -913,10 +972,6 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeSetUidMap<'local>(
             );
             return -2;
         }
-        let (rows, bad) = crate::uidmap::UidMap::parse_json(&json);
-        let count = rows.len() as i32;
-        // 缓存与会话号绑定：stop_engine 会清空，不会跨会话残留。
-        *UID_TABLE_PENDING.lock().unwrap_or_else(|p| p.into_inner()) = Some(json);
         let guard = match ENGINE.lock() {
             Ok(g) => g,
             Err(p) => p.into_inner(),
@@ -928,7 +983,13 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeSetUidMap<'local>(
                 .write()
                 .unwrap_or_else(|p| p.into_inner())
                 .replace(rows);
+            engine.ctx.uid_wake.notify_one();
         }
+        // 缓存与会话号绑定：stop_engine 会清空，不会跨会话残留。
+        *UID_TABLE_PENDING.lock().unwrap_or_else(|p| p.into_inner()) = Some(PendingUidTable {
+            session: current as u64,
+            json,
+        });
         if bad > 0 {
             logging::warn(
                 "uid",
@@ -994,6 +1055,7 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeUidPendingFlows<'local
     let json = catch_unwind(AssertUnwindSafe(|| {
         // 旧线程不得取走新会话的查询：会话不符只返回空，不清队列。
         // 否则旧线程取走后回传 -2，新线程再来时队列已空，原本该拦的包被放行。
+        let _gate = UID_GATE.lock().unwrap_or_else(|p| p.into_inner());
         let current = UID_SESSION.load(Ordering::Relaxed) as i64;
         if session != current {
             return "[]".to_string();
@@ -1038,12 +1100,13 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeSetUidOverlay<'local>(
             Some(s) => s,
             None => return -1,
         };
+        let (rows, bad) = crate::uidmap::UidMap::parse_overlay_json(&json);
+        let count = rows.len() as i32;
+        let _gate = UID_GATE.lock().unwrap_or_else(|p| p.into_inner());
         let current = UID_SESSION.load(Ordering::Relaxed) as i64;
         if session != current {
             return -2;
         }
-        let (rows, bad) = crate::uidmap::UidMap::parse_json(&json);
-        let count = rows.len() as i32;
         let guard = match ENGINE.lock() {
             Ok(g) => g,
             Err(p) => p.into_inner(),
@@ -1055,6 +1118,7 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeSetUidOverlay<'local>(
                 .write()
                 .unwrap_or_else(|p| p.into_inner())
                 .replace_overlay(rows);
+            engine.ctx.uid_wake.notify_one();
         }
         if bad > 0 {
             logging::warn("uid", format!("UID 覆盖层：{} 条无效已跳过", bad));
@@ -1189,6 +1253,58 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeSelectNode<'local>(
     matches!(result, Ok(true)) as jboolean
 }
 
+/// 外部规则文件版本戳：CNIP / GEOIP / ASN / 域名库 / 广告源 / 规则集路径。
+/// 内容替换但配置 JSON 不变时，热重载去重必须看见文件版本变化。
+fn external_rule_stamp(cfg: &Config) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    let mut paths: Vec<&str> = Vec::new();
+    for p in [
+        cfg.cn_ip_file.as_deref(),
+        cfg.cn_domains_file.as_deref(),
+        cfg.geoip_db_file.as_deref(),
+        cfg.asn_db_file.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        paths.push(p);
+    }
+    for p in &cfg.ads_files {
+        paths.push(p);
+    }
+    for rc in &cfg.rules {
+        let k = rc.kind.to_ascii_uppercase();
+        if (k == "RULE-SET" || k == "DOMAIN-SET") && rc.value.starts_with('/') {
+            paths.push(&rc.value);
+        }
+    }
+    paths.sort_unstable();
+    paths.dedup();
+    for p in paths {
+        p.hash(&mut h);
+        match std::fs::metadata(p) {
+            Ok(m) => {
+                m.len().hash(&mut h);
+                m.modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0)
+                    .hash(&mut h);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::MetadataExt;
+                    m.dev().hash(&mut h);
+                    m.ino().hash(&mut h);
+                }
+            }
+            Err(_) => 0u8.hash(&mut h),
+        }
+    }
+    h.finish()
+}
+
 /// 规则热重载（sing-box serviceReload 同款）：只换过滤/分流引擎，TUN 与连接不中断。
 /// 同一份配置在短时间内的重复应用（保存动作触发的两次热重载）只解析一次。
 /// 规则集内容未变时还会命中 `ruleset::load_shared` 的进程内缓存。
@@ -1212,34 +1328,6 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeReloadRules<'local>(
             Some(s) => s,
             None => return 0,
         };
-        let digest = {
-            use std::hash::{Hash, Hasher};
-            let mut h = std::collections::hash_map::DefaultHasher::new();
-            json.hash(&mut h);
-            h.finish()
-        };
-        let session = ENGINE_SESSION.load(Ordering::Relaxed);
-        // 先确认内核确实在运行：停止后提交不能复用「上次应用结果」。
-        let running = ENGINE
-            .lock()
-            .map(|g| g.is_some())
-            .unwrap_or_else(|p| p.into_inner().is_some());
-        if running {
-            if let Ok(last) = LAST_RELOAD.lock() {
-                if let Some((d, at, s)) = last.as_ref() {
-                    if *d == digest
-                        && *s == session
-                        && at.elapsed() < std::time::Duration::from_millis(2000)
-                    {
-                        logging::info(
-                            "core",
-                            "热重载合并：同一会话、同一配置在 2 秒内重复提交，复用上次应用结果",
-                        );
-                        return 1;
-                    }
-                }
-            }
-        }
         let cfg: Config = match config::parse_lenient(&json) {
             Ok(c) => c,
             Err(e) => {
@@ -1258,6 +1346,36 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeReloadRules<'local>(
             logging::error("core", format!("热重载配置校验失败: {e}"));
             set_start_error(e);
             return -2;
+        }
+        // 去重同时绑定配置 JSON 与外部规则文件版本：CNIP/GEOIP 等替换后
+        // 即便 2 秒内提交同一份 JSON，也必须真正重编译，不能直接返回成功。
+        let digest = {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            json.hash(&mut h);
+            external_rule_stamp(&cfg).hash(&mut h);
+            h.finish()
+        };
+        let session = ENGINE_SESSION.load(Ordering::Relaxed);
+        let running = ENGINE
+            .lock()
+            .map(|g| g.is_some())
+            .unwrap_or_else(|p| p.into_inner().is_some());
+        if running {
+            if let Ok(last) = LAST_RELOAD.lock() {
+                if let Some((d, at, s)) = last.as_ref() {
+                    if *d == digest
+                        && *s == session
+                        && at.elapsed() < std::time::Duration::from_millis(2000)
+                    {
+                        logging::info(
+                            "core",
+                            "热重载合并：同一会话、同一配置与外部库版本在 2 秒内重复提交，复用上次应用结果",
+                        );
+                        return 1;
+                    }
+                }
+            }
         }
         let guard = match ENGINE.lock() {
             Ok(g) => g,

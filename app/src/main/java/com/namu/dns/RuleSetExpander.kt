@@ -361,6 +361,13 @@ internal object KernelRuleCount {
         if (!NativeCore.available) return -1
         return runCatching { NativeCore.nativeCountDnsRules(text) }.getOrDefault(-1)
     }
+
+    /** 分流规则按内核真实编译路径计数（PROTOCOL,QUIC 等会被拒）。 */
+    fun route(text: String, domainSet: Boolean): Int {
+        if (text.isBlank()) return 0
+        if (!NativeCore.available) return -1
+        return runCatching { NativeCore.nativeCountRouteRules(text, domainSet) }.getOrDefault(-1)
+    }
 }
 
 internal object RuleContentGuard {
@@ -386,6 +393,7 @@ internal object RuleContentGuard {
         "GEOIP" -> Regex("^(?:[A-Za-z]{2}|lan|AS\\d{1,10})$", RegexOption.IGNORE_CASE)
             .matches(value.trim())
         "PORT", "DST-PORT", "DEST-PORT", "SRC-PORT" -> validPort(value)
+        "PROTOCOL" -> value.trim().equals("TCP", true) || value.trim().equals("UDP", true)
         else -> value.isNotBlank()
     }
 

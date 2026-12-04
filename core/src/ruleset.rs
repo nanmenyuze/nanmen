@@ -350,6 +350,21 @@ fn parse_domain_list(content: &str, b: &mut Builder) {
     }
 }
 
+/// 把一份规则文本按内核同一口径展开（不落盘、不带来源），供 JNI 预检条数。
+pub fn parse_text_rules(content: &str, domain_set: bool) -> Vec<RuleConf> {
+    let mut b = Builder::new("PROXY", None, None, 0);
+    if content.trim_start().starts_with('{') {
+        if parse_singbox(content, &mut b).is_none() {
+            b.skipped += 1;
+        }
+    } else if domain_set {
+        parse_domain_list(content, &mut b);
+    } else {
+        parse_text(content, &mut b);
+    }
+    b.out
+}
+
 fn parse_text(content: &str, b: &mut Builder) {
     for raw in content.lines() {
         let mut line = raw.trim();

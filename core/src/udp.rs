@@ -84,6 +84,10 @@ impl<K: std::hash::Hash + Eq + Clone, V> BoundedMap<K, V> {
         self.map.get(k)
     }
 
+    fn remove(&mut self, k: &K) {
+        self.map.remove(k);
+    }
+
     #[cfg(test)]
     fn len(&self) -> usize {
         self.map.len()
@@ -132,57 +136,127 @@ async fn direct(
     resp: ReplySender,
     dns: Arc<DnsEngine>,
 ) {
-    let socket = match UdpSocket::bind(unspecified(client.addr)).await {
-        Ok(s) => s,
-        Err(e) => {
-            crate::logging::warn("udp", format!("绑定 UDP 失败: {}", e));
-            return;
-        }
-    };
-    let mut buf = vec![0u8; 65535];
+    // 按地址族各开一条 socket：Fake-IP 客户端请求是 IPv4，但还原后的真实目标
+    // 可能是 IPv6；用客户端地址族绑 socket 会必然 send_to 失败。
+    let mut sockets: HashMap<bool, Arc<UdpSocket>> = HashMap::new();
+    let (reply_tx, mut reply_rx) = mpsc::channel::<(SocketAddr, Vec<u8>)>(512);
     // 全锥 NAT 复用同一 socket，只接受「本会话发送过的目标」回来的包。
     // 同时记录 真实目的地址 -> 客户端原始目标（可能是 Fake-IP）：
     // 回包源地址必须还原成客户端请求的地址，否则内核/UDP 套接字会因源不匹配丢弃
     // （QUIC、游戏、语音通话表现为完全不通）。
     let mut sent_targets: BoundedMap<SocketAddr, IpEndpoint> = BoundedMap::new(1024);
+    // 按流记住已选地址：后续包继续走同一候选，不在多地址间来回跳。
+    let mut selected: BoundedMap<String, SocketAddr> = BoundedMap::new(1024);
+
+    async fn socket_for<'a>(
+        family: bool,
+        sockets: &'a mut HashMap<bool, Arc<UdpSocket>>,
+        reply_tx: &mpsc::Sender<(SocketAddr, Vec<u8>)>,
+    ) -> Option<Arc<UdpSocket>> {
+        if let Some(s) = sockets.get(&family) {
+            return Some(s.clone());
+        }
+        let bind = if family {
+            SocketAddr::new(IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED), 0)
+        } else {
+            SocketAddr::new(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), 0)
+        };
+        let sock = match UdpSocket::bind(bind).await {
+            Ok(s) => Arc::new(s),
+            Err(e) => {
+                crate::logging::warn("udp", format!("绑定 UDP 失败: {}", e));
+                return None;
+            }
+        };
+        sockets.insert(family, sock.clone());
+        let sock2 = sock.clone();
+        let tx = reply_tx.clone();
+        tokio::spawn(async move {
+            let mut buf = vec![0u8; 65535];
+            loop {
+                tokio::select! {
+                    r = sock2.recv_from(&mut buf) => {
+                        match r {
+                            Ok((n, from)) => {
+                                if tx.send((from, buf[..n].to_vec())).await.is_err() {
+                                    break;
+                                }
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                    _ = tx.closed() => break,
+                }
+            }
+        });
+        Some(sock)
+    }
+
     loop {
         tokio::select! {
             msg = rx.recv() => {
                 match msg {
                     Some((target, data)) => {
                         let original = IpEndpoint::new(IpAddress::from(target.ip), target.port);
-                        let dst = if outbound::is_fake_ip(target.ip) {
+                        // 保留全部候选：首地址发送失败时按顺序试下一个；
+                        // 普通 UDP 不因「没回包」重复发送/切址（可能造成重复副作用）。
+                        let candidates: Vec<SocketAddr> = if outbound::is_fake_ip(target.ip) {
                             match target.domain.as_deref() {
                                 // 走本地 DNS 引擎（带缓存），不再逐包问系统 DNS。
-                                Some(domain) => match dns.resolve_real(domain, target.port).await {
-                                    Some(addrs) => match addrs.into_iter().next() {
-                                        Some(addr) => addr,
-                                        None => continue,
-                                    },
-                                    None => continue,
-                                },
+                                Some(domain) => dns.resolve_real(domain, target.port).await.unwrap_or_default(),
                                 None => continue,
                             }
                         } else {
-                            SocketAddr::new(target.ip, target.port)
+                            vec![SocketAddr::new(target.ip, target.port)]
                         };
-                        sent_targets.insert(dst, original);
-                        let _ = socket.send_to(&data, dst).await;
+                        if candidates.is_empty() {
+                            continue;
+                        }
+                        let flow = target_key(&target);
+                        let preferred = selected.get(&flow).copied();
+                        let mut ordered = Vec::with_capacity(candidates.len());
+                        if let Some(p) = preferred {
+                            if candidates.contains(&p) {
+                                ordered.push(p);
+                            }
+                        }
+                        for c in candidates {
+                            if !ordered.contains(&c) {
+                                ordered.push(c);
+                            }
+                        }
+                        for dst in ordered {
+                            let Some(sock) = socket_for(dst.is_ipv6(), &mut sockets, &reply_tx).await else {
+                                continue;
+                            };
+                            sent_targets.insert(dst, original);
+                            match sock.send_to(&data, dst).await {
+                                Ok(_) => {
+                                    selected.insert(flow, dst);
+                                    break;
+                                }
+                                // 明确发送失败才换下一个候选；无回包不切，避免普通 UDP 重放。
+                                Err(_) => {
+                                    sent_targets.remove(&dst);
+                                    continue;
+                                }
+                            }
+                        }
                     }
                     None => break,
                 }
             }
-            res = socket.recv_from(&mut buf) => {
+            res = reply_rx.recv() => {
                 match res {
-                    Ok((n, from)) => {
+                    Some((from, data)) => {
                         let Some(original) = sent_targets.get(&from).copied() else {
                             continue;
                         };
-                        if resp.send(client, original, buf[..n].to_vec()).await.is_err() {
+                        if resp.send(client, original, data).await.is_err() {
                             break;
                         }
                     }
-                    Err(_) => break,
+                    None => break,
                 }
             }
         }

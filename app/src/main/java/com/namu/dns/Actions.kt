@@ -1165,8 +1165,16 @@ object Actions {
                         src.name,
                         RuleSetExpandCache.directory(App.context),
                     )
-                    check(parsed.items.isNotEmpty()) { parsed.note ?: "规则集没有可用的分流规则" }
-                    parsed.items.size
+                    // 以内核真实编译结果为准：PROTOCOL,QUIC 这类条目在 Kotlin
+                    // 展开器里算「有效」，内核却会整条拒收，最后只剩 FINAL。
+                    val native = KernelRuleCount.route(text, kind == "DOMAIN-SET")
+                    val usable = if (native >= 0) native else parsed.items.size
+                    check(usable > 0) {
+                        val why = parsed.note?.takeIf { it.isNotBlank() }
+                            ?: firstRejectedRule(text, kind == "DOMAIN-SET")
+                        "规则集内核可用 0 条，已保留旧缓存（$why）"
+                    }
+                    usable
                 } else {
                     // 广告/DNS 过滤源同样按内核口径解析后再替换缓存：内核 load_file 只认
                     // 纯文本规则或 sing-box source JSON，服务器回 HTTP 200 的错误 JSON
@@ -2655,4 +2663,26 @@ object Actions {
         if (!rebuildModulesOrRestore(rulesBefore, cfgBefore, "规则顺序写入失败，已保持原顺序")) return@withContext
         if (runtime.current().connected) ApplyCoordinator.requestApply(App.context, "规则源顺序变更")
     }
+}
+
+/** 订阅覆盖失败时给出首条被内核口径拒绝的规则，便于定位 QUIC/GEOIP 等非法值。 */
+private fun firstRejectedRule(text: String, domainSet: Boolean): String {
+    for (raw in text.lineSequence()) {
+        var line = raw.trim()
+        if (line.isEmpty() || line.startsWith("#") || line.startsWith("!") || line.startsWith("//")) continue
+        if (line.startsWith("- ")) line = line.removePrefix("- ").trim()
+        if (line.startsWith("[") && line.endsWith("]")) line = line.trim('[', ']').trim()
+        if (domainSet) {
+            val host = line.trimStart('.', '*')
+            if (!RuleContentGuard.validRuleValue("DOMAIN", host)) {
+                return "首条拒收：${line.take(80)}"
+            }
+            continue
+        }
+        val parts = line.split(',')
+        if (parts.size < 2 || !RuleContentGuard.validRuleValue(parts[0], parts[1])) {
+            return "首条拒收：${line.take(80)}"
+        }
+    }
+    return "没有可识别的规则行"
 }

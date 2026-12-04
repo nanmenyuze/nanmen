@@ -140,6 +140,8 @@ enum DnsMatcher {
 struct DnsOrderRule {
     matcher: DnsMatcher,
     block: bool,
+    /// 只有 DIRECT 才豁免广告/CNAME 过滤；PROXY/策略组只结束分流匹配。
+    direct: bool,
     meta: crate::hits::RuleIdentity,
 }
 
@@ -779,7 +781,7 @@ impl FilterEngine {
             return true;
         }
         self.first_route_hit(&domain)
-            .map(|(_, r)| !r.block && r.meta.source_id.as_ref() == "__local_rules__")
+            .map(|(_, r)| !r.block && r.direct && r.meta.source_id.as_ref() == "__local_rules__")
             .unwrap_or(false)
     }
 
@@ -798,6 +800,7 @@ impl FilterEngine {
         kind: &str,
         value: &str,
         block: bool,
+        direct: bool,
         meta: Option<&RuleMeta>,
     ) -> bool {
         let k = kind.trim().to_ascii_uppercase();
@@ -901,6 +904,7 @@ impl FilterEngine {
         self.route_rules.push(DnsOrderRule {
             matcher,
             block,
+            direct,
             meta: meta_id,
         });
         self.lines += 1;
@@ -972,7 +976,7 @@ impl FilterEngine {
 
     /// 分流 REJECT：与 DIRECT 共用同一张顺序表，只有 block 标志不同。
     pub fn add_route_block(&mut self, kind: &str, value: &str, meta: Option<&RuleMeta>) -> bool {
-        self.add_route_order(kind, value, true, meta)
+        self.add_route_order(kind, value, true, false, meta)
     }
 
     fn add_allow(&mut self, rest: &str, meta: &crate::hits::RuleIdentity) {
@@ -1036,7 +1040,7 @@ impl FilterEngine {
             // connection_filter_overlay 已据此跳过 DNS 过滤；DNS 层必须复用同一豁免，
             // 否则「测试规则显示 DIRECT、实际仍 NXDOMAIN」。普通分流 DIRECT 仍只结束
             // 分流匹配，后面的广告/important 规则继续参与。
-            if hit.meta.source_id.as_ref() == "__local_rules__" {
+            if r.direct && hit.meta.source_id.as_ref() == "__local_rules__" {
                 return hit;
             }
             route_direct = Some(hit);
@@ -1827,6 +1831,25 @@ impl RuleEngine {
         if matches!(kind, RuleKind::Uid(_)) && input.uid.is_none() {
             return LogicVerdict::Undecidable;
         }
+        // GEOIP / SCRIPT 的「无数据、库不可用、脚本缺失、报错、超时」都是
+        // 不可判定，而不是未命中；否则 NOT(...) 会把「不知道」翻成命中并拦截。
+        match kind {
+            RuleKind::GeoIp(code) => {
+                return match self.geo_verdict(code, &input.ip) {
+                    Some(true) => LogicVerdict::Hit,
+                    Some(false) => LogicVerdict::Miss,
+                    None => LogicVerdict::Undecidable,
+                };
+            }
+            RuleKind::Script(name) => {
+                return match self.script_verdict(name, input, dom) {
+                    Some(true) => LogicVerdict::Hit,
+                    Some(false) => LogicVerdict::Miss,
+                    None => LogicVerdict::Undecidable,
+                };
+            }
+            _ => {}
+        }
         match kind {
             RuleKind::Logic(op, terms) => {
                 self.logic_matches(*op, terms, input, dom, domain_target, no_resolve)
@@ -1867,7 +1890,7 @@ impl RuleEngine {
             RuleKind::DomainRegex(re) | RuleKind::DomainWildcard(re) => {
                 dom.as_ref().map(|d| re.is_match(d)).unwrap_or(false)
             }
-            RuleKind::GeoIp(code) => self.geo_matches(code, &input.ip),
+            RuleKind::GeoIp(code) => self.geo_verdict(code, &input.ip).unwrap_or(false),
             RuleKind::IpCidr(net) => net.contains(&input.ip),
             RuleKind::Port(ports) => ports.contains(&input.port),
             RuleKind::SourcePort(ports) => {
@@ -1876,7 +1899,7 @@ impl RuleEngine {
             RuleKind::Protocol(k) => input.kind == *k,
             RuleKind::Uid(u) => input.uid.map(|v| v == *u).unwrap_or(false),
             RuleKind::Logic(..) => false,
-            RuleKind::Script(name) => self.script_matches(name, input, dom),
+            RuleKind::Script(name) => self.script_verdict(name, input, dom).unwrap_or(false),
             RuleKind::Final => false,
         }
     }
@@ -1884,9 +1907,18 @@ impl RuleEngine {
     /// SCRIPT 规则求值：线程本地缓存 QuickJS 运行时，100ms 中断 + 8MB 内存上限。
     /// 脚本契约：定义 `function match(ctx)` 返回布尔；ctx 含 domain/ip/port/protocol/uid。
     fn script_matches(&self, name: &str, input: &MatchInput<'_>, dom: &Option<String>) -> bool {
-        let Some(source) = self.rule_scripts.get(name) else {
-            return false;
-        };
+        self.script_verdict(name, input, dom).unwrap_or(false)
+    }
+
+    /// SCRIPT 三态：None=脚本缺失/运行时不可用/语法或执行报错/超时，
+    /// Some(false) 才是脚本明确返回 false，允许 NOT 反转。
+    fn script_verdict(
+        &self,
+        name: &str,
+        input: &MatchInput<'_>,
+        dom: &Option<String>,
+    ) -> Option<bool> {
+        let source = self.rule_scripts.get(name)?;
         let ctx_json = serde_json::json!({
             "domain": dom.as_deref(),
             "ip": input.ip.to_string(),
@@ -1908,7 +1940,7 @@ impl RuleEngine {
                 *slot = rquickjs::Runtime::new().ok();
             }
             let Some(rt) = slot.as_ref() else {
-                return false;
+                return None;
             };
             rt.set_memory_limit(8 * 1024 * 1024);
             rt.set_max_stack_size(256 * 1024);
@@ -1917,11 +1949,11 @@ impl RuleEngine {
                 std::time::Instant::now() >= deadline
             })));
             let Ok(context) = rquickjs::Context::full(rt) else {
-                return false;
+                return None;
             };
             let result = context.with(|ctx| ctx.eval::<bool, _>(program.as_str()));
             rt.set_interrupt_handler(None);
-            result.unwrap_or(false)
+            result.ok()
         })
     }
 
@@ -2190,7 +2222,7 @@ impl RuleEngine {
                 self.logic_matches(*op, terms, input, dom, domain_target, r.no_resolve)
                     == LogicVerdict::Hit
             }
-            RuleKind::Script(name) => self.script_matches(name, input, dom),
+            RuleKind::Script(name) => self.script_verdict(name, input, dom).unwrap_or(false),
             RuleKind::Final => false,
         };
         let domain_rule = matches!(
@@ -2313,7 +2345,7 @@ impl RuleEngine {
             if let Some(target) = domain_target.filter(|_| r.no_resolve) {
                 let would_match = match &r.kind {
                     RuleKind::IpCidr(net) => net.contains(&input.ip),
-                    RuleKind::GeoIp(code) => self.geo_matches(code, &input.ip),
+                    RuleKind::GeoIp(code) => self.geo_verdict(code, &input.ip).unwrap_or(false),
                     _ => false,
                 };
                 if would_match && no_resolve_skipped.is_none() {
@@ -2438,6 +2470,47 @@ impl RuleEngine {
                     || v6.is_unique_local()
                     || v6.is_unicast_link_local()
                     || v6.is_multicast()
+            }
+        }
+    }
+
+    /// GEOIP 三态：None=不可判定（IPv6 无库、库缺失、未知编码），
+    /// Some(false)=明确不属于，Some(true)=明确属于。
+    fn geo_verdict(&self, code: &str, ip: &IpAddr) -> Option<bool> {
+        let IpAddr::V4(v4) = ip else {
+            // 当前两库都只编 IPv4；IPv6 不能冒充「未命中」。
+            return None;
+        };
+        match crate::geoip::GeoDb::for_code(code)? {
+            crate::geoip::GeoCode::Asn(number) => self
+                .asn
+                .as_ref()?
+                .lookup(*v4)
+                .map(|v| matches!(v, crate::geoip::GeoValue::Asn(n) if n == number)),
+            crate::geoip::GeoCode::Country(want) => {
+                if let Some(db) = &self.geoip {
+                    match db.lookup(*v4) {
+                        Some(crate::geoip::GeoValue::Country(found)) => {
+                            return Some(found.eq_ignore_ascii_case(&want));
+                        }
+                        Some(_) => {
+                            return if want == "CN" && !self.cn_ips.is_empty() {
+                                Some(self.cn_ip_contains(*v4))
+                            } else if want == "CN" {
+                                None
+                            } else {
+                                Some(false)
+                            }
+                        }
+                        None => {}
+                    }
+                }
+                // 只有 CN 有内置 cnip 兜底；其他国家的库缺失 = 不可判定。
+                if want == "CN" && !self.cn_ips.is_empty() {
+                    Some(self.cn_ip_contains(*v4))
+                } else {
+                    None
+                }
             }
         }
     }
@@ -2904,6 +2977,20 @@ fn action_is_pre_match_block(action: &str) -> bool {
     action_is_block(action) && action_has_token(action, "pre-matching")
 }
 
+/// 用内核真实编译路径预检一份分流规则文本，返回能实际装入的条数。
+/// 壳层在覆盖订阅缓存前调用：PROTOCOL,QUIC 这类值会被这里拒绝，
+/// 不会再出现「壳层算有效、内核只剩 FINAL」的假成功。
+pub fn count_route_rules(text: &str, domain_set: bool) -> i32 {
+    let parsed = crate::ruleset::parse_text_rules(text, domain_set);
+    let groups = HashSet::new();
+    let nodes = HashSet::new();
+    let mut rules = Vec::new();
+    for rc in &parsed {
+        compile_rule(rc, &groups, &nodes, false, &mut rules);
+    }
+    rules.len() as i32
+}
+
 pub fn build_filter(cfg: &Config) -> FilterEngine {
     let mut filter = FilterEngine::new();
     filter.set_line_meta(cfg.rule_meta.clone());
@@ -2944,14 +3031,25 @@ pub fn build_filter(cfg: &Config) -> FilterEngine {
     for rc in &expanded {
         let kind_upper = rc.kind.to_ascii_uppercase();
         let is_block = action_is_block(&rc.action);
-        let is_direct = matches!(Action::parse(rule_action_name(&rc.action)), Action::Direct);
-        if !is_block && !is_direct {
+        // PROXY / 策略组 / 节点同样是分流的「首条命中」：命中后结束本轮
+        // 分流规则匹配，后面的 REJECT 不能越位；独立广告过滤仍继续执行。
+        let stops_route = is_block
+            || matches!(
+                Action::parse(rule_action_name(&rc.action)),
+                Action::Direct
+                    | Action::Proxy
+                    | Action::Node(_)
+                    | Action::Group(_)
+                    | Action::Missing(_)
+            );
+        if !stops_route {
             continue;
         }
         // 关键词/正则/通配同样进顺序表：配置里在前面的 DOMAIN-KEYWORD,REJECT
         // 不能被后面的 DOMAIN-SUFFIX,DIRECT 盖掉（此前它们在 DNS 层被重排）。
+        let is_direct = matches!(Action::parse(rule_action_name(&rc.action)), Action::Direct);
         if kind_upper != "DOMAIN" && kind_upper != "DOMAIN-SUFFIX" {
-            if filter.add_route_order(&rc.kind, &rc.value, is_block, rc.meta.as_ref()) {
+            if filter.add_route_order(&rc.kind, &rc.value, is_block, is_direct, rc.meta.as_ref()) {
                 route_blocked += 1;
             }
             continue;
@@ -2966,7 +3064,7 @@ pub fn build_filter(cfg: &Config) -> FilterEngine {
             continue;
         }
         decided.insert(key, is_block);
-        if filter.add_route_order(&rc.kind, &rc.value, is_block, rc.meta.as_ref()) {
+        if filter.add_route_order(&rc.kind, &rc.value, is_block, is_direct, rc.meta.as_ref()) {
             route_blocked += 1;
         }
     }
@@ -4708,12 +4806,59 @@ mod tests {
     fn dns_route_keyword_overlap_keeps_earliest_rule() {
         // ads -> REJECT 写在 ad -> DIRECT 前；重叠命中必须仍取序号 0。
         let mut f = FilterEngine::new();
-        assert!(f.add_route_order("DOMAIN-KEYWORD", "ads", true, None));
-        assert!(f.add_route_order("DOMAIN-KEYWORD", "ad", false, None));
+        assert!(f.add_route_order("DOMAIN-KEYWORD", "ads", true, false, None));
+        assert!(f.add_route_order("DOMAIN-KEYWORD", "ad", false, true, None));
         assert!(
             f.is_blocked("ads.example.test"),
             "更早的 REJECT 不能被后置 DIRECT 盖掉"
         );
+    }
+
+    #[test]
+    fn dns_route_proxy_stops_later_suffix_reject() {
+        // 精确 PROXY 在前、后缀 REJECT 在后：首条命中是 PROXY，
+        // 后面的 REJECT 不能越位把域名判成 NXDOMAIN。
+        let mut cfg = Config::default();
+        cfg.rules = vec![
+            rc("DOMAIN", "test.example.test", "PROXY", None),
+            rc("DOMAIN-SUFFIX", "example.test", "REJECT", None),
+        ];
+        let f = build_filter(&cfg);
+        assert!(!f.is_blocked("test.example.test"));
+        assert_eq!(
+            f.match_detail("test.example.test").decision,
+            FilterDecision::Allow
+        );
+    }
+
+    #[test]
+    fn not_geoip_ipv6_is_undecidable_not_block() {
+        let mut cfg = Config::default();
+        cfg.rules = vec![rc("NOT", "((GEOIP,CN))", "REJECT", None)];
+        let e = RuleEngine::from_config(&cfg);
+        let a = e.decide(None, "2001:db8::1".parse().unwrap(), 443, ConnKind::Tcp);
+        assert_ne!(a, Action::Block, "IPv6 无 GEOIP 数据时 NOT 不能翻成命中");
+    }
+
+    #[test]
+    fn not_missing_script_is_undecidable_not_block() {
+        let mut cfg = Config::default();
+        cfg.rules = vec![rc("NOT", "((SCRIPT,missing_script))", "REJECT", None)];
+        let e = RuleEngine::from_config(&cfg);
+        let a = e.decide(
+            Some("example.test"),
+            "1.2.3.4".parse().unwrap(),
+            443,
+            ConnKind::Tcp,
+        );
+        assert_ne!(a, Action::Block, "脚本缺失时 NOT 不能翻成命中");
+    }
+
+    #[test]
+    fn route_rule_count_rejects_invalid_protocol() {
+        assert_eq!(super::count_route_rules("PROTOCOL,QUIC,DIRECT", false), 0);
+        assert_eq!(super::count_route_rules("PROTOCOL,UDP,DIRECT", false), 1);
+        assert_eq!(super::count_route_rules("DOMAIN,a.example,DIRECT", false), 1);
     }
 
     #[test]
@@ -4797,6 +4942,7 @@ mod tests {
             "AND",
             "((DOMAIN-SUFFIX,blocked.test),(NOT,((DOMAIN,ok.blocked.test))))",
             true,
+            false,
             None,
         ));
         assert!(f.is_blocked("x.blocked.test"));
@@ -4807,7 +4953,7 @@ mod tests {
 
         let mut g = FilterEngine::new();
         assert!(
-            !g.add_route_order("AND", "((DOMAIN,example.test),(PORT,443))", true, None),
+            !g.add_route_order("AND", "((DOMAIN,example.test),(PORT,443))", true, false, None),
             "含端口条件的逻辑树 DNS 无法判断，必须整条跳过"
         );
         assert!(!g.is_blocked("example.test"));
@@ -4816,7 +4962,7 @@ mod tests {
     #[test]
     fn dns_suffix_value_with_trailing_root_dot_matches() {
         let mut f = FilterEngine::new();
-        assert!(f.add_route_order("DOMAIN-SUFFIX", "ads.example.test.", true, None));
+        assert!(f.add_route_order("DOMAIN-SUFFIX", "ads.example.test.", true, false, None));
         assert!(f.is_blocked("ads.example.test"));
         assert!(f.is_blocked("x.ads.example.test"));
     }

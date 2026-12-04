@@ -19,6 +19,8 @@ object NativeCore {
      * 不一致导致的「显示成功、实际装入 0 条」。兼容 sing-box source JSON。
      */
     @JvmStatic external fun nativeCountDnsRules(text: String): Int
+    /** 按内核分流编译路径预检：返回真正能装入的条数，-1 表示 native 不可用。 */
+    @JvmStatic external fun nativeCountRouteRules(text: String, domainSet: Boolean): Int
     @JvmStatic external fun nativeValidateConfig(configJson: String): Boolean
 
     /** 只编译不执行：返回 null 表示语法通过，否则为错误文本。 */

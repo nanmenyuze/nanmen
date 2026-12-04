@@ -39,6 +39,11 @@ fn negative_ttl(msg: &Message) -> Option<u32> {
     })
 }
 
+/// 直连真实解析的分族缓存键：A/AAAA 各自独立过期，一族可用不必等另一族。
+fn real_cache_key(domain: &str, qtype: RecordType) -> String {
+    format!("{}|{}", domain, u16::from(qtype))
+}
+
 /// 缓存键：域名 + 类型 + 类别 + DO/CD 标志，避免不同查询语义复用同一应答。
 /// 把整包应答外壳改成「当前请求」的：ID、RD、问题段。答案/权威/附加区原样复用。
 /// 解析失败时退回只改 ID，至少不会让客户端按 ID 直接丢弃。
@@ -665,6 +670,9 @@ pub struct DnsEngine {
     rebind_protection: bool,
     inflight: Mutex<HashMap<String, Arc<tokio::sync::OnceCell<Option<SharedDnsAnswer>>>>>,
     breaker: Mutex<Breaker>,
+    /// 域名级指定上游的独立健康记录（Host / [DNS] 策略）。
+    /// 它们只影响该域名自己的上游，绝不能把全局主上游熔断带偏。
+    domain_health: Mutex<HashMap<String, (u32, Option<Instant>)>>,
     /// 本地拦截应答缓存：TTL 内跳过规则查询/报文构造；换规则时清空。
     blocked_cache: Mutex<HashMap<String, (Vec<u8>, Instant)>>,
     block_aaaa: bool,
@@ -798,6 +806,7 @@ impl DnsEngine {
                 fails: 0,
                 open_until: None,
             }),
+            domain_health: Mutex::new(HashMap::new()),
             blocked_cache: Mutex::new(HashMap::new()),
             block_aaaa: cfg.block_aaaa,
             cache_path: None,
@@ -1074,17 +1083,39 @@ impl DnsEngine {
     /// 直连路径的真实解析：Fake-IP 还原 / 直连域名统一走本引擎上游
     /// （DoH/DoT/UDP + 缓存 + rebind 防护），不经过 Fake-IP 与广告拦截，
     /// 也不再向物理网络系统 DNS 泄露直连域名。
-    pub async fn resolve_real(&self, domain: &str, port: u16) -> Option<Vec<SocketAddr>> {
+    pub async fn resolve_real(self: &Arc<Self>, domain: &str, port: u16) -> Option<Vec<SocketAddr>> {
         let key = domain.trim().trim_end_matches('.').to_ascii_lowercase();
         if key.is_empty() {
             return None;
         }
+        let qtypes: Vec<RecordType> = if self.block_aaaa {
+            vec![RecordType::A]
+        } else {
+            vec![RecordType::A, RecordType::AAAA]
+        };
+        // 分族缓存：A 已可用时不必等 AAAA；另一族晚到的结果仍留在缓存里，
+        // 下一次拨号可作回退地址使用。
+        let mut cached: Vec<IpAddr> = Vec::new();
         if let Ok(cache) = self.real_cache.lock() {
-            if let Some((ips, exp)) = cache.get(&key) {
-                if *exp > Instant::now() {
-                    return Some(ips.iter().map(|ip| SocketAddr::new(*ip, port)).collect());
+            for qt in &qtypes {
+                if let Some((ips, exp)) = cache.get(&real_cache_key(&key, *qt)) {
+                    if *exp > Instant::now() {
+                        for ip in ips {
+                            if !cached.contains(ip) {
+                                cached.push(*ip);
+                            }
+                        }
+                    }
                 }
             }
+        }
+        if !cached.is_empty() {
+            return Some(
+                cached
+                    .into_iter()
+                    .map(|ip| SocketAddr::new(ip, port))
+                    .collect(),
+            );
         }
         let mut name = Name::from_ascii(&key).ok()?;
         // 直连真实解析也要遵守 [Host]：IP 直接返回，别名换 qname 查上游，
@@ -1115,71 +1146,106 @@ impl DnsEngine {
                 HostEntry::Server(_) => {}
             }
         }
-        let qtypes: &[RecordType] = if self.block_aaaa {
-            &[RecordType::A]
-        } else {
-            &[RecordType::A, RecordType::AAAA]
-        };
         let filter = self
             .filter
             .read()
             .map(|f| f.clone())
             .unwrap_or_else(|p| p.into_inner().clone());
-        let mut out: Vec<IpAddr> = Vec::new();
-        // None = 还没读到任何记录；0 = 链上有 TTL 0（不缓存）。
-        let mut min_ttl: Option<u32> = None;
-        for qtype in qtypes {
-            let mut msg = Message::new();
-            msg.set_id(rand::random())
-                .set_message_type(MessageType::Query)
-                .set_op_code(OpCode::Query)
-                .set_recursion_desired(true)
-                .add_query(Query::query(name.clone(), *qtype));
-            let fwd = prepare_forward(&msg);
-            let Ok(bytes) = fwd.to_vec() else { continue };
-            let Some(resp) = self.query_upstream(&bytes, &msg).await else {
-                continue;
-            };
-            if self.rebind_protection && is_rebind(&resp, &key, &filter) {
-                logging::warn("dns", format!("rebind 防护拦截(直连解析) {}", key));
-                continue;
-            }
-            // Fake-IP 直连同样要查 CNAME 链：查询名正常、链上目标命中拦截时
-            // 不能给出可拨号地址，否则 TCP/UDP 直连会绕过 DNS 拦截。
-            if let Some((target, _meta)) = blocked_cname_target(&resp, &filter, *qtype, &key) {
-                logging::info(
-                    "dns",
-                    format!("CNAME 伪装拦截(直连解析) {} -> {}", key, target),
-                );
-                continue;
-            }
-            let Ok(rmsg) = Message::from_vec(&resp) else {
-                continue;
-            };
-            for ans in rmsg.answers() {
-                // CNAME 的短 TTL 也在同一条解析链上：只按地址记录算寿命，
-                // 上游换目标后旧 IP 会一直留到地址记录的 300 秒。
-                let ttl = ans.ttl();
-                match ans.data() {
-                    Some(RData::CNAME(_)) => {
-                        min_ttl = Some(min_ttl.map_or(ttl, |m| m.min(ttl)));
+        // A / AAAA 并发：任一族的可用地址先通过 rebind/CNAME 校验就立即拨号，
+        // 不再让 AAAA 的 5 秒超时拖住已经可用的 A。
+        let mut handles = Vec::new();
+        for qt in qtypes {
+            handles.push(tokio::spawn(self.clone().query_real_family(
+                key.clone(),
+                name.clone(),
+                qt,
+                filter.clone(),
+            )));
+        }
+        use std::future::Future;
+        let mut done = vec![false; handles.len()];
+        let mut remaining = handles.len();
+        while remaining > 0 {
+            let (idx, res) = std::future::poll_fn(|cx| {
+                for (i, h) in handles.iter_mut().enumerate() {
+                    if done[i] {
+                        continue;
                     }
-                    Some(RData::A(a)) => {
-                        min_ttl = Some(min_ttl.map_or(ttl, |m| m.min(ttl)));
-                        let ip = IpAddr::V4(a.0);
-                        if !out.contains(&ip) {
-                            out.push(ip);
-                        }
+                    if let std::task::Poll::Ready(r) = std::pin::Pin::new(h).poll(cx) {
+                        return std::task::Poll::Ready((i, r));
                     }
-                    Some(RData::AAAA(a)) => {
-                        min_ttl = Some(min_ttl.map_or(ttl, |m| m.min(ttl)));
-                        let ip = IpAddr::V6(a.0);
-                        if !out.contains(&ip) {
-                            out.push(ip);
-                        }
-                    }
-                    _ => {}
                 }
+                std::task::Poll::Pending
+            })
+            .await;
+            done[idx] = true;
+            remaining -= 1;
+            if let Ok(Some((ips, _ttl))) = res {
+                return Some(
+                    ips.into_iter()
+                        .map(|ip| SocketAddr::new(ip, port))
+                        .collect(),
+                );
+            }
+        }
+        None
+    }
+
+    /// 单族真实解析：校验、收集地址并按族写缓存。
+    /// 由 `resolve_real` 并发拉起；先完成的一族直接返回，另一族继续跑完并落缓存。
+    async fn query_real_family(
+        self: Arc<Self>,
+        key: String,
+        name: Name,
+        qtype: RecordType,
+        filter: Arc<FilterEngine>,
+    ) -> Option<(Vec<IpAddr>, Option<u32>)> {
+        let mut msg = Message::new();
+        msg.set_id(rand::random())
+            .set_message_type(MessageType::Query)
+            .set_op_code(OpCode::Query)
+            .set_recursion_desired(true)
+            .add_query(Query::query(name, qtype));
+        let fwd = prepare_forward(&msg);
+        let bytes = fwd.to_vec().ok()?;
+        let resp = self.query_upstream(&bytes, &msg).await?;
+        if self.rebind_protection && is_rebind(&resp, &key, &filter) {
+            logging::warn("dns", format!("rebind 防护拦截(直连解析) {}", key));
+            return None;
+        }
+        // Fake-IP 直连同样要查 CNAME 链：查询名正常、链上目标命中拦截时
+        // 不能给出可拨号地址，否则 TCP/UDP 直连会绕过 DNS 拦截。
+        if let Some((target, _meta)) = blocked_cname_target(&resp, &filter, qtype, &key) {
+            logging::info(
+                "dns",
+                format!("CNAME 伪装拦截(直连解析) {} -> {}", key, target),
+            );
+            return None;
+        }
+        let rmsg = Message::from_vec(&resp).ok()?;
+        let mut out: Vec<IpAddr> = Vec::new();
+        let mut min_ttl: Option<u32> = None;
+        for ans in rmsg.answers() {
+            let ttl = ans.ttl();
+            match ans.data() {
+                Some(RData::CNAME(_)) => {
+                    min_ttl = Some(min_ttl.map_or(ttl, |m| m.min(ttl)));
+                }
+                Some(RData::A(a)) if qtype == RecordType::A => {
+                    min_ttl = Some(min_ttl.map_or(ttl, |m| m.min(ttl)));
+                    let ip = IpAddr::V4(a.0);
+                    if !out.contains(&ip) {
+                        out.push(ip);
+                    }
+                }
+                Some(RData::AAAA(a)) if qtype == RecordType::AAAA => {
+                    min_ttl = Some(min_ttl.map_or(ttl, |m| m.min(ttl)));
+                    let ip = IpAddr::V6(a.0);
+                    if !out.contains(&ip) {
+                        out.push(ip);
+                    }
+                }
+                _ => {}
             }
         }
         if out.is_empty() {
@@ -1196,7 +1262,7 @@ impl DnsEngine {
                     }
                 }
                 cache.insert(
-                    key,
+                    real_cache_key(&key, qtype),
                     (
                         out.clone(),
                         Instant::now() + Duration::from_secs(ttl.min(600) as u64),
@@ -1204,11 +1270,7 @@ impl DnsEngine {
                 );
             }
         }
-        Some(
-            out.into_iter()
-                .map(|ip| SocketAddr::new(ip, port))
-                .collect(),
-        )
+        Some((out, min_ttl))
     }
 
     pub async fn resolve(self: &Arc<Self>, req_bytes: &[u8]) -> Option<Vec<u8>> {
@@ -1825,7 +1887,7 @@ impl DnsEngine {
                 .to_ascii_lowercase();
             if let Some(kind) = self.host_server(&qname) {
                 let r = self.query_kind(&kind, fwd, req).await;
-                self.record_breaker(r.is_some());
+                self.record_domain_breaker(&qname, r.is_some());
                 return (r, "Host·指定上游");
             }
             // [DNS] 按域名策略：与 Host server 同语义——只替换本次主上游（列表内有序重试），
@@ -1837,7 +1899,7 @@ impl DnsEngine {
                 } else {
                     self.query_kind(&servers[0], fwd, req).await
                 };
-                self.record_breaker(r.is_some());
+                self.record_domain_breaker(&qname, r.is_some());
                 return (r, "DNS·域名策略");
             }
         }
@@ -1854,9 +1916,9 @@ impl DnsEngine {
             return (r, "备用·熔断");
         }
         if self.race && !self.fallback.is_empty() {
-            let (r, via) = self.race_query(fwd, req).await;
-            self.record_breaker(r.is_some());
-            return (r, via);
+            // race_query 内部按「主上游自己的结果」更新全局熔断：
+            // 备用先回不能算作主上游健康，主上游失败也必须记失败。
+            return self.race_query(fwd, req).await;
         }
         let r = self.query_primary(fwd, req).await;
         self.record_breaker(r.is_some());
@@ -1882,6 +1944,26 @@ impl DnsEngine {
                 self.stats.record_fallback(FallbackReason::PrimaryFailure);
             }
             (r, "备用")
+        }
+    }
+
+    /// 域名级指定上游的健康只落本域名的记录，不触碰全局 breaker。
+    fn record_domain_breaker(&self, qname: &str, ok: bool) {
+        if !ok {
+            self.stats.dns_upstream_fail.fetch_add(1, Ordering::Relaxed);
+        }
+        if let Ok(mut map) = self.domain_health.lock() {
+            let ent = map.entry(qname.to_string()).or_insert((0, None));
+            if ok {
+                ent.0 = 0;
+                ent.1 = None;
+            } else {
+                ent.0 += 1;
+                if ent.0 >= 3 {
+                    ent.1 = Some(Instant::now() + Duration::from_secs(30));
+                    ent.0 = 0;
+                }
+            }
         }
     }
 
@@ -1973,6 +2055,8 @@ impl DnsEngine {
             tokio::select! {
                 r = &mut primary, if !p_done => {
                     p_done = true;
+                    // 全局熔断只看主上游：备用赢下竞速不代表主上游恢复。
+                    self.record_breaker(r.is_some());
                     if r.is_some() { return (r, "上游"); }
                 }
                 r = &mut fallback, if !f_done => {
@@ -4056,7 +4140,7 @@ mod tests {
         meta.source_id = "__local_rules__".into();
         meta.source_name = "本地规则".into();
         let mut f = FilterEngine::new();
-        assert!(f.add_route_order("DOMAIN", "direct.example.test", false, Some(&meta)));
+        assert!(f.add_route_order("DOMAIN", "direct.example.test", false, true, Some(&meta)));
         f.load_text("||ads.example.test^");
 
         let req = query(21, "direct.example.test");

@@ -137,8 +137,10 @@ internal object UidTablePublisher {
             var pushedEmpty = false
             var lastFullAt = 0L
             var fullEvery = INTERVAL_MS
-            // 覆盖层：key → (uid, 记录时间)。整表替换下发，过期或超限自动淘汰。
+            // 覆盖层：key → (uid, 采集时间)。只把本轮新增/更新的条目下发给内核，
+            // 整表纠正过的旧归属不会再被下一次全量推送写回来。
             val overlay = LinkedHashMap<String, Pair<Int, Long>>()
+            val dirty = LinkedHashSet<String>()
             // 会话号在启动时取一次；每轮下发都带上，内核换代后返回 -2 就退出。
             val session = if (NativeCore.available) {
                 runCatching { NativeCore.nativeUidSession() }.getOrDefault(0L)
@@ -151,7 +153,7 @@ internal object UidTablePublisher {
                 try {
                     // 快车道：内核把「查不到归属的新流」排进队列，这里逐条反查。
                     // 无 root 时这是唯一的归属来源，必须一直跑，不能因为 su 不可用就退出。
-                    val resolved = resolvePending(overlay, session)
+                    val resolved = resolvePending(overlay, dirty, session)
                     if (resolved > 0) {
                         failures = 0
                         lastError = null
@@ -160,7 +162,7 @@ internal object UidTablePublisher {
                     // 否则旧归属会一直压住新表。
                     pruneOverlay(overlay)
                     // 覆盖层只有内容变化才下发：空队列时不再每 200ms 跨一次 JNI。
-                    pushOverlay(overlay, session)
+                    pushOverlay(overlay, dirty, session)
                     // 慢车道：按间隔读整表（root）。退避只影响整表，不影响上面的快车道。
                     val now = android.os.SystemClock.elapsedRealtime()
                     if (now - lastFullAt >= fullEvery) {
@@ -235,7 +237,11 @@ internal object UidTablePublisher {
      * 取走内核记录的「查不到归属」的新连接，逐条反查。
      * 每条连接只查一次：查不到就保持未知，不做周期重试（避免给系统服务打高频 binder）。
      */
-    private fun resolvePending(overlay: LinkedHashMap<String, Pair<Int, Long>>, session: Long): Int {
+    private fun resolvePending(
+        overlay: LinkedHashMap<String, Pair<Int, Long>>,
+        dirty: MutableSet<String>,
+        session: Long,
+    ): Int {
         val cm = appContext?.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
             ?: return 0
         if (!NativeCore.available) return 0
@@ -259,6 +265,7 @@ internal object UidTablePublisher {
             val uid = UidResolver.ownerUid(cm, proto, lip, lp, rip, rp) ?: continue
             val key = "$proto|$lip|$lp|$rip|$rp"
             overlay[key] = uid to System.currentTimeMillis()
+            dirty.add(key)
             resolved++
         }
         return resolved
@@ -279,14 +286,17 @@ internal object UidTablePublisher {
 
     private fun pushOverlay(
         overlay: LinkedHashMap<String, Pair<Int, Long>>,
+        dirty: MutableSet<String>,
         session: Long,
     ) {
         if (!NativeCore.available) return
         lastOverlayCount = overlay.size
-        val sb = StringBuilder(overlay.size * 56 + 4)
+        if (dirty.isEmpty()) return
+        val sb = StringBuilder(dirty.size * 64 + 4)
         sb.append('[')
         var first = true
-        for ((key, v) in overlay) {
+        for (key in dirty) {
+            val v = overlay[key] ?: continue
             val parts = key.split('|')
             if (parts.size != 5) continue
             if (!first) sb.append(',')
@@ -297,14 +307,25 @@ internal object UidTablePublisher {
             sb.append('"').append(parts[3]).append("\",")
             sb.append(parts[4]).append(',')
             sb.append(v.first).append(',')
-            sb.append('"').append(parts[0]).append('"')
+            sb.append('"').append(parts[0]).append("\",")
+            // 第 7 列：实际采集时间。内核按它判断 TTL，并拒收整表纠正前的旧结果。
+            sb.append(v.second)
             sb.append(']')
         }
         sb.append(']')
+        if (first) return
         val json = sb.toString()
-        if (json == lastOverlayJson) return
         runCatching { NativeCore.nativeSetUidOverlay(json, session) }
-            .onSuccess { lastOverlayJson = json }
+            .onSuccess { r ->
+                if (r == SESSION_STALE) {
+                    Log.i(TAG, "UID 覆盖层会话已换代，换线程重新采集")
+                    staleSession = true
+                    running = false
+                } else if (r >= 0) {
+                    // 只清已提交的键：发送失败时下一轮还会重试，不会悄悄丢归属。
+                    dirty.clear()
+                }
+            }
             .onFailure { Log.w(TAG, "nativeSetUidOverlay 失败", it) }
     }
 

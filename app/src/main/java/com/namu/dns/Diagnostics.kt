@@ -251,7 +251,8 @@ object Diagnostics {
             )
             val rounds = statsJson.optLong("loopRounds")
             val roundsIdle = statsJson.optLong("loopRoundsIdle")
-            val upSec = statsJson.optLong("uptime").coerceAtLeast(1)
+            // uptime 是毫秒；旧代码直接当秒用，14s 运行显示成 0.0 轮/秒。
+            val upSec = (statsJson.optLong("uptime").coerceAtLeast(1) / 1000.0)
             sb.appendLine(
                 "主循环轮数：累计 $rounds（空闲 $roundsIdle），平均 ${String.format("%.1f", rounds.toDouble() / upSec)} 轮/秒；" +
                     "省电档：QUIC 保活 15s，cron 空闲 30s，池回收 15s，无连接兜底 1s",

@@ -23,6 +23,13 @@ use std::time::{Duration, Instant};
 /// 不再依赖「下一次查询成功」才顺带清理。
 pub const OVERLAY_TTL: Duration = Duration::from_secs(120);
 
+fn epoch_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
 /// IPv4 映射地址（`::ffff:a.b.c.d`）与普通 IPv4 必须视为同一个地址：
 /// Android 的 socket 表与 TUN 包在不同路径上会给出两种写法，不归一化就会漏匹配。
 pub fn normalize_ip(ip: IpAddr) -> IpAddr {
@@ -133,8 +140,12 @@ pub struct UidMap {
     udp: ProtoIndex,
     /// 无 root 时由 `getConnectionOwnerUid` 解析出的精确五元组，按协议分开。
     /// 与整表分开：整表替换不能把这份结果冲掉。
-    overlay_tcp: HashMap<FlowKey, (u32, Instant)>,
-    overlay_udp: HashMap<FlowKey, (u32, Instant)>,
+    /// 值：(uid, 本地到达时刻, 壳层实际采集时刻 epoch ms)。
+    overlay_tcp: HashMap<FlowKey, (u32, Instant, u64)>,
+    overlay_udp: HashMap<FlowKey, (u32, Instant, u64)>,
+    /// 整表已纠正、但覆盖层还可能回写旧值的流：记录作废下限（epoch ms）。
+    /// 覆盖层条目的采集时间不晚于下限一律拒收，避免旧查询结果把整表纠正盖回去。
+    overlay_floor: HashMap<FlowKey, u64>,
 }
 
 impl UidMap {
@@ -149,24 +160,37 @@ impl UidMap {
                 UidProto::Tcp => &mut self.overlay_tcp,
                 UidProto::Udp => &mut self.overlay_udp,
             };
-            if let Some((old, _)) = overlay.get(&key) {
+            if let Some((old, _, _)) = overlay.get(&key) {
                 if *old != uid {
                     overlay.remove(&key);
+                    // 旧覆盖层是整表之前采集的：从现在起只接受更晚的查询结果。
+                    self.overlay_floor.insert(key, epoch_ms());
                 }
             }
             self.index_mut(proto).insert(key, uid);
         }
     }
 
-    /// 覆盖层整表替换（无 root 时按连接查询的结果）。
-    pub fn replace_overlay(&mut self, entries: Vec<(FlowKey, UidProto, u32)>) {
-        self.overlay_tcp.clear();
-        self.overlay_udp.clear();
+    /// 覆盖层增量合并（无 root 时按连接查询的结果）。
+    /// 壳层只提交本轮新增/更新的条目，不再每次全量重发；内核按采集时间
+    /// 拒收整表已纠正的旧结果，旧记录不能借下一次推送复活。
+    pub fn replace_overlay(&mut self, entries: Vec<(FlowKey, UidProto, u32, u64)>) {
         let now = Instant::now();
-        for (key, proto, uid) in entries.into_iter().take(MAX_FLOWS) {
+        let wall = epoch_ms();
+        // 下限表只保留最近 5 分钟，避免长期积累；覆盖层本身 120s 过期。
+        self.overlay_floor
+            .retain(|_, at| wall.saturating_sub(*at) < 300_000);
+        for (key, proto, uid, captured_ms) in entries.into_iter().take(MAX_FLOWS) {
+            let key = normalize_key(key);
+            if let Some(floor) = self.overlay_floor.get(&key).copied() {
+                if captured_ms <= floor {
+                    continue;
+                }
+                self.overlay_floor.remove(&key);
+            }
             match proto {
-                UidProto::Tcp => self.overlay_tcp.insert(normalize_key(key), (uid, now)),
-                UidProto::Udp => self.overlay_udp.insert(normalize_key(key), (uid, now)),
+                UidProto::Tcp => self.overlay_tcp.insert(key, (uid, now, captured_ms)),
+                UidProto::Udp => self.overlay_udp.insert(key, (uid, now, captured_ms)),
             };
         }
     }
@@ -176,6 +200,7 @@ impl UidMap {
         self.udp.clear();
         self.overlay_tcp.clear();
         self.overlay_udp.clear();
+        self.overlay_floor.clear();
     }
 
     fn index_mut(&mut self, proto: UidProto) -> &mut ProtoIndex {
@@ -192,7 +217,7 @@ impl UidMap {
         }
     }
 
-    fn overlay(&self, proto: UidProto) -> &HashMap<FlowKey, (u32, Instant)> {
+    fn overlay(&self, proto: UidProto) -> &HashMap<FlowKey, (u32, Instant, u64)> {
         match proto {
             UidProto::Tcp => &self.overlay_tcp,
             UidProto::Udp => &self.overlay_udp,
@@ -210,10 +235,15 @@ impl UidMap {
         server_port: u16,
     ) -> Option<u32> {
         let key = normalize_key((client_ip, client_port, server_ip, server_port));
-        if let Some((uid, at)) = self.overlay(proto).get(&key) {
-            // 查表时就检查有效期，过期覆盖项不参与判定；
-            // 不能等下一次查询成功才清，否则旧归属会一直压住新表。
-            if at.elapsed() < OVERLAY_TTL {
+        if let Some((uid, at, captured_ms)) = self.overlay(proto).get(&key) {
+            // 有效期按壳层实际采集时间算：延迟下发/重放的旧结果不能靠「刚到达」续命。
+            // captured_ms=0 是旧壳层，退回本地到达时间。
+            let fresh = if *captured_ms > 0 {
+                epoch_ms().saturating_sub(*captured_ms) < OVERLAY_TTL.as_millis() as u64
+            } else {
+                at.elapsed() < OVERLAY_TTL
+            };
+            if fresh {
                 return Some(*uid);
             }
         }
@@ -239,6 +269,7 @@ impl UidMap {
     /// `[["10.10.10.1",54321,"1.2.3.4",443,10200,"tcp"], ...]`
     ///
     /// 第 6 项是协议；缺省按 TCP 处理（兼容旧壳层）。
+    /// 覆盖层可多带第 7 项采集时间（epoch ms），由 `parse_overlay_json` 读取。
     /// 单条格式错误只跳过该条并计入 `bad`，不整体失败——一张表里出现
     /// 个别坏行（比如 IPv6 文本不规范）不该让全部 App 规则失效。
     pub fn parse_json(text: &str) -> (Vec<(FlowKey, UidProto, u32)>, usize) {
@@ -278,6 +309,54 @@ impl UidMap {
             match (lip, lp, rip, rp, uid, proto) {
                 (Some(lip), Some(lp), Some(rip), Some(rp), Some(uid), Some(proto)) => {
                     out.push(((lip, lp, rip, rp), proto, uid));
+                }
+                _ => bad += 1,
+            }
+        }
+        (out, bad)
+    }
+
+    /// 覆盖层解析：在整表 6 列基础上多接受第 7 列「采集时间 epoch ms」。
+    /// 没有第 7 列的旧壳层按 0 处理，内核退回本地到达时间判断 TTL。
+    pub fn parse_overlay_json(text: &str) -> (Vec<(FlowKey, UidProto, u32, u64)>, usize) {
+        let mut out = Vec::new();
+        let mut bad = 0usize;
+        let arr: serde_json::Value = match serde_json::from_str(text) {
+            Ok(v) => v,
+            Err(_) => return (out, 1),
+        };
+        let Some(items) = arr.as_array() else {
+            return (out, 1);
+        };
+        for item in items {
+            let Some(row) = item.as_array() else {
+                bad += 1;
+                continue;
+            };
+            // 覆盖层允许 5 列（旧壳层）/6 列（带协议）/7 列（带采集时间）。
+            if row.len() < 5 || row.len() > 7 {
+                bad += 1;
+                continue;
+            }
+            let lip = row[0]
+                .as_str()
+                .and_then(|s| s.parse::<IpAddr>().ok())
+                .map(normalize_ip);
+            let lp = row[1].as_u64().and_then(|n| u16::try_from(n).ok());
+            let rip = row[2]
+                .as_str()
+                .and_then(|s| s.parse::<IpAddr>().ok())
+                .map(normalize_ip);
+            let rp = row[3].as_u64().and_then(|n| u16::try_from(n).ok());
+            let uid = row[4].as_u64().and_then(|n| u32::try_from(n).ok());
+            let proto = match row.get(5) {
+                None => Some(UidProto::Tcp),
+                Some(v) => v.as_str().and_then(UidProto::parse),
+            };
+            let captured = row.get(6).and_then(|v| v.as_u64()).unwrap_or(0);
+            match (lip, lp, rip, rp, uid, proto) {
+                (Some(lip), Some(lp), Some(rip), Some(rp), Some(uid), Some(proto)) => {
+                    out.push(((lip, lp, rip, rp), proto, uid, captured));
                 }
                 _ => bad += 1,
             }
@@ -507,6 +586,7 @@ mod tests {
             key("10.10.10.1", 5000, "1.1.1.1", 443),
             UidProto::Tcp,
             10086,
+            0,
         )]);
         assert_eq!(
             m.lookup_flow(
@@ -545,6 +625,23 @@ mod tests {
         assert_eq!(rows[0].2, 10200);
         assert_eq!(rows[1].1, UidProto::Udp);
         assert_eq!(rows[1].2, 10101);
+    }
+
+    #[test]
+    fn parse_overlay_accepts_capture_timestamp() {
+        let text = r#"[["10.10.10.1",54321,"1.2.3.4",443,10200,"tcp",1700000000123]]"#;
+        let (rows, bad) = UidMap::parse_overlay_json(text);
+        assert_eq!(bad, 0);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].2, 10200);
+        assert_eq!(rows[0].3, 1_700_000_000_123);
+        // 旧壳层 6 列仍可解析，时间戳按 0 处理。
+        let (old, bad) = UidMap::parse_overlay_json(
+            r#"[["10.10.10.1",54321,"1.2.3.4",443,10200,"udp"]]"#,
+        );
+        assert_eq!(bad, 0);
+        assert_eq!(old[0].1, UidProto::Udp);
+        assert_eq!(old[0].3, 0);
     }
 
     #[test]
@@ -620,10 +717,29 @@ mod tests {
     }
 
     #[test]
+    fn old_overlay_cannot_overwrite_corrected_table() {
+        let mut m = UidMap::default();
+        let k = key("10.10.10.1", 5001, "1.1.1.1", 443);
+        let old = epoch_ms().saturating_sub(10_000);
+        m.replace_overlay(vec![(k, UidProto::Tcp, 10100, old)]);
+        assert_eq!(m.lookup_flow(UidProto::Tcp, k.0, k.1, k.2, k.3), Some(10100));
+        // 整表纠正为 10200：旧覆盖层条目被作废并设下限。
+        m.replace(vec![(k, UidProto::Tcp, 10200)]);
+        assert_eq!(m.lookup_flow(UidProto::Tcp, k.0, k.1, k.2, k.3), Some(10200));
+        // 下一轮壳层如果又把旧查询结果推回来，采集时间早于下限必须拒收。
+        m.replace_overlay(vec![(k, UidProto::Tcp, 10100, old)]);
+        assert_eq!(m.lookup_flow(UidProto::Tcp, k.0, k.1, k.2, k.3), Some(10200));
+        // 更晚的真实查询结果可以重新覆盖。
+        let newer = epoch_ms().saturating_add(1);
+        m.replace_overlay(vec![(k, UidProto::Tcp, 10300, newer)]);
+        assert_eq!(m.lookup_flow(UidProto::Tcp, k.0, k.1, k.2, k.3), Some(10300));
+    }
+
+    #[test]
     fn new_table_wins_over_conflicting_overlay() {
         let mut m = UidMap::default();
         let k = key("10.10.10.1", 5001, "1.1.1.1", 443);
-        m.replace_overlay(vec![(k, UidProto::Tcp, 10100)]);
+        m.replace_overlay(vec![(k, UidProto::Tcp, 10100, 0)]);
         assert_eq!(
             m.lookup_flow(UidProto::Tcp, k.0, k.1, k.2, k.3),
             Some(10100)
