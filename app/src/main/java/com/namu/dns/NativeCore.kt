@@ -41,6 +41,8 @@ object NativeCore {
     @JvmStatic external fun nativeSetUidMap(tableJson: String, session: Long): Int
     /** 当前 UID 会话号；轮询线程启动时取一次。 */
     @JvmStatic external fun nativeUidSession(): Long
+    /** 声明当前配置是否需要归属 UID（分流 / 按 App MITM / 金融保护）。 */
+    @JvmStatic external fun nativeSetUidDemand(needed: Boolean)
     /** 编译后的规则（含模块与嵌套条件）是否真的需要 UID。 */
     @JvmStatic external fun nativeUidRulesNeeded(): Boolean
     /** 取走「查不到归属」的新连接清单，供 getConnectionOwnerUid 逐条反查。 */

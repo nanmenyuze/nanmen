@@ -1,8 +1,18 @@
-# 南门 DNS 4.6.1（内核 1.20.6，versionCode 261）
+# 南门 DNS 4.6.2（内核 1.20.6，versionCode 262）
 
-> **最新版下载**：[APK](https://github.com/nanmenyuze/nanmen/releases/download/v4.6.1/NanmenDNS-4.6.1-official.apk) · [完整源码](https://github.com/nanmenyuze/nanmen/releases/download/v4.6.1/NanmenDNS-4.6.1-source.zip) · [mapping](https://github.com/nanmenyuze/nanmen/releases/download/v4.6.1/NanmenDNS-4.6.1-mapping.zip) · [Release 说明](https://github.com/nanmenyuze/nanmen/releases/tag/v4.6.1)
-> **历史版本**：[4.6](https://github.com/nanmenyuze/nanmen/releases/tag/v4.6) · [4.5.9](https://github.com/nanmenyuze/nanmen/releases/tag/v4.5.9) · [4.5.8](https://github.com/nanmenyuze/nanmen/releases/tag/v4.5.8) · [4.5.7](https://github.com/nanmenyuze/nanmen/releases/tag/v4.5.7) · [4.5.6](https://github.com/nanmenyuze/nanmen/releases/tag/v4.5.6) · [全部 Release](https://github.com/nanmenyuze/nanmen/releases)
+> **最新版下载**：[APK](https://github.com/nanmenyuze/nanmen/releases/download/v4.6.2/NanmenDNS-4.6.2-official.apk) · [完整源码](https://github.com/nanmenyuze/nanmen/releases/download/v4.6.2/NanmenDNS-4.6.2-source.zip) · [mapping](https://github.com/nanmenyuze/nanmen/releases/download/v4.6.2/NanmenDNS-4.6.2-mapping.zip) · [Release 说明](https://github.com/nanmenyuze/nanmen/releases/tag/v4.6.2)
+> **历史版本**：[4.6.1](https://github.com/nanmenyuze/nanmen/releases/tag/v4.6.1) · [4.6](https://github.com/nanmenyuze/nanmen/releases/tag/v4.6) · [4.5.9](https://github.com/nanmenyuze/nanmen/releases/tag/v4.5.9) · [4.5.8](https://github.com/nanmenyuze/nanmen/releases/tag/v4.5.8) · [4.5.7](https://github.com/nanmenyuze/nanmen/releases/tag/v4.5.7) · [4.5.6](https://github.com/nanmenyuze/nanmen/releases/tag/v4.5.6) · [全部 Release](https://github.com/nanmenyuze/nanmen/releases)
 >
+
+> 2026-12-04 4.6.2 正式版。4.6.1 复核 7 项：内核清单一致性、UID 首包放行、归属采集生命周期、命中来源统计与实时连接游标：
+> ① **发布包自校验报 source hash mismatch**（`core/build-android.sh`、`build.gradle.kts`）：打 .so 时工作树混入 15 个纯格式化文件的差异，未进仓库导致重算哈希不一致；还原为仓库版本后用最终源码重编两个 ABI，重新生成 `kernel_version.txt`，重新解压发布包校验通过。
+> ② **UID 回传前首包已发出、TCP 已建上游连接**（`netstack.rs`）：依赖 UID 的新流在首次选路/决定 MITM 前做一次限时查询（TCP 260ms、UDP 200ms，20ms 一步）；超时走明确的未知归属分支，不再出现「首包放行、后续才拦」。
+> ③ **无 root 时采集线程三轮后退出、后来的连接无人查询**（`UidTablePublisher.kt`）：待查询队列改为 200ms 快车道常驻，整表读取退避只影响慢车道；su 不可用不再退出线程，持续处理系统查询队列。
+> ④ **采集只按 UID 分流规则登记**（`lib.rs`、`netstack.rs`、`UidTablePublisher.kt`）：新增 `nativeSetUidDemand`，按 App MITM 与金融保护同样触发待查询。
+> ⑤ **重启后「今日命中」为 0、来源列表为空**（`hits.rs`）：历史文件一并持久化按天/按来源计数与规则名；同一天恢复今日值，跨天只清今日、保留累计与来源。
+> ⑥ **实时连接游标倒退**（`conns.rs`）：同一会话内游标取 `max(旧游标, 本轮最大 ID)`，只更新旧连接时不再把已显示的连接重复下发。
+> ⑦ **安装/重装应用后包名映射不刷新**（`NamuVpnService.kt`）：监听 `PACKAGE_ADDED/REMOVED/REPLACED/CHANGED`，合并 1.2 秒内事件后触发一次热重载，包名规则、按 App MITM 与金融保护随即重算。
+> 内核 1.20.6；Rust 575 项、MITM 114 项、Android 单测全过。
 
 > 2026-12-04 4.6.1 正式版。DNS 合并计数、命中历史持久化、连接事件溢出与 UID 归属 10 项实测问题：
 > ① **8 个并发查询共用一次上游、拦截只记 1 次**（`dns.rs`、`stats.rs`）：single-flight 只共享上游应答，`dns_blocked`、命中历史与 DNS 日志按**每个真实客户端**各记一次；后台刷新的拦截改记 `dnsRefreshBlocked`，不再冒充用户查询。

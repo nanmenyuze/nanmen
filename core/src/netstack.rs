@@ -122,7 +122,69 @@ impl MitmRoute {
     }
 }
 
+/// 新流归属查询的等待预算：只在该流真的依赖 UID（有 UID 规则、按 App MITM
+/// 或金融保护）且当前未知时使用。壳层待查询通道 200ms 一轮，预算覆盖一轮多一点。
+const UID_WAIT_TCP: Duration = Duration::from_millis(260);
+const UID_WAIT_UDP: Duration = Duration::from_millis(200);
+const UID_WAIT_STEP: Duration = Duration::from_millis(20);
+
 impl Ctx {
+    /// 当前配置是否真的需要归属 UID：编译后的 UID 规则，或壳层声明的
+    /// 按 App MITM / 金融保护需求（壳层通过 nativeSetUidDemand 下发）。
+    pub fn uid_needed(&self) -> bool {
+        if crate::UID_DEMAND.load(Ordering::Relaxed) {
+            return true;
+        }
+        self.rules
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .has_uid_rules()
+    }
+
+    /// 新流首次选路/决定 MITM 前的限时归属查询。
+    /// 已有归属直接返回；未知时把该流排进待查询清单，最多等 [budget]：
+    /// 壳层用 getConnectionOwnerUid 反查后经覆盖层回传，命中即返回。
+    /// 超时返回 None，由调用方走明确的「归属未知」分支，绝不猜 UID 0。
+    #[allow(clippy::too_many_arguments)]
+    pub async fn lookup_uid_wait(
+        &self,
+        proto: crate::uidmap::UidProto,
+        client_ip: IpAddr,
+        client_port: u16,
+        server_ip: IpAddr,
+        server_port: u16,
+        budget: Duration,
+    ) -> Option<u32> {
+        let peek = || {
+            self.uid_map
+                .read()
+                .ok()
+                .and_then(|m| m.lookup_flow(proto, client_ip, client_port, server_ip, server_port))
+        };
+        if let Some(uid) = peek() {
+            return Some(uid);
+        }
+        if !self.uid_needed() {
+            return None;
+        }
+        self.note_uid_pending(UidPendingFlow {
+            proto,
+            client_ip,
+            client_port,
+            server_ip,
+            server_port,
+        });
+        let mut waited = Duration::ZERO;
+        while waited < budget {
+            tokio::time::sleep(UID_WAIT_STEP).await;
+            waited += UID_WAIT_STEP;
+            if let Some(uid) = peek() {
+                return Some(uid);
+            }
+        }
+        None
+    }
+
     /// 记录一条「查不到归属」的新连接。无 root 的设备由壳层拿这份清单
     /// 逐条调用 `ConnectivityManager.getConnectionOwnerUid()` 补齐。
     pub fn note_uid_pending(&self, flow: UidPendingFlow) {
@@ -2842,41 +2904,27 @@ pub async fn run(fd: RawFd, ctx: Arc<Ctx>) -> io::Result<()> {
                     // App 归属：用 (客户端端口, 目标地址, 目标端口) 查壳层下发的 socket 表。
                     // 客户端 IP 只作精确匹配用——TUN 里是 VPN 地址、表里是物理网卡地址，
                     // 所以真正的定位靠端口，IP 对不上是常态而不是异常。
-                    let client_uid = remote.and_then(|r| {
-                        let client_ip = IpAddr::from(r.addr);
-                        ctx.uid_map
-                            .read()
-                            .ok()
-                            .and_then(|m| {
-                                m.lookup_flow(
-                                    crate::uidmap::UidProto::Tcp,
-                                    client_ip,
-                                    r.port,
-                                    local_ip,
-                                    port,
-                                )
-                            })
-                    });
+                    // App 归属：首次选路前做一次限时查询。管道读表有轮询间隔，
+                    // 若不等这一下，首包会先按「未知」放出去，UID 回传后同一连接
+                    // 仍然能继续发数据——按 UID 拒绝的规则等于失效。
+                    let client_uid = match remote {
+                        Some(r) => {
+                            ctx.lookup_uid_wait(
+                                crate::uidmap::UidProto::Tcp,
+                                IpAddr::from(r.addr),
+                                r.port,
+                                local_ip,
+                                port,
+                                UID_WAIT_TCP,
+                            )
+                            .await
+                        }
+                        None => None,
+                    };
                     if client_uid.is_some() {
                         ctx.stats.uid_resolved.fetch_add(1, Ordering::Relaxed);
-                    } else if ctx
-                        .rules
-                        .read()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .has_uid_rules()
-                    {
+                    } else if ctx.uid_needed() {
                         ctx.stats.uid_unknown.fetch_add(1, Ordering::Relaxed);
-                        // 无 root 时壳层拿这条清单去调 getConnectionOwnerUid；
-                        // 每条新连接只查一次，查不到就保持未知。
-                        if let Some(r) = remote {
-                            ctx.note_uid_pending(UidPendingFlow {
-                                proto: crate::uidmap::UidProto::Tcp,
-                                client_ip: IpAddr::from(r.addr),
-                                client_port: r.port,
-                                server_ip: local_ip,
-                                server_port: port,
-                            });
-                        }
                     }
                     let mut domain = ctx
                         .dns()
@@ -3860,9 +3908,23 @@ pub async fn run(fd: RawFd, ctx: Arc<Ctx>) -> io::Result<()> {
                     target.last = Instant::now();
                 }
                 let key = (client.addr, client.port, dst.addr, dst.port);
+                let ip = IpAddr::from(dst.addr);
+                // UDP 与 TCP 的端口空间独立：同样在首包选路前限时查一次归属，
+                // 避免首包先按「未知」发出去、后续包才被拦的半截效果。
+                let uid = ctx
+                    .lookup_uid_wait(
+                        crate::uidmap::UidProto::Udp,
+                        IpAddr::from(client.addr),
+                        client.port,
+                        ip,
+                        dst.port,
+                        UID_WAIT_UDP,
+                    )
+                    .await;
+                // 归属查询要在拿决策快照之前完成：RwLockReadGuard 不能跨 await
+                // （会让整个 run future 变成 !Send）。
                 let decision_guard = ctx.decision.read().unwrap_or_else(|p| p.into_inner());
                 let dns = ctx.dns();
-                let ip = IpAddr::from(dst.addr);
                 let (domain, outbound_domain) = dns
                     .reverse
                     .lock()
@@ -3876,31 +3938,6 @@ pub async fn run(fd: RawFd, ctx: Arc<Ctx>) -> io::Result<()> {
                 }
                 let sniffed = quic_host.map(|entry| entry.host);
                 let route_domain = sniffed.or(domain.as_deref());
-                let uid = ctx.uid_map.read().ok().and_then(|map| {
-                    map.lookup_flow(
-                        crate::uidmap::UidProto::Udp,
-                        IpAddr::from(client.addr),
-                        client.port,
-                        ip,
-                        dst.port,
-                    )
-                });
-                // UDP 与 TCP 的端口空间独立：查不到时同样交给壳层按连接反查。
-                if uid.is_none()
-                    && ctx
-                        .rules
-                        .read()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .has_uid_rules()
-                {
-                    ctx.note_uid_pending(UidPendingFlow {
-                        proto: crate::uidmap::UidProto::Udp,
-                        client_ip: IpAddr::from(client.addr),
-                        client_port: client.port,
-                        server_ip: ip,
-                        server_port: dst.port,
-                    });
-                }
 
                 // 迫降必须与 TCP MITM 的接管范围完全一致：TCP 只在 443 上做 TLS 终止，
                 // 非 443 的 QUIC Initial 一旦丢弃，客户端回落 TCP 也没人接管，等于整条断掉。

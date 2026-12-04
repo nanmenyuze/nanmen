@@ -271,7 +271,9 @@ impl ConnTable {
             });
         }
         rows.sort_by_key(|r| r.id);
-        let last = rows.last().map(|r| r.id).unwrap_or(since);
+        // 游标只能前进：某轮只重发了已存在的旧连接（字节变化）时，本轮的
+        // 最大 id 会小于旧游标，若直接回写，下一轮会把中间已显示的连接再发一遍。
+        let last = rows.last().map(|r| r.id).unwrap_or(0).max(since);
         // 关闭事件只回一次：UI 每秒拉取，若把整个环一直重复下发，2048 个 id
         // 会每秒占满一次快照，还会让旧事件掩盖本轮新关闭。这里取走即清空。
         let closed = self
@@ -486,6 +488,36 @@ mod tests {
         // 关闭事件取走即清空，下一轮不能重复下发 2048 个旧 id。
         let fourth = t.json_since(b);
         assert!(fourth.contains("\"closed\":[]"));
+    }
+
+    /// 只更新旧连接时游标不能倒退：否则下一轮会把已显示的连接重复下发。
+    #[test]
+    fn cursor_never_moves_backwards_on_update_only_round() {
+        let mut t = ConnTable::new();
+        let (a, meter_a) = t.insert(
+            Some(1),
+            Some("long.example.com".into()),
+            "1.1.1.1".into(),
+            443,
+            "直连".into(),
+            "规则 A".into(),
+            "DIRECT".into(),
+            String::new(),
+            "规则直连".into(),
+            false,
+        );
+        let b = add(&mut t, 2, "short.example.com", "直连");
+        assert!(t.json_since(0).contains("\"last\":2"));
+        // 只更新第 1 条（长连接字节变化），本轮最大 id 是 1，游标必须仍是 2。
+        meter_a.up.store(4096, Ordering::Relaxed);
+        let second = t.json_since(b);
+        assert!(second.contains("\"id\":1"));
+        assert!(second.contains("\"last\":2"), "游标不能从 2 退回 1：{}", second);
+        // 下一轮不会重复下发第 1 条。
+        let third = t.json_since(2);
+        assert!(!third.contains("\"id\":1"));
+        assert!(third.contains("\"last\":2"));
+        let _ = a;
     }
 
     /// 每次重建连接表（内核重启/停止再启动）都要换会话号：

@@ -159,6 +159,14 @@ struct HistoryFile {
     buckets: Vec<HourBucket>,
     #[serde(default)]
     ring: Vec<HitEvent>,
+    /// 按来源的今日/累计计数必须一起落盘：只恢复 seq 会让「今日命中」
+    /// 与来源列表在重启后归零，用户看到的是「累计 2、今日 0、列表为空」。
+    #[serde(default)]
+    day: i64,
+    #[serde(default)]
+    sources: HashMap<String, SourceCounter>,
+    #[serde(default)]
+    rules: HashMap<String, String>,
     /// 命中序号上限。重启后必须接着旧序号编号，否则新记录会拿到比旧记录
     /// 更小的 seq，页面按 seq 排序时把刚发生的命中排到最底下。
     #[serde(default)]
@@ -168,7 +176,7 @@ struct HistoryFile {
     total_hits: u64,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct SourceCounter {
     hits_today: u64,
     hits_total: u64,
@@ -276,6 +284,25 @@ impl HitStore {
                 *self.history.lock().unwrap_or_else(|p| p.into_inner()) = buckets;
                 // 序号必须接着旧文件的最大值：早期文件没有 seq/totalHits 字段，
                 // 用 ring 里的最大 seq 兜底，至少保证新命中不会排到旧命中前面。
+                // 来源统计同样要恢复：今日计数只在同一天有效，跨天读取按 0 起算，
+                // 但累计、名称与顺序必须保留，否则来源列表会整块消失。
+                {
+                    let today = local_day_key();
+                    let same_day = v.day == today;
+                    let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+                    inner.day = today;
+                    inner.sources = v
+                        .sources
+                        .into_iter()
+                        .map(|(k, mut c)| {
+                            if !same_day {
+                                c.hits_today = 0;
+                            }
+                            (k, c)
+                        })
+                        .collect();
+                    inner.rules = v.rules;
+                }
                 let max_ring_seq = v.ring.iter().map(|e| e.seq).max().unwrap_or(0);
                 let restored = v.seq.max(v.total_hits).max(max_ring_seq);
                 self.seq.store(restored, Ordering::Relaxed);
@@ -349,10 +376,17 @@ impl HitStore {
             .into_iter()
             .rev()
             .collect::<Vec<_>>();
+        let (day, sources, rules) = {
+            let inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+            (inner.day, inner.sources.clone(), inner.rules.clone())
+        };
         let body = HistoryFile {
             version: 3,
             buckets,
             ring,
+            day,
+            sources,
+            rules,
             seq: self.seq.load(Ordering::Relaxed),
             total_hits: self.total_hits.load(Ordering::Relaxed),
         };
@@ -407,6 +441,9 @@ impl HitStore {
                 version: 3,
                 buckets: Vec::new(),
                 ring: Vec::new(),
+                day: local_day_key(),
+                sources: HashMap::new(),
+                rules: HashMap::new(),
                 seq: 0,
                 total_hits: 0,
             };
@@ -936,6 +973,69 @@ mod tests {
         assert_eq!(v["hitsTotal"], 3);
         // 分页按 seq 倒序时，新记录必须排最前。
         assert_eq!(v["ring"].as_array().unwrap().last().unwrap()["seq"], 3);
+    }
+
+    /// 重启后不仅要续号，按天/按来源统计也必须一起回来：
+    /// 只恢复 seq 会让界面出现「累计 2、今日 0、来源列表为空」。
+    #[test]
+    fn reload_restores_sources_and_hits_today() {
+        let dir = std::env::temp_dir().join(format!("namu-hits-src-{}", now_ms()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("history.json");
+        let s = HitStore::default();
+        s.set_history_path(Some(path.to_string_lossy().into_owned()));
+        s.record_hit(&identity("a", 1, "模块 A"), "a.test", "block");
+        s.record_hit(&identity("b", 2, "模块 B"), "b.test", "route");
+        assert!(s.persist());
+
+        let s2 = HitStore::default();
+        s2.set_history_path(Some(path.to_string_lossy().into_owned()));
+        let v: Value = serde_json::from_str(&s2.snapshot_json(-1)).unwrap();
+        assert_eq!(v["hitsTotal"], 2);
+        assert_eq!(v["hitsToday"], 2);
+        let sources = v["sources"].as_array().unwrap();
+        assert_eq!(sources.len(), 2);
+        // 名称、累计与今日都保留，列表不是空的。
+        let names: Vec<&str> = sources
+            .iter()
+            .map(|s| s["sourceName"].as_str().unwrap())
+            .collect();
+        assert!(names.contains(&"模块 A"));
+        assert!(names.contains(&"模块 B"));
+        assert!(sources.iter().all(|s| s["hitsToday"] == 1));
+        // 新命中继续接号。
+        s2.record_hit(&identity("a", 1, "模块 A"), "c.test", "block");
+        let v2: Value = serde_json::from_str(&s2.snapshot_json(-1)).unwrap();
+        assert_eq!(v2["seq"], 3);
+        assert_eq!(v2["hitsToday"], 3);
+    }
+
+    /// 跨天读取：今日计数归零，但来源与累计保留。
+    #[test]
+    fn reload_across_day_resets_today_but_keeps_sources() {
+        let dir = std::env::temp_dir().join(format!("namu-hits-day-{}", now_ms()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("history.json");
+        let file = serde_json::json!({
+            "version": 3,
+            "buckets": [],
+            "ring": [],
+            "day": local_day_key() - 1,
+            "sources": {
+                "dns|a": {"hits_today": 5, "hits_total": 9, "source_name": "A", "order": 1}
+            },
+            "rules": {"dns|a": "r1"},
+            "seq": 9,
+            "total_hits": 9
+        });
+        std::fs::write(&path, file.to_string()).unwrap();
+        let s = HitStore::default();
+        s.set_history_path(Some(path.to_string_lossy().into_owned()));
+        let v: Value = serde_json::from_str(&s.snapshot_json(-1)).unwrap();
+        assert_eq!(v["hitsToday"], 0);
+        assert_eq!(v["hitsTotal"], 9);
+        assert_eq!(v["sources"][0]["hitsTotal"], 9);
+        assert_eq!(v["sources"][0]["ruleId"], "r1");
     }
 
     #[test]

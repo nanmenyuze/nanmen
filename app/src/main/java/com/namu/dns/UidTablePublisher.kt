@@ -31,6 +31,8 @@ internal object UidTablePublisher {
     private const val TAG = "NamuUid"
     private const val INTERVAL_MS = 2000L
     private const val BACKOFF_MS = 10000L
+    /** 待查询队列的轮询节拍：内核新流只等 200–260ms，慢于此就白等。 */
+    private const val PENDING_TICK_MS = 200L
     /** 覆盖层条目有效期：连接结束/端口复用后旧归属必须自己消失，宁可短暂未知。 */
     private const val OVERLAY_TTL_MS = 120_000L
     private const val OVERLAY_CAP = 256
@@ -64,18 +66,33 @@ internal object UidTablePublisher {
         // 新一轮会话开始时重探一次 root：用户可能刚授权。
         if (value && !vpnRunning) UidResolver.resetRootProbe()
         vpnRunning = value
+        if (!value) pushDemand(false)
+        else pushDemand(serviceNeeded || uiNeeded)
         reconcileLocked()
     }
 
     /** 配置侧是否有真实消费者（内核编译结果需要 UID / 按 App MITM / 金融保护）。 */
     fun setServiceDemand(value: Boolean) = synchronized(this) {
         serviceNeeded = value
+        pushDemand(value || uiNeeded)
         reconcileLocked()
+    }
+
+    /**
+     * 把「当前是否真的需要归属」告诉内核：内核据此决定要不要为新流排队反查。
+     * 只在 VPN 运行时生效，停止后清零，避免下一个会话凭旧标志空排队。
+     */
+    private fun pushDemand(needed: Boolean) {
+        if (!NativeCore.available) return
+        runCatching {
+            NativeCore.nativeSetUidDemand(needed && vpnRunning)
+        }.onFailure { Log.w(TAG, "nativeSetUidDemand 失败", it) }
     }
 
     /** 连接页是否正在展示归属；对话框关闭必须释放。 */
     fun setUiDemand(value: Boolean) = synchronized(this) {
         uiNeeded = value
+        pushDemand(serviceNeeded || value)
         reconcileLocked()
     }
 
@@ -86,10 +103,13 @@ internal object UidTablePublisher {
     private fun startLocked() {
         if (running && thread?.isAlive == true) return
         running = true
+        pushDemand(serviceNeeded || uiNeeded)
         val token = ++generation
         val t = Thread({
             var failures = 0
             var pushedEmpty = false
+            var lastFullAt = 0L
+            var fullEvery = INTERVAL_MS
             // 覆盖层：key → (uid, 记录时间)。整表替换下发，过期或超限自动淘汰。
             val overlay = LinkedHashMap<String, Pair<Int, Long>>()
             // 会话号在启动时取一次；每轮下发都带上，内核换代后返回 -2 就退出。
@@ -101,50 +121,52 @@ internal object UidTablePublisher {
             // token 防止 stop/start 竞态：旧线程看到 generation 变了就退出，
             // 不会和重启后的新线程一起跑两份 su。
             while (running && generation == token) {
-                var delay = INTERVAL_MS
                 try {
-                    val entries = UidResolver.readAll()
-                    if (entries == null) {
-                        failures++
-                        if (failures >= 3) delay = BACKOFF_MS
-                        // 整表读不到不等于无能为力：无 root 设备仍可按连接反查。
-                        val resolved = resolvePending(overlay)
-                        if (resolved > 0) {
-                            failures = 0
-                            lastError = null
-                        } else if (failures >= 3 && !pushedEmpty) {
-                            pushFull("[]", session)
-                            pushedEmpty = true
-                            lastCount = 0
-                        }
-                        // su 根本不存在：持续轮询只是白耗电，直接停线程；
-                        // 下一次 VPN 会话开始（setVpnRunning）会重探并重启。
-                        if (failures >= 3 && UidResolver.suUnavailable) {
-                            Log.i(TAG, "无 root，改为按连接反查归属")
-                            pushOverlay(overlay, session)
-                            running = false
-                            break
-                        }
-                    } else {
+                    // 快车道：内核把「查不到归属的新流」排进队列，这里逐条反查。
+                    // 无 root 时这是唯一的归属来源，必须一直跑，不能因为 su 不可用就退出。
+                    val resolved = resolvePending(overlay)
+                    if (resolved > 0) {
                         failures = 0
-                        pushedEmpty = false
                         lastError = null
-                        val json = UidResolver.toJson(entries)
-                        if (pushFull(json, session)) lastCount = entries.size
-                        // 整表里缺的个别连接（刚建连、SOCK 表还没刷新）也补一次。
-                        resolvePending(overlay)
                     }
                     pushOverlay(overlay, session)
+                    // 慢车道：按间隔读整表（root）。退避只影响整表，不影响上面的快车道。
+                    val now = android.os.SystemClock.elapsedRealtime()
+                    if (now - lastFullAt >= fullEvery) {
+                        lastFullAt = now
+                        val entries = UidResolver.readAll()
+                        if (entries == null) {
+                            failures++
+                            lastError = if (UidResolver.suUnavailable) {
+                                "无 Root：按新连接反查归属（系统接口）"
+                            } else {
+                                "读取系统 socket 归属表失败"
+                            }
+                            if (failures >= 3) fullEvery = BACKOFF_MS
+                            if (failures >= 3 && !pushedEmpty) {
+                                pushFull("[]", session)
+                                pushedEmpty = true
+                                lastCount = 0
+                            }
+                        } else {
+                            failures = 0
+                            pushedEmpty = false
+                            lastError = null
+                            fullEvery = INTERVAL_MS
+                            val json = UidResolver.toJson(entries)
+                            if (pushFull(json, session)) lastCount = entries.size
+                        }
+                    }
                 } catch (t: Throwable) {
                     // 这里任何异常都不能让线程死掉：一旦死掉，按 App 分流会静默失效。
                     // 但异常同样要计入失败并退避，否则异常路径会绕过失败计数、每 2 秒重试。
                     lastError = t.message
                     failures++
-                    if (failures >= 3) delay = BACKOFF_MS
+                    if (failures >= 3) fullEvery = BACKOFF_MS
                     Log.w(TAG, "UID 表下发异常", t)
                 }
                 try {
-                    Thread.sleep(delay)
+                    Thread.sleep(PENDING_TICK_MS)
                 } catch (_: InterruptedException) {
                     break
                 }

@@ -96,6 +96,10 @@ static UID_TABLE_PENDING: Lazy<Mutex<Option<String>>> = Lazy::new(|| Mutex::new(
 /// 会话的旧表重新灌进新会话（旧表会让原本合法的 UDP 被旧归属误拦）。
 static UID_SESSION: AtomicU64 = AtomicU64::new(1);
 
+/// 壳层声明「当前配置需要归属 UID」：按 App 分流、按 App MITM、金融保护任一开启。
+/// 内核据此把查不到归属的新流排进待查询清单——只看 UID 规则会漏掉后两者。
+pub(crate) static UID_DEMAND: AtomicBool = AtomicBool::new(false);
+
 fn read_string(env: &mut JNIEnv, s: &JString) -> Option<String> {
     let js = env.get_string(s).ok()?;
     Some(String::from(js))
@@ -933,6 +937,17 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeSetUidMap<'local>(
         count
     }))
     .unwrap_or(-1)
+}
+
+/// 壳层声明当前配置是否需要归属 UID（分流、按 App MITM、金融保护）。
+/// 内核据此决定是否为新流排队反查——只看 UID 规则会漏掉按 App MITM/金融保护。
+#[no_mangle]
+pub extern "system" fn Java_com_namu_dns_NativeCore_nativeSetUidDemand<'local>(
+    _env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    needed: jboolean,
+) {
+    UID_DEMAND.store(needed != 0, Ordering::Relaxed);
 }
 
 /// 当前 UID 会话号。壳层轮询线程启动时取一次，每次下发都带上；

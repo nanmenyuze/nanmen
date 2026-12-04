@@ -6,7 +6,10 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.content.BroadcastReceiver
+import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.net.ConnectivityManager
@@ -29,6 +32,8 @@ import java.io.File
  * 实际已应用到系统 TUN 的参数。MTU 和路由范围只在建立 TUN 时生效，
  * 热重载不会改变它们；任何一项变化都必须重建隧道，不能只比 mode。
  */
+private const val PACKAGE_RELOAD_DELAY_MS = 1200L
+
 internal data class TunnelSpec(
     val mode: String,
     val mtu: Int,
@@ -190,6 +195,12 @@ class NamuVpnService : VpnService() {
     @Volatile private var pendingReload = false
 
     private val mainHandler by lazy { Handler(Looper.getMainLooper()) }
+
+    /** 安装/卸载/更新应用会改变包名→UID 映射，需要重新展开包名规则并热重载。 */
+    private var packageReceiver: BroadcastReceiver? = null
+    private val packageReload = Runnable {
+        if (running && !stopping) reloadConfig()
+    }
     private val rebuildRunnable = Runnable { rebuildTunnel() }
     private val confirmSwitchRunnable = Runnable { confirmNetworkSwitch(confirmSwitchGen) }
     /** 投递确认回调时的会话代际：停止后重启，旧回调不能去改新会话的网络选择。 */
@@ -252,6 +263,42 @@ class NamuVpnService : VpnService() {
         createChannel()
         // 无 root 时按连接反查归属要借 ConnectivityManager，这里拿到应用上下文。
         UidTablePublisher.configure(this)
+        registerPackageWatcher()
+    }
+
+    /**
+     * 监听包变化：运行中的包名映射（PROCESS-NAME/APP 规则、按 App MITM、金融保护）
+     * 只在构建配置时展开。安装/卸载/更新后若不主动重算，新装的 App 要等用户
+     * 下次保存设置才被识别。这里合并 1.2 秒内的连续事件，只触发一次热重载。
+     */
+    private fun registerPackageWatcher() {
+        if (packageReceiver != null) return
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(context: Context?, intent: Intent?) {
+                when (intent?.action) {
+                    Intent.ACTION_PACKAGE_ADDED,
+                    Intent.ACTION_PACKAGE_REMOVED,
+                    Intent.ACTION_PACKAGE_REPLACED,
+                    Intent.ACTION_PACKAGE_CHANGED -> {
+                        mainHandler.removeCallbacks(packageReload)
+                        mainHandler.postDelayed(packageReload, PACKAGE_RELOAD_DELAY_MS)
+                    }
+                }
+            }
+        }
+        val filter = IntentFilter().apply {
+            addAction(Intent.ACTION_PACKAGE_ADDED)
+            addAction(Intent.ACTION_PACKAGE_REMOVED)
+            addAction(Intent.ACTION_PACKAGE_REPLACED)
+            addAction(Intent.ACTION_PACKAGE_CHANGED)
+            addDataScheme("package")
+        }
+        try {
+            ContextCompat.registerReceiver(this, receiver, filter, ContextCompat.RECEIVER_NOT_EXPORTED)
+            packageReceiver = receiver
+        } catch (t: Throwable) {
+            android.util.Log.w("NamuVpn", "注册包变化监听失败", t)
+        }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -1146,6 +1193,11 @@ class NamuVpnService : VpnService() {
     }
 
     override fun onDestroy() {
+        mainHandler.removeCallbacks(packageReload)
+        packageReceiver?.let {
+            runCatching { unregisterReceiver(it) }
+            packageReceiver = null
+        }
         if (!stopping) stopVpn()
         super.onDestroy()
     }
