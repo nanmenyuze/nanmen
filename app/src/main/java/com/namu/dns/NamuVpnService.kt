@@ -250,6 +250,8 @@ class NamuVpnService : VpnService() {
     override fun onCreate() {
         super.onCreate()
         createChannel()
+        // 无 root 时按连接反查归属要借 ConnectivityManager，这里拿到应用上下文。
+        UidTablePublisher.configure(this)
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {

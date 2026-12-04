@@ -5,10 +5,16 @@ package com.namu.dns
  * TUN 里只能看到五元组，看不到 UID。要按 App 分流，只能拿五元组去
  * 系统 socket 表反查归属者。
  *
- * 数据来源是 `/proc/net/tcp` 与 `/proc/net/tcp6` 的 `uid` 列。
- * 普通应用进程读这两个文件只能看到自己名下的 socket（SELinux 限制），
- * 拿不到别的 App，所以必须借 root 读全表；没有 root 时本模块返回空表，
- * 内核侧会把 UID 视为「未知」，规则不生效而不是猜。
+ * 两条来源：
+ * 1. `/proc/net/{tcp,tcp6,udp,udp6}` 的 `uid` 列。普通应用进程读这些文件
+ *    只能看到自己名下的 socket（SELinux 限制），拿不到别的 App，所以必须借
+ *    root 读全表；没有 root 时退回「自己名下」的残缺表。
+ * 2. `ConnectivityManager.getConnectionOwnerUid()`（API 29 起，项目 minSdk 31）。
+ *    活动 VPN 可直接调用，无需 root；它按「协议 + 本地/远端地址」精确查一条，
+ *    正好补上第 1 条在无 root 时的缺口。见 [ownerUid]。
+ *
+ * **TCP 与 UDP 必须分开**：两者的端口空间独立，同一个源端口可能同时属于
+ * 两个 App。只读 TCP 表却拿去查 UDP，会让原本合法的 UDP 被别人的归属误拦。
  *
  * 解析格式（列以空白分隔）：
  *   sl  local_address rem_address st tx_queue:rx_queue tr:tm->when retrnsmt uid timeout inode
@@ -25,13 +31,16 @@ internal object UidResolver {
         val remoteIp: String,
         val remotePort: Int,
         val uid: Int,
+        /** "tcp" 或 "udp"：内核按协议分索引，不能混用。 */
+        val proto: String = "tcp",
     )
 
     /**
      * 解析 `/proc/net/tcp`（[ipv6] = false）或 `/proc/net/tcp6`（true）的文本。
+     * [proto] 标记这张表属于 TCP 还是 UDP——同一份格式，语义完全不同。
      * 纯函数，便于单元测试；不负责读取。
      */
-    fun parseProcNet(text: String, ipv6: Boolean): List<Entry> {
+    fun parseProcNet(text: String, ipv6: Boolean, proto: String = "tcp"): List<Entry> {
         val out = ArrayList<Entry>()
         for (line in text.lineSequence()) {
             val t = line.trim()
@@ -46,7 +55,7 @@ internal object UidResolver {
             val uid = f[7].toIntOrNull() ?: continue
             val lip = decodeIp(local.first, ipv6) ?: continue
             val rip = decodeIp(remote.first, ipv6) ?: continue
-            out.add(Entry(lip, local.second, rip, remote.second, uid))
+            out.add(Entry(lip, local.second, rip, remote.second, uid, proto))
         }
         return out
     }
@@ -109,7 +118,7 @@ internal object UidResolver {
     }
 
     /**
-     * 读一次全表。返回 null 表示没有 root / 读取失败，
+     * 读一次全表（TCP + UDP、v4 + v6）。返回 null 表示连自己名下的表都读不到，
      * 调用方应把 UID 当作未知而不是当成 0（root 的 UID 是 0，混淆会误杀）。
      *
      * 顺序很关键：**必须先试 root**。普通进程读 `/proc/net/tcp` 虽然能成功，
@@ -129,15 +138,22 @@ internal object UidResolver {
     fun readAll(): List<Entry>? {
         val root = readAsRoot()
         if (root != null) return root
-        val v4 = readAsSelf("/proc/net/tcp") ?: return null
-        val v6 = readAsSelf("/proc/net/tcp6") ?: ""
-        return parseProcNet(v4, ipv6 = false) + parseProcNet(v6, ipv6 = true)
+        val t4 = readAsSelf("/proc/net/tcp") ?: return null
+        val t6 = readAsSelf("/proc/net/tcp6") ?: ""
+        // UDP 单独一套端口空间：不读它，UDP 的 UID 规则在无 root 时永远未知。
+        val u4 = readAsSelf("/proc/net/udp") ?: ""
+        val u6 = readAsSelf("/proc/net/udp6") ?: ""
+        return parseProcNet(t4, ipv6 = false, proto = "tcp") +
+            parseProcNet(t6, ipv6 = true, proto = "tcp") +
+            parseProcNet(u4, ipv6 = false, proto = "udp") +
+            parseProcNet(u6, ipv6 = true, proto = "udp")
     }
 
-    /** 一次 su 调用读两份表，省掉一次 fork/exec——这张表是秒级轮询的。 */
+    /** 一次 su 调用读四张表，省掉多次 fork/exec——这张表是秒级轮询的。 */
     private fun readAsRoot(): List<Entry>? {
         if (suUnavailable) return null
-        val cmd = "cat /proc/net/tcp; echo $SPLIT; cat /proc/net/tcp6"
+        val cmd = "cat /proc/net/tcp; echo $SPLIT; cat /proc/net/tcp6; echo $SPLIT; " +
+            "cat /proc/net/udp; echo $SPLIT; cat /proc/net/udp6"
         val r = ProcessRunner.run(listOf("su", "-c", cmd), 3000)
         // 127 = shell 找不到 su；spawnFailed = 连 exec 都没成功。两种都是「这台机器没有 root」，
         // 记下来避免后续每轮都白 fork 一次。
@@ -148,7 +164,14 @@ internal object UidResolver {
         if (r.timedOut || r.exitCode != 0 || r.output.isBlank()) return null
         val parts = r.output.split(SPLIT)
         if (parts.size < 2) return null
-        return parseProcNet(parts[0], ipv6 = false) + parseProcNet(parts[1], ipv6 = true)
+        val out = ArrayList<Entry>()
+        out += parseProcNet(parts[0], ipv6 = false, proto = "tcp")
+        out += parseProcNet(parts[1], ipv6 = true, proto = "tcp")
+        if (parts.size >= 4) {
+            out += parseProcNet(parts[2], ipv6 = false, proto = "udp")
+            out += parseProcNet(parts[3], ipv6 = true, proto = "udp")
+        }
+        return out
     }
 
     private fun readAsSelf(path: String): String? = runCatching {
@@ -159,14 +182,56 @@ internal object UidResolver {
     private const val SPLIT = "__NAMU_UID_SPLIT__"
 
     /**
-     * 序列化成内核认识的紧凑数组：
-     * `[["10.10.10.1",54321,"1.2.3.4",443,10200], ...]`
+     * 无 root 时按单条连接反查归属：`ConnectivityManager.getConnectionOwnerUid()`。
+     * 只能由活动 VPN 调用，内部走 binder 查 inet_diag，找不到返回 -1。
+     *
+     * [localIp] 是 TUN 里看到的源地址（VPN 接口地址），与 App socket 真实绑定的
+     * 物理网卡地址往往不同。所以先按原样查一次，失败再用通配地址（0.0.0.0 / ::）
+     * 配同一端口查一次——端口 + 目标已足以定位，两个都查不到就保持未知。
+     */
+    fun ownerUid(
+        cm: android.net.ConnectivityManager,
+        proto: String,
+        localIp: String,
+        localPort: Int,
+        remoteIp: String,
+        remotePort: Int,
+    ): Int? {
+        if (android.os.Build.VERSION.SDK_INT < 29) return null
+        if (localPort <= 0 || remotePort <= 0) return null
+        val ipProto = if (proto.equals("udp", ignoreCase = true)) {
+            android.system.OsConstants.IPPROTO_UDP
+        } else {
+            android.system.OsConstants.IPPROTO_TCP
+        }
+        val remote = runCatching {
+            java.net.InetSocketAddress(java.net.InetAddress.getByName(remoteIp), remotePort)
+        }.getOrNull() ?: return null
+        val candidates = ArrayList<java.net.InetSocketAddress>(2)
+        runCatching {
+            java.net.InetSocketAddress(java.net.InetAddress.getByName(localIp), localPort)
+        }.getOrNull()?.let(candidates::add)
+        runCatching {
+            val any = if (remoteIp.contains(':')) "::" else "0.0.0.0"
+            java.net.InetSocketAddress(java.net.InetAddress.getByName(any), localPort)
+        }.getOrNull()?.let(candidates::add)
+        for (local in candidates) {
+            val uid = runCatching { cm.getConnectionOwnerUid(ipProto, local, remote) }
+                .getOrDefault(android.os.Process.INVALID_UID)
+            if (uid >= 0) return uid
+        }
+        return null
+    }
+
+    /**
+     * 序列化成内核认识的紧凑数组（6 项，第 6 项是协议）：
+     * `[["10.10.10.1",54321,"1.2.3.4",443,10200,"tcp"], ...]`
      *
      * 不用 org.json：这份表每秒都在生成，手写拼接省掉一次完整对象树分配。
      * 地址都是本模块自己格式化出来的标准文本，不含需要转义的字符。
      */
     fun toJson(entries: List<Entry>): String {
-        val sb = StringBuilder(entries.size * 48 + 4)
+        val sb = StringBuilder(entries.size * 56 + 4)
         sb.append('[')
         for ((i, e) in entries.withIndex()) {
             if (i > 0) sb.append(',')
@@ -175,7 +240,8 @@ internal object UidResolver {
             sb.append(e.localPort).append(',')
             sb.append('"').append(e.remoteIp).append("\",")
             sb.append(e.remotePort).append(',')
-            sb.append(e.uid)
+            sb.append(e.uid).append(',')
+            sb.append('"').append(e.proto).append('"')
             sb.append(']')
         }
         sb.append(']')

@@ -39,6 +39,29 @@ object Diagnostics {
         // 仍保留的最新日志（更早的被内核环形覆盖，无法补回）。
         runCatching { container.logs.poll() }
         val logs = container.logs.current()
+        // DNS 查询日志不能复用页面的增量游标：5 秒合并窗口内的查询还没落盘，
+        // 增量读会拿到 0 条。导出单独取「含待合并记录」的只读快照，
+        // 页面的游标和合并周期完全不动。
+        val dnsLogs = runCatching {
+            val arr = org.json.JSONArray(NativeCore.nativeDnsLogsSnapshot())
+            buildList {
+                for (i in 0 until arr.length()) {
+                    val o = arr.optJSONObject(i) ?: continue
+                    add(
+                        DnsLogEntry(
+                            id = o.optLong("id"),
+                            ts = o.optLong("ts"),
+                            domain = o.optString("domain"),
+                            qtype = o.optString("qtype"),
+                            action = o.optString("action"),
+                            detail = o.optString("detail"),
+                            ms = o.optLong("ms"),
+                            count = o.optLong("count", 1),
+                        ),
+                    )
+                }
+            }
+        }.getOrElse { logs.dns }
 
         sb.appendLine("南门DNS 诊断报告")
         sb.appendLine("生成时间：$now")
@@ -378,12 +401,12 @@ object Diagnostics {
         }
         sb.appendLine()
 
-        sb.appendLine("===== DNS 查询日志（最近 ${logs.dns.size} 条）=====")
-        if (logs.dns.isEmpty()) {
+        sb.appendLine("===== DNS 查询日志（最近 ${dnsLogs.size} 条）=====")
+        if (dnsLogs.isEmpty()) {
             sb.appendLine("（无）")
         } else {
             val fmt = SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS", Locale.US)
-            logs.dns.forEach { e ->
+            dnsLogs.forEach { e ->
                 sb.appendLine(
                     "${fmt.format(Date(e.ts))} ${e.domain} ${e.qtype} ${e.action} ${e.detail} " +
                         "x${e.count} ${e.ms}ms",
@@ -408,7 +431,7 @@ object Diagnostics {
             return
         }
         sb.appendLine(
-            "今日命中：${snap.hitsTotal} 次；归因源 ${snap.sources.size} 个；" +
+            "今日命中：${snap.hitsToday} 次；累计命中 ${snap.hitsTotal} 次；归因源 ${snap.sources.size} 个；" +
                 "最近环 ${snap.ring.size}/${snap.ringCapacity} 条（落盘 ${snap.ringPersisted}）",
         )
         if (snap.historyError) {

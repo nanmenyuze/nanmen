@@ -33,8 +33,20 @@ object NativeCore {
     @JvmStatic external fun nativeSetScriptArguments(payloadJson: String): Boolean
     /** 手动/网络事件触发：network-changed / generic；返回启动的脚本条数。 */
     @JvmStatic external fun nativeTriggerScripts(kind: String): Int
-    /** 下发「五元组 → 归属 UID」整表，返回接受的条数；-1 表示参数错误。 */
-    @JvmStatic external fun nativeSetUidMap(tableJson: String): Int
+    /**
+     * 整表下发「五元组 → 归属 UID」（第 6 项为 tcp/udp）。
+     * [session] 为 [nativeUidSession] 取到的会话号：内核停止/重启后号会变，
+     * 旧轮询线程迟到的表会被拒收（返回 -2），不会把旧归属灌进新会话。
+     */
+    @JvmStatic external fun nativeSetUidMap(tableJson: String, session: Long): Int
+    /** 当前 UID 会话号；轮询线程启动时取一次。 */
+    @JvmStatic external fun nativeUidSession(): Long
+    /** 编译后的规则（含模块与嵌套条件）是否真的需要 UID。 */
+    @JvmStatic external fun nativeUidRulesNeeded(): Boolean
+    /** 取走「查不到归属」的新连接清单，供 getConnectionOwnerUid 逐条反查。 */
+    @JvmStatic external fun nativeUidPendingFlows(): String
+    /** 无 root 时按连接查到的精确归属（覆盖层），整表替换。 */
+    @JvmStatic external fun nativeSetUidOverlay(tableJson: String, session: Long): Int
     @JvmStatic external fun nativeStop()
     @JvmStatic external fun nativeStats(): String
     /** 轻量统计：不生成策略组健康表（一次约 119 KiB）。常驻轮询用它。 */
@@ -45,7 +57,7 @@ object NativeCore {
     @JvmStatic external fun nativeSetHitHistoryEnabled(enabled: Boolean): Boolean
     @JvmStatic external fun nativeHitsRepair(): Boolean
     /** 清空内存与持久化命中摘要。 */
-    @JvmStatic external fun nativeClearHits()
+    @JvmStatic external fun nativeClearHits(): Boolean
 
     /** 活跃连接增量快照；`since` 是上次的游标，首次传 0。 */
     @JvmStatic external fun nativeConnections(since: Long): String
@@ -54,6 +66,9 @@ object NativeCore {
     @JvmStatic external fun nativeLogs(sinceId: Long): String
     @JvmStatic external fun nativeClearLogs()
     @JvmStatic external fun nativeDnsLogs(sinceId: Long): String
+
+    /** 导出专用：含 5 秒合并窗口内待写条目，不推进页面游标、不改合并周期。 */
+    @JvmStatic external fun nativeDnsLogsSnapshot(): String
     @JvmStatic external fun nativeClearDnsLogs()
     @JvmStatic external fun nativeParseSubscription(text: String): String
     @JvmStatic external fun nativeTestRule(configJson: String, input: String): String

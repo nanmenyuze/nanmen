@@ -46,14 +46,40 @@ pub struct Ctx {
     pub mitm_changed: watch::Sender<()>,
     pub mitm_route_generation: AtomicU64,
     /// 五元组 → 归属 UID。由壳层用 root 读 socket 表后整表下发；
-    /// 没有 root 时为空，UID 规则不生效而不是猜。
+    /// 没有 root 时由壳层按连接调用 getConnectionOwnerUid 补精确条目。
     pub uid_map: Arc<std::sync::RwLock<crate::uidmap::UidMap>>,
+    /// 查不到归属的新连接（协议 + 五元组）。无 root 时壳层拿这份清单
+    /// 逐条调用 getConnectionOwnerUid，再把结果作为覆盖层回传。
+    pub uid_pending: Arc<Mutex<VecDeque<UidPendingFlow>>>,
     /// 活跃 TCP 连接快照，供壳层「实时连接」页轮询。
     pub conns: Arc<std::sync::RwLock<crate::conns::ConnTable>>,
     /// 壳层切网（蜂窝↔Wi-Fi）时置位：主循环下一轮清空 QUIC 黑洞判定。
     /// 旧网络上的「UDP 假活」结论不能带到新网络，否则新链路会被误压制 10 分钟。
     pub quic_clear: Arc<AtomicBool>,
 }
+
+/// 查不到归属的新连接（协议 + 五元组），供无 root 设备按连接反查。
+#[derive(Debug, Clone)]
+pub struct UidPendingFlow {
+    pub proto: crate::uidmap::UidProto,
+    pub client_ip: IpAddr,
+    pub client_port: u16,
+    pub server_ip: IpAddr,
+    pub server_port: u16,
+}
+
+impl UidPendingFlow {
+    fn same(&self, other: &Self) -> bool {
+        self.proto == other.proto
+            && self.client_ip == other.client_ip
+            && self.client_port == other.client_port
+            && self.server_ip == other.server_ip
+            && self.server_port == other.server_port
+    }
+}
+
+/// 待解析清单上限：壳层每秒轮询，32 条足够覆盖一轮新连接突发。
+pub const UID_PENDING_CAP: usize = 32;
 
 pub(crate) struct MitmRouteSnapshot {
     pub action: Action,
@@ -97,6 +123,31 @@ impl MitmRoute {
 }
 
 impl Ctx {
+    /// 记录一条「查不到归属」的新连接。无 root 的设备由壳层拿这份清单
+    /// 逐条调用 `ConnectivityManager.getConnectionOwnerUid()` 补齐。
+    pub fn note_uid_pending(&self, flow: UidPendingFlow) {
+        let mut q = self
+            .uid_pending
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if q.iter().any(|f| f.same(&flow)) {
+            return;
+        }
+        if q.len() >= UID_PENDING_CAP {
+            q.pop_front();
+        }
+        q.push_back(flow);
+    }
+
+    /// 取走待解析清单：每条新连接只让壳层查一次，查不到就保持未知。
+    pub fn take_uid_pending(&self) -> Vec<UidPendingFlow> {
+        let mut q = self
+            .uid_pending
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        q.drain(..).collect()
+    }
+
     pub(crate) fn mitm_route_snapshot(&self, route: &MitmRoute) -> MitmRouteSnapshot {
         let _decision = self.decision.read().unwrap_or_else(|p| p.into_inner());
         let action = match &route.0 {
@@ -346,7 +397,11 @@ fn app_deadline_in(pending_accept: &[Instant], now: Instant) -> Option<Duration>
         .iter()
         .filter_map(|at| {
             let remain = window.saturating_sub(now.duration_since(*at));
-            if remain.is_zero() { None } else { Some(remain) }
+            if remain.is_zero() {
+                None
+            } else {
+                Some(remain)
+            }
         })
         .min()
 }
@@ -2495,7 +2550,10 @@ pub async fn run(fd: RawFd, ctx: Arc<Ctx>) -> io::Result<()> {
         // 嗅探窗口的截止时间必须在分支之前算：空闲分支原来固定 250ms，
         // 「只有一条正在等 SNI 的连接」时会被误判成空闲，首包白等约 250ms。
         let app_deadline = app_deadline_in(
-            &pending_accept.iter().map(|(_, _, _, at)| *at).collect::<Vec<_>>(),
+            &pending_accept
+                .iter()
+                .map(|(_, _, _, at)| *at)
+                .collect::<Vec<_>>(),
             Instant::now(),
         );
         let wait = if write_blocked
@@ -2729,7 +2787,9 @@ pub async fn run(fd: RawFd, ctx: Arc<Ctx>) -> io::Result<()> {
                     ),
                 );
                 release_tcp_socket(&mut sockets, handle);
-                ctx.stats.tcp_halfopen_reaped.fetch_add(1, Ordering::Relaxed);
+                ctx.stats
+                    .tcp_halfopen_reaped
+                    .fetch_add(1, Ordering::Relaxed);
                 continue;
             }
             let state = sockets.get::<tcp::Socket>(handle).state();
@@ -2787,7 +2847,15 @@ pub async fn run(fd: RawFd, ctx: Arc<Ctx>) -> io::Result<()> {
                         ctx.uid_map
                             .read()
                             .ok()
-                            .and_then(|m| m.lookup_flow(client_ip, r.port, local_ip, port))
+                            .and_then(|m| {
+                                m.lookup_flow(
+                                    crate::uidmap::UidProto::Tcp,
+                                    client_ip,
+                                    r.port,
+                                    local_ip,
+                                    port,
+                                )
+                            })
                     });
                     if client_uid.is_some() {
                         ctx.stats.uid_resolved.fetch_add(1, Ordering::Relaxed);
@@ -2798,6 +2866,17 @@ pub async fn run(fd: RawFd, ctx: Arc<Ctx>) -> io::Result<()> {
                         .has_uid_rules()
                     {
                         ctx.stats.uid_unknown.fetch_add(1, Ordering::Relaxed);
+                        // 无 root 时壳层拿这条清单去调 getConnectionOwnerUid；
+                        // 每条新连接只查一次，查不到就保持未知。
+                        if let Some(r) = remote {
+                            ctx.note_uid_pending(UidPendingFlow {
+                                proto: crate::uidmap::UidProto::Tcp,
+                                client_ip: IpAddr::from(r.addr),
+                                client_port: r.port,
+                                server_ip: local_ip,
+                                server_port: port,
+                            });
+                        }
                     }
                     let mut domain = ctx
                         .dns()
@@ -3798,8 +3877,30 @@ pub async fn run(fd: RawFd, ctx: Arc<Ctx>) -> io::Result<()> {
                 let sniffed = quic_host.map(|entry| entry.host);
                 let route_domain = sniffed.or(domain.as_deref());
                 let uid = ctx.uid_map.read().ok().and_then(|map| {
-                    map.lookup_flow(IpAddr::from(client.addr), client.port, ip, dst.port)
+                    map.lookup_flow(
+                        crate::uidmap::UidProto::Udp,
+                        IpAddr::from(client.addr),
+                        client.port,
+                        ip,
+                        dst.port,
+                    )
                 });
+                // UDP 与 TCP 的端口空间独立：查不到时同样交给壳层按连接反查。
+                if uid.is_none()
+                    && ctx
+                        .rules
+                        .read()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .has_uid_rules()
+                {
+                    ctx.note_uid_pending(UidPendingFlow {
+                        proto: crate::uidmap::UidProto::Udp,
+                        client_ip: IpAddr::from(client.addr),
+                        client_port: client.port,
+                        server_ip: ip,
+                        server_port: dst.port,
+                    });
+                }
 
                 // 迫降必须与 TCP MITM 的接管范围完全一致：TCP 只在 443 上做 TLS 终止，
                 // 非 443 的 QUIC Initial 一旦丢弃，客户端回落 TCP 也没人接管，等于整条断掉。
@@ -3961,7 +4062,11 @@ pub async fn run(fd: RawFd, ctx: Arc<Ctx>) -> io::Result<()> {
                 let tracked = br
                     .ip_fails
                     .values()
-                    .filter(|st| st.ports.values().any(|t| now_b.saturating_duration_since(*t) <= window))
+                    .filter(|st| {
+                        st.ports
+                            .values()
+                            .any(|t| now_b.saturating_duration_since(*t) <= window)
+                    })
                     .count();
                 let cooling = br
                     .ip_fails
@@ -5206,19 +5311,13 @@ mod tests {
         let endpoint = IpEndpoint::new(IpAddress::Ipv4(Ipv4Address::new(10, 0, 0, 2)), 40000);
         // 旧代回包（generation=1）先入队，新代（generation=2）随后。
         tx.try_send((
-            DnsReplyTarget::Dynamic {
-                key,
-                generation: 1,
-            },
+            DnsReplyTarget::Dynamic { key, generation: 1 },
             endpoint,
             vec![1u8; 24],
         ))
         .unwrap();
         tx.try_send((
-            DnsReplyTarget::Dynamic {
-                key,
-                generation: 2,
-            },
+            DnsReplyTarget::Dynamic { key, generation: 2 },
             endpoint,
             vec![2u8; 24],
         ))

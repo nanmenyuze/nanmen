@@ -59,6 +59,8 @@ data class HitsSnapshot(
     val day: Long = 0,
     val dayStartMs: Long = 0,
     val hitsTotal: Long = 0,
+    /** 今日命中（跨日清零）；hitsTotal 是累计口径，报告里不能混用。 */
+    val hitsToday: Long = 0,
     val sources: List<HitSourceStat> = emptyList(),
     val ring: List<RecentHit> = emptyList(),
     val buckets: List<HourBucket> = emptyList(),
@@ -150,7 +152,7 @@ class ShellFacade(
 
     fun repair(): Boolean = source.repair()
 
-    fun clear() = source.clear()
+    fun clear(): Boolean = source.clear()
 
     fun setEnabled(enabled: Boolean): Boolean = source.setEnabled(enabled)
 
@@ -168,14 +170,14 @@ class ShellFacade(
 interface HitsSource {
     fun read(since: Long): String
     fun repair(): Boolean
-    fun clear()
+    fun clear(): Boolean
     fun setEnabled(enabled: Boolean): Boolean
 }
 
 object NativeHitsSource : HitsSource {
     override fun read(since: Long): String = NativeCore.nativeHits(since)
     override fun repair(): Boolean = NativeCore.nativeHitsRepair()
-    override fun clear() = NativeCore.nativeClearHits()
+    override fun clear(): Boolean = NativeCore.nativeClearHits()
     override fun setEnabled(enabled: Boolean): Boolean = NativeCore.nativeSetHitHistoryEnabled(enabled)
 }
 
@@ -243,6 +245,7 @@ internal fun parseSnapshot(raw: String): HitsSnapshot {
         day = o.optLong("day", 0),
         dayStartMs = o.optLong("dayStartMs", 0),
         hitsTotal = o.optLong("hitsTotal", 0),
+        hitsToday = o.optLong("hitsToday", 0),
         sources = sources,
         ring = ring,
         buckets = buckets,
@@ -350,7 +353,7 @@ interface HitRepository {
     fun poll()
     fun setWindow(hours: Int)
     fun repair()
-    fun clear()
+    fun clear(): Boolean
     fun setEnabled(enabled: Boolean)
 }
 
@@ -420,9 +423,11 @@ class DefaultHitRepository(
         poll()
     }
 
-    override fun clear() {
-        facade.clear()
+    override fun clear(): Boolean {
+        // 内核落盘成功才算清空；失败时保留旧记录，让页面提示重试。
+        val ok = facade.clear()
         poll()
+        return ok
     }
 
     override fun setEnabled(enabled: Boolean) {

@@ -115,7 +115,7 @@ class HomeViewModel(
 
     fun retryHits() = hits?.poll()
 
-    fun clearHits() = hits?.clear()
+    fun clearHits(): Boolean = hits?.clear() ?: false
 
     companion object {
         fun factory(container: AppContainer) = viewModelFactory {

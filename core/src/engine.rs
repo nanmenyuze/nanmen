@@ -1821,6 +1821,12 @@ impl RuleEngine {
                 _ => {}
             }
         }
+        // UID 未知（无 root / 表里还没这条）时，UID 条件既不是命中也不是未命中。
+        // 必须走三态「不可判定」：否则 NOT(UID x) 会被翻成命中，
+        // 让「拒绝其他 App」的写成整网拒绝、连目标 App 也被误放行/误拦。
+        if matches!(kind, RuleKind::Uid(_)) && input.uid.is_none() {
+            return LogicVerdict::Undecidable;
+        }
         match kind {
             RuleKind::Logic(op, terms) => {
                 self.logic_matches(*op, terms, input, dom, domain_target, no_resolve)
@@ -3303,6 +3309,48 @@ mod tests {
             "归属未知时应回落到最终策略(proxy)，实际 {:?}",
             a
         );
+    }
+
+    /// NOT(UID x) 在归属未知时必须保持「不可判定」：
+    /// 若当成未命中再被 NOT 翻面，就会变成「除 x 之外全拦」——
+    /// 无 root 手机上等于整网误杀，目标 App 也会被误判。
+    #[test]
+    fn not_uid_is_undecidable_when_uid_unknown() {
+        let cfg = Config {
+            rules: vec![crate::config::RuleConf {
+                kind: "NOT".into(),
+                value: "((UID,10200))".into(),
+                action: "BLOCK".into(),
+                source: Some("本地".into()),
+                meta: None,
+                no_resolve: false,
+            }],
+            ..Config::default()
+        };
+        let engine = RuleEngine::from_config(&cfg);
+        assert!(engine.has_uid_rules(), "嵌套在 NOT 里的 UID 条件也算需求");
+        let ip: IpAddr = "1.2.3.4".parse().unwrap();
+        let mk = |uid: Option<u32>| MatchInput {
+            domain: Some("example.com"),
+            ip,
+            port: 443,
+            kind: ConnKind::Tcp,
+            source_port: None,
+            uid,
+        };
+        // 归属未知：三态传播后不执行动作，落到最终策略。
+        let (unknown, _) = engine.decide_input(&mk(None));
+        assert!(
+            !matches!(unknown, Action::Block),
+            "未知 UID 不能被 NOT 翻成命中，实际 {:?}",
+            unknown
+        );
+        // 归属已知且等于 10200：NOT 不成立，放行。
+        let (named, _) = engine.decide_input(&mk(Some(10200)));
+        assert!(!matches!(named, Action::Block));
+        // 归属已知且是别的 App：NOT 成立，命中 BLOCK。
+        let (other, _) = engine.decide_input(&mk(Some(10100)));
+        assert!(matches!(other, Action::Block));
     }
 
     #[test]

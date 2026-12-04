@@ -73,25 +73,48 @@ pub struct ConnOut {
     pub down_bps: u64,
 }
 
-#[derive(Debug, Default)]
+/// 会话代际：每次新建 ConnTable（内核重启/重建连接表）都换一个号。
+/// 壳层看到号变了就必须丢掉旧游标重读全量——新表的 id 从 1 开始，
+/// 若沿用旧游标，新连接全部落在 `id > since` 之外，增量永远看不到它们。
+static SESSION_SEQ: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Debug)]
 pub struct ConnTable {
+    session: u64,
     next_id: u64,
     items: HashMap<u64, ConnInfo>,
     closed: VecDeque<u64>,
+    /// 关闭事件环溢出：最老的关闭事件被丢弃，壳层必须重读全量，
+    /// 否则那些已关闭的连接会永远留在列表里。
+    closed_overflow: bool,
+}
+
+impl Default for ConnTable {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl ConnTable {
     pub fn new() -> Self {
         Self {
+            session: SESSION_SEQ.fetch_add(1, Ordering::Relaxed) + 1,
             next_id: 1,
             items: HashMap::new(),
             closed: VecDeque::new(),
+            closed_overflow: false,
         }
+    }
+
+    pub fn session(&self) -> u64 {
+        self.session
     }
 
     fn note_closed(&mut self, id: u64) {
         if self.closed.len() >= CLOSED_CAP {
+            // 丢一条最早的关闭事件就必须让壳层整表重读，不能静默丢。
             self.closed.pop_front();
+            self.closed_overflow = true;
         }
         self.closed.push_back(id);
     }
@@ -257,18 +280,24 @@ impl ConnTable {
             .map(|id| id.to_string())
             .collect::<Vec<_>>()
             .join(",");
+        // 溢出标记只报一次：壳层收到后重读全量，标记随之复位。
+        let overflow = self.closed_overflow;
+        self.closed_overflow = false;
         format!(
-            "{{\"items\":{},\"closed\":[{}],\"last\":{},\"total\":{}}}",
+            "{{\"items\":{},\"closed\":[{}],\"last\":{},\"total\":{},\"session\":{},\"overflow\":{}}}",
             to_json_array(&rows),
             closed,
             last,
-            self.items.len()
+            self.items.len(),
+            self.session,
+            overflow
         )
     }
 
     pub fn clear(&mut self) {
         self.items.clear();
         self.closed.clear();
+        self.closed_overflow = false;
     }
 }
 
@@ -457,6 +486,39 @@ mod tests {
         // 关闭事件取走即清空，下一轮不能重复下发 2048 个旧 id。
         let fourth = t.json_since(b);
         assert!(fourth.contains("\"closed\":[]"));
+    }
+
+    /// 每次重建连接表（内核重启/停止再启动）都要换会话号：
+    /// 壳层沿用旧游标时新连接 id 全落在游标之外，增量永远看不到它们。
+    #[test]
+    fn session_changes_when_table_is_rebuilt() {
+        let mut a = ConnTable::new();
+        let b = ConnTable::new();
+        assert_ne!(a.session(), b.session());
+        let json = a.json_since(0);
+        assert!(json.contains(&format!("\"session\":{}", a.session())));
+        assert!(json.contains("\"overflow\":false"));
+    }
+
+    /// 关闭事件超过上限时丢最早的，同时必须置溢出标记让壳层整表重读；
+    /// 标记只报一次，避免每个轮询周期都让页面重读全量。
+    #[test]
+    fn closed_overflow_is_reported_once() {
+        let mut t = ConnTable::new();
+        let mut ids = Vec::new();
+        for i in 0..(CLOSED_CAP + 3) {
+            ids.push(add(&mut t, i as u32, "x.test", "直连"));
+        }
+        for id in &ids {
+            t.remove(Some(*id));
+        }
+        let first = t.json_since(0);
+        assert!(first.contains("\"overflow\":true"));
+        // 只保留最后一圈，最早的 1/2/3 被丢掉。
+        assert!(first.contains("\"closed\":[4,"));
+        let second = t.json_since(0);
+        assert!(second.contains("\"overflow\":false"));
+        assert!(second.contains("\"closed\":[]"));
     }
 
     #[test]

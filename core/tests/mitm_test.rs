@@ -10,7 +10,7 @@ use nanmen_core::mitm::{MitmConfig, MitmRuleConf, MitmState};
 use nanmen_core::netstack::{Ctx, MitmRoute};
 use nanmen_core::script::{ScriptMessage, ScriptPhase, ScriptRuleConf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 fn tmp_ca(name: &str) -> String {
     let dir = std::env::temp_dir().join(format!("namu_mitm_e2e_{}", std::process::id()));
@@ -94,6 +94,7 @@ fn test_ctx(state: Arc<MitmState>, stats: Arc<nanmen_core::stats::Stats>) -> Arc
         mitm_changed: tokio::sync::watch::channel(()).0,
         mitm_route_generation: std::sync::atomic::AtomicU64::new(1),
         uid_map: Arc::new(RwLock::new(nanmen_core::uidmap::UidMap::default())),
+        uid_pending: Arc::new(Mutex::new(std::collections::VecDeque::new())),
         conns: Arc::new(RwLock::new(nanmen_core::conns::ConnTable::new())),
         quic_clear: Arc::new(AtomicBool::new(false)),
     })

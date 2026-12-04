@@ -1,8 +1,21 @@
-# 南门 DNS 4.6（内核 1.20.6，versionCode 260）
+# 南门 DNS 4.6.1（内核 1.20.6，versionCode 261）
 
-> **最新版下载**：[APK](https://github.com/nanmenyuze/nanmen/releases/download/v4.6/NanmenDNS-4.6-official.apk) · [完整源码](https://github.com/nanmenyuze/nanmen/releases/download/v4.6/NanmenDNS-4.6-source.zip) · [mapping](https://github.com/nanmenyuze/nanmen/releases/download/v4.6/NanmenDNS-4.6-mapping.zip) · [Release 说明](https://github.com/nanmenyuze/nanmen/releases/tag/v4.6)
-> **历史版本**：[4.5.9](https://github.com/nanmenyuze/nanmen/releases/tag/v4.5.9) · [4.5.8](https://github.com/nanmenyuze/nanmen/releases/tag/v4.5.8) · [4.5.7](https://github.com/nanmenyuze/nanmen/releases/tag/v4.5.7) · [4.5.6](https://github.com/nanmenyuze/nanmen/releases/tag/v4.5.6) · [全部 Release](https://github.com/nanmenyuze/nanmen/releases)
+> **最新版下载**：[APK](https://github.com/nanmenyuze/nanmen/releases/download/v4.6.1/NanmenDNS-4.6.1-official.apk) · [完整源码](https://github.com/nanmenyuze/nanmen/releases/download/v4.6.1/NanmenDNS-4.6.1-source.zip) · [mapping](https://github.com/nanmenyuze/nanmen/releases/download/v4.6.1/NanmenDNS-4.6.1-mapping.zip) · [Release 说明](https://github.com/nanmenyuze/nanmen/releases/tag/v4.6.1)
+> **历史版本**：[4.6](https://github.com/nanmenyuze/nanmen/releases/tag/v4.6) · [4.5.9](https://github.com/nanmenyuze/nanmen/releases/tag/v4.5.9) · [4.5.8](https://github.com/nanmenyuze/nanmen/releases/tag/v4.5.8) · [4.5.7](https://github.com/nanmenyuze/nanmen/releases/tag/v4.5.7) · [4.5.6](https://github.com/nanmenyuze/nanmen/releases/tag/v4.5.6) · [全部 Release](https://github.com/nanmenyuze/nanmen/releases)
 >
+
+> 2026-12-04 4.6.1 正式版。DNS 合并计数、命中历史持久化、连接事件溢出与 UID 归属 10 项实测问题：
+> ① **8 个并发查询共用一次上游、拦截只记 1 次**（`dns.rs`、`stats.rs`）：single-flight 只共享上游应答，`dns_blocked`、命中历史与 DNS 日志按**每个真实客户端**各记一次；后台刷新的拦截改记 `dnsRefreshBlocked`，不再冒充用户查询。
+> ② **导出漏掉 5 秒合并窗口内的查询**（`dns_log.rs`、`lib.rs`）：新增 `nativeDnsLogsSnapshot`，在副本上物化 pending 条目再导出，不推进页面游标、不打断合并周期。
+> ③ **重启后命中序号从 1 重来、累计为 0**（`hits.rs`）：历史文件持久化 `seq` / `totalHits`，加载时接着旧值续号；老文件按 ring 最大序号回填，新命中不再排到旧记录后面。
+> ④ **清空历史写盘失败仍报成功**（`hits.rs`、`NativeCore.kt`、`Diagnostics.kt`）：`clear()` 先原子写空历史再清内存，失败保留原记录并把 false 一路传回页面；定期落盘与清空串行化，避免清空后旧快照被写回。
+> ⑤ **关闭事件超 2048 条后连接表卡住**（`conns.rs`、`LiveConn.kt`）：关闭事件环溢出置 `overflow` 标记，连接表新增会话号；壳层看到换代或溢出即整表重读，旧游标不再让新连接永远不出现。
+> ⑥ **NOT 把未知 UID 翻成命中**（`engine.rs`）：UID 条件在归属未知时返回「不可判定」走三态传播，`NOT(UID x)` 不再变成整网误拦。
+> ⑦ **UDP 查 TCP 表、端口冲突按顺序猜归属**（`uidmap.rs`、`netstack.rs`）：按传输协议分索引，精确匹配失败与简化索引冲突一律返回未知，不再退化成 UID 0 或按插入顺序决定。
+> ⑧ **停止重启内核后旧归属表仍拦 UDP**（`lib.rs`、`UidTablePublisher.kt`）：归属表绑定 VPN 会话，停止即换代并清空待应用表；旧轮询线程迟到的结果返回 -2 被拒收。
+> ⑨ **无 root 设备按 App 规则永远「归属未知」**（`UidResolver.kt`、`UidTablePublisher.kt`）：接入 `ConnectivityManager.getConnectionOwnerUid()`，内核把查不到归属的新连接排队，壳层逐条反查后作为覆盖层下发；同时补读 `/proc/net/udp{,6}`。
+> ⑩ **模块或嵌套 UID 规则不触发采集**（`lib.rs`、`UidTablePublisher.kt`）：由编译后的规则引擎报告 UID 需求（覆盖模块与 AND/NOT），壳层按实际生效配置启停采集。
+> 内核 1.20.6；Rust 572 项、MITM 114 项、Android 单测全过。
 
 > 2026-12-04 4.6 正式版。备份恢复事务、节点身份与规则缓存 11 项实测问题：
 > ① **导出能生成自己恢复不了的备份**（`M7Backup.kt`）：导出前检查最终字节数，导入用 64 KiB 缓冲边读边限长；两端口径统一 32 MiB。

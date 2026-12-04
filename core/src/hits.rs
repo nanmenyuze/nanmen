@@ -159,6 +159,13 @@ struct HistoryFile {
     buckets: Vec<HourBucket>,
     #[serde(default)]
     ring: Vec<HitEvent>,
+    /// 命中序号上限。重启后必须接着旧序号编号，否则新记录会拿到比旧记录
+    /// 更小的 seq，页面按 seq 排序时把刚发生的命中排到最底下。
+    #[serde(default)]
+    seq: u64,
+    /// 累计命中。历史文件早期版本没有这个字段，加载时按最大 seq 回填。
+    #[serde(default)]
+    total_hits: u64,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -196,6 +203,9 @@ pub struct HitStore {
     history_dirty: AtomicBool,
     history_error: AtomicBool,
     last_error: Mutex<String>,
+    /// 落盘串行化：定期落盘与「清空」不能交叉，否则清空成功后旧快照可能
+    /// 又被写回磁盘，重启后旧记录复活。
+    io_lock: Mutex<()>,
     /// D2 关闭后不写盘；内存仍可查看，重新打开后的首个 dirty 周期补写。
     persist_enabled: AtomicBool,
 }
@@ -212,6 +222,7 @@ impl Default for HitStore {
             history_dirty: AtomicBool::new(false),
             history_error: AtomicBool::new(false),
             last_error: Mutex::new(String::new()),
+            io_lock: Mutex::new(()),
             persist_enabled: AtomicBool::new(true),
         }
     }
@@ -263,6 +274,12 @@ impl HitStore {
                     buckets.remove(0);
                 }
                 *self.history.lock().unwrap_or_else(|p| p.into_inner()) = buckets;
+                // 序号必须接着旧文件的最大值：早期文件没有 seq/totalHits 字段，
+                // 用 ring 里的最大 seq 兜底，至少保证新命中不会排到旧命中前面。
+                let max_ring_seq = v.ring.iter().map(|e| e.seq).max().unwrap_or(0);
+                let restored = v.seq.max(v.total_hits).max(max_ring_seq);
+                self.seq.store(restored, Ordering::Relaxed);
+                self.total_hits.store(restored, Ordering::Relaxed);
                 {
                     let mut ring = self.ring.lock().unwrap_or_else(|p| p.into_inner());
                     ring.clear();
@@ -308,6 +325,7 @@ impl HitStore {
     }
 
     fn persist_inner(&self) -> bool {
+        let _io = self.io_lock.lock().unwrap_or_else(|p| p.into_inner());
         let path = self
             .history_path
             .lock()
@@ -335,24 +353,18 @@ impl HitStore {
             version: 3,
             buckets,
             ring,
+            seq: self.seq.load(Ordering::Relaxed),
+            total_hits: self.total_hits.load(Ordering::Relaxed),
         };
         let Ok(text) = serde_json::to_string(&body) else {
             return false;
         };
-        if let Some(parent) = path.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
-        let tmp = path.with_extension("json.tmp");
-        if fs::write(&tmp, text).is_err() {
-            return false;
-        }
-        match fs::rename(&tmp, &path) {
+        match write_atomic(&path, &text) {
             Ok(()) => {
                 self.history_dirty.store(false, Ordering::Relaxed);
                 true
             }
             Err(e) => {
-                let _ = fs::remove_file(&tmp);
                 self.note_error(format!("历史写入失败：{e}"));
                 false
             }
@@ -380,7 +392,33 @@ impl HitStore {
         self.persist()
     }
 
-    pub fn clear(&self) {
+    /// 清空命中历史。先写空状态到磁盘，成功后才确认清空内存：
+    /// 写盘失败时内存保持原样、错误标记置位，由 JNI 把 false 传回页面重试，
+    /// 不会出现「界面已清空、重启旧记录又回来」。
+    pub fn clear(&self) -> bool {
+        let _io = self.io_lock.lock().unwrap_or_else(|p| p.into_inner());
+        let path = self
+            .history_path
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        if let Some(path) = path {
+            let body = HistoryFile {
+                version: 3,
+                buckets: Vec::new(),
+                ring: Vec::new(),
+                seq: 0,
+                total_hits: 0,
+            };
+            let Ok(text) = serde_json::to_string(&body) else {
+                self.note_error("清空失败：历史序列化失败".into());
+                return false;
+            };
+            if let Err(e) = write_atomic(&path, &text) {
+                self.note_error(format!("清空失败：历史写入失败：{e}"));
+                return false;
+            }
+        }
         let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         inner.sources.clear();
         inner.rules.clear();
@@ -393,8 +431,13 @@ impl HitStore {
             .clear();
         self.total_hits.store(0, Ordering::Relaxed);
         self.seq.store(0, Ordering::Relaxed);
+        self.history_dirty.store(false, Ordering::Relaxed);
         self.history_error.store(false, Ordering::Relaxed);
-        let _ = self.persist_inner();
+        self.last_error
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clear();
+        true
     }
 
     fn note_error(&self, message: String) {
@@ -550,6 +593,9 @@ impl HitStore {
             })
             .collect::<Vec<Value>>();
         let day = inner.day;
+        // 今日命中 = 各来源 today 之和（跨日清零）；hitsTotal 是会话/累计口径，
+        // 报告里不能再拿它当「今日命中」。
+        let hits_today: u64 = inner.sources.values().map(|v| v.hits_today).sum();
         drop(inner);
         let ring = self
             .ring
@@ -576,6 +622,7 @@ impl HitStore {
             "day": day,
             "dayStartMs": local_day_start_ms(),
             "hitsTotal": self.total_hits.load(Ordering::Relaxed),
+            "hitsToday": hits_today,
             "sources": sources,
             "ring": ring,
             "ringCapacity": RING_CAP,
@@ -592,13 +639,32 @@ impl HitStore {
     }
 }
 
-pub fn empty_snapshot() -> String {
-    json!({
+/// 临时文件 + rename 原子替换；失败时清掉临时文件并返回原因。
+fn write_atomic(path: &Path, text: &str) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let tmp = path.with_extension("json.tmp");
+    if let Err(e) = fs::write(&tmp, text) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e.to_string());
+    }
+    match fs::rename(&tmp, path) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            let _ = fs::remove_file(&tmp);
+            Err(e.to_string())
+        }
+    }
+}
+
+pub fn empty_snapshot() -> String {    json!({
         "available": false,
         "seq": 0,
         "day": local_day_key(),
         "dayStartMs": local_day_start_ms(),
         "hitsTotal": 0,
+        "hitsToday": 0,
         "sources": [],
         "ring": [],
         "ringCapacity": RING_CAP,
@@ -815,6 +881,114 @@ mod tests {
             rewritten["buckets"][0]["hourTs"],
             local_hour - utc_offset_secs()
         );
+    }
+
+    /// 重启后续号：历史文件里的 seq/total_hits 必须被接上，
+    /// 否则新命中拿到 1、2 这样的小序号，按 seq 排序会排到旧记录前面。
+    #[test]
+    fn reload_continues_seq_and_total_hits() {
+        let dir = std::env::temp_dir().join(format!("namu-hits-seq-{}", now_ms()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("history.json");
+        let file = serde_json::json!({
+            "version": 3,
+            "buckets": [],
+            "ring": [],
+            "seq": 7,
+            "total_hits": 7
+        });
+        std::fs::write(&path, file.to_string()).unwrap();
+        let s = HitStore::default();
+        s.set_history_path(Some(path.to_string_lossy().into_owned()));
+        s.record_hit(&identity("a", 1, "A"), "new.test", "block");
+        let v: Value = serde_json::from_str(&s.snapshot_json(-1)).unwrap();
+        assert_eq!(v["seq"], 8);
+        assert_eq!(v["hitsTotal"], 8);
+        assert_eq!(v["ring"][0]["seq"], 8);
+        assert_eq!(v["ring"][0]["domain"], "new.test");
+    }
+
+    /// 老文件没有 seq/totalHits 字段：用 ring 里的最大序号兜底，
+    /// 至少保证新命中不会「回到 1」排到旧记录前。
+    #[test]
+    fn legacy_history_without_seq_backfills_from_ring() {
+        let dir = std::env::temp_dir().join(format!("namu-hits-seq-old-{}", now_ms()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("history.json");
+        let file = serde_json::json!({
+            "version": 3,
+            "buckets": [],
+            "ring": [
+                {"seq": 1, "ts": 1, "sourceType": "dns", "sourceId": "a", "sourceName": "A",
+                 "ruleId": "r", "order": 0, "domain": "a.test", "action": "block"},
+                {"seq": 2, "ts": 2, "sourceType": "dns", "sourceId": "a", "sourceName": "A",
+                 "ruleId": "r", "order": 0, "domain": "b.test", "action": "block"}
+            ]
+        });
+        std::fs::write(&path, file.to_string()).unwrap();
+        let s = HitStore::default();
+        s.set_history_path(Some(path.to_string_lossy().into_owned()));
+        let before: Value = serde_json::from_str(&s.snapshot_json(-1)).unwrap();
+        assert_eq!(before["hitsTotal"], 2);
+        s.record_hit(&identity("a", 1, "A"), "c.test", "block");
+        let v: Value = serde_json::from_str(&s.snapshot_json(-1)).unwrap();
+        assert_eq!(v["seq"], 3);
+        assert_eq!(v["hitsTotal"], 3);
+        // 分页按 seq 倒序时，新记录必须排最前。
+        assert_eq!(v["ring"].as_array().unwrap().last().unwrap()["seq"], 3);
+    }
+
+    #[test]
+    fn clear_writes_empty_history_before_dropping_memory() {
+        let dir = std::env::temp_dir().join(format!("namu-hits-clear-{}", now_ms()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("history.json");
+        let s = HitStore::default();
+        s.set_history_path(Some(path.to_string_lossy().into_owned()));
+        s.record_hit(&identity("a", 1, "A"), "a.test", "block");
+        assert!(s.persist());
+        assert!(s.clear());
+        let v: Value = serde_json::from_str(&s.snapshot_json(-1)).unwrap();
+        assert_eq!(v["hitsTotal"], 0);
+        assert_eq!(v["seq"], 0);
+        assert_eq!(v["history"]["error"], false);
+        // 落盘也是空：重启不会复活旧记录。
+        let saved: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(saved["total_hits"], 0);
+        assert_eq!(saved["seq"], 0);
+        assert!(saved["ring"].as_array().unwrap().is_empty());
+    }
+
+    /// 清空时写盘失败必须如实返回 false 并保留内存：否则界面已空、
+    /// 重启旧记录又回来，用户会以为清空成功了。
+    #[test]
+    fn clear_fails_loudly_when_history_is_not_writable() {
+        let dir = std::env::temp_dir().join(format!("namu-hits-clear-fail-{}", now_ms()));
+        fs::create_dir_all(&dir).unwrap();
+        // 让写入目标是一个目录：临时文件写不进去，rename 也不可能成功。
+        let path = dir.join("history.json");
+        fs::create_dir_all(&path).unwrap();
+        let s = HitStore::default();
+        s.set_history_path(Some(path.to_string_lossy().into_owned()));
+        s.record_hit(&identity("a", 1, "A"), "a.test", "block");
+        assert!(!s.clear());
+        let v: Value = serde_json::from_str(&s.snapshot_json(-1)).unwrap();
+        assert_eq!(v["hitsTotal"], 1);
+        assert_eq!(v["history"]["error"], true);
+        assert!(v["history"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("清空失败"));
+    }
+
+    #[test]
+    fn snapshot_reports_hits_today_separately_from_total() {
+        let s = HitStore::default();
+        s.record_hit(&identity("a", 1, "A"), "a.test", "block");
+        s.record_hit(&identity("b", 2, "B"), "b.test", "route");
+        let v: Value = serde_json::from_str(&s.snapshot_json(-1)).unwrap();
+        assert_eq!(v["hitsToday"], 2);
+        assert_eq!(v["hitsTotal"], 2);
     }
 
     #[test]

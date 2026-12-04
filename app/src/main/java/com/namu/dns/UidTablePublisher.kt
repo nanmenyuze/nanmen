@@ -1,27 +1,39 @@
 package com.namu.dns
 
+import android.content.Context
+import android.net.ConnectivityManager
 import android.util.Log
+import org.json.JSONArray
 
 /**
  * 把「五元组 → 归属 UID」表按需下发给内核。
  *
  * 为什么是轮询而不是事件驱动：Android 没有给 VpnService 提供「新连接出现」的
  * 回调，socket 表也只能主动去读。但轮询不是无条件启动——
- * - 只有配置真的需要 UID 判断（App 规则、按 App MITM、金融保护）才启动；
+ * - 只有**编译后的规则真的需要 UID** 才启动（由内核 [NativeCore.nativeUidRulesNeeded]
+ *   报告，覆盖模块规则与 AND/NOT 嵌套条件；壳层不再用「本地规则里有没有 App 规则」猜）；
  * - 连接页打开时临时加一份 UI 需求，关闭即释放；
  * - VPN 未运行时一律不跑，避免纯 DNS 场景息屏后仍周期 su。
  *
+ * 两条采集路径并行：
+ * - 有 root：读 `/proc/net/{tcp,tcp6,udp,udp6}` 整表，按协议分开下发；
+ * - 无 root：内核把「查不到归属的新连接」排进待解析清单，这里逐条调用
+ *   `ConnectivityManager.getConnectionOwnerUid()`，结果作为**覆盖层**下发。
+ *   覆盖层与整表分开，root 轮询整表替换时不会把它冲掉。
+ *
  * 耗电控制：
  * - service/UI 引用计数，最后一个消费者离开就退出线程；
- * - 一次 su 调用读两份表，避免每轮两次 fork/exec；
+ * - 一次 su 调用读四张表，避免每轮四次 fork/exec；
  * - 连续失败时退避到 10 秒一次，无 root 的设备不会每 2 秒白跑一次 su；
- * - 连续失败 3 次后下发一次空表，明确告诉内核「现在没有数据」，
- *   让 UID 规则停止生效而不是拿着过期表误判。
+ * - 每次下发都带内核会话号：内核停止/重启后号变了，旧线程迟到的表会被拒收（-2）。
  */
 internal object UidTablePublisher {
     private const val TAG = "NamuUid"
     private const val INTERVAL_MS = 2000L
     private const val BACKOFF_MS = 10000L
+    /** 覆盖层条目有效期：连接结束/端口复用后旧归属必须自己消失，宁可短暂未知。 */
+    private const val OVERLAY_TTL_MS = 120_000L
+    private const val OVERLAY_CAP = 256
 
     @Volatile private var thread: Thread? = null
     @Volatile private var running = false
@@ -29,6 +41,7 @@ internal object UidTablePublisher {
     @Volatile private var vpnRunning = false
     @Volatile private var serviceNeeded = false
     @Volatile private var uiNeeded = false
+    @Volatile private var appContext: Context? = null
 
     /** 最近一次成功下发的条目数；0 表示空表，-1 表示从未成功。 */
     @Volatile var lastCount: Int = -1
@@ -38,6 +51,15 @@ internal object UidTablePublisher {
     @Volatile var lastError: String? = null
         private set
 
+    /** 最近一次按连接反查（getConnectionOwnerUid）成功解析的条数，供诊断区分来源。 */
+    @Volatile var lastOverlayCount: Int = 0
+        private set
+
+    /** 应用上下文：无 root 时要用它拿 ConnectivityManager 反查归属。 */
+    fun configure(context: Context) {
+        appContext = context.applicationContext
+    }
+
     fun setVpnRunning(value: Boolean) = synchronized(this) {
         // 新一轮会话开始时重探一次 root：用户可能刚授权。
         if (value && !vpnRunning) UidResolver.resetRootProbe()
@@ -45,7 +67,7 @@ internal object UidTablePublisher {
         reconcileLocked()
     }
 
-    /** 配置侧是否有真实消费者（App 规则 / 按 App MITM / 金融保护）。 */
+    /** 配置侧是否有真实消费者（内核编译结果需要 UID / 按 App MITM / 金融保护）。 */
     fun setServiceDemand(value: Boolean) = synchronized(this) {
         serviceNeeded = value
         reconcileLocked()
@@ -68,6 +90,14 @@ internal object UidTablePublisher {
         val t = Thread({
             var failures = 0
             var pushedEmpty = false
+            // 覆盖层：key → (uid, 记录时间)。整表替换下发，过期或超限自动淘汰。
+            val overlay = LinkedHashMap<String, Pair<Int, Long>>()
+            // 会话号在启动时取一次；每轮下发都带上，内核换代后返回 -2 就退出。
+            val session = if (NativeCore.available) {
+                runCatching { NativeCore.nativeUidSession() }.getOrDefault(0L)
+            } else {
+                0L
+            }
             // token 防止 stop/start 竞态：旧线程看到 generation 变了就退出，
             // 不会和重启后的新线程一起跑两份 su。
             while (running && generation == token) {
@@ -76,18 +106,22 @@ internal object UidTablePublisher {
                     val entries = UidResolver.readAll()
                     if (entries == null) {
                         failures++
-                        lastError = "需要 Root 授权才能读取系统 socket 归属表"
-                        // 退避：无 root 设备不该每 2 秒跑一次 su
                         if (failures >= 3) delay = BACKOFF_MS
-                        if (failures >= 3 && !pushedEmpty) {
-                            push("[]")
+                        // 整表读不到不等于无能为力：无 root 设备仍可按连接反查。
+                        val resolved = resolvePending(overlay)
+                        if (resolved > 0) {
+                            failures = 0
+                            lastError = null
+                        } else if (failures >= 3 && !pushedEmpty) {
+                            pushFull("[]", session)
                             pushedEmpty = true
                             lastCount = 0
                         }
                         // su 根本不存在：持续轮询只是白耗电，直接停线程；
                         // 下一次 VPN 会话开始（setVpnRunning）会重探并重启。
                         if (failures >= 3 && UidResolver.suUnavailable) {
-                            Log.i(TAG, "无 root，停止 UID 表轮询")
+                            Log.i(TAG, "无 root，改为按连接反查归属")
+                            pushOverlay(overlay, session)
                             running = false
                             break
                         }
@@ -96,8 +130,11 @@ internal object UidTablePublisher {
                         pushedEmpty = false
                         lastError = null
                         val json = UidResolver.toJson(entries)
-                        if (push(json)) lastCount = entries.size
+                        if (pushFull(json, session)) lastCount = entries.size
+                        // 整表里缺的个别连接（刚建连、SOCK 表还没刷新）也补一次。
+                        resolvePending(overlay)
                     }
+                    pushOverlay(overlay, session)
                 } catch (t: Throwable) {
                     // 这里任何异常都不能让线程死掉：一旦死掉，按 App 分流会静默失效。
                     // 但异常同样要计入失败并退避，否则异常路径会绕过失败计数、每 2 秒重试。
@@ -125,23 +162,108 @@ internal object UidTablePublisher {
         thread?.interrupt()
         thread = null
         lastCount = -1
+        lastOverlayCount = 0
         lastError = null
     }
 
-    private fun push(json: String): Boolean {
-        if (!NativeCore.available) return false
-        return runCatching { NativeCore.nativeSetUidMap(json) >= 0 }
-            .getOrElse {
-                Log.w(TAG, "nativeSetUidMap 失败", it)
-                false
-            }
+    /**
+     * 取走内核记录的「查不到归属」的新连接，逐条反查。
+     * 每条连接只查一次：查不到就保持未知，不做周期重试（避免给系统服务打高频 binder）。
+     */
+    private fun resolvePending(overlay: LinkedHashMap<String, Pair<Int, Long>>): Int {
+        val cm = appContext?.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+            ?: return 0
+        if (!NativeCore.available) return 0
+        val raw = runCatching { NativeCore.nativeUidPendingFlows() }.getOrNull() ?: return 0
+        if (raw.isBlank() || raw == "[]") return 0
+        val arr = runCatching { JSONArray(raw) }.getOrNull() ?: return 0
+        var resolved = 0
+        for (i in 0 until arr.length()) {
+            val o = arr.optJSONObject(i) ?: continue
+            val proto = o.optString("proto", "tcp")
+            val lip = o.optString("lip", "")
+            val lp = o.optInt("lp", 0)
+            val rip = o.optString("rip", "")
+            val rp = o.optInt("rp", 0)
+            if (lip.isEmpty() || rip.isEmpty() || lp <= 0 || rp <= 0) continue
+            val uid = UidResolver.ownerUid(cm, proto, lip, lp, rip, rp) ?: continue
+            val key = "$proto|$lip|$lp|$rip|$rp"
+            overlay[key] = uid to System.currentTimeMillis()
+            resolved++
+        }
+        if (resolved > 0) pruneOverlay(overlay)
+        return resolved
     }
+
+    private fun pruneOverlay(overlay: LinkedHashMap<String, Pair<Int, Long>>) {
+        val now = System.currentTimeMillis()
+        val it = overlay.entries.iterator()
+        while (it.hasNext()) {
+            if (now - it.next().value.second > OVERLAY_TTL_MS) it.remove()
+        }
+        while (overlay.size > OVERLAY_CAP) {
+            val first = overlay.keys.iterator()
+            if (!first.hasNext()) break
+            overlay.remove(first.next())
+        }
+    }
+
+    private fun pushOverlay(
+        overlay: LinkedHashMap<String, Pair<Int, Long>>,
+        session: Long,
+    ) {
+        if (!NativeCore.available) return
+        lastOverlayCount = overlay.size
+        val sb = StringBuilder(overlay.size * 56 + 4)
+        sb.append('[')
+        var first = true
+        for ((key, v) in overlay) {
+            val parts = key.split('|')
+            if (parts.size != 5) continue
+            if (!first) sb.append(',')
+            first = false
+            sb.append('[')
+            sb.append('"').append(parts[1]).append("\",")
+            sb.append(parts[2]).append(',')
+            sb.append('"').append(parts[3]).append("\",")
+            sb.append(parts[4]).append(',')
+            sb.append(v.first).append(',')
+            sb.append('"').append(parts[0]).append('"')
+            sb.append(']')
+        }
+        sb.append(']')
+        runCatching { NativeCore.nativeSetUidOverlay(sb.toString(), session) }
+            .onFailure { Log.w(TAG, "nativeSetUidOverlay 失败", it) }
+    }
+
+    private fun pushFull(json: String, session: Long): Boolean {
+        if (!NativeCore.available) return false
+        return runCatching {
+            val r = NativeCore.nativeSetUidMap(json, session)
+            // -2：内核已换代。旧线程立即退出，由新一轮会话重新拉起。
+            if (r == SESSION_STALE) {
+                Log.i(TAG, "UID 表会话已换代，停止旧轮询")
+                running = false
+            }
+            r >= 0
+        }.getOrElse {
+            Log.w(TAG, "nativeSetUidMap 失败", it)
+            false
+        }
+    }
+
+    private const val SESSION_STALE = -2
 }
 
 /**
  * UID 表的配置侧需求：没有这些消费者就不要启动 su 轮询。
- * 金融保护里的整包排除依赖静态 UID，但微信/支付宝这类 mixed 包的关键字排除
- * 仍要动态 client_uid，所以 MITM 开启且金融保护开启时算真实消费者。
+ *
+ * 判定分两层：
+ * 1. 内核编译结果（[NativeCore.nativeUidRulesNeeded]）是**权威**——它知道模块规则
+ *    与 AND/NOT 里的嵌套 UID 条件，壳层解析不到这些；
+ * 2. 壳层启发式只作为内核未运行时的兜底（内核没起来就无从问）。
+ *    金融保护里的整包排除依赖静态 UID，但微信/支付宝这类 mixed 包的关键字排除
+ *    仍要动态 client_uid，所以 MITM 开启且金融保护开启时也算真实消费者。
  */
 internal fun needsUidMap(cfg: AppConfig, global: GlobalRuleStore.State = GlobalRuleStore.state): Boolean {
     val scope = global.scope
@@ -150,5 +272,11 @@ internal fun needsUidMap(cfg: AppConfig, global: GlobalRuleStore.State = GlobalR
     }
     val perAppMitm = scope.enabled && scope.appMode != "all" && scope.apps.isNotEmpty()
     val financeUid = scope.enabled && cfg.financeProtect
-    return appRules || ConfigStore.profileRoutingRules(cfg).any(AppUidResolver::isAppRule) || perAppMitm || financeUid
+    val heuristic = appRules ||
+        ConfigStore.profileRoutingRules(cfg).any(AppUidResolver::isAppRule) ||
+        perAppMitm || financeUid
+    if (heuristic) return true
+    // 内核已编译出「需要 UID」时（例如模块里写了 UID 规则），必须采集。
+    return runCatching { NativeCore.available && NativeCore.nativeUidRulesNeeded() }
+        .getOrDefault(false)
 }

@@ -74,10 +74,35 @@ class UidResolverTest {
         )
         val json = UidResolver.toJson(entries)
         assertEquals(
-            "[[\"10.10.10.1\",54321,\"1.2.3.4\",443,10200]," +
-                "[\"fd00:1::5\",5000,\"2606:4700::1111\",443,10101]]",
+            "[[\"10.10.10.1\",54321,\"1.2.3.4\",443,10200,\"tcp\"]," +
+                "[\"fd00:1::5\",5000,\"2606:4700::1111\",443,10101,\"tcp\"]]",
             json,
         )
+    }
+
+    @Test
+    fun `parse tags udp tables with udp protocol`() {
+        val table = """
+              sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode
+               0: 010A0A0A:D431 08080808:0035 01 00000000:00000000 00:00000000 00000000  10200        0 9
+        """.trimIndent()
+        val list = UidResolver.parseProcNet(table, ipv6 = false, proto = "udp")
+        assertEquals(1, list.size)
+        assertEquals("udp", list[0].proto)
+        assertEquals(53, list[0].remotePort)
+    }
+
+    @Test
+    fun `toJson carries protocol so tcp and udp stay separate`() {
+        val json = UidResolver.toJson(
+            listOf(
+                UidResolver.Entry("10.10.10.1", 5000, "1.1.1.1", 443, 10100, "tcp"),
+                UidResolver.Entry("10.10.10.1", 5000, "1.1.1.1", 443, 10200, "udp"),
+            ),
+        )
+        // 同一端口在 TCP/UDP 下归属不同 App：协议字段必须跟着走，否则内核会混用。
+        assertTrue(json.contains("10100,\"tcp\""))
+        assertTrue(json.contains("10200,\"udp\""))
     }
 
     @Test

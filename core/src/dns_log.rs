@@ -17,6 +17,7 @@ pub struct DnsLogItem {
     pub count: u64,
 }
 
+#[derive(Clone)]
 struct Pending {
     domain: String,
     qtype: String,
@@ -152,4 +153,114 @@ pub fn clear() {
     };
     inner.items.clear();
     inner.pending.clear();
+}
+
+/// 导出口径的完整快照：已落盘条目 + 仍在 5 秒合并窗口里的待写条目。
+///
+/// 导出不能复用页面的 `json_since`：那需要推进游标、并按"窗口到期"节流，
+/// 刚发生、还在 pending 里的查询读不到。这里只在**副本**上物化 pending，
+/// 不改全局 seq / items / pending——页面的游标和合并周期完全不受影响。
+pub fn json_snapshot() -> String {
+    let inner = match LOG.lock() {
+        Ok(g) => g,
+        Err(p) => p.into_inner(),
+    };
+    snapshot_of(&inner)
+}
+
+/// 纯函数版本：所有物化都发生在副本上，便于单测确认「导出不动全局状态」。
+fn snapshot_of(inner: &Inner) -> String {
+    let mut seq = inner.seq;
+    let mut items: Vec<DnsLogItem> = inner.items.iter().cloned().collect();
+    let mut pending: Vec<&Pending> = inner.pending.values().collect();
+    // pending 是 HashMap，按首次出现时间排序，保证导出的时间顺序。
+    pending.sort_by_key(|p| p.first);
+    for p in pending {
+        seq += 1;
+        items.push(DnsLogItem {
+            id: seq,
+            ts: p.ts,
+            domain: p.domain.clone(),
+            qtype: p.qtype.clone(),
+            action: p.action.clone(),
+            detail: p.detail.clone(),
+            ms: if p.count == 0 { 0 } else { p.ms_sum / p.count },
+            count: p.count,
+        });
+    }
+    serde_json::to_string(&items).unwrap_or_else(|_| "[]".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn item(id: u64, domain: &str) -> DnsLogItem {
+        DnsLogItem {
+            id,
+            ts: 1,
+            domain: domain.into(),
+            qtype: "A".into(),
+            action: "拦截".into(),
+            detail: "规则".into(),
+            ms: 3,
+            count: 1,
+        }
+    }
+
+    fn pending(domain: &str, first: Instant, count: u64) -> Pending {
+        Pending {
+            domain: domain.into(),
+            qtype: "A".into(),
+            action: "拦截".into(),
+            detail: "规则".into(),
+            first,
+            count,
+            ms_sum: 6,
+            ts: 2,
+        }
+    }
+
+    /// 导出必须包含还在 5 秒合并窗口里的查询：页面增量读不到它们，
+    /// 但用户点「导出」时这些正是刚刚发生的拦截。
+    #[test]
+    fn snapshot_materializes_pending_without_touching_state() {
+        let now = Instant::now();
+        let mut inner = Inner {
+            seq: 1,
+            items: VecDeque::from(vec![item(1, "old.test")]),
+            pending: HashMap::new(),
+        };
+        inner.pending.insert(
+            key("a.test", "A", "拦截", "规则"),
+            pending("a.test", now, 1),
+        );
+        inner.pending.insert(
+            key("b.test", "A", "拦截", "规则"),
+            pending("b.test", now + Duration::from_millis(1), 4),
+        );
+        let json = snapshot_of(&inner);
+        let rows: Vec<serde_json::Value> = serde_json::from_str(&json).unwrap();
+        assert_eq!(rows.len(), 3);
+        // 已落盘条目在前，pending 按首次出现时间追加，序号连续。
+        assert_eq!(rows[0]["domain"], "old.test");
+        assert_eq!(rows[1]["domain"], "a.test");
+        assert_eq!(rows[2]["domain"], "b.test");
+        assert_eq!(rows[2]["count"], 4);
+        assert_eq!(rows[2]["id"], 3);
+        // 全局状态完全没动：seq 仍是 1，pending 仍两条。
+        assert_eq!(inner.seq, 1);
+        assert_eq!(inner.items.len(), 1);
+        assert_eq!(inner.pending.len(), 2);
+    }
+
+    #[test]
+    fn snapshot_of_empty_log_is_empty_array() {
+        let inner = Inner {
+            seq: 0,
+            items: VecDeque::new(),
+            pending: HashMap::new(),
+        };
+        assert_eq!(snapshot_of(&inner), "[]");
+    }
 }

@@ -48,6 +48,9 @@ struct Engine {
 static ENGINE: Lazy<Mutex<Option<Engine>>> = Lazy::new(|| Mutex::new(None));
 
 fn stop_engine() {
+    // 归属记录绑定 VPN 会话：停止即换代并丢掉待应用表。
+    UID_SESSION.fetch_add(1, Ordering::Relaxed);
+    *UID_TABLE_PENDING.lock().unwrap_or_else(|p| p.into_inner()) = None;
     let mut guard = match ENGINE.lock() {
         Ok(g) => g,
         Err(p) => p.into_inner(),
@@ -87,6 +90,11 @@ static ENGINE_STATS: Lazy<Mutex<Arc<Stats>>> = Lazy::new(|| Mutex::new(Arc::new(
 /// 壳层最近一次下发的 UID 表（紧凑 JSON）。nativeSetUidMap 在没有运行中的
 /// 内核时先存这里，等 nativeStart 建好会话再应用，避免启动窗口期丢规则。
 static UID_TABLE_PENDING: Lazy<Mutex<Option<String>>> = Lazy::new(|| Mutex::new(None));
+
+/// UID 归属表的会话代际：停止内核即 +1 并清空待应用表。
+/// 壳层轮询线程带上会话号，旧线程迟到的结果会被拒收，不会把已停止
+/// 会话的旧表重新灌进新会话（旧表会让原本合法的 UDP 被旧归属误拦）。
+static UID_SESSION: AtomicU64 = AtomicU64::new(1);
 
 fn read_string(env: &mut JNIEnv, s: &JString) -> Option<String> {
     let js = env.get_string(s).ok()?;
@@ -379,6 +387,7 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeStart<'local>(
             mitm_changed: tokio::sync::watch::channel(()).0,
             mitm_route_generation: std::sync::atomic::AtomicU64::new(1),
             uid_map: uid_map.clone(),
+            uid_pending: Arc::new(Mutex::new(std::collections::VecDeque::new())),
             conns: Arc::new(std::sync::RwLock::new(crate::conns::ConnTable::new())),
             quic_clear: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         });
@@ -629,12 +638,14 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeSetHitHistoryEnabled<'
 pub extern "system" fn Java_com_namu_dns_NativeCore_nativeClearHits<'local>(
     _env: JNIEnv<'local>,
     _class: JClass<'local>,
-) {
-    ENGINE_STATS
+) -> jboolean {
+    // 落盘成功才算清空：失败时页面拿到 0，保留旧记录并提示重试。
+    let ok = ENGINE_STATS
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .hits
         .clear();
+    ok as jboolean
 }
 
 #[no_mangle]
@@ -654,6 +665,15 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeDnsLogs<'local>(
     since: jlong,
 ) -> jstring {
     let json = dns_log::json_since(since.max(0) as u64);
+    to_jstring(&mut env, json)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_namu_dns_NativeCore_nativeDnsLogsSnapshot<'local>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+) -> jstring {
+    let json = dns_log::json_snapshot();
     to_jstring(&mut env, json)
 }
 
@@ -865,22 +885,32 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeCountDnsRules<'local>(
     .unwrap_or(0)
 }
 
-/// 壳层下发「五元组 → 归属 UID」整表。返回接受的条数，-1 表示参数错误。
+/// 壳层下发「五元组 → 归属 UID」整表（第 6 项为 tcp/udp）。返回接受的条数；
+/// -1 参数错误，-2 会话已换代（旧轮询线程迟到的结果，必须丢弃）。
 /// 无 root 时壳层下发空表，等价于关闭 UID 规则（不会退化成按 UID 0 匹配）。
 #[no_mangle]
 pub extern "system" fn Java_com_namu_dns_NativeCore_nativeSetUidMap<'local>(
     mut env: JNIEnv<'local>,
     _class: JClass<'local>,
     table_json: JString<'local>,
+    session: jlong,
 ) -> jint {
     catch_unwind(AssertUnwindSafe(|| -> i32 {
         let json = match read_string(&mut env, &table_json) {
             Some(s) => s,
             None => return -1,
         };
+        let current = UID_SESSION.load(Ordering::Relaxed) as i64;
+        if session != current {
+            logging::warn(
+                "uid",
+                format!("UID 表来自旧会话（{} != {}），已丢弃", session, current),
+            );
+            return -2;
+        }
         let (rows, bad) = crate::uidmap::UidMap::parse_json(&json);
         let count = rows.len() as i32;
-        // 没有运行中的内核时先缓存，等 nativeStart 建好会话再应用。
+        // 缓存与会话号绑定：stop_engine 会清空，不会跨会话残留。
         *UID_TABLE_PENDING.lock().unwrap_or_else(|p| p.into_inner()) = Some(json);
         let guard = match ENGINE.lock() {
             Ok(g) => g,
@@ -899,6 +929,112 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeSetUidMap<'local>(
                 "uid",
                 format!("UID 表下发：{} 条无效已跳过，接受 {} 条", bad, count),
             );
+        }
+        count
+    }))
+    .unwrap_or(-1)
+}
+
+/// 当前 UID 会话号。壳层轮询线程启动时取一次，每次下发都带上；
+/// 号变了说明内核已停止/重启，旧线程应自行退出。
+#[no_mangle]
+pub extern "system" fn Java_com_namu_dns_NativeCore_nativeUidSession<'local>(
+    _env: JNIEnv<'local>,
+    _class: JClass<'local>,
+) -> jlong {
+    UID_SESSION.load(Ordering::Relaxed) as jlong
+}
+
+/// 编译后的规则是否真的需要 UID（含模块规则与 AND/NOT 嵌套条件）。
+/// 壳层据此启停采集，不再用「本地规则里有没有 App 规则」的手工近似。
+#[no_mangle]
+pub extern "system" fn Java_com_namu_dns_NativeCore_nativeUidRulesNeeded<'local>(
+    _env: JNIEnv<'local>,
+    _class: JClass<'local>,
+) -> jboolean {
+    let guard = match ENGINE.lock() {
+        Ok(g) => g,
+        Err(p) => p.into_inner(),
+    };
+    match guard.as_ref() {
+        Some(engine) => engine
+            .ctx
+            .rules
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .has_uid_rules() as jboolean,
+        None => 0,
+    }
+}
+
+/// 取走「查不到归属」的新连接清单，供无 root 设备逐条调用
+/// `ConnectivityManager.getConnectionOwnerUid()`。每条连接只出现一次。
+#[no_mangle]
+pub extern "system" fn Java_com_namu_dns_NativeCore_nativeUidPendingFlows<'local>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+) -> jstring {
+    let json = catch_unwind(AssertUnwindSafe(|| {
+        let guard = match ENGINE.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        let Some(engine) = guard.as_ref() else {
+            return "[]".to_string();
+        };
+        let rows = engine.ctx.take_uid_pending();
+        let arr = rows
+            .into_iter()
+            .map(|f| {
+                serde_json::json!({
+                    "proto": f.proto.as_str(),
+                    "lip": f.client_ip.to_string(),
+                    "lp": f.client_port,
+                    "rip": f.server_ip.to_string(),
+                    "rp": f.server_port,
+                })
+            })
+            .collect::<Vec<_>>();
+        serde_json::to_string(&arr).unwrap_or_else(|_| "[]".into())
+    }))
+    .unwrap_or_else(|_| "[]".to_string());
+    to_jstring(&mut env, json)
+}
+
+/// 下发无 root 时按连接查到的精确归属（覆盖层）。整表替换，不覆盖 root 全量表。
+/// 返回接受的条数，-1 参数错误，-2 会话已换代。
+#[no_mangle]
+pub extern "system" fn Java_com_namu_dns_NativeCore_nativeSetUidOverlay<'local>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    table_json: JString<'local>,
+    session: jlong,
+) -> jint {
+    catch_unwind(AssertUnwindSafe(|| -> i32 {
+        let json = match read_string(&mut env, &table_json) {
+            Some(s) => s,
+            None => return -1,
+        };
+        let current = UID_SESSION.load(Ordering::Relaxed) as i64;
+        if session != current {
+            return -2;
+        }
+        let (rows, bad) = crate::uidmap::UidMap::parse_json(&json);
+        let count = rows.len() as i32;
+        let guard = match ENGINE.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        if let Some(engine) = guard.as_ref() {
+            engine
+                .ctx
+                .uid_map
+                .write()
+                .unwrap_or_else(|p| p.into_inner())
+                .replace_overlay(rows);
+        }
+        if bad > 0 {
+            logging::warn("uid", format!("UID 覆盖层：{} 条无效已跳过", bad));
         }
         count
     }))
@@ -925,10 +1061,10 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeConnections<'local>(
                 .write()
                 .unwrap_or_else(|p| p.into_inner())
                 .json_since(since.max(0) as u64),
-            None => "{\"items\":[],\"last\":0,\"total\":0}".to_string(),
+            None => "{\"items\":[],\"last\":0,\"total\":0,\"session\":0,\"overflow\":false}".to_string(),
         }
     }))
-    .unwrap_or_else(|_| "{\"items\":[],\"last\":0,\"total\":0}".to_string());
+    .unwrap_or_else(|_| "{\"items\":[],\"last\":0,\"total\":0,\"session\":0,\"overflow\":false}".to_string());
     to_jstring(&mut env, json)
 }
 

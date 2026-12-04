@@ -66,7 +66,11 @@ class DataViewModel(
 
     fun setHitWindow(hours: Int) = hits.setWindow(hours)
 
-    fun clearHits() = hits.clear()
+    fun clearHits(): Boolean {
+        val ok = hits.clear()
+        if (!ok) messages.show("清空失败：命中历史写入失败，请重试")
+        return ok
+    }
 
     fun repairHits() = hits.repair()
 

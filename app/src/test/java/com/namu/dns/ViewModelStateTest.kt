@@ -61,7 +61,7 @@ class ViewModelStateTest {
         override fun poll() = Unit
         override fun setWindow(hours: Int) = Unit
         override fun repair() = Unit
-        override fun clear() = Unit
+        override fun clear() = true
         override fun setEnabled(enabled: Boolean) = Unit
     }
 

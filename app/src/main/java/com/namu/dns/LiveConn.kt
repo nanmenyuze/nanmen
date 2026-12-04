@@ -52,6 +52,10 @@ internal class LiveConnStore {
     // 速率差分：保留上次采样的累计字节与时刻（内核给的是累计值，不是速率）。
     private val prevBytes = HashMap<Long, Pair<Long, Long>>()
     private var lastSampleMs = 0L
+    /** 内核连接表代际：换代（重启/重建）时旧游标失效。 */
+    private var session = 0L
+    /** 本帧快照要求整表重读（换代或关闭事件溢出）。 */
+    private var needsFullReload = false
 
     var total: Int = 0
         private set
@@ -64,19 +68,38 @@ internal class LiveConnStore {
         total = 0
         prevBytes.clear()
         lastSampleMs = 0
+        session = 0
+        needsFullReload = false
     }
 
     fun refresh(): List<LiveConn> {
         if (!NativeCore.available) return rows()
-        val text = runCatching { NativeCore.nativeConnections(cursor) }.getOrNull() ?: return rows()
-        val o = runCatching { JSONObject(text) }.getOrNull() ?: return rows()
-        applySnapshot(o)
+        // 最多两轮：第一轮发现换代/溢出后清游标，第二轮按全量重建。
+        repeat(2) {
+            val text = runCatching { NativeCore.nativeConnections(cursor) }.getOrNull() ?: return rows()
+            val o = runCatching { JSONObject(text) }.getOrNull() ?: return rows()
+            applySnapshot(o)
+            if (!needsFullReload) return rows()
+            needsFullReload = false
+            cursor = 0
+            items.clear()
+            prevBytes.clear()
+            lastSampleMs = 0
+        }
         return rows()
     }
 
     /** 独立出来便于单测：不依赖 JNI，验证按 id 删除和活跃项更新。 */
     internal fun applySnapshot(o: JSONObject) {
         total = o.optInt("total", items.size)
+        // 内核换代：新表 id 从 1 开始，沿用旧游标会永远看不到新连接。
+        val newSession = o.optLong("session", session)
+        if (session != 0L && newSession != 0L && newSession != session) {
+            needsFullReload = true
+        }
+        if (newSession != 0L) session = newSession
+        // 关闭事件环溢出：最老的关闭事件已被内核丢弃，只能整表重读。
+        if (o.optBoolean("overflow", false)) needsFullReload = true
         cursor = o.optLong("last", cursor)
         val closed = o.optJSONArray("closed")
         if (closed != null) {

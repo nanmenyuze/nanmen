@@ -21,6 +21,8 @@ pub struct Stats {
     pub dot_blocked: AtomicU64,
     /// CNAME 伪装拦截数（查询名正常、应答链里的目标命中广告规则）。
     pub dns_cname_blocked: AtomicU64,
+    /// 后台缓存刷新查出的拦截数：没有客户端，单独计数，不并入 dns_blocked。
+    pub dns_refresh_blocked: AtomicU64,
     pub dns_blocked: AtomicU64,
     pub active_conns: AtomicI64,
     pub total_conns: AtomicU64,
@@ -336,6 +338,7 @@ impl Stats {
             "dotBlocked": self.dot_blocked.load(Ordering::Relaxed),
             "dnsBlocked": self.dns_blocked.load(Ordering::Relaxed),
             "dnsCnameBlocked": self.dns_cname_blocked.load(Ordering::Relaxed),
+            "dnsRefreshBlocked": self.dns_refresh_blocked.load(Ordering::Relaxed),
             "activeConns": self.active_conns.load(Ordering::Relaxed),
             "totalConns": self.total_conns.load(Ordering::Relaxed),
             "filterRules": self.filter_rules.load(Ordering::Relaxed),

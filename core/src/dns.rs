@@ -12,7 +12,7 @@ use once_cell::sync::Lazy;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -663,7 +663,7 @@ pub struct DnsEngine {
     serve_expired: bool,
     race: bool,
     rebind_protection: bool,
-    inflight: Mutex<HashMap<String, Arc<tokio::sync::OnceCell<Option<(Vec<u8>, &'static str)>>>>>,
+    inflight: Mutex<HashMap<String, Arc<tokio::sync::OnceCell<Option<SharedDnsAnswer>>>>>,
     breaker: Mutex<Breaker>,
     /// 本地拦截应答缓存：TTL 内跳过规则查询/报文构造；换规则时清空。
     blocked_cache: Mutex<HashMap<String, (Vec<u8>, Instant)>>,
@@ -685,6 +685,17 @@ pub struct DnsEngine {
 struct DotConn {
     stream: tokio_rustls::client::TlsStream<TcpStream>,
     last_used: Instant,
+}
+
+/// single-flight 的共享应答。拦截原因、规则身份与目标域名必须随应答一起
+/// 传给每个跟随者：8 个客户端合并成 1 次上游查询时，8 个客户端都该各记 1 次拦截。
+#[derive(Clone)]
+struct SharedDnsAnswer {
+    bytes: Vec<u8>,
+    /// "" = 放行；"cname" / "rebind" = 拦截。
+    reason: &'static str,
+    identity: Option<crate::hits::RuleIdentity>,
+    target: Option<String>,
 }
 
 /// 证书库与 TLS 配置只加载一次（原来每次查询都读一遍系统证书）。
@@ -1502,7 +1513,7 @@ impl DnsEngine {
         let (cell, leader) = {
             let mut map = self.inflight.lock().unwrap_or_else(|p| p.into_inner());
             let existed = map.contains_key(&key);
-            let cell: Arc<tokio::sync::OnceCell<Option<(Vec<u8>, &'static str)>>> = map
+            let cell: Arc<tokio::sync::OnceCell<Option<SharedDnsAnswer>>> = map
                 .entry(key.clone())
                 .or_insert_with(|| Arc::new(tokio::sync::OnceCell::new()))
                 .clone();
@@ -1511,11 +1522,9 @@ impl DnsEngine {
         let qname2 = qname.clone();
         let key2 = key.clone();
         let key3 = key.clone();
-        // 日志标签要同时给闭包和外层用：闭包是 move 的，必须各持一份。
-        let qtype_label_inner = qtype_label.clone();
         let engine = self.clone();
         let req2 = req.clone();
-        let resp = cell
+        let answer = cell
             .get_or_init(|| async move {
                 let t0 = Instant::now();
                 let (r, _via) = engine.exchange_with_breaker(&fwd_bytes, &req2).await;
@@ -1525,39 +1534,43 @@ impl DnsEngine {
                         if engine.rebind_protection && is_rebind(&r, &qname2, &filter) {
                             engine.stats.dns_rebind.fetch_add(1, Ordering::Relaxed);
                             logging::warn("dns", format!("rebind 防护拦截 {}", qname2));
-                            Some((engine.blocked_response(&req2, qtype), "rebind"))
+                            Some(SharedDnsAnswer {
+                                bytes: engine.blocked_response(&req2, qtype),
+                                reason: "rebind",
+                                identity: None,
+                                target: None,
+                            })
                         } else if let Some((target, meta)) =
                             blocked_cname_target(&r, &filter, qtype, &qname2)
                         {
                             // CNAME 伪装：查询名是第一方正常域名，广告域名藏在应答链里。
                             // 只查 qname 会整条放过去，这里对链上目标再过一遍规则。
+                            // 这里只统计「上游确实返回了伪装应答」这一次；按客户端
+                            // 记账放到外层，每个跟随者各记一次。
                             engine
                                 .stats
                                 .dns_cname_blocked
                                 .fetch_add(1, Ordering::Relaxed);
-                            engine.stats.dns_blocked.fetch_add(1, Ordering::Relaxed);
-                            engine.stats.hits.record_blocked();
-                            engine
-                                .stats
-                                .hits
-                                .record_hit(&meta.identity(), &target, "block");
                             logging::info(
                                 "dns",
                                 format!("CNAME 伪装拦截 {} -> {}", qname2, target),
                             );
-                            if engine.query_log {
-                                dns_log::add(
-                                    &qname2,
-                                    &qtype_label_inner,
-                                    "拦截",
-                                    &format!("CNAME 伪装 · {}", block_source_label(&meta)),
-                                    t0.elapsed().as_millis() as u64,
-                                );
-                            }
-                            Some((engine.blocked_response(&req2, qtype), "cname"))
+                            // 日志按客户端记账：这里只记上游这一次「确实返回了伪装应答」，
+                            // 每条查询的日志由外层按真实客户端各写一次，避免 leader 被记两遍。
+                            Some(SharedDnsAnswer {
+                                bytes: engine.blocked_response(&req2, qtype),
+                                reason: "cname",
+                                identity: Some(meta.identity()),
+                                target: Some(target),
+                            })
                         } else {
                             engine.cache_and_reverse(&key3, &qname2, &r);
-                            Some((r, ""))
+                            Some(SharedDnsAnswer {
+                                bytes: r,
+                                reason: "",
+                                identity: None,
+                                target: None,
+                            })
                         }
                     }
                     None => None,
@@ -1572,12 +1585,8 @@ impl DnsEngine {
         if !leader {
             self.stats.dns_coalesced.fetch_add(1, Ordering::Relaxed);
         }
-        let block_reason: &'static str;
-        let mut resp = match resp {
-            Some((r, why)) => {
-                block_reason = why;
-                r
-            }
+        let mut shared = match answer {
+            Some(a) => a,
             None => {
                 if self.query_log {
                     dns_log::add(
@@ -1592,28 +1601,41 @@ impl DnsEngine {
                 return Some(self.servfail_response(&req));
             }
         };
-        if self.query_log {
-            if !block_reason.is_empty() {
-                // CNAME 拦截在上游回调里已经写过日志，这里只补 rebind 的。
-                if block_reason == "rebind" {
-                    dns_log::add(
-                        &qname,
-                        &qtype_label,
-                        "拦截",
-                        "rebind 防护",
-                        started.elapsed().as_millis() as u64,
-                    );
-                }
-            } else {
+        // 每个真实客户端各记一次账：合并只省上游查询，不省客户端应答。
+        // 后台刷新走 spawn_refresh，单独计数，不进这里。
+        if !shared.reason.is_empty() {
+            self.stats.dns_blocked.fetch_add(1, Ordering::Relaxed);
+            self.stats.hits.record_blocked();
+            if let Some(identity) = &shared.identity {
+                let target = shared.target.as_deref().unwrap_or(&qname);
+                self.stats.hits.record_hit(identity, target, "block");
+            }
+            if self.query_log {
+                let detail = match shared.reason {
+                    "cname" => match &shared.identity {
+                        Some(id) => format!("CNAME 伪装 · {}", block_source_label(id)),
+                        None => "CNAME 伪装".to_string(),
+                    },
+                    _ => "rebind 防护".to_string(),
+                };
                 dns_log::add(
                     &qname,
                     &qtype_label,
-                    "放行",
-                    if leader { "上游" } else { "并发合并" },
+                    "拦截",
+                    &detail,
                     started.elapsed().as_millis() as u64,
                 );
             }
+        } else if self.query_log {
+            dns_log::add(
+                &qname,
+                &qtype_label,
+                "放行",
+                if leader { "上游" } else { "并发合并" },
+                started.elapsed().as_millis() as u64,
+            );
         }
+        let mut resp = shared.bytes;
         // single-flight 复用的是 leader 的应答字节：ID、问题段与 RD 都属于 leader 的
         // 查询，跟随者必须按自己的请求重建外壳，否则客户端会按 ID 不匹配丢包，
         // 或收到「名称拼写/递归标志」与本次查询不一致的应答。
@@ -1758,19 +1780,16 @@ impl DnsEngine {
                     // 后台刷新也必须过同一套 rebind 检查，否则坏应答会绕过防护进缓存。
                     engine.stats.dns_rebind.fetch_add(1, Ordering::Relaxed);
                     logging::warn("dns", format!("rebind 防护拦截(刷新) {}", qname2));
-                } else if let Some((target, meta)) = blocked_cname_target(&r, &filter, qt, &qname2)
+                } else if let Some((target, _meta)) =
+                    blocked_cname_target(&r, &filter, qt, &qname2)
                 {
                     // 刷新路径同样要查 CNAME，否则坏应答会先进缓存、绕过首次查询的检查。
+                    // 刷新没有客户端，只单独计数，不进 dns_blocked / 命中历史。
                     engine
                         .stats
                         .dns_cname_blocked
                         .fetch_add(1, Ordering::Relaxed);
-                    engine.stats.dns_blocked.fetch_add(1, Ordering::Relaxed);
-                    engine.stats.hits.record_blocked();
-                    engine
-                        .stats
-                        .hits
-                        .record_hit(&meta.identity(), &target, "block");
+                    engine.stats.dns_refresh_blocked.fetch_add(1, Ordering::Relaxed);
                     logging::info(
                         "dns",
                         format!("CNAME 伪装拦截(刷新) {} -> {}", qname2, target),
