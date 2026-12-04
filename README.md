@@ -1,8 +1,36 @@
-# 南门 DNS 4.5.5（内核 1.20.3，versionCode 247）
+# 南门 DNS 4.5.7（内核 1.20.5，versionCode 249）
 
-> **最新版下载**：[APK](https://github.com/nanmenyuze/nanmen/releases/download/v4.5.5/NanmenDNS-4.5.5-official.apk) · [完整源码](https://github.com/nanmenyuze/nanmen/releases/download/v4.5.5/NanmenDNS-4.5.5-source.zip) · [mapping](https://github.com/nanmenyuze/nanmen/releases/download/v4.5.5/NanmenDNS-4.5.5-mapping.zip) · [Release 说明](https://github.com/nanmenyuze/nanmen/releases/tag/v4.5.5)
+> **最新版下载**：[APK](https://github.com/nanmenyuze/nanmen/releases/download/v4.5.7/NanmenDNS-4.5.7-official.apk) · [完整源码](https://github.com/nanmenyuze/nanmen/releases/download/v4.5.7/NanmenDNS-4.5.7-source.zip) · [mapping](https://github.com/nanmenyuze/nanmen/releases/download/v4.5.7/NanmenDNS-4.5.7-mapping.zip) · [Release 说明](https://github.com/nanmenyuze/nanmen/releases/tag/v4.5.7)
 >
-> **历史版本**：[4.5.4](https://github.com/nanmenyuze/nanmen/releases/tag/v4.5.4) · [4.5.3](https://github.com/nanmenyuze/nanmen/releases/tag/v4.5.3) · [4.5.2](https://github.com/nanmenyuze/nanmen/releases/tag/v4.5.2) · [4.5.1](https://github.com/nanmenyuze/nanmen/releases/tag/v4.5.1) · [4.5](https://github.com/nanmenyuze/nanmen/releases/tag/v4.5) · [4.4.8](https://github.com/nanmenyuze/nanmen/releases/tag/v4.4.8) · [全部 Release](https://github.com/nanmenyuze/nanmen/releases)
+> **历史版本**：[4.5.6](https://github.com/nanmenyuze/nanmen/releases/tag/v4.5.6) · [4.5.5](https://github.com/nanmenyuze/nanmen/releases/tag/v4.5.5) · [4.5.4](https://github.com/nanmenyuze/nanmen/releases/tag/v4.5.4) · [4.5.3](https://github.com/nanmenyuze/nanmen/releases/tag/v4.5.3) · [4.5.2](https://github.com/nanmenyuze/nanmen/releases/tag/v4.5.2) · [4.5.1](https://github.com/nanmenyuze/nanmen/releases/tag/v4.5.1) · [4.5](https://github.com/nanmenyuze/nanmen/releases/tag/v4.5) · [4.4.8](https://github.com/nanmenyuze/nanmen/releases/tag/v4.4.8) · [全部 Release](https://github.com/nanmenyuze/nanmen/releases)
+
+> 2026-12-04 4.5.7 正式版。DNS/规则引擎 13 项与 Android 模块导入 1 项实测问题：
+> ① **重叠关键词让 DNS 选错规则**（`engine.rs`）：关键词 AC 改为重叠遍历，命中后按配置序号取最早一条，后置 DIRECT 不再盖掉前置换 REJECT。
+> ② **DNS 忽略 pre-matching**（`engine.rs`）：DNS 与连接层共用预匹配优先级；规则集展开后稳定排序，预匹配拦截前移，DNS 去重键加入预匹配标志。
+> ③ **本地精确直连与实际 DNS 矛盾**（`engine.rs`）：本地规则产生的 DIRECT 在 DNS 层同样立即放行，与连接层豁免口径一致；普通分流 DIRECT 仍只结束分流匹配。
+> ④ **DNS 规则源只认部分放行类型**（`engine.rs`）：`DOMAIN-KEYWORD`、`DOMAIN-REGEX`、`DOMAIN-WILDCARD` 的 DIRECT 纳入放行匹配，与精确域名白名单同优先级。
+> ⑤ **模块 REJECT 被应用两次**（`ModuleParser.kt`）：模块 `[Rule]` 的域名拒绝只进入有序规则表，不再复制进广告域名表。
+> ⑥ **仅 DNS 模式忽略纯域名 AND/NOT**（`engine.rs`）：只依赖域名的逻辑树纳入 DNS 匹配；含 PORT、UID、IP、SCRIPT 等条件的规则整条跳过并提示「仅连接层生效」。
+> ⑦ **放进 AND/OR 后 IP 条件忽略 no-resolve**（`engine.rs`）：递归求值时传递 `no-resolve` 与目标类型，只限制依赖解析地址的条件，域名条件照常参与。
+> ⑧ **GEOIP 只在组合规则里时数据库没加载**（`engine.rs`）：递归扫描逻辑子项，顶层及 AND/OR/NOT 内出现 GEOIP 都决定加载国家库或 ASN 库。
+> ⑨ **后缀规则末尾带点时两层都漏匹配**（`engine.rs`）：规则值与查询名共用域名规范化，入索引和去重前统一处理末尾根域点。
+> ⑩ **规则集截掉正则末尾的 `]`**（`ruleset.rs`）：只有整行同时以 `[` 开头、`]` 结尾才剥外层列表括号，规则值内部字符保留。
+> ⑪ **展开规则集丢逐条 pre-matching**（`ruleset.rs`）：展开时保留逐条修饰符，引用规则只统一指定动作。
+> ⑫ **恢复 DNS 缓存后没恢复真实 IP 到域名的映射**（`dns.rs`）：缓存应答按当前规则复查，通过后按剩余 TTL 补建反向映射，共用已有共享 IP 歧义处理。
+> ⑬ **同名精确规则和后缀规则互相覆盖来源**（`engine.rs`）：归因键区分精确与后缀，按实际命中的规则取来源。
+> ⑭ **Android 模块导入选项未下发**（`ModuleParser.kt`）：`no-resolve`、`pre-matching`、`extended-matching` 随规则下发并纳入去重键。
+> 内核 1.20.5；Rust 554 项、MITM 集成 111 项、Android 单测 395 项全过。
+
+> 2026-12-04 4.5.6 正式版。WebSocket 五项复检与三个模块问题：
+> ① **透传遇到无关热重载丢字节**：透传隧道也监听重载，仅规则形态变化时双向 Close 1001，形态未变继续原隧道。
+> ② **改写连接重载时把 Close 写进半帧**：转发写入可被退场信号打断，关闭握手与收尾全部限时。
+> ③ **`""` 空替换和 `\d+` 被错误解析**：空替换与转义序列按规则语义处理，不再误判。
+> ④ **无关 HTTP 规则更新导致 WebSocket 断开**：按 URL 有效规则形态判断是否需要退场。
+> ⑤ **普通 HTTP Upgrade 隧道误收 WebSocket Close**：仅 WebSocket 连接执行 WS 关闭语义。
+> ⑥ **域名收敛把能命中规则的域名剔除**：收敛前保留仍可命中模块规则的域名。
+> ⑦ **同模块同名脚本串参数**：脚本参数按模块与脚本身份隔离。
+> ⑧ **Loon 改写生效、模块命中仍显示 0**：命中计数与规则归因按实际来源统计。
+> 内核 1.20.4；Rust 543 项、MITM 集成 111 项全过。
 
 > 2026-12-04 4.5.5 正式版。MITM 组帧/脚本上下文、gRPC 多成员 gzip 与压缩协商 14 项实测问题：
 > ① **H1 只改响应头丢 Content-Length**（`mitm/mod.rs`）：`$done({headers})` 整组替换响应头后按实际组帧恢复 Length/Chunked/EOF 边界，发完正文才结束。
