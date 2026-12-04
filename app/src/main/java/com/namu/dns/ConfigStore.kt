@@ -1042,7 +1042,7 @@ object ConfigStore {
     fun scriptArgumentKey(rule: ScriptConfig): String =
         rule.id.ifBlank { "${rule.phase.trim().lowercase()}|${rule.pattern.trim()}|${rule.name}" }
 
-    /** 旧键（phase|pattern|name）只在能唯一对应一条脚本时迁移到新键。 */
+    /** 旧键只在能唯一对应一条脚本时迁移到新键。 */
     fun migrateScriptArguments(
         saved: Map<String, Map<String, String>>,
         scripts: List<ScriptConfig>,
@@ -1050,6 +1050,15 @@ object ConfigStore {
     ): Map<String, String> {
         saved[scriptArgumentKey(rule)]?.let { return it }
         val legacy = "${rule.phase.trim().lowercase()}|${rule.pattern.trim()}|${rule.name}"
+        // 4.5.5 及更早的稳定键：模块 ID|phase|pattern|name，本次补上了条件与脚本路径。
+        val srcId = rule.id.substringBefore('|')
+        val oldStable = "$srcId|$legacy"
+        if (oldStable != rule.id) {
+            val owners = scripts.count {
+                "${it.id.substringBefore('|')}|${it.phase.trim().lowercase()}|${it.pattern.trim()}|${it.name}" == oldStable
+            }
+            if (owners == 1) saved[oldStable]?.let { return it }
+        }
         if (legacy == scriptArgumentKey(rule)) return emptyMap()
         val owners = scripts.count {
             "${it.phase.trim().lowercase()}|${it.pattern.trim()}|${it.name}" == legacy
@@ -1211,8 +1220,9 @@ object ConfigStore {
                 if (body.isBlank()) {
                     scriptIssues.add("${src.name.ifBlank { "模块" }}｜${rule.name}: 脚本正文未缓存，不会执行")
                 } else {
-                    // 稳定 ID = 模块 ID + 模块内规则身份；参数覆盖只认这个键。
-                    val stableId = "${src.id}|${rule.phase.trim().lowercase()}|${rule.pattern.trim()}|${rule.name}"
+                    // 稳定 ID = 模块 ID + 完整规则身份（条件、脚本路径也要纳入）：
+                    // 同模块 GET/POST 两条同名脚本预筛相同但条件不同，不能共用一个键。
+                    val stableId = "${src.id}|${rule.phase.trim().lowercase()}|${rule.pattern.trim()}|${rule.condition.trim()}|${rule.scriptPath.trim()}|${rule.name}"
                     val identified = rule.copy(id = stableId)
                     val key = scriptKey(identified)
                     if (!scripts.containsKey(key)) {

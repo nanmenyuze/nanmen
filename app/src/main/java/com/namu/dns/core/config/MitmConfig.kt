@@ -24,8 +24,9 @@ import com.namu.dns.RuleMeta
 @Serializable
 data class ScriptConfig(
     /**
-     * 稳定规则 ID：`模块 ID|phase|pattern|name`。参数覆盖、热更新与内核查找统一用它，
-     * 避免两个模块的同名/同 pattern 脚本共用一份 `$argument`。
+     * 稳定规则 ID：`模块 ID|phase|pattern|condition|scriptPath|name`。
+     * 参数覆盖、热更新与内核查找统一用它，避免同模块同名/同预筛但条件不同的
+     * 两条脚本共用一份 `$argument`。
      */
     val id: String = "",
     val name: String = "",

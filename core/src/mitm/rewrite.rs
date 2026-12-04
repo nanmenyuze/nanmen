@@ -425,6 +425,7 @@ fn host_pattern_from_url_regex(pat: &str) -> Option<String> {
     // 主机段到第一个未转义的 `/` 为止。`?` 在主机段里只会是量词
     // （`(www\.)?x.com`），查询串在路径之后、已被 `/` 截断，所以不当分隔符。
     let mut end = seg.len();
+    let mut terminated = false;
     let mut escaped = false;
     for (idx, ch) in seg.char_indices() {
         if escaped {
@@ -432,15 +433,34 @@ fn host_pattern_from_url_regex(pat: &str) -> Option<String> {
             continue;
         }
         match ch {
-            '\\' => escaped = true,
+            '\\' => {
+                // `\/` 也是路径分隔符，不能当成主机段里的转义字符。
+                if seg[idx..].starts_with("\\/") {
+                    end = idx;
+                    terminated = true;
+                    break;
+                }
+                escaped = true;
+            }
             '/' | '#' => {
                 end = idx;
+                terminated = true;
                 break;
             }
             _ => {}
         }
     }
-    host_segment_to_pattern(&seg[..end])
+    // 主机段后面没有 `/`、`#` 或 `$` 边界时，正则仍会匹配
+    // `api.example.com.evil` 这类更长主机；这时推导出的精确域名比真实
+    // 匹配范围窄，不能据此剔除用户配置的候选域名。
+    let mut host = &seg[..end];
+    if !terminated {
+        let Some(stripped) = host.strip_suffix('$') else {
+            return None;
+        };
+        host = stripped;
+    }
+    host_segment_to_pattern(host)
 }
 
 /// 把正则的「主机段」折算成域名模式；遇到解析不了的构造返回 None。
@@ -460,10 +480,14 @@ fn host_segment_to_pattern(seg: &str) -> Option<String> {
             '\\' => match chars.next()? {
                 n @ ('.' | '-' | '_') => out.push(n),
                 '/' => break,
-                // \d \w \s 之类：字符类，只能当通配
-                _ => out.push('*'),
+                // \d \w \s 是明确字符类，放宽成通配；其它转义无法解释，
+                // 继续推导会得到比真实匹配更窄的域名，直接放弃收敛。
+                'd' | 'D' | 'w' | 'W' | 's' | 'S' => out.push('*'),
+                _ => return None,
             },
-            '.' | '-' | '_' => out.push(c),
+            // 裸 `.` 在正则里匹配任意字符，不能当字面点收窄域名。
+            '.' => return None,
+            '-' | '_' => out.push(c),
             '[' => {
                 // 字符类整体当通配，跳到闭合的 ]
                 let mut closed = false;
@@ -772,8 +796,11 @@ impl MitmEngine {
         }
         // 逐条带键解析：同一条 [Rewrite] 行可由不同模块各声明一次，
         // 各自绑定自己的模块参数；不能再按行去重或按行取参数。
-        let mut loon_entries: Vec<(String, Option<std::collections::HashMap<String, String>>)> =
-            Vec::with_capacity(cfg.loon_rewrites.len() + extra_loon.len());
+        let mut loon_entries: Vec<(
+            String,
+            Option<String>,
+            Option<std::collections::HashMap<String, String>>,
+        )> = Vec::with_capacity(cfg.loon_rewrites.len() + extra_loon.len());
         for (i, line) in cfg.loon_rewrites.iter().enumerate() {
             let key = cfg
                 .loon_rewrite_keys
@@ -784,11 +811,11 @@ impl MitmEngine {
                 .and_then(|k| cfg.loon_arguments.get(k))
                 .or_else(|| cfg.loon_arguments.get(line.trim()))
                 .cloned();
-            loon_entries.push((line.clone(), args));
+            loon_entries.push((line.clone(), key.map(|k| k.to_string()), args));
         }
         for line in extra_loon {
             let args = cfg.loon_arguments.get(line.trim()).cloned();
-            loon_entries.push((line, args));
+            loon_entries.push((line, None, args));
         }
         let mut loon = crate::mitm::loon::parse_loon_rewrites_with_entries(&loon_entries);
         let body_loon = crate::mitm::loon::parse_body_rewrites(&cfg.body_rewrites);
@@ -1017,8 +1044,10 @@ impl MitmEngine {
             .filter(|r| r.url.is_match(url))
             .collect();
         let identities = hits.iter().filter_map(|r| {
+            // 壳层按「模块 ID|原始行」下发归因键；手写配置没有键时才退回原始行。
+            let key = r.meta_key.as_deref().unwrap_or(r.raw.trim());
             self.rule_meta
-                .get(&format!("loon|{}", r.raw))
+                .get(&format!("loon|{key}"))
                 .map(|m| m.identity())
         });
         self.record_first(url, "loon", identities, "rewrite");
@@ -1431,12 +1460,12 @@ mod tests {
         // 可选子域：`(?:[a-z0-9-]+\.)?example.com` —— 点包含在分组里，
         // 折算成前缀通配 `*example.com`，仍能覆盖 api.example.com
         assert_eq!(
-            host_pattern_from_url_regex(r"^https?://(?:[a-z0-9-]+\.)?example.com/x"),
+            host_pattern_from_url_regex(r"^https?://(?:[a-z0-9-]+\.)?example\.com/x"),
             Some("*example.com".into())
         );
         // 分组/选择 → 前缀通配，仍然定位到主域
         assert_eq!(
-            host_pattern_from_url_regex(r"^https?://(?:www\.)?example.com/"),
+            host_pattern_from_url_regex(r"^https?://(?:www\.)?example\.com/"),
             Some("*example.com".into())
         );
         assert_eq!(
@@ -1445,12 +1474,26 @@ mod tests {
         );
         // 字符类 → 通配
         assert_eq!(
-            host_pattern_from_url_regex(r"^https?://[a-z0-9-]+\.example.net/"),
+            host_pattern_from_url_regex(r"^https?://[a-z0-9-]+\.example\.net/"),
             Some("*.example.net".into())
         );
         // 没写域名的规则必须返回 None（调用方按全域保守处理）
         assert_eq!(host_pattern_from_url_regex(".*"), None);
         assert_eq!(host_pattern_from_url_regex("^https?://"), None);
+        // 裸 `.` 匹配任意字符，不能收窄成字面域名
+        assert_eq!(
+            host_pattern_from_url_regex(r"^https?://api.example.com/x"),
+            None
+        );
+        // 主机段没有 `/`、`#`、`$` 边界时仍可匹配更长主机，不能收窄
+        assert_eq!(
+            host_pattern_from_url_regex(r"^https?://api\.example\.com"),
+            None
+        );
+        assert_eq!(
+            host_pattern_from_url_regex(r"^https?://api\.example\.com$"),
+            Some("api.example.com".into())
+        );
     }
 
     #[test]
@@ -1977,5 +2020,54 @@ mod bypass_snapshot_tests {
         let after = e.bypass_history_snapshot();
         assert!(after.contains("app.bilibili.com(2次"), "after={}", after);
         assert_eq!(after.matches("app.bilibili.com").count(), 1);
+    }
+
+    #[test]
+    fn unbounded_or_bare_dot_rules_keep_configured_candidates() {
+        // 主机段没有边界、或用了裸 `.` 的正则，真实匹配范围可能比推导出的域名宽；
+        // 这时必须放弃收敛，保留用户配置的候选域名，不能把它们剔出 MITM。
+        for pattern in [
+            r"^https?://api.example.com",
+            r"^https?://api\.example\.com",
+        ] {
+            let engine = MitmEngine::from_config(&MitmConfig {
+                enabled: true,
+                hostnames: vec!["api.example.com".into(), "other.example.com".into()],
+                url_rewrites: vec![format!("{} reject", pattern)],
+                ..Default::default()
+            });
+            assert!(engine.scope_global, "pattern={}", pattern);
+            assert!(engine.should_mitm("api.example.com"), "pattern={}", pattern);
+            assert!(engine.should_mitm("other.example.com"), "pattern={}", pattern);
+            assert!(engine.scope_dropped.is_empty(), "pattern={}", pattern);
+        }
+    }
+
+    #[test]
+    fn loon_rule_binds_module_meta_key_for_attribution() {
+        let key = "mod1|https://api.site.cn/x reject".to_string();
+        let engine = MitmEngine::from_config(&MitmConfig {
+            enabled: true,
+            hostnames: vec!["api.site.cn".into()],
+            loon_rewrites: vec!["https://api.site.cn/x reject".into()],
+            loon_rewrite_keys: vec![key.clone()],
+            rule_meta: vec![crate::hits::RuleMeta {
+                section: "loon".into(),
+                key: key.clone(),
+                rule_id: "r1".into(),
+                source_type: "loon".into(),
+                source_id: "mod1".into(),
+                source_name: "模块1".into(),
+                order: 0,
+            }],
+            ..Default::default()
+        });
+        assert_eq!(engine.loon_rules.len(), 1);
+        assert_eq!(engine.loon_rules[0].meta_key.as_deref(), Some(key.as_str()));
+        assert!(engine.identity_for("loon", &key).is_some());
+        assert!(engine
+            .loon_rules_for("https://api.site.cn/x")
+            .len()
+            .eq(&1));
     }
 }

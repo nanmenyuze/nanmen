@@ -454,6 +454,8 @@ pub struct LoonRule {
     pub cond: Option<LoonCond>,
     pub action: LoonAction,
     pub raw: String,
+    /// 壳层下发的归因键（模块 ID|原始行）；手写配置为空，退回 raw 查。
+    pub meta_key: Option<String>,
     /// 该规则所属模块的 `[Argument]`：条件里的 `$argument` 按模块取值，
     /// 与同模块脚本看到的是同一份参数，不能落到空表上。
     pub arguments: HashMap<String, String>,
@@ -785,6 +787,7 @@ fn build_old_rule(
             cond: None,
             action: a,
             raw: line.into(),
+            meta_key: None,
             arguments: HashMap::new(),
         }])
     };
@@ -812,6 +815,7 @@ fn build_old_rule(
             cond,
             action: LoonAction::Reject(kind),
             raw: line.into(),
+            meta_key: None,
             arguments: HashMap::new(),
         }]);
     }
@@ -839,6 +843,7 @@ fn build_old_rule(
                         LoonAction::ResponseHeader(op)
                     },
                     raw: line.into(),
+            meta_key: None,
             arguments: HashMap::new(),
                 })
                 .collect(),
@@ -862,6 +867,7 @@ fn build_old_rule(
                         LoonAction::ResponseBody(op)
                     },
                     raw: line.into(),
+            meta_key: None,
             arguments: HashMap::new(),
                 })
                 .collect(),
@@ -1628,6 +1634,7 @@ fn parse_new(line: &str) -> Option<Vec<LoonRule>> {
             cond: Some(cond_ast.clone()),
             action: a,
             raw: line.into(),
+            meta_key: None,
             arguments: HashMap::new(),
         });
     }
@@ -1647,11 +1654,11 @@ pub fn parse_loon_rewrites_with_args(
     lines: &[String],
     arguments: &HashMap<String, HashMap<String, String>>,
 ) -> LoonSet {
-    let entries: Vec<(String, Option<HashMap<String, String>>)> = lines
+    let entries: Vec<(String, Option<String>, Option<HashMap<String, String>>)> = lines
         .iter()
         .map(|line| {
             let args = arguments.get(line.trim()).cloned();
-            (line.clone(), args)
+            (line.clone(), None, args)
         })
         .collect();
     parse_loon_rewrites_with_entries(&entries)
@@ -1660,10 +1667,10 @@ pub fn parse_loon_rewrites_with_args(
 /// 逐条带参数解析：两个模块可以声明同一条 `[Rewrite]` 行，
 /// 但各自的 `[Argument]` 不同；按条目绑定参数，不按行去重。
 pub fn parse_loon_rewrites_with_entries(
-    entries: &[(String, Option<HashMap<String, String>>)],
+    entries: &[(String, Option<String>, Option<HashMap<String, String>>)],
 ) -> LoonSet {
     let mut set = LoonSet::default();
-    for (line, args) in entries {
+    for (line, meta_key, args) in entries {
         let line = line.trim();
         if line.is_empty()
             || line.starts_with('#')
@@ -1681,8 +1688,9 @@ pub fn parse_loon_rewrites_with_entries(
         };
         match parsed {
             Some(mut rules) => {
-                if let Some(args) = args {
-                    for rule in &mut rules {
+                for rule in &mut rules {
+                    rule.meta_key = meta_key.clone();
+                    if let Some(args) = args {
                         rule.arguments = args.clone();
                     }
                 }
@@ -1758,6 +1766,7 @@ pub fn parse_body_rewrites(lines: &[String]) -> LoonSet {
                 LoonAction::ResponseBody(action)
             },
             raw: raw.to_string(),
+            meta_key: None,
             arguments: HashMap::new(),
         });
     }

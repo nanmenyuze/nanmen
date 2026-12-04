@@ -57,6 +57,21 @@ impl WsPlan {
     pub fn has_replacements(&self) -> bool {
         !self.replacements.is_empty()
     }
+
+    /// 当前 URL 的有效 WebSocket 规则是否完全一致。热重载只更新了无关 HTTP
+    /// 规则时，已建立的隧道必须继续搬运，不能因为一次全局 reload 就断开。
+    pub fn same_effective(&self, other: &WsPlan) -> bool {
+        self.active == other.active
+            && self.block == other.block
+            && self.replacements.len() == other.replacements.len()
+            && self
+                .replacements
+                .iter()
+                .zip(other.replacements.iter())
+                .all(|((re, replacement), (other_re, other_replacement))| {
+                    re.as_str() == other_re.as_str() && replacement == other_replacement
+                })
+    }
 }
 
 impl WsRules {
@@ -168,36 +183,51 @@ fn tokenize(line: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut cur = String::new();
     let mut quote: Option<char> = None;
-    let mut escaped = false;
-    for ch in line.chars() {
-        if escaped {
-            cur.push(ch);
-            escaped = false;
-            continue;
-        }
-        if ch == '\\' {
-            escaped = true;
-            continue;
-        }
+    let mut token_started = false;
+    let mut chars = line.chars().peekable();
+    while let Some(ch) = chars.next() {
         if let Some(q) = quote {
-            if ch == q {
+            // 引号内只把 `\"` / `\\` 当转义；`\d+` 这类正则反斜杠必须原样保留。
+            if ch == '\\' {
+                match chars.peek().copied() {
+                    Some(next) if next == q || next == '\\' => {
+                        cur.push(next);
+                        chars.next();
+                    }
+                    _ => cur.push('\\'),
+                }
+            } else if ch == q {
                 quote = None;
             } else {
                 cur.push(ch);
             }
+            token_started = true;
             continue;
         }
         match ch {
-            '"' | '\'' => quote = Some(ch),
+            '"' | '\'' => {
+                quote = Some(ch);
+                // 空引号 `""` 是一个合法参数，不能因为 cur 为空就丢掉。
+                token_started = true;
+            }
             c if c.is_whitespace() => {
-                if !cur.is_empty() {
+                if token_started {
                     out.push(std::mem::take(&mut cur));
+                    token_started = false;
                 }
             }
-            _ => cur.push(ch),
+            '\\' => {
+                // 引号外的正则反斜杠同样保留，不能把 `\d+` 变成 `d+`。
+                cur.push('\\');
+                token_started = true;
+            }
+            _ => {
+                cur.push(ch);
+                token_started = true;
+            }
         }
     }
-    if !cur.is_empty() {
+    if token_started {
         out.push(cur);
     }
     out
@@ -520,7 +550,7 @@ impl CloseLink {
 /// 单方向泵：读自己、写对端。读和写各占一个独立任务，
 /// 上行写缓冲满时只回压本方向，不会把另一方向的下行卡住。
 #[allow(clippy::too_many_arguments)]
-async fn pump<R, W, RL, RF>(
+async fn pump<R, W, RL, RF, RP>(
     mut src: R,
     mut dst: W,
     mut relay: Relay,
@@ -529,18 +559,19 @@ async fn pump<R, W, RL, RF>(
     side: Side,
     link: &CloseLink,
     reload: RL,
+    replan: RP,
 ) -> io::Result<()>
 where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
     RL: Fn() -> RF,
     RF: std::future::Future<Output = ()>,
+    RP: Fn() -> WsPlan,
 {
     let mut closed_self = false;
     let mut deadline: Option<tokio::time::Instant> = None;
     let mut close_rx = link.tx.subscribe();
-    let reload = reload();
-    tokio::pin!(reload);
+    let mut reload_fut = Box::pin(reload());
 
     if !early.is_empty() && relay.feed(early, &mut dst, plan).await? == WsFlow::Closed {
         closed_self = true;
@@ -558,8 +589,13 @@ where
             }
         };
         tokio::select! {
-            // 规则已热重载：已升级连接不能继续用旧 plan，走关闭握手让客户端重连。
-            _ = &mut reload => {
+            // 规则已热重载：只有当前 URL 的 WS 有效规则真的变了才退场。
+            // 只更新无关 HTTP 规则时继续用旧 plan 搬运。
+            _ = &mut reload_fut => {
+                if plan.same_effective(&replan()) {
+                    reload_fut = Box::pin(reload());
+                    continue;
+                }
                 close_bounded(&mut dst, relay.masked, b"rules reloaded").await;
                 break;
             }
@@ -583,6 +619,7 @@ where
                         // 可被热重载/对端关闭信号打断，否则退出信号发出后仍会挂住。
                         let mut reloaded = false;
                         let mut peer_gone = false;
+                        let mut write_abandoned = false;
                         // 内层块保证 feed 在块结束时析构：写入可能被卡住，
                         // 但退出决策一旦做出就不能再持有 dst/relay 的借用。
                         let flow = {
@@ -590,9 +627,17 @@ where
                             tokio::pin!(feed);
                             tokio::select! {
                                 r = &mut feed => Some(r?),
-                                _ = &mut reload => {
+                                _ = &mut reload_fut => {
                                     reloaded = true;
-                                    None
+                                    // 不能把 Close 写进写了一半的帧：限时等当前帧
+                                    // 写完再发 Close；超时说明传输已坏，直接关。
+                                    match tokio::time::timeout(CLOSE_TIMEOUT, &mut feed).await {
+                                        Ok(r) => Some(r?),
+                                        Err(_) => {
+                                            write_abandoned = true;
+                                            None
+                                        }
+                                    }
                                 }
                                 changed = close_rx.changed() => {
                                     peer_gone = true;
@@ -601,9 +646,16 @@ where
                                 }
                             }
                         };
-                        if reloaded {
-                            close_bounded(&mut dst, relay.masked, b"rules reloaded").await;
+                        if write_abandoned {
                             break;
+                        }
+                        if reloaded {
+                            if plan.same_effective(&replan()) {
+                                reload_fut = Box::pin(reload());
+                            } else {
+                                close_bounded(&mut dst, relay.masked, b"rules reloaded").await;
+                                break;
+                            }
                         }
                         if peer_gone {
                             break;
@@ -638,19 +690,21 @@ where
 /// `early_client` / `early_upstream` 是握手读取时残留在 Buffered 里的字节，
 /// 必须先从对应方向喂给解析器，否则首帧会被丢掉。
 #[allow(clippy::too_many_arguments)]
-pub async fn relay<C, U, RL, RF>(
+pub async fn relay<C, U, RL, RF, RP>(
     client: &mut C,
     upstream: &mut U,
     early_client: &[u8],
     early_upstream: &[u8],
     plan: WsPlan,
     reload: RL,
+    replan: RP,
 ) -> io::Result<()>
 where
     C: AsyncRead + AsyncWrite + Unpin,
     U: AsyncRead + AsyncWrite + Unpin,
     RL: Fn() -> RF,
     RF: std::future::Future<Output = ()>,
+    RP: Fn() -> WsPlan,
 {
     if plan.block {
         // 拦截时的关闭握手同样要有限时：对端不读数据不能把连接卡死。
@@ -681,6 +735,7 @@ where
         Side::Client,
         &link,
         &reload,
+        &replan,
     );
     let s2c = pump(
         ur,
@@ -691,6 +746,7 @@ where
         Side::Upstream,
         &link,
         &reload,
+        &replan,
     );
     let (c2s_res, s2c_res) = tokio::join!(c2s, s2c);
     c2s_res?;
@@ -709,6 +765,7 @@ pub async fn relay_passthrough<C, U, RL, RF, RP>(
     plan: WsPlan,
     reload: RL,
     replan: RP,
+    websocket_confirmed: bool,
 ) -> io::Result<()>
 where
     C: AsyncRead + AsyncWrite + Unpin,
@@ -717,55 +774,50 @@ where
     RF: std::future::Future<Output = ()>,
     RP: Fn() -> WsPlan,
 {
-    let (mut cr, mut cw) = tokio::io::split(client);
-    let (mut ur, mut uw) = tokio::io::split(upstream);
     // 当前生效形态：透传=false/block=false；只要它变成改写或拦截，就必须断开重来。
     let mut current = plan;
-    loop {
-        let mut finished = false;
-        let mut reloaded = false;
-        {
-            let c2s = tokio::io::copy(&mut cr, &mut uw);
-            let s2c = tokio::io::copy(&mut ur, &mut cw);
-            tokio::pin!(c2s);
-            tokio::pin!(s2c);
-            let mut wait = std::pin::pin!(reload());
+    // 复制 future 必须跨 reload 保留：每次 reload 重建 copy 会把已读进内部缓冲、
+    // 还没写出的字节丢掉，表现为「无关热重载也丢字节」。
+    let close_ws = {
+        let mut copy = Box::pin(tokio::io::copy_bidirectional(client, upstream));
+        let mut wait = Box::pin(reload());
+        loop {
+            let mut reloaded = false;
             tokio::select! {
-                _ = &mut c2s => finished = true,
-                _ = &mut s2c => finished = true,
+                _ = &mut copy => return Ok(()),
                 _ = &mut wait => reloaded = true,
             }
-        }
-        if finished {
-            break;
-        }
-        if reloaded {
-            let next = replan();
-            let shape_changed = next.active != current.active
-                || next.block != current.block
-                || next.has_replacements() != current.has_replacements();
-            if shape_changed {
-                logging::info(
-                    "mitm",
-                    "WebSocket 透传连接的有效规则已变化，关闭旧隧道等待客户端重连",
-                );
-                let _ = tokio::time::timeout(
-                    CLOSE_TIMEOUT,
-                    send_close(&mut cw, 1001, false, b"rules reloaded"),
-                )
-                .await;
-                let _ = tokio::time::timeout(
-                    CLOSE_TIMEOUT,
-                    send_close(&mut uw, 1001, true, b"rules reloaded"),
-                )
-                .await;
-                break;
+            if !reloaded {
+                continue;
             }
-            current = next;
+            let next = replan();
+            if current.same_effective(&next) {
+                current = next;
+                wait = Box::pin(reload());
+                continue;
+            }
+            logging::info(
+                "mitm",
+                "WebSocket 透传连接的有效规则已变化，关闭旧隧道等待客户端重连",
+            );
+            // 普通 HTTP Upgrade（h2c 等）不是 WebSocket，绝不能给它写 WS Close 帧。
+            break websocket_confirmed;
         }
+    };
+    if close_ws {
+        let _ = tokio::time::timeout(
+            CLOSE_TIMEOUT,
+            send_close(client, 1001, false, b"rules reloaded"),
+        )
+        .await;
+        let _ = tokio::time::timeout(
+            CLOSE_TIMEOUT,
+            send_close(upstream, 1001, true, b"rules reloaded"),
+        )
+        .await;
     }
-    let _ = tokio::time::timeout(CLOSE_TIMEOUT, cw.shutdown()).await;
-    let _ = tokio::time::timeout(CLOSE_TIMEOUT, uw.shutdown()).await;
+    let _ = tokio::time::timeout(CLOSE_TIMEOUT, client.shutdown()).await;
+    let _ = tokio::time::timeout(CLOSE_TIMEOUT, upstream.shutdown()).await;
     Ok(())
 }
 
@@ -785,6 +837,67 @@ mod tests {
         ) -> std::task::Poll<io::Result<usize>> {
             self.0.lock().unwrap().extend_from_slice(buf);
             std::task::Poll::Ready(Ok(buf.len()))
+        }
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    /// 先收 2 字节、挂起 50ms 再收剩余：用来复现「帧写到一半遇到热重载」。
+    struct SlowWriter {
+        data: std::sync::Arc<Mutex<Vec<u8>>>,
+        sleep: std::pin::Pin<Box<tokio::time::Sleep>>,
+        started: bool,
+        released: bool,
+    }
+
+    impl SlowWriter {
+        fn new() -> (Self, std::sync::Arc<Mutex<Vec<u8>>>) {
+            let data = std::sync::Arc::new(Mutex::new(Vec::new()));
+            (
+                Self {
+                    data: data.clone(),
+                    sleep: Box::pin(tokio::time::sleep(std::time::Duration::from_millis(50))),
+                    started: false,
+                    released: false,
+                },
+                data,
+            )
+        }
+    }
+
+    impl AsyncWrite for SlowWriter {
+        fn poll_write(
+            self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> std::task::Poll<io::Result<usize>> {
+            let this = self.get_mut();
+            if this.data.lock().unwrap().len() >= 2 && !this.released {
+                if !this.started {
+                    this.started = true;
+                    this.sleep
+                        .as_mut()
+                        .reset(tokio::time::Instant::now() + std::time::Duration::from_millis(50));
+                }
+                match std::future::Future::poll(this.sleep.as_mut(), cx) {
+                    std::task::Poll::Ready(()) => this.released = true,
+                    std::task::Poll::Pending => return std::task::Poll::Pending,
+                }
+            }
+            let room = if this.released { buf.len() } else { 2 };
+            let n = buf.len().min(room);
+            this.data.lock().unwrap().extend_from_slice(&buf[..n]);
+            std::task::Poll::Ready(Ok(n))
         }
         fn poll_flush(
             self: std::pin::Pin<&mut Self>,
@@ -923,7 +1036,7 @@ mod tests {
         let handle = tokio::spawn(async move {
             let mut c = proxy_c;
             let mut u = proxy_u;
-            relay(&mut c, &mut u, &[], &[], plan, || std::future::pending::<()>()).await
+            relay(&mut c, &mut u, &[], &[], plan, || std::future::pending::<()>(), || WsPlan::default()).await
         });
 
         let close = encode_frame(true, 0x8, &1000u16.to_be_bytes(), true);
@@ -966,7 +1079,7 @@ mod tests {
         let handle = tokio::spawn(async move {
             let mut c = proxy_c;
             let mut u = proxy_u;
-            relay(&mut c, &mut u, &[], &[], plan, || std::future::pending::<()>()).await
+            relay(&mut c, &mut u, &[], &[], plan, || std::future::pending::<()>(), || WsPlan::default()).await
         });
 
         let (mut cr, mut cw) = tokio::io::split(client_io);
@@ -1015,7 +1128,7 @@ mod tests {
             relay(&mut c, &mut u, &[], &[], plan, || {
                 let notify = trigger.clone();
                 async move { notify.notified().await }
-            })
+            }, || WsPlan::default())
             .await
         });
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
@@ -1031,4 +1144,215 @@ mod tests {
         assert_eq!(&frame.payload[..2], &1001u16.to_be_bytes());
         let _ = tokio::time::timeout(std::time::Duration::from_secs(2), handle).await;
     }
+
+    #[test]
+    fn tokenize_keeps_empty_quoted_arg_and_regex_backslash() {
+        assert_eq!(
+            tokenize("ws-text-replace \"\\d+\" \"\""),
+            vec![
+                "ws-text-replace".to_string(),
+                "\\d+".to_string(),
+                String::new()
+            ]
+        );
+        assert_eq!(
+            tokenize("ws-text-replace '' x"),
+            vec!["ws-text-replace".to_string(), String::new(), "x".to_string()]
+        );
+        assert_eq!(
+            tokenize("ws-text-replace 'a b' 'c d'"),
+            vec!["ws-text-replace".to_string(), "a b".to_string(), "c d".to_string()]
+        );
+    }
+
+    #[test]
+    fn plan_comparison_tracks_replacements_not_just_shape() {
+        let a = WsPlan {
+            active: true,
+            replacements: vec![(Regex::new("foo").unwrap(), "bar".to_string())],
+            ..WsPlan::default()
+        };
+        let mut b = a.clone();
+        assert!(a.same_effective(&b));
+        b.replacements[0].1 = "baz".to_string();
+        assert!(!a.same_effective(&b));
+        b.replacements[0].1 = "bar".to_string();
+        b.active = false;
+        assert!(!a.same_effective(&b));
+    }
+
+    #[tokio::test]
+    async fn passthrough_reload_does_not_drop_buffered_bytes() {
+        let (mut client, proxy_c) = tokio::io::duplex(64 * 1024);
+        let (proxy_u, mut server) = tokio::io::duplex(64 * 1024);
+        let notify = std::sync::Arc::new(tokio::sync::Notify::new());
+        let trigger = notify.clone();
+        let handle = tokio::spawn(async move {
+            let mut c = proxy_c;
+            let mut u = proxy_u;
+            relay_passthrough(
+                &mut c,
+                &mut u,
+                WsPlan::default(),
+                || {
+                    let notify = trigger.clone();
+                    async move { notify.notified().await }
+                },
+                || WsPlan::default(),
+                true,
+            )
+            .await
+        });
+
+        client.write_all(b"first").await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        // 无关重载：WS 规则形态没变，隧道必须继续搬运，不能断开或丢已读字节。
+        notify.notify_one();
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        client.write_all(b"second").await.unwrap();
+
+        let mut got = vec![0u8; 11];
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            server.read_exact(&mut got),
+        )
+        .await
+        .expect("reload must not drop buffered bytes")
+        .unwrap();
+        assert_eq!(&got, b"firstsecond");
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn non_websocket_upgrade_never_receives_ws_close() {
+        let (mut client, proxy_c) = tokio::io::duplex(64 * 1024);
+        let (proxy_u, _server) = tokio::io::duplex(64 * 1024);
+        let notify = std::sync::Arc::new(tokio::sync::Notify::new());
+        let trigger = notify.clone();
+        let handle = tokio::spawn(async move {
+            let mut c = proxy_c;
+            let mut u = proxy_u;
+            relay_passthrough(
+                &mut c,
+                &mut u,
+                WsPlan::default(),
+                || {
+                    let notify = trigger.clone();
+                    async move { notify.notified().await }
+                },
+                || WsPlan {
+                    active: true,
+                    ..WsPlan::default()
+                },
+                false,
+            )
+            .await
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        notify.notify_one();
+        let mut buf = [0u8; 64];
+        let n = tokio::time::timeout(std::time::Duration::from_secs(2), client.read(&mut buf))
+            .await
+            .expect("non-WS upgrade should close")
+            .unwrap();
+        assert_eq!(n, 0, "非 WebSocket 升级不能收到 WS Close 帧");
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn unrelated_reload_keeps_rewriting_connection() {
+        let (mut client, proxy_c) = tokio::io::duplex(64 * 1024);
+        let (proxy_u, mut server) = tokio::io::duplex(64 * 1024);
+        let rules = WsRules::parse(&["ws-text-replace foo bar".into()]);
+        let plan = rules.plan("example.com", 443, "/ws");
+        assert!(plan.active);
+        let replan = plan.clone();
+        let notify = std::sync::Arc::new(tokio::sync::Notify::new());
+        let trigger = notify.clone();
+        let handle = tokio::spawn(async move {
+            let mut c = proxy_c;
+            let mut u = proxy_u;
+            relay(
+                &mut c,
+                &mut u,
+                &[],
+                &[],
+                plan,
+                || {
+                    let notify = trigger.clone();
+                    async move { notify.notified().await }
+                },
+                move || replan.clone(),
+            )
+            .await
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        // 只更新无关 HTTP 规则：当前 URL 的 WS plan 不变，连接必须继续改写。
+        notify.notify_one();
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        let input = encode_frame(true, 0x1, b"foo", true);
+        client.write_all(&input).await.unwrap();
+        let mut buf = vec![0u8; 4096];
+        let n = tokio::time::timeout(std::time::Duration::from_secs(2), server.read(&mut buf))
+            .await
+            .expect("unrelated reload must not close ws")
+            .unwrap();
+        let (frame, _) = parse_frame(&buf[..n]).unwrap().unwrap();
+        assert_eq!(frame.opcode, 0x1);
+        assert_eq!(frame.payload, b"bar");
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn reload_waits_for_in_flight_frame_before_close() {
+        let (src, mut peer) = tokio::io::duplex(64 * 1024);
+        let (dst, data) = SlowWriter::new();
+        let notify = std::sync::Arc::new(tokio::sync::Notify::new());
+        let trigger = notify.clone();
+        let plan = WsPlan {
+            active: true,
+            replacements: vec![(Regex::new("foo").unwrap(), "bar".to_string())],
+            ..WsPlan::default()
+        };
+        let changed = WsPlan {
+            active: true,
+            replacements: vec![(Regex::new("foo").unwrap(), "baz".to_string())],
+            ..WsPlan::default()
+        };
+        let link = CloseLink::new();
+        let handle = tokio::spawn(async move {
+            pump(
+                src,
+                dst,
+                Relay::new(false, true),
+                &[],
+                &plan,
+                Side::Upstream,
+                &link,
+                || {
+                    let notify = trigger.clone();
+                    async move { notify.notified().await }
+                },
+                || changed.clone(),
+            )
+            .await
+        });
+
+        peer.write_all(&frame(true, 0x1, b"foo", false))
+            .await
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        notify.notify_one();
+
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), handle)
+            .await
+            .expect("reload should finish after current frame");
+        let bytes = data.lock().unwrap().clone();
+        let frames = decode_all(&bytes);
+        assert_eq!(frames.len(), 2, "必须先写完整帧再写 Close: {:?}", bytes);
+        assert_eq!(frames[0].opcode, 0x1);
+        assert_eq!(frames[0].payload, b"bar");
+        assert_eq!(frames[1].opcode, 0x8);
+    }
 }
+

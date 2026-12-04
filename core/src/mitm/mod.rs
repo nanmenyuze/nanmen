@@ -2675,6 +2675,12 @@ where
                 &upstream_early,
                 ws_plan.clone(),
                 || ctx.wait_for_mitm_reload(state),
+                || {
+                    ctx.mitm()
+                        .engine
+                        .ws_rules
+                        .plan(host, target.port, &req.path)
+                },
             )
             .await?;
             return Ok(false);
@@ -2699,6 +2705,12 @@ where
                     &upstream_early,
                     ws_plan.clone(),
                     || ctx.wait_for_mitm_reload(state),
+                    || {
+                        ctx.mitm()
+                            .engine
+                            .ws_rules
+                            .plan(host, target.port, &req.path)
+                    },
                 )
                 .await?;
                 return Ok(false);
@@ -2743,6 +2755,7 @@ where
                     .ws_rules
                     .plan(&ws_host, ws_port, &ws_path)
             },
+            ws_confirmed,
         )
         .await?;
         return Ok(false);
@@ -4102,6 +4115,7 @@ mod tests {
             cond: None,
             action,
             raw: raw.to_string(),
+            meta_key: None,
             arguments: Default::default(),
         }
     }
