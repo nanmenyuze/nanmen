@@ -1391,6 +1391,7 @@ async fn prepare_request_body<S>(
     plan: &LoonRequestPlan<'_>,
     limit: usize,
     force: bool,
+    mock_base_dir: &str,
 ) -> io::Result<Option<Vec<u8>>>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -1471,8 +1472,22 @@ where
         _ => http1::read_body_limited(cio, original_kind, limit).await?,
     };
     let (body, changed) = if let Some(mock) = &plan.request_mock {
-        http1::set_header(&mut req.headers, "Content-Type", &mock.content_type);
-        (mock.body.clone(), true)
+        // data-path/file 型 mock 的正文在解析阶段是空的：这里按 mock 基准目录
+        // 真正读文件并校验（4 MiB 上限），读不到就保留原始上传并记日志，
+        // 绝不能把空正文发给源站。
+        match read_mock_file(mock, mock_base_dir) {
+            Ok(loaded) => {
+                http1::set_header(&mut req.headers, "Content-Type", &mock.content_type);
+                (loaded, true)
+            }
+            Err(e) => {
+                logging::warn(
+                    "mitm",
+                    format!("请求体 mock 文件读取失败，保留原始上传: {e}"),
+                );
+                (original.clone(), false)
+            }
+        }
     } else {
         let refs: Vec<&BodyOp> = plan.request_body_ops.iter().collect();
         match loon::apply_body_ops(&original, &refs, limit) {
@@ -2009,6 +2024,7 @@ pub async fn handle<S>(
                 &plan,
                 state.engine.body_limit,
                 true,
+                &state.engine.mock_base_dir,
             )
             .await
             {
@@ -2349,7 +2365,7 @@ where
     // （例如只在 $status==200 时才改）的 GET 也剥掉缓存校验，304 变 200 全量重传。
     // 先按已知请求条件排除确定不命中的规则，未知仍按需要正文处理。
     let known_body = buffered_body.or(body_preview);
-    let has_body_rewrite = !body_rules.is_empty()
+    let mut has_body_rewrite = !body_rules.is_empty()
         || plan.has_response_body_rules()
         || state.engine.scripts.response_body_possible(
             &match_url(host, target.port, &req.path),
@@ -2358,19 +2374,33 @@ where
             known_body.unwrap_or(&[]),
             known_body.is_some() || req.body == http1::BodyKind::None,
         );
+    // 与 h2 同口径：客户端只接受 br/zstd 且 `identity;q=0` 时没有可重压的交集，
+    // 不能替它改成 identity（源站会按 identity 回明文，客户端直接拒收）。
+    // 此时保留原始协商并跳过本次正文改写，让源站按它自己的协商回包。
+    let mut body_encoding_skip = false;
     if has_body_rewrite && !websocket {
-        // 正文要改写时绕开源站缓存校验：带 If-None-Match/If-Modified-Since 时
-        // 源站回 304，正文规则就拿不到数据，客户端只会继续用旧正文。
-        http1::remove_header(&mut headers, "If-None-Match");
-        http1::remove_header(&mut headers, "If-Modified-Since");
-        // 改写路径只要可解码的编码，但**不能替客户端协商**：空 Accept-Encoding
-        // 的语义是「不要压缩」，只列 br/zstd 的客户端也未必吃 gzip。按它原本
-        // 声明的列表剥离后协商，全剥光/为空时退回 identity。
         let current = http1::get_header(&headers, "Accept-Encoding")
             .unwrap_or("")
             .to_string();
-        let negotiated = http1::strip_unsupported_accept_encoding(&current);
-        http1::set_header(&mut headers, "Accept-Encoding", &negotiated);
+        match http1::rewrite_accept_encoding(&current) {
+            Some(negotiated) => {
+                http1::set_header(&mut headers, "Accept-Encoding", &negotiated);
+            }
+            None => {
+                body_encoding_skip = true;
+                has_body_rewrite = false;
+            }
+        }
+    }
+    if has_body_rewrite && !websocket {
+        // 正文要改写时绕开源站缓存校验：带 If-None-Match/If-Modified-Since 时
+        // 源站回 304，正文规则就拿不到数据，客户端只会继续用旧正文。
+        // 只对以「读」为目的的方法这么做：PUT/PATCH/DELETE 上的 If-None-Match
+        // 是防覆盖前置条件（RFC 9110 §13.1.2），摘掉会把 412 变成 200 覆盖写。
+        if http1::strip_cache_validators(&req.method, has_body_rewrite) {
+            http1::remove_header(&mut headers, "If-None-Match");
+            http1::remove_header(&mut headers, "If-Modified-Since");
+        }
     }
     // 请求体流式转发：只保留原始组帧，不再把 8MB 以上上传读进内存。
     match req.body {
@@ -2612,7 +2642,10 @@ where
             .iter()
             .any(|t| ctype.contains(t));
     let script_url = match_url(host, target.port, &req.path);
-    let response_body_rewrite = !body_rules.is_empty() || !response_body_ops.is_empty();
+    // 本次编码没有交集时（body_encoding_skip）正文一律不碰：不解压、不缓冲、
+    // 不跑读正文的脚本，原样按源站编码透传。
+    let response_body_rewrite =
+        !body_encoding_skip && (!body_rules.is_empty() || !response_body_ops.is_empty());
     // 注意：response_body_rewrite 只用于「要不要缓冲正文」；
     // 它不代表本次真的改写了正文，因此不能再用来关掉响应脚本。
     // 响应阶段被端正 (mock) 关掉时，无正文路径也不再补跑头脚本。
@@ -2624,17 +2657,18 @@ where
         !plan.request_body_ops.is_empty(),
         false,
     );
-    let scripts_for_url = state
-        .engine
-        .scripts
-        .has_phase(&script_url, ScriptPhase::Response);
+    let scripts_for_url = !body_encoding_skip
+        && state
+            .engine
+            .scripts
+            .has_phase(&script_url, ScriptPhase::Response);
     let response_scripts = scripts_for_url;
     let binary_response_scripts = response_scripts
         && state
             .engine
             .scripts
             .has_binary_phase(&script_url, ScriptPhase::Response);
-    let has_body_work = response_body_rewrite || response_scripts || deferred_rules;
+    let has_body_work = !body_encoding_skip && (response_body_rewrite || response_scripts || deferred_rules);
     let content_length = match framing {
         Framing::Length(n) => Some(n as usize),
         _ => None,
@@ -2999,6 +3033,21 @@ where
                             ),
                         );
                     }
+                    // $done() 中止必须在写出任何响应头之前处理：正文缓冲路径
+                    // 之前只检查了 matched，脚本的 aborted 被静默忽略，客户端
+                    // 会收到一份本应被放弃的完整响应。
+                    if batch.aborted {
+                        logging::info(
+                            "mitm",
+                            format!(
+                                "#{} MITM {} {} 响应脚本 $done() 中止，关闭客户端连接",
+                                conn_id,
+                                host,
+                                http1::redact_path(&req.path)
+                            ),
+                        );
+                        return Ok(false);
+                    }
                     if batch.matched > 0 {
                         if batch.message.body_len() > limit {
                             logging::warn(
@@ -3031,7 +3080,56 @@ where
                     }
                 }
                 let changed = body_changed || script_changed;
-                let mut re_gzipped = false;
+                // 只改响应头/状态、正文一个字节都没动：保留源站原始编码、
+                // 原始组帧与尾部字段。重压会同时让 Content-Digest 和
+                // chunked trailer 失真，这里直接原样回填。
+                if changed && !body_changed && !h1_bodyless(status_out) {
+                    let mut h = headers_out.clone();
+                    let keep = framing != Framing::Eof;
+                    http1::set_header(
+                        &mut h,
+                        "Connection",
+                        if keep && req.keep_alive { "keep-alive" } else { "close" },
+                    );
+                    let reason = if status_out == head.status {
+                        head.reason.clone()
+                    } else {
+                        "OK".to_string()
+                    };
+                    let body: &[u8] = if client_head {
+                        http1::remove_header(&mut h, "Transfer-Encoding");
+                        http1::set_header(
+                            &mut h,
+                            "Content-Length",
+                            &body_out.len().to_string(),
+                        );
+                        &[]
+                    } else {
+                        &raw_body
+                    };
+                    cio.stream
+                        .write_all(&http1::serialize_response(status_out, &reason, &h, body))
+                        .await?;
+                    cio.stream.flush().await?;
+                    ctx.stats.mitm_rewritten.fetch_add(1, Ordering::Relaxed);
+                    host_stats::record(&host, host_stats::Metric::Rewritten);
+                    logging::info(
+                        "mitm",
+                        format!(
+                            "#{} MITM {} {} -> {} 仅改头，正文与组帧保持原样 {} 字节",
+                            conn_id,
+                            host,
+                            http1::redact_path(&req.path),
+                            status_out,
+                            raw_body.len()
+                        ),
+                    );
+                    if upstream_keep {
+                        lease.mark_reusable();
+                    }
+                    return Ok(keep);
+                }
+                let mut reencoded: Option<&'static str> = None;
                 let mut h = headers_out;
                 for k in ["transfer-encoding", "content-encoding", "content-length"] {
                     http1::remove_header(&mut h, k);
@@ -3045,31 +3143,83 @@ where
                         for k in ["content-length", "transfer-encoding", "content-encoding"] {
                             http1::remove_header(&mut h, k);
                         }
-                    } else {
-                        // 改写后是明文正文：上游原本是 gzip/deflate 且客户端接受 gzip 时必须重压，
-                        // 否则这次改写会把响应从压缩态变成明文，大 JSON 白涨 30–60% 流量。
-                        // 压缩在 spawn_blocking 里做，不占主循环。
-                        let upstream_compressed =
-                            enc.eq_ignore_ascii_case("gzip") || enc.eq_ignore_ascii_case("deflate");
-                        // 多行同名头必须合并成一个列表再判定：逐行 any() 会让
-                        // `gzip;q=0` 与 `*;q=0.5` 分成两行时被后一行放行。
-                        let client_gzip = http1::accepts_gzip_headers(
+                    } else if !body_out.is_empty() {
+                        // 改写后必须按客户端实际接受的编码重压（gzip 或 deflate），
+                        // 不能退回到它明确拒绝的明文。多行 Accept-Encoding 合并后判定。
+                        let client_accept = http1::merged_accept_encoding(
                             req.headers
                                 .iter()
                                 .filter(|(k, _)| k.eq_ignore_ascii_case("accept-encoding"))
                                 .map(|(_, v)| v.as_str()),
                         );
-                        if upstream_compressed && client_gzip && !body_out.is_empty() {
-                            let src = body_out.clone();
-                            let joined =
-                                tokio::task::spawn_blocking(move || http1::gzip_encode(&src)).await;
-                            if let Ok(Ok(z)) = joined {
-                                body_out = z;
-                                http1::set_header(&mut h, "Content-Encoding", "gzip");
-                                re_gzipped = true;
+                        match http1::choose_reencode(enc, client_accept.as_deref()) {
+                            Some("identity") => {}
+                            Some(target @ ("gzip" | "deflate")) => {
+                                let src = body_out.clone();
+                                let joined = tokio::task::spawn_blocking(move || {
+                                    if target == "gzip" {
+                                        http1::gzip_encode(&src)
+                                    } else {
+                                        http1::deflate_encode(&src)
+                                    }
+                                })
+                                .await;
+                                match joined {
+                                    Ok(Ok(z)) => {
+                                        body_out = z;
+                                        http1::set_header(
+                                            &mut h,
+                                            "Content-Encoding",
+                                            if target == "gzip" { "gzip" } else { "deflate" },
+                                        );
+                                        reencoded = Some(target);
+                                    }
+                                    _ => {
+                                        // 重压失败：保留源站原始压缩字节，不能把
+                                        // identity 发给明确拒绝明文的客户端。
+                                        body_out = raw_body.clone();
+                                        if !enc.is_empty() {
+                                            http1::set_header(&mut h, "Content-Encoding", enc);
+                                        }
+                                        reencoded = Some("original");
+                                    }
+                                }
+                            }
+                            _ => {
+                                // 客户端既不接受源站编码、也不接受可重压的编码，
+                                // 且拒绝 identity：保留源站原始压缩响应。
+                                body_out = raw_body.clone();
+                                if !enc.is_empty() {
+                                    http1::set_header(&mut h, "Content-Encoding", enc);
+                                }
+                                reencoded = Some("original");
                             }
                         }
-                        http1::set_header(&mut h, "Content-Length", &body_out.len().to_string());
+                        if matches!(reencoded, Some("original")) {
+                            // 回退到源站原始压缩字节：沿用原始分块，尾部字段
+                            // 仍在 raw_body 里，不能被改写成长度响应。
+                            match framing {
+                                Framing::Length(n) => {
+                                    http1::set_header(&mut h, "Content-Length", &n.to_string())
+                                }
+                                Framing::Chunked => {
+                                    http1::set_header(&mut h, "Transfer-Encoding", "chunked")
+                                }
+                                _ => http1::set_header(
+                                    &mut h,
+                                    "Content-Length",
+                                    &body_out.len().to_string(),
+                                ),
+                            }
+                        } else {
+                            http1::set_header(
+                                &mut h,
+                                "Content-Length",
+                                &body_out.len().to_string(),
+                            );
+                        }
+                    } else {
+                        http1::set_header(&mut h, "Content-Length", "0");
                     }
                     // 正文实际变了，原来的 ETag/Last-Modified 不再代表这份内容，
                     // 留着会让客户端拿旧校验值换回旧正文。
@@ -3146,7 +3296,12 @@ where
                             host,
                             http1::redact_path(&req.path),
                             status_out,
-                            if re_gzipped { "h1/gzip" } else { "h1" },
+                            match reencoded {
+                                Some("gzip") => "h1/gzip",
+                                Some("deflate") => "h1/deflate",
+                                Some("original") => "h1/保留原压缩",
+                                _ => "h1",
+                            },
                             original_len,
                             body_out.len()
                         ),

@@ -306,7 +306,20 @@ impl LoonCond {
         ctx: &LoonMatch<'_>,
         request_body_known: bool,
     ) -> Option<bool> {
+        self.matches_before_response_status(ctx, request_body_known, false)
+    }
+
+    /// 同上，但响应状态码已知时（例如 gRPC 已收到响应头、正在决定要不要
+    /// 为正文脚本整包缓冲）把状态条件按实际值判定。这样只在 POST 或
+    /// 只在 200 才命中的脚本不会被误当成「可能命中」而拖住 GET 流。
+    pub(crate) fn matches_before_response_status(
+        &self,
+        ctx: &LoonMatch<'_>,
+        request_body_known: bool,
+        status_known: bool,
+    ) -> Option<bool> {
         match self {
+            Self::StatusEq(_) | Self::StatusNe(_) if status_known => Some(self.matches_ctx(ctx)),
             Self::StatusEq(_)
             | Self::StatusNe(_)
             | Self::ResponseHeaderEq { .. }
@@ -323,7 +336,11 @@ impl LoonCond {
             Self::And(children) => {
                 let mut unknown = false;
                 for child in children {
-                    match child.matches_before_response(ctx, request_body_known) {
+                    match child.matches_before_response_status(
+                        ctx,
+                        request_body_known,
+                        status_known,
+                    ) {
                         Some(false) => return Some(false),
                         None => unknown = true,
                         Some(true) => {}
@@ -338,7 +355,11 @@ impl LoonCond {
             Self::Or(children) => {
                 let mut unknown = false;
                 for child in children {
-                    match child.matches_before_response(ctx, request_body_known) {
+                    match child.matches_before_response_status(
+                        ctx,
+                        request_body_known,
+                        status_known,
+                    ) {
                         Some(true) => return Some(true),
                         None => unknown = true,
                         Some(false) => {}
@@ -351,7 +372,7 @@ impl LoonCond {
                 }
             }
             Self::Not(child) => child
-                .matches_before_response(ctx, request_body_known)
+                .matches_before_response_status(ctx, request_body_known, status_known)
                 .map(|value| !value),
             _ => Some(self.matches_ctx(ctx)),
         }

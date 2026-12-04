@@ -1,8 +1,23 @@
-# 南门 DNS 4.5.3（内核 1.20.1，versionCode 245）
+# 南门 DNS 4.5.4（内核 1.20.2，versionCode 246）
 
-> **最新版下载**：[APK](https://github.com/nanmenyuze/nanmen/releases/download/v4.5.3/NanmenDNS-4.5.3-official.apk) · [完整源码](https://github.com/nanmenyuze/nanmen/releases/download/v4.5.3/NanmenDNS-4.5.3-source.zip) · [mapping](https://github.com/nanmenyuze/nanmen/releases/download/v4.5.3/NanmenDNS-4.5.3-mapping.zip) · [Release 说明](https://github.com/nanmenyuze/nanmen/releases/tag/v4.5.3)
+> **最新版下载**：[APK](https://github.com/nanmenyuze/nanmen/releases/download/v4.5.4/NanmenDNS-4.5.4-official.apk) · [完整源码](https://github.com/nanmenyuze/nanmen/releases/download/v4.5.4/NanmenDNS-4.5.4-source.zip) · [mapping](https://github.com/nanmenyuze/nanmen/releases/download/v4.5.4/NanmenDNS-4.5.4-mapping.zip) · [Release 说明](https://github.com/nanmenyuze/nanmen/releases/tag/v4.5.4)
 >
-> **历史版本**：[4.5.2](https://github.com/nanmenyuze/nanmen/releases/tag/v4.5.2) · [4.5.1](https://github.com/nanmenyuze/nanmen/releases/tag/v4.5.1) · [4.5](https://github.com/nanmenyuze/nanmen/releases/tag/v4.5) · [4.4.8](https://github.com/nanmenyuze/nanmen/releases/tag/v4.4.8) · [4.4.4](https://github.com/nanmenyuze/nanmen/releases/tag/v4.4.4) · [全部 Release](https://github.com/nanmenyuze/nanmen/releases)
+> **历史版本**：[4.5.3](https://github.com/nanmenyuze/nanmen/releases/tag/v4.5.3) · [4.5.2](https://github.com/nanmenyuze/nanmen/releases/tag/v4.5.2) · [4.5.1](https://github.com/nanmenyuze/nanmen/releases/tag/v4.5.1) · [4.5](https://github.com/nanmenyuze/nanmen/releases/tag/v4.5) · [4.4.8](https://github.com/nanmenyuze/nanmen/releases/tag/v4.4.8) · [全部 Release](https://github.com/nanmenyuze/nanmen/releases)
+
+> 2026-12-04 4.5.4 正式版。条件请求、gRPC 流式下发、压缩协商与尾字段 12 项实测问题：
+> ① **正文改写删掉写请求的 If-None-Match**（`mitm/mod.rs`、`h2.rs`）：缓存校验头只在 GET/HEAD 上摘除；PUT/PATCH/DELETE 上的 If-None-Match 是防覆盖前置条件，条件写不再从 412 变成 200。
+> ② **gRPC 流式头脚本设 204 后仍下发 DATA**（`mitm/h2.rs`）：执行头脚本后按最终状态码重新判定，204/205/304 走无正文结束分支，立即 END_STREAM，上游后台限时排空。
+> ③ **H1 压缩协商仍可能致 406**（`mitm/mod.rs`、`http1.rs`）：H1 复用 H2 的协商方式，只保留 gzip/deflate；客户端只接受 br/zstd 且拒绝 identity 时保留原协商并跳过改写；请求序列化不再擅自剥掉 br。
+> ④ **H2 能接收 deflate、改完却发明文**（`mitm/h2.rs`、`http1.rs`）：重编码同时支持 gzip 与 deflate，按客户端实际接受的编码发出；重压失败或无可用编码时保留源站原始压缩响应。
+> ⑤ **超限 gRPC 消息的分片方式影响后续改写**（`mitm/h2.rs`）：单条消息超过上限时按帧头声明长度流式透传，消费完整帧后恢复逐帧改写，后续小消息不再一起放弃。
+> ⑥ **确定不匹配的脚本拖住 gRPC 首条消息**（`script.rs`、`mitm/h2.rs`、`loon.rs`）：流式资格判断先按请求方法、头、正文与已到达的状态码排除确定不命中的脚本，POST-only 正文脚本不再把 GET 流切到整包缓冲。
+> ⑦ **H1 忽略响应脚本 `$done()` 的中止**（`mitm/mod.rs`）：正文缓冲路径在写出任何响应头之前处理 `aborted`，直接结束客户端连接；响应脚本结果统一为透传、改写、中止三种。
+> ⑧ **文件型请求替换把上传清空**（`mitm/mod.rs`、`h2.rs`）：`mock-request-body data-path=/file=` 在运行时按 `mock_base_dir` 读取并校验（4 MiB 上限）；读不到就保留原始上传并记日志，不再把解析阶段的空正文发给源站。
+> ⑨ **只加响应头就让正文摘要失效**（`mitm/mod.rs`、`h2.rs`）：正文未变时保留源站原始编码与字节，不重压；只有正文实际改写才移除 `Content-Digest`/`Digest` 或按最终字节重算。
+> ⑩ **H1 只改响应头就丢 chunked 尾部字段**（`mitm/mod.rs`）：正文未变时沿用原始分块组帧与 trailer，不再改成定长响应只留 `Trailer` 声明。
+> ⑪ **H2 缓冲响应改成 204 后仍发 trailers**（`mitm/h2.rs`）：无正文状态复用 `send_final`，204/304 在最终响应头处结束流，源站 trailers 不再下发。
+> ⑫ **gRPC 流改写成功后仍转发旧尾部摘要**（`mitm/h2.rs`）：累计记录是否真的改过帧；发生改写时移除失效的 `Content-Digest` 等摘要字段，保留 `grpc-status`、`grpc-message` 等业务尾字段。
+> 内核 1.20.2；Rust 534 项、集成测试 89 项全过。
 
 > 2026-12-04 4.5.3 正式版。连接池、WebSocket 与 DNS 应答 10 项实测问题：
 > ① **H1 把源站已关闭的连接当作可复用**（`mitm/pool.rs`、`mod.rs`）：池条目标记关闭状态，取出时淘汰；复用失败只对可安全重试的读请求（GET/HEAD/OPTIONS/TRACE、无正文、无 Expect）在尚未向客户端发响应前换新连接重试一次，不再回 502。

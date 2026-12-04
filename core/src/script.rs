@@ -627,6 +627,28 @@ impl ScriptEngine {
         request_body: &[u8],
         request_body_known: bool,
     ) -> bool {
+        self.response_body_possible_status(
+            url,
+            method,
+            request_headers,
+            request_body,
+            request_body_known,
+            None,
+        )
+    }
+
+    /// 同上，但响应状态码已到达（gRPC/流式在收到响应头后判断是否整包缓冲）
+    /// 时把 `$status` 条件按实际值求值，只匹配 POST 或只匹配 200 的脚本
+    /// 不会把 GET 流误切到整包缓冲。
+    pub fn response_body_possible_status(
+        &self,
+        url: &str,
+        method: &str,
+        request_headers: &[(String, String)],
+        request_body: &[u8],
+        request_body_known: bool,
+        status: Option<u16>,
+    ) -> bool {
         self.hits(url, ScriptPhase::Response).iter().any(|rule| {
             let needs = rule.requires_body
                 || rule.binary_body_mode
@@ -645,16 +667,18 @@ impl ScriptEngine {
             let ctx = crate::mitm::loon::LoonMatch {
                 url,
                 method,
+                status: status.unwrap_or(0),
                 request_headers,
                 request_body,
                 arguments: &args,
                 ..Default::default()
             };
-            // 响应还没到：三值求值，请求侧条件按实际值，响应侧条件未知。
+            // 三值求值：请求侧条件按实际值；响应状态已知时按实际值，
+            // 其余响应侧条件（响应头/响应正文）未知。
             // 只有「确定不命中」才算排除——`method == POST && $status == 200`
             // 在 GET 上应直接排除，而不是因为引用了状态码就被当成可能命中。
             !matches!(
-                cond.matches_before_response(&ctx, request_body_known),
+                cond.matches_before_response_status(&ctx, request_body_known, status.is_some()),
                 Some(false)
             )
         })
@@ -3515,6 +3539,59 @@ mod cache_precheck_tests {
             &[],
             &[],
             false,
+        ));
+    }
+
+    /// 状态码已知时，只匹配别的状态的正文脚本要被排除：
+    /// gRPC 流已经收到 200 响应头，不该因为一条 `$status == 500` 的脚本整包缓冲。
+    #[test]
+    fn known_status_excludes_mismatched_body_script() {
+        let engine = engine("${status} == 500");
+        assert!(!engine.response_body_possible_status(
+            "https://api.example.com/v1",
+            "GET",
+            &[],
+            &[],
+            false,
+            Some(200),
+        ));
+        assert!(engine.response_body_possible_status(
+            "https://api.example.com/v1",
+            "GET",
+            &[],
+            &[],
+            false,
+            Some(500),
+        ));
+        // 状态未知时仍按「可能命中」处理，不影响请求侧摘缓存校验的判断。
+        assert!(engine.response_body_possible(
+            "https://api.example.com/v1",
+            "GET",
+            &[],
+            &[],
+            false,
+        ));
+    }
+
+    /// 只匹配 POST 的正文脚本不能拖住 GET 流。
+    #[test]
+    fn post_only_body_script_does_not_hold_get_stream() {
+        let engine = engine("${method} == POST");
+        assert!(!engine.response_body_possible_status(
+            "https://api.example.com/v1",
+            "GET",
+            &[],
+            &[],
+            false,
+            Some(200),
+        ));
+        assert!(engine.response_body_possible_status(
+            "https://api.example.com/v1",
+            "POST",
+            &[],
+            &[],
+            false,
+            Some(200),
         ));
     }
 

@@ -454,14 +454,11 @@ async fn read_line<S: AsyncRead + Unpin>(io: &mut Buffered<S>, limit: usize) -> 
 pub fn serialize_request(req: &Request) -> Vec<u8> {
     let mut out = Vec::with_capacity(256 + req.body.len());
     out.extend_from_slice(format!("{} {} HTTP/1.1\r\n", req.method, req.path).as_bytes());
+    // Accept-Encoding 不在这里改：需要改写正文时由 forward 显式协商
+    // （无交集则保留原值并跳过改写）；不需要改写时更必须原样透传，
+    // 否则只接受 br 的客户端会收到它明确拒绝的 identity。
     for (k, v) in &req.headers {
-        if k.eq_ignore_ascii_case("accept-encoding") {
-            out.extend_from_slice(
-                format!("{}: {}\r\n", k, strip_unsupported_accept_encoding(v)).as_bytes(),
-            );
-        } else {
-            out.extend_from_slice(format!("{}: {}\r\n", k, v).as_bytes());
-        }
+        out.extend_from_slice(format!("{}: {}\r\n", k, v).as_bytes());
     }
     out.extend_from_slice(b"\r\n");
     out.extend_from_slice(&req.body);
@@ -472,14 +469,11 @@ pub fn serialize_request(req: &Request) -> Vec<u8> {
 pub fn serialize_request_head(req: &RequestHead) -> Vec<u8> {
     let mut out = Vec::with_capacity(256);
     out.extend_from_slice(format!("{} {} HTTP/1.1\r\n", req.method, req.path).as_bytes());
+    // Accept-Encoding 不在这里改：需要改写正文时由 forward 显式协商
+    // （无交集则保留原值并跳过改写）；不需要改写时更必须原样透传，
+    // 否则只接受 br 的客户端会收到它明确拒绝的 identity。
     for (k, v) in &req.headers {
-        if k.eq_ignore_ascii_case("accept-encoding") {
-            out.extend_from_slice(
-                format!("{}: {}\r\n", k, strip_unsupported_accept_encoding(v)).as_bytes(),
-            );
-        } else {
-            out.extend_from_slice(format!("{}: {}\r\n", k, v).as_bytes());
-        }
+        out.extend_from_slice(format!("{}: {}\r\n", k, v).as_bytes());
     }
     out.extend_from_slice(b"\r\n");
     out
@@ -923,6 +917,121 @@ pub fn gzip_encode(body: &[u8]) -> io::Result<Vec<u8>> {
     e.finish()
 }
 
+/// 按 HTTP `deflate` 语义（zlib 包装）重压。客户端只声明 deflate 且
+/// `identity;q=0` 时，改写后的正文必须仍以 deflate 发出，不能退回明文。
+pub fn deflate_encode(body: &[u8]) -> io::Result<Vec<u8>> {
+    use std::io::Write;
+    let mut e = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+    e.write_all(body)?;
+    e.finish()
+}
+
+/// 正文改写时是否要摘掉 If-None-Match/If-Modified-Since。
+/// 只对读请求成立：写请求上的 If-None-Match 是防覆盖前置条件
+/// （RFC 9110 §13.1.2），摘掉会把 412 变成 200 的无条件覆盖。
+pub fn strip_cache_validators(method: &str, has_body_rewrite: bool) -> bool {
+    has_body_rewrite && matches!(method.to_ascii_uppercase().as_str(), "GET" | "HEAD")
+}
+
+/// 多行 `Accept-Encoding` 合并成一个列表；没有声明时返回 None。
+pub fn merged_accept_encoding<'a, I>(values: I) -> Option<String>
+where
+    I: Iterator<Item = &'a str>,
+{
+    let mut merged = String::new();
+    for value in values {
+        if !merged.is_empty() {
+            merged.push(',');
+        }
+        merged.push_str(value);
+    }
+    if merged.trim().is_empty() {
+        None
+    } else {
+        Some(merged)
+    }
+}
+
+/// 某个具体编码是否被客户端接受。显式 `name;q=0` 优先于 `*`。
+pub fn accepts_encoding_value(value: &str, name: &str) -> bool {
+    let mut explicit: Option<bool> = None;
+    let mut wildcard = false;
+    for coding in value.split(',') {
+        let mut fields = coding.split(';');
+        let listed = fields.next().unwrap_or("").trim();
+        let allowed = fields
+            .filter_map(|field| field.split_once('='))
+            .find(|(key, _)| key.trim().eq_ignore_ascii_case("q"))
+            .map(|(_, quality)| {
+                quality
+                    .trim()
+                    .parse::<f32>()
+                    .is_ok_and(|q| q > 0.0 && q <= 1.0)
+            })
+            .unwrap_or(true);
+        if listed.eq_ignore_ascii_case(name) {
+            explicit = Some(explicit.unwrap_or(true) && allowed);
+        } else if listed == "*" && allowed {
+            wildcard = true;
+        }
+    }
+    explicit.unwrap_or(wildcard)
+}
+
+/// identity（不压缩）是否可接受：只有显式 `identity;q=0`，或
+/// `*;q=0` 且没有单独列出 identity 时才拒绝（RFC 9110 §12.5.3）。
+pub fn identity_acceptable(value: &str) -> bool {
+    let mut identity: Option<bool> = None;
+    let mut wildcard_zero = false;
+    for coding in value.split(',') {
+        let mut fields = coding.split(';');
+        let listed = fields.next().unwrap_or("").trim();
+        let q = fields
+            .filter_map(|field| field.split_once('='))
+            .find(|(key, _)| key.trim().eq_ignore_ascii_case("q"))
+            .and_then(|(_, quality)| quality.trim().parse::<f32>().ok())
+            .unwrap_or(1.0);
+        if listed.eq_ignore_ascii_case("identity") {
+            identity = Some(identity.unwrap_or(true) && q > 0.0);
+        } else if listed == "*" && q <= 0.0 {
+            wildcard_zero = true;
+        }
+    }
+    identity.unwrap_or(!wildcard_zero)
+}
+
+/// 改写后的正文该用哪种编码回给客户端。
+/// 优先保持源站原编码（客户端也接受时），否则在客户端接受且内核能重压的
+/// gzip/deflate 里选；都不行再看 identity 是否可接受。返回 None 表示
+/// 无法在不违反协商的前提下重压，调用方应保留源站原始压缩响应。
+pub fn choose_reencode(upstream_encoding: &str, accept: Option<&str>) -> Option<&'static str> {
+    let enc = upstream_encoding.trim().to_ascii_lowercase();
+    let accept = accept.unwrap_or("");
+    let upstream = match enc.as_str() {
+        "gzip" => Some("gzip"),
+        "deflate" => Some("deflate"),
+        "" | "identity" => None,
+        _ => return Some("identity").filter(|_| identity_acceptable(accept)),
+    };
+    if let Some(upstream) = upstream {
+        if accepts_encoding_value(accept, upstream) {
+            return Some(upstream);
+        }
+        if accepts_encoding_value(accept, "gzip") {
+            return Some("gzip");
+        }
+        if accepts_encoding_value(accept, "deflate") {
+            return Some("deflate");
+        }
+        if identity_acceptable(accept) {
+            return Some("identity");
+        }
+        return None;
+    }
+    // 源站本来就没压缩：保持明文，不额外压缩（改压缩态会改变客户端看到的字节）。
+    Some("identity")
+}
+
 pub fn serialize_response(status: u16, reason: &str, headers: &Headers, body: &[u8]) -> Vec<u8> {
     // 兜底：204/205/304 不得带正文。即使某个分支漏了状态码判断，
     // 这里也不会把正文和长度头写出去（RFC 9110 §8.6 / §15.3.5）。
@@ -1148,6 +1257,47 @@ mod tests {
             strip_unsupported_accept_encoding("gzip, identity"),
             "gzip, identity"
         );
+    }
+
+    #[test]
+    fn reencode_follows_client_accept_encoding() {
+        // 客户端只接受 deflate、明确拒绝 identity：源站 gzip 也要改压成 deflate。
+        assert_eq!(
+            choose_reencode("gzip", Some("deflate, identity;q=0")),
+            Some("deflate")
+        );
+        // 客户端同时接受 gzip/deflate：保持源站编码，避免无谓重压。
+        assert_eq!(
+            choose_reencode("deflate", Some("gzip, deflate")),
+            Some("deflate")
+        );
+        // 只接受 br 且拒绝 identity：没有可重压的编码，保留源站原始压缩响应。
+        assert_eq!(choose_reencode("gzip", Some("br, identity;q=0")), None);
+        // 只接受 br 但没说拒绝 identity：可以退回明文。
+        assert_eq!(choose_reencode("gzip", Some("br")), Some("identity"));
+        // 源站本来就未压缩：保持明文。
+        assert_eq!(choose_reencode("", Some("gzip")), Some("identity"));
+    }
+
+    #[test]
+    fn deflate_reencode_roundtrips() {
+        let compressed = deflate_encode(b"hello deflate").unwrap();
+        assert_eq!(
+            decode_content_limited(&compressed, "deflate", 1024).unwrap(),
+            b"hello deflate"
+        );
+    }
+
+    #[test]
+    fn cache_validators_only_stripped_for_reads() {
+        assert!(strip_cache_validators("GET", true));
+        assert!(strip_cache_validators("head", true));
+        // 写请求的前置条件必须保留：If-None-Match 在 PUT 上是防覆盖。
+        assert!(!strip_cache_validators("PUT", true));
+        assert!(!strip_cache_validators("POST", true));
+        assert!(!strip_cache_validators("DELETE", true));
+        // 不改正文时读请求也保持源站缓存协商。
+        assert!(!strip_cache_validators("GET", false));
     }
 
     #[test]
