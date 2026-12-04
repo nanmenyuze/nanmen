@@ -84,6 +84,27 @@ class SubscriptionRoutingTest {
     }
 
     @Test
+    fun anotherSubscriptionsAliasNeverChangesAManualGroupsSelection() {
+        val manualGroup = ProxyGroup("手动", members = listOf("A", "B"))
+        val ownedGroup = ProxyGroup("订阅组", members = listOf("X", "Y"), subscriptionSource = source)
+        val refreshed = Actions.mergeSubscriptionRouting(
+            current = AppConfig(
+                proxyGroups = listOf(manualGroup, ownedGroup),
+                groupSelections = mapOf(manualGroup.name to "A", ownedGroup.name to "X"),
+            ),
+            source = source,
+            // 另一个订阅把 A 去重/改名成了 B；只应作用在它自己的组，不能改手动组。
+            nodeAliases = mapOf("A" to "B", "X" to "Y"),
+            groups = listOf(ProxyGroup("订阅组", members = listOf("X", "Y"))),
+            rules = emptyList(),
+            finalPolicy = null,
+            replaceRouting = true,
+        )
+        assertEquals("A", refreshed.groupSelections[manualGroup.name])
+        assertEquals("Y", refreshed.groupSelections[ownedGroup.name])
+    }
+
+    @Test
     fun legacyItemsWithUncertainOwnershipSurviveRefresh() {
         val legacyGroup = oldGroup.copy(subscriptionSource = "")
         val legacyRule = oldRule.copy(subscriptionSource = "")

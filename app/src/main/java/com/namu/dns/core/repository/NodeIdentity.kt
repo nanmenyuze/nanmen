@@ -53,6 +53,9 @@ object NodeIdentity {
             "rsid" to node.realityShortId?.trim().orEmpty(),
             "fp" to node.clientFingerprint?.trim().orEmpty(),
             "mtu" to (node.mtu?.toString() ?: ""),
+            // UDP 是能力差异，不是显示属性：udp=false 与 true/null 不能共用 nodeId，
+            // 否则刷新后一条没有 UDP 的线路会继承另一条的永久身份。
+            "udp" to (node.udp != false).toString(),
             "psk" to node.presharedKey?.trim().orEmpty(),
             "allowed" to node.allowedIps?.trim().orEmpty(),
             "hop" to node.portHop?.trim().orEmpty(),

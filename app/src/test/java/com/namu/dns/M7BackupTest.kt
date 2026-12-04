@@ -1,10 +1,13 @@
 package com.namu.dns
 
+import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Test
+import java.io.InputStream
 
 class M7BackupTest {
     private fun sampleConfig() = AppConfig(
@@ -23,6 +26,7 @@ class M7BackupTest {
         moduleFiles: Map<String, String> = emptyMap(),
         scriptFiles: Map<String, String> = emptyMap(),
         ruleSetFiles: Map<String, String> = emptyMap(),
+        presets: String? = null,
     ): String = JSONObject().apply {
         put("schema", schema)
         put("appVersion", "2.3.7")
@@ -33,6 +37,7 @@ class M7BackupTest {
         put("moduleFiles", JSONObject().apply { moduleFiles.forEach { (k, v) -> put(k, v) } })
         put("scriptFiles", JSONObject().apply { scriptFiles.forEach { (k, v) -> put(k, v) } })
         put("ruleSetFiles", JSONObject().apply { ruleSetFiles.forEach { (k, v) -> put(k, v) } })
+        presets?.let { put("presets", JSONArray(it)) }
     }.toString()
 
     @Test
@@ -93,6 +98,40 @@ class M7BackupTest {
             fail("坏 JSON 应被拒绝")
         } catch (e: IllegalArgumentException) {
             assertTrue(e.message!!.contains("broken.conf"))
+        }
+    }
+
+    @Test
+    fun `old backup without presets field keeps local presets on restore`() {
+        val info = M7Backup.inspect(backup())
+        assertFalse(info.presetsPresent)
+    }
+
+    @Test
+    fun `new backup with empty presets array is explicit and clears presets`() {
+        val info = M7Backup.inspect(backup(presets = "[]"))
+        assertTrue(info.presetsPresent)
+        assertTrue(info.presets.isEmpty())
+    }
+
+    @Test
+    fun `backup read stops as soon as the shared limit is exceeded`() {
+        val oversized = object : InputStream() {
+            var left = 32 * 1024 * 1024 + 1
+            override fun read(): Int = if (left-- > 0) 'a'.code else -1
+            override fun read(b: ByteArray, off: Int, len: Int): Int {
+                if (left <= 0) return -1
+                val n = minOf(len, left)
+                java.util.Arrays.fill(b, off, off + n, 'a'.code.toByte())
+                left -= n
+                return n
+            }
+        }
+        try {
+            M7Backup.read(oversized)
+            fail("超过 32 MiB 的备份流应被拒绝")
+        } catch (e: IllegalArgumentException) {
+            assertTrue(e.message!!.contains("32 MiB"))
         }
     }
 }

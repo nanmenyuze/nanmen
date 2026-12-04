@@ -493,26 +493,28 @@ class NamuVpnService : VpnService() {
                 val pfd = applied.pfd
                 uncommitted = pfd
                 val tBuild0 = android.os.SystemClock.elapsedRealtime()
-                val candidate = ConfigStore.buildNative(this, cfg, attempt.profileName)
-                val json = if (applied.spec.mtu == tunnelSpec(cfg).mtu) candidate
-                    else JSONObject(candidate).put("mtu", applied.spec.mtu).toString()
-                // 回滚必须绑定「当时的规则内容」：只存路径时，规则文件被新版覆盖后
-                // 重放旧 JSON 实际加载的是新规则。
-                val rollbackJson = ConfigStore.freezeRollbackRules(this, json)
-                if (rollbackJson == null) {
-                    startFailed(myGen, attempt.revision, "规则快照写入失败，已中止连接（请检查存储空间）")
-                    return@Thread
+                // 候选配置生成失败也要走下面的「上次成功快照」分支；不能在这里直接
+                // startFailed 返回，否则一份写坏的当前配置会把可用回滚点一起跳过。
+                val candidate = runCatching {
+                    ConfigStore.buildNative(this, cfg, attempt.profileName)
+                }.getOrNull()
+                val json = candidate?.let {
+                    if (applied.spec.mtu == tunnelSpec(cfg).mtu) it
+                    else JSONObject(it).put("mtu", applied.spec.mtu).toString()
                 }
+                // 回滚必须绑定「当时的规则内容」：只存路径时，规则文件被新版覆盖后
+                // 重放旧 JSON 实际加载的是新规则。快照写失败仍可尝试旧快照。
+                val rollbackJson = json?.let { ConfigStore.freezeRollbackRules(this, it) }
                 val tBuild1 = android.os.SystemClock.elapsedRealtime()
 
                 // 冷启动恢复：先按用户当前配置起（上面已经试过），起不来才回退到
                 // 同一方案上次成功落盘的配置。顺序不能反——先回退等于新配置永不生效。
-                var liveJson = rollbackJson
+                var liveJson: String? = rollbackJson
                 var rolledBackAtBoot = false
                 val ok = synchronized(nativeLock) {
                     // 内核加载的就是这次冻结的内容：实际生效规则 == 回滚快照。
                     if (!isCurrent(myGen)) return@synchronized false
-                    var started = startNative(pfd, rollbackJson)
+                    var started = liveJson?.let { startNative(pfd, it) } ?: false
                     if (!started) {
                         val snapshot = ConfigStore.loadRollbackSnapshot(
                             this@NamuVpnService,
@@ -539,13 +541,14 @@ class NamuVpnService : VpnService() {
                         }
                     }
                     if (!started) return@synchronized false
+                    val commitJson = liveJson ?: return@synchronized false
                     synchronized(lifecycleLock) commit@{
                         if (!isCurrent(myGen)) return@commit false
                         tun = pfd
                         uncommitted = null
                         activeTunnel = applied.spec
-                        ConfigStore.commitRollback(this, liveJson, attempt.profileName)
-                        lastGoodJson = liveJson
+                        ConfigStore.commitRollback(this, commitJson, attempt.profileName)
+                        lastGoodJson = commitJson
                         running = true
                         starting = false
                         if (rolledBackAtBoot) {
@@ -555,7 +558,7 @@ class NamuVpnService : VpnService() {
                             attempt.revision,
                             true,
                             if (rolledBackAtBoot) "已回退到上次成功配置" else "连接成功",
-                            json,
+                            json ?: commitJson,
                         )
                         alive = true
                         rebuildRetried = false
@@ -572,7 +575,7 @@ class NamuVpnService : VpnService() {
                 android.util.Log.i(
                     "NamuStart",
                     "TUN=${tBuild0 - startedAt}ms buildNative=${tBuild1 - tBuild0}ms " +
-                        "json=${json.length / 1024}KB nativeStart=${tNative1 - tBuild1}ms " +
+                        "json=${(json?.length ?: lastGoodJson?.length ?: 0) / 1024}KB nativeStart=${tNative1 - tBuild1}ms " +
                         "total=${tNative1 - startedAt}ms",
                 )
                 if (!ok) {

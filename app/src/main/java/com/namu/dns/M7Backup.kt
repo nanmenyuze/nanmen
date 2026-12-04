@@ -1,8 +1,12 @@
 package com.namu.dns
 
 import android.content.Context
+import android.net.Uri
 import com.namu.dns.core.config.ConfigFile
+import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.InputStream
+import java.security.MessageDigest
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
@@ -35,6 +39,8 @@ object M7Backup {
         val modules: List<ModuleSource> = emptyList(),
         /** 3.9.0：规则方案（只含开关与分流四项，无敏感内容）。 */
         val presets: List<PresetStore.Preset> = emptyList(),
+        /** 新备份即使 presets 为空数组也明确带字段；旧备份缺字段才保留本机方案。 */
+        val presetsPresent: Boolean = false,
         /**
          * 全局规则状态（模块/规则集源/本地规则/本地拦截/本地重写/额外 MITM/作用域/脚本参数）。
          * 旧备份没有该段时为 null，恢复走兼容路径只合并 modules，避免清空本机资产。
@@ -56,7 +62,7 @@ object M7Backup {
         val cfg = App.container.settings.current()
         val active = ConfigFileStore.sanitize(ConfigFileStore.activeName(context))
         val text = ConfigFileStore.exportText(context, active) ?: ConfigFile.fromAppConfig(cfg).toJson()
-        return JSONObject().apply {
+        val raw = JSONObject().apply {
             put("schema", SCHEMA)
             put("createdAt", System.currentTimeMillis())
             put("appVersion", BuildConfig.VERSION_NAME)
@@ -81,6 +87,32 @@ object M7Backup {
             put("ruleState", GlobalRuleStore.state.toJson())
             put("presets", JSONArray().apply { PresetStore.state.forEach { put(it.toJson()) } })
         }.toString(2)
+        // 导出与恢复共用同一个上限：不能生成一份自己恢复不了的备份。
+        require(raw.toByteArray(Charsets.UTF_8).size <= MAX_BYTES) {
+            "备份超过 ${MAX_BYTES / 1024 / 1024} MiB，请减少模块/规则集正文后重试"
+        }
+        return raw
+    }
+
+    /** 文件选择器入口：边读边限长，不能先读完 36 MiB 再检查。 */
+    fun read(context: Context, uri: Uri): String {
+        val input = context.contentResolver.openInputStream(uri)
+            ?: throw IllegalArgumentException("无法读取备份文件")
+        return input.use(::read)
+    }
+
+    fun read(input: InputStream): String {
+        val out = ByteArrayOutputStream()
+        val buf = ByteArray(64 * 1024)
+        var total = 0
+        while (true) {
+            val n = input.read(buf)
+            if (n < 0) break
+            total += n
+            require(total <= MAX_BYTES) { "备份文件超过 ${MAX_BYTES / 1024 / 1024} MiB" }
+            out.write(buf, 0, n)
+        }
+        return out.toString("UTF-8")
     }
 
     private val MODULE_FILE_RE = Regex("""module_[a-z0-9_-]{1,40}\.sgmodule""")
@@ -152,6 +184,7 @@ object M7Backup {
             }
         }
         val requestedActive = root.optString("activeConfig", ConfigFileStore.DEFAULT_NAME)
+        val presetsArr = root.optJSONArray("presets")
         return BackupInfo(
             appVersion = root.optString("appVersion", "?"),
             activeConfig = ConfigFileStore.sanitize(requestedActive),
@@ -169,10 +202,11 @@ object M7Backup {
             ruleState = root.optJSONObject("ruleState")?.let {
                 runCatching { GlobalRuleStore.State.fromJson(it) }.getOrNull()
             },
-            presets = root.optJSONArray("presets")?.let { arr ->
+            presets = presetsArr?.let { arr ->
                 List(arr.length()) { i -> arr.optJSONObject(i)?.let { PresetStore.Preset.fromJson(it) } }
                     .filterNotNull()
             } ?: emptyList(),
+            presetsPresent = root.has("presets"),
         )
     }
 
@@ -190,12 +224,14 @@ object M7Backup {
             ?: info.files.values.firstOrNull()
         if (info.files.size > 1) warnings += "备份含 ${info.files.size} 份配置，只恢复当前一份，其余忽略"
         if (sourceText == null) warnings += "备份未包含配置正文，按 app 配置重建当前文件"
-        // 两阶段恢复：先把所有资产写进 staging 并逐字节校验，全部成功后再原子切换。
-        // 旧写法逐个写目标，磁盘空间不足等中途失败会留下新旧混合的模块/脚本/规则集。
-        val staging = File(context.filesDir, STAGING_DIR)
-        staging.deleteRecursively()
+        // 先处理上次崩溃/回滚失败留下的事务；旧文件没有确认还原前不能开始新恢复，
+        // 否则新的暂存/备份会覆盖掉唯一一份旧副本。
+        recoverPending(context)
+        val tx = newTransaction(context)
+        val staging = File(tx, STAGING_SUBDIR)
         check(staging.mkdirs() || staging.isDirectory) { "创建恢复暂存目录失败" }
         val staged = mutableListOf<String>()
+        writeJournal(tx, PHASE_PREPARED, emptyList())
         try {
             info.moduleFiles.forEach { (name, text) ->
                 stage(staging, "$MODULES_DIR/$name", text)
@@ -209,23 +245,29 @@ object M7Backup {
                 stage(staging, name, text)
                 staged += name
             }
-            commitStaging(context, staging, staged)
-        } catch (t: Throwable) {
+            commitStaging(context, tx, staged)
             staging.deleteRecursively()
+        } catch (t: Throwable) {
+            // commitStaging 自己会尝试回滚；只有旧文件确认还原/事务确实未开始时
+            // 才能删事务目录，否则必须留给下次启动继续恢复。
+            val entries = readJournal(tx)?.entries.orEmpty()
+            val safe = entries.isEmpty() || rollbackAssets(context, tx, entries)
+            if (safe) tx.deleteRecursively()
             throw t
         }
-        staging.deleteRecursively()
         // 资产已经切换到位。从这里到最后一步（模块重建）都算同一次事务：
         // 旧资产备份必须等全部状态（.conf / 节点库 / 全局规则 / 方案 / 模块重建）
-        // 都写入成功才能删。旧写法在写完 .conf 就删备份，后面节点库/全局规则写失败
-        // 就无法回滚，留下「模块是新的、节点/规则还是旧的」半套数据。
-        val backupDir = File(context.filesDir, BACKUP_DIR)
+        // 都写入成功才能删。
+        val journal = readJournal(tx)
+        val entries = journal?.entries.orEmpty()
+        val backupDir = File(tx, BACKUP_SUBDIR)
         val hadConf = ConfigFileStore.exists(context, active)
         val oldConf = if (hadConf) ConfigFileStore.exportText(context, active) else null
         val oldSettings = App.container.settings.current()
         val oldActive = App.container.settings.activeConfigName()
         val oldRuleState = GlobalRuleStore.state
         val oldPresets = PresetStore.state
+        val oldActivePresetId = PresetStore.activeId
         val backupNodes = info.profileNodes[backupActive] ?: info.profileNodes.values.firstOrNull().orEmpty()
         val mergedNodes = (backupNodes + info.config.nodes).distinctBy { it.name }
         val restored = info.config.copy(nodes = mergedNodes)
@@ -240,18 +282,22 @@ object M7Backup {
             // 全局规则状态：新备份整段替换（含规则集源与本地规则）；旧备份只合并模块清单。
             val incoming = info.ruleState
             if (incoming != null) {
-                GlobalRuleStore.update(context) { incoming }
+                check(GlobalRuleStore.update(context) { incoming }) { "全局规则写入失败" }
             } else if (info.modules.isNotEmpty()) {
-                GlobalRuleStore.update(context) { it.copy(modules = info.modules) }
+                check(GlobalRuleStore.update(context) { it.copy(modules = info.modules) }) {
+                    "全局模块清单写入失败"
+                }
             }
-            // 3.9.0：旧备份没有 presets 段，保留本机现有方案；有则整体替换。
-            if (info.presets.isNotEmpty()) {
-                PresetStore.update(context) { info.presets }
+            // 新备份明确带 presets（哪怕 []）就整体替换；旧备份缺字段才保留本机方案。
+            if (info.presetsPresent) {
+                check(PresetStore.update(context) { info.presets }) { "方案写入失败" }
+                val stillValid = PresetStore.activeId?.takeIf { id -> info.presets.any { it.id == id } }
+                check(PresetStore.setActive(context, stillValid)) { "活动方案状态写入失败" }
             }
             check(ConfigStore.rebuildModules(context, restored)) { "模块聚合写入失败" }
         } catch (t: Throwable) {
             // 回滚顺序：资产 → .conf → 持久状态。每一步都看结果，不做「失败也照删」。
-            val assetsOk = rollbackAssets(context, staged)
+            val assetsOk = rollbackAssets(context, tx, entries)
             val confOk = rollbackConf(context, active, hadConf, oldConf)
             val stateFailures = mutableListOf<String>()
             runCatching {
@@ -262,9 +308,12 @@ object M7Backup {
                 .onFailure { stateFailures += "全局规则" }
             runCatching { PresetStore.update(context) { oldPresets } }
                 .onFailure { stateFailures += "方案" }
+            if (!runCatching { PresetStore.setActive(context, oldActivePresetId) }.getOrDefault(false)) {
+                stateFailures += "活动方案"
+            }
             val clean = assetsOk && confOk && stateFailures.isEmpty()
             // 回滚不干净时绝不能删备份：那里是唯一的旧资产副本。
-            if (clean) backupDir.deleteRecursively()
+            if (clean) tx.deleteRecursively() else writeJournal(tx, PHASE_ROLLBACK_FAILED, entries)
             val note = buildString {
                 append("恢复失败，已回滚：${t.message ?: "未知错误"}")
                 if (!assetsOk) append("；部分模块/脚本/规则集回滚失败，旧文件保留在 ${backupDir.absolutePath}")
@@ -273,7 +322,10 @@ object M7Backup {
             }
             throw IllegalStateException(note, t)
         }
-        backupDir.deleteRecursively()
+        // 只有 done 事务记录落盘后才算恢复成功；记录失败就保留事务，让下次启动
+        // 按 assets 阶段回滚，不能出现「已经报成功、重启又回滚」的窗口。
+        writeJournal(tx, PHASE_DONE, entries)
+        tx.deleteRecursively()
         val enabledModules = GlobalRuleStore.orderedModules().filter { it.enabled }
         val liveModules = enabledModules.count {
             ConfigStore.moduleFile(context, it.id).let { f -> f.exists() && f.length() > 0L }
@@ -319,16 +371,22 @@ object M7Backup {
      * 任一 rename 失败则按 backup 全量回滚，保证「要么全换、要么保持原样」。
      * rename 同分区不占新空间，因此这一步几乎不会因磁盘不足而失败。
      */
-    private fun commitStaging(context: Context, staging: File, rels: List<String>) {
+    private fun commitStaging(context: Context, tx: File, rels: List<String>) {
         val root = context.filesDir
-        val backup = File(root, BACKUP_DIR)
-        backup.deleteRecursively()
+        val backup = File(tx, BACKUP_SUBDIR)
         check(backup.mkdirs() || backup.isDirectory) { "创建恢复备份目录失败" }
+        val entries = rels.map { rel ->
+            val dst = File(root, rel)
+            val existed = dst.isFile
+            TxEntry(rel, existed, if (existed) sha256(dst) else "")
+        }
+        writeJournal(tx, PHASE_COMMITTING, entries)
         // target -> 原文件备份（无原文件时为 null）
         val committed = mutableListOf<Pair<File, File?>>()
         try {
-            for (rel in rels) {
-                val src = File(staging, rel)
+            for (entry in entries) {
+                val rel = entry.rel
+                val src = File(File(tx, STAGING_SUBDIR), rel)
                 check(src.isFile) { "暂存文件缺失 $rel" }
                 val dst = File(root, rel)
                 dst.parentFile?.mkdirs()
@@ -355,25 +413,28 @@ object M7Backup {
             }
             throw t
         }
+        writeJournal(tx, PHASE_ASSETS, entries)
     }
 
     /**
-     * 资产回滚：按 backup 目录把每个 rel 还原。
-     * backup 里有旧文件的换回去，原本不存在（backup 里没有）的直接删掉。
-     * 每一步都检查结果并返回是否全部还原成功——调用方据此决定能否删除备份目录。
+     * 资产回滚：按事务 journal 的 rels 把每个目标还原。
+     * backup 里有旧文件的换回去；原本不存在就删掉；已经还原过的用旧哈希确认。
      */
-    private fun rollbackAssets(context: Context, rels: List<String>): Boolean {
+    private fun rollbackAssets(context: Context, tx: File, entries: List<TxEntry>): Boolean {
         val root = context.filesDir
-        val backup = File(root, BACKUP_DIR)
+        val backup = File(tx, BACKUP_SUBDIR)
         var ok = true
-        for (rel in rels) {
-            val dst = File(root, rel)
-            val old = File(backup, rel)
+        for (entry in entries) {
+            val dst = File(root, entry.rel)
+            val old = File(backup, entry.rel)
             val step = runCatching {
                 if (old.isFile) {
                     if (dst.exists() && !dst.delete()) return@runCatching false
                     normalDir(dst.parentFile)
-                    old.renameTo(dst)
+                    old.renameTo(dst) && (entry.sha256.isBlank() || sha256(dst) == entry.sha256)
+                } else if (entry.existed) {
+                    // 上次回滚已经把它换回去了（backup 里的副本已被移走）。
+                    dst.isFile && sha256(dst) == entry.sha256
                 } else {
                     !dst.exists() || dst.delete()
                 }
@@ -382,6 +443,114 @@ object M7Backup {
         }
         return ok
     }
+
+    /** 启动/重试前处理未完成事务；旧文件未确认还原时抛错，绝不删唯一副本。 */
+    fun recoverPending(context: Context) {
+        val root = File(context.filesDir, TX_ROOT)
+        val dirs = root.listFiles()?.filter { it.isDirectory }?.sortedBy { it.name }.orEmpty()
+        for (tx in dirs) {
+            val journal = readJournal(tx)
+            if (journal == null) {
+                val hasBackup = File(tx, BACKUP_SUBDIR).walkTopDown().any { it.isFile }
+                if (hasBackup) {
+                    throw IllegalStateException("上次恢复缺少事务记录，旧文件保留在 ${tx.absolutePath}")
+                }
+                tx.deleteRecursively()
+                continue
+            }
+            if (journal.phase == PHASE_PREPARED || journal.phase == PHASE_DONE) {
+                tx.deleteRecursively()
+                continue
+            }
+            if (!rollbackAssets(context, tx, journal.entries)) {
+                throw IllegalStateException("上次恢复未完成，旧文件尚未还原：${tx.absolutePath}")
+            }
+            tx.deleteRecursively()
+        }
+        recoverLegacy(context)
+    }
+
+    /** 兼容 4.5.9 及更早版本的固定 .restore-staging/.restore-backup。 */
+    private fun recoverLegacy(context: Context) {
+        val root = context.filesDir
+        val backup = File(root, LEGACY_BACKUP_DIR)
+        val staging = File(root, LEGACY_STAGING_DIR)
+        if (!backup.isDirectory) {
+            staging.deleteRecursively()
+            return
+        }
+        val stagingRels = staging.walkTopDown().filter { it.isFile }
+            .map { it.relativeTo(staging).path }.toList()
+        var ok = true
+        // staging 里存在、backup 里不存在的 rel：只有目标内容仍等于暂存内容才删，
+        // 证明它是上次恢复新建的，不是用户原有文件。
+        for (rel in stagingRels) {
+            if (File(backup, rel).exists()) continue
+            val dst = File(root, rel)
+            val src = File(staging, rel)
+            if (dst.isFile && src.isFile && runCatching { dst.readText() == src.readText() }.getOrDefault(false)) {
+                if (!dst.delete()) ok = false
+            }
+        }
+        backup.walkTopDown().filter { it.isFile }.forEach { old ->
+            val rel = old.relativeTo(backup).path
+            val dst = File(root, rel)
+            val step = runCatching {
+                if (dst.exists() && !dst.delete()) return@runCatching false
+                normalDir(dst.parentFile)
+                old.renameTo(dst)
+            }.getOrDefault(false)
+            if (!step) ok = false
+        }
+        if (!ok) throw IllegalStateException("旧版恢复备份未能全部还原：${backup.absolutePath}")
+        backup.deleteRecursively()
+        staging.deleteRecursively()
+    }
+
+    private fun newTransaction(context: Context): File {
+        val root = File(context.filesDir, TX_ROOT)
+        if (!root.isDirectory && !root.mkdirs()) error("创建恢复事务目录失败")
+        val tx = File(root, "tx-${System.currentTimeMillis()}-${System.nanoTime()}")
+        check(tx.mkdirs() || tx.isDirectory) { "创建恢复事务失败" }
+        return tx
+    }
+
+    private fun writeJournal(tx: File, phase: String, entries: List<TxEntry>) {
+        val json = JSONObject().apply {
+            put("phase", phase)
+            put("entries", JSONArray().apply {
+                entries.forEach { entry ->
+                    put(JSONObject().apply {
+                        put("rel", entry.rel)
+                        put("existed", entry.existed)
+                        put("sha256", entry.sha256)
+                    })
+                }
+            })
+        }.toString()
+        check(ConfigStore.writeAtomicPublic(File(tx, JOURNAL_FILE), json)) { "写入恢复事务记录失败" }
+    }
+
+    private fun readJournal(tx: File): TxJournal? = runCatching {
+        val root = JSONObject(File(tx, JOURNAL_FILE).readText())
+        val arr = root.optJSONArray("entries") ?: JSONArray()
+        val entries = buildList {
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                val rel = o.optString("rel", "")
+                if (rel.isBlank() || rel.contains("..")) continue
+                add(TxEntry(rel, o.optBoolean("existed", false), o.optString("sha256", "")))
+            }
+        }
+        TxJournal(root.optString("phase", ""), entries)
+    }.getOrNull()
+
+    private fun sha256(file: File): String =
+        MessageDigest.getInstance("SHA-256").digest(file.readBytes())
+            .joinToString("") { "%02x".format(it) }
+
+    private data class TxEntry(val rel: String, val existed: Boolean, val sha256: String)
+    private data class TxJournal(val phase: String, val entries: List<TxEntry>)
 
     /** 回写旧 .conf：原本有就写回原文，原本没有就删掉新写的（默认配置名无法删除时保留）。 */
     private fun rollbackConf(context: Context, active: String, hadConf: Boolean, oldText: String?): Boolean {
@@ -397,8 +566,17 @@ object M7Backup {
         if (dir != null && !dir.isDirectory) dir.mkdirs()
     }
 
-    private const val STAGING_DIR = ".restore-staging"
-    private const val BACKUP_DIR = ".restore-backup"
+    private const val TX_ROOT = ".restore-tx"
+    private const val JOURNAL_FILE = "journal.json"
+    private const val STAGING_SUBDIR = "staging"
+    private const val BACKUP_SUBDIR = "backup"
+    private const val PHASE_PREPARED = "prepared"
+    private const val PHASE_COMMITTING = "committing"
+    private const val PHASE_ASSETS = "assets"
+    private const val PHASE_DONE = "done"
+    private const val PHASE_ROLLBACK_FAILED = "rollback_failed"
+    private const val LEGACY_STAGING_DIR = ".restore-staging"
+    private const val LEGACY_BACKUP_DIR = ".restore-backup"
     private const val MODULES_DIR = "modules"
     private const val SCRIPTS_DIR = "scripts"
 }

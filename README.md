@@ -1,8 +1,22 @@
-# 南门 DNS 4.5.9（内核 1.20.6，versionCode 251）
+# 南门 DNS 4.5.10（内核 1.20.6，versionCode 252）
 
-> **最新版下载**：[APK](https://github.com/nanmenyuze/nanmen/releases/download/v4.5.9/NanmenDNS-4.5.9-official.apk) · [完整源码](https://github.com/nanmenyuze/nanmen/releases/download/v4.5.9/NanmenDNS-4.5.9-source.zip) · [mapping](https://github.com/nanmenyuze/nanmen/releases/download/v4.5.9/NanmenDNS-4.5.9-mapping.zip) · [Release 说明](https://github.com/nanmenyuze/nanmen/releases/tag/v4.5.9)
-> **历史版本**：[4.5.8](https://github.com/nanmenyuze/nanmen/releases/tag/v4.5.8) · [4.5.7](https://github.com/nanmenyuze/nanmen/releases/tag/v4.5.7) · [4.5.6](https://github.com/nanmenyuze/nanmen/releases/tag/v4.5.6) · [4.5.5](https://github.com/nanmenyuze/nanmen/releases/tag/v4.5.5) · [4.5.4](https://github.com/nanmenyuze/nanmen/releases/tag/v4.5.4) · [全部 Release](https://github.com/nanmenyuze/nanmen/releases)
+> **最新版下载**：[APK](https://github.com/nanmenyuze/nanmen/releases/download/v4.5.10/NanmenDNS-4.5.10-official.apk) · [完整源码](https://github.com/nanmenyuze/nanmen/releases/download/v4.5.10/NanmenDNS-4.5.10-source.zip) · [mapping](https://github.com/nanmenyuze/nanmen/releases/download/v4.5.10/NanmenDNS-4.5.10-mapping.zip) · [Release 说明](https://github.com/nanmenyuze/nanmen/releases/tag/v4.5.10)
+> **历史版本**：[4.5.9](https://github.com/nanmenyuze/nanmen/releases/tag/v4.5.9) · [4.5.8](https://github.com/nanmenyuze/nanmen/releases/tag/v4.5.8) · [4.5.7](https://github.com/nanmenyuze/nanmen/releases/tag/v4.5.7) · [4.5.6](https://github.com/nanmenyuze/nanmen/releases/tag/v4.5.6) · [全部 Release](https://github.com/nanmenyuze/nanmen/releases)
 >
+
+> 2026-12-04 4.5.10 正式版。备份恢复事务、节点身份与规则缓存 11 项实测问题：
+> ① **导出能生成自己恢复不了的备份**（`M7Backup.kt`）：导出前检查最终字节数，导入用 64 KiB 缓冲边读边限长；两端口径统一 32 MiB。
+> ② **空 presets 恢复后留下旧方案**（`M7Backup.kt`）：区分旧备份缺字段与新备份 `presets: []`；明确空数组时整体清空并清除失效的活动方案 ID。
+> ③ **重试恢复删掉唯一旧副本**（`M7Backup.kt`）：每次恢复使用独立 `.restore-tx/tx-*` 事务目录，启动/重试先检查未完成事务，旧文件确认还原后才清理；兼容 4.5.9 前的固定 `.restore-backup`。
+> ④ **冷启动快照写失败直接跳过回滚**（`NamuVpnService.kt`）：候选配置生成、回滚快照写入、内核启动失败统一接入同一回滚入口，可回退到同模式上次成功快照。
+> ⑤ **selection.json 损坏拖垮整份节点库**（`GlobalNodeStore.kt`）：节点正文与选中项分开解析；选中项坏了只按现有节点重建选择并重写，不覆盖 `nodes.json`。
+> ⑥ **全局规则落盘失败仍报恢复成功**（`GlobalRuleStore.kt`、`PresetStore.kt`、`M7Backup.kt`）：配置、节点、全局规则、方案与模块聚合全部提交成功后才报成功并清理事务备份；任一失败回滚内存与磁盘状态。
+> ⑦ **只差 UDP 开关的节点仍被合并**（`NodeIdentity.kt`）：有效 UDP 能力纳入 SID，`udp=false` 与 `true/null` 不再共用身份；同源同端点刷新仍保留已有永久 `nodeId`。
+> ⑧ **HTTP 200 错误页覆盖好缓存**（`RuleSetExpander.kt`、`ClashRuleSets.kt`、`Actions.kt`）：替换缓存前校验实际域名/CIDR/端口值，失败保留旧正文与旧 ETag。
+> ⑨ **刷新订阅改掉手动策略组选择**（`Actions.kt`）：组选择迁移只作用于本次刷新订阅拥有的组，手动组与其他订阅组按永久 `nodeId` 保存的选择保持不变。
+> ⑩ **无 RULE-SET/DOMAIN-SET 的订阅丢全部普通规则**（`Actions.kt`）：展开结果先复制再清空原列表，纯普通规则、普通+规则集混合、刷新替换旧规则均保留。
+> ⑪ **模块回滚仍可能读到混合版本**（`ConfigStore.kt`、`Actions.kt`）：模块正文、脚本、规则集依赖与三份聚合先写入同一版本目录，最后切 `modules-current.txt` 指针；构建端一次固定版本，读不到半套。
+> 内核 1.20.6；Rust 558 项、MITM 114 项、Android 单测 411 项全过。
 
 > 2026-12-04 4.5.9 正式版。模块聚合事务、规则集缓存与订阅节点映射 6 项实测问题：
 > ① **模块聚合失败留下半套规则**（`ConfigStore.kt`、`Actions.kt`、`M7Backup.kt`）：三份聚合文件先写同一暂存目录，全部成功后逐个原子替换；任一失败按备份回滚，调用方同步回滚内存状态，不热重载、不提示成功、不删恢复备份。
@@ -11,7 +25,7 @@
 > ④ **快速切换方案旧回调覆盖新方案徽标**（`PresetStore.kt`、`Actions.kt`）：方案应用加代际 token，异步补下载完成后只有最新一次操作能写徽标、提示成功或触发重启。
 > ⑤ **节点重命名误删策略组**（`SubscriptionNodeRules.kt`、`Actions.kt`）：先按原始名计算被筛掉节点，再执行重命名；用原节点→最终节点映射更新策略组成员、规则目标、FINAL 与组选择。
 > ⑥ **节点去重后规则指向另一条线路**（`SubscriptionNodeRules.kt`、`Actions.kt`）：按 SID 记录每个原始节点最终保留的是哪条线路，策略组、规则与 FINAL 统一按该映射改写，不再按下标错配。
-> 内核 1.20.6；Rust 558 项、MITM 114 项、Android 单测 402 项全过。
+> 内核 1.20.6；Rust 558 项、MITM 114 项、Android 单测 411 项全过。
 
 > 2026-12-04 4.5.8 正式版。DNS/规则边界与 H2 大上传、热重载唤醒、测速去重、连接池回收、脚本通知交接 11 项实测问题：
 > ① **规则集缓存重绑丢逐条修饰符**（`core/src/ruleset.rs`）：缓存命中重绑只替换基础动作，保留每条 `pre-matching` / `extended-matching`。

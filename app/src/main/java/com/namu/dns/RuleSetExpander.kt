@@ -374,6 +374,48 @@ internal object RuleContentGuard {
     )
     private val COSMETIC_MARKERS = listOf("##", "#@#", "#$#", "#%#", "#?#")
 
+    /** 规则值是否真的可被内核接受；HTTP 200 错误页/坏字段不能只靠「非空」过关。 */
+    fun validRuleValue(type: String, value: String): Boolean = when (type.trim().uppercase()) {
+        "DOMAIN", "DOMAIN-SUFFIX" -> isDomainForDns(value.trimStart('.'))
+        "DOMAIN-KEYWORD" -> value.isNotBlank() && value.none { it.isWhitespace() }
+        "DOMAIN-REGEX" -> value.isNotBlank() && RustRegexCompat.accepts(value)
+        "DOMAIN-WILDCARD" -> value.isNotBlank() && value.any { it.isLetterOrDigit() } &&
+            value.none { it.isWhitespace() }
+        "IP-CIDR" -> validCidr(value, v6 = false)
+        "IP-CIDR6" -> validCidr(value, v6 = true)
+        "GEOIP" -> Regex("^(?:[A-Za-z]{2}|lan|AS\\d{1,10})$", RegexOption.IGNORE_CASE)
+            .matches(value.trim())
+        "PORT", "DST-PORT", "DEST-PORT", "SRC-PORT" -> validPort(value)
+        else -> value.isNotBlank()
+    }
+
+    fun validRuleCount(items: List<RuleItem>): Int =
+        items.count { validRuleValue(it.type, it.value) }
+
+    private fun validCidr(value: String, v6: Boolean): Boolean {
+        val text = value.trim()
+        val slash = text.indexOf('/')
+        if (slash <= 0 || slash == text.lastIndex) return false
+        val host = text.substring(0, slash)
+        val prefix = text.substring(slash + 1).toIntOrNull() ?: return false
+        if (v6) {
+            if (!host.contains(':') || host.any { it != ':' && it != '.' && it !in '0'..'9' && it.lowercaseChar() !in 'a'..'f' }) {
+                return false
+            }
+            val address = runCatching { java.net.InetAddress.getByName(host) }.getOrNull()
+            return address is java.net.Inet6Address && prefix in 0..128
+        }
+        val octets = host.split('.')
+        if (octets.size != 4) return false
+        if (octets.any { part -> part.isEmpty() || part.length > 3 || part.any { !it.isDigit() } }) return false
+        return octets.all { it.toInt() in 0..255 } && prefix in 0..32
+    }
+
+    private fun validPort(value: String): Boolean = value.split(',', '-', '/')
+        .map { it.trim() }
+        .filter { it.isNotEmpty() }
+        .let { parts -> parts.isNotEmpty() && parts.all { p -> p.toIntOrNull()?.let { it in 0..65535 } == true } }
+
     /** 返回可识别规则条数；0 表示不是可用规则集（错误页/坏 JSON/未知格式）。 */
     fun count(text: String, kind: String = "RULE-SET"): Int {
         val body = text.removePrefix("\uFEFF").trim()
@@ -567,7 +609,7 @@ internal object RuleContentGuard {
                     // 这里照收就成了「校验通过、实际装入 0 条」。
                     if (kind == "DOMAIN" || kind == "DOMAIN-SUFFIX") {
                         if (isDomainForDns(value.trimStart('.'))) n++
-                    } else {
+                    } else if (validRuleValue(kind, value)) {
                         n++
                     }
                     continue

@@ -171,7 +171,7 @@ class GlobalNodeStore internal constructor(private val directory: File) {
         if (loaded) return
         loaded = true
         if (!nodesFile.isFile) return
-        runCatching {
+        val nodesOk = runCatching {
             val root = JSONObject(nodesFile.readText())
             val arr = root.optJSONArray("nodes") ?: JSONArray()
             val parsed = buildList {
@@ -186,24 +186,37 @@ class GlobalNodeStore internal constructor(private val directory: File) {
                     }
                 }
             }.orEmpty()
-            if (selectionFile.isFile) {
-                val obj = JSONObject(selectionFile.readText())
-                selections = buildMap {
-                    obj.keys().forEach { key ->
-                        val id = obj.optString(key, "").trim()
-                        if (key.isNotBlank() && id.isNotBlank()) put(key, id)
-                    }
-                }
-            }
-            hasPersistentLibrary = true
-            // 老全局文件可能尚无 nodeId/SID；加载后立刻补齐，后续不再随机变化。
-            persistNodes()
-        }.onFailure {
+        }.isSuccess
+        if (!nodesOk) {
             // 损坏的全局库不冒充实例化成功；调用方会从最后一份旧配置迁移。
             hasPersistentLibrary = false
             library = emptyList()
             selections = emptyMap()
+            return
         }
+        hasPersistentLibrary = true
+        // 选中项是独立文件：它坏了只重建选择，绝不能把已经读好的节点库一起清空。
+        val validIds = library.map { it.nodeId }.toSet()
+        var selectionChanged = false
+        if (selectionFile.isFile) {
+            runCatching {
+                val obj = JSONObject(selectionFile.readText())
+                val parsed = buildMap {
+                    obj.keys().forEach { key ->
+                        val id = obj.optString(key, "").trim()
+                        if (key.isNotBlank() && id.isNotBlank() && id in validIds) put(key, id)
+                    }
+                }
+                if (parsed.size != obj.length()) selectionChanged = true
+                selections = parsed
+            }.onFailure {
+                selections = emptyMap()
+                selectionChanged = true
+            }
+        }
+        // 老全局文件可能尚无 nodeId/SID；加载后立刻补齐，后续不再随机变化。
+        persistNodes()
+        if (selectionChanged) persistSelections()
     }
 
     private fun persistNodes() {

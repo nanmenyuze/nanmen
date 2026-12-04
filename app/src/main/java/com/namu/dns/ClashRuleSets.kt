@@ -168,9 +168,12 @@ object ClashRuleSets {
                     // HTTP 200 的错误正文会覆盖上一份有效缓存，展开结果却是空，
                     // 原本拦截的域名下次重载就变 DIRECT。
                     val candidate = result.text
-                    val parsedCount = runCatching {
-                        expandPayload(def, candidate, "规则集 ${def.name}").size
-                    }.getOrDefault(0)
+                    val parsedItems = runCatching {
+                        expandPayload(def, candidate, "规则集 ${def.name}")
+                    }.getOrDefault(emptyList())
+                    // 内容校验必须看解析后的实际值：单行 HTML 错误页会被域名/裸 IP
+                    // 分支算成一条，只数 size 仍会覆盖上一份有效缓存。
+                    val parsedCount = RuleContentGuard.validRuleCount(parsedItems)
                     if (parsedCount == 0) {
                         text = cached?.text
                         status = if (text != null) {

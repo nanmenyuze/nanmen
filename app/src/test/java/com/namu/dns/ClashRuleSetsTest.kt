@@ -97,6 +97,25 @@ class ClashRuleSetsTest {
     }
 
     @Test
+    fun singleLineHtmlErrorPageNeverReplacesAValidDomainProviderCache() = runBlocking {
+        val cache = MemoryCache()
+        val url = "https://example.com/ads.txt"
+        cache.entries[url] = ClashRuleSets.CachedProvider("cached.example", etag = "\"v1\"")
+        val exp = ClashRuleSets.expand(
+            rules = listOf(ref("ads", "block")),
+            defs = listOf(def("ads", "domain")),
+            cache = cache,
+        ) { _, _ ->
+            // HTTP 200 的错误页：无空格单行 HTML，宽松域名解析会把它当成一条域名。
+            Actions.FetchResult("<!DOCTYPE html><html><body>upstream error</body></html>", emptyMap())
+        }
+        assertEquals("cached", exp.statuses.single().state)
+        assertEquals(listOf("cached.example"), exp.rules.map { it.value })
+        assertEquals("cached.example", cache.entries[url]?.text)
+        assertEquals("\"v1\"", cache.entries[url]?.etag)
+    }
+
+    @Test
     fun firstLoadFailureWithoutCacheIsPendingAndExplicit() = runBlocking {        val exp = ClashRuleSets.expand(
             rules = listOf(ref("ads")),
             defs = listOf(def("ads", "domain")),

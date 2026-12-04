@@ -1,5 +1,6 @@
 package com.namu.dns.core.repository
 
+import com.namu.dns.Actions
 import com.namu.dns.NodeInfo
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotEquals
@@ -109,5 +110,23 @@ class NodeIdentityTest {
         assertNotEquals(NodeIdentity.sid(base), NodeIdentity.sid(multi))
         val merged = NodeIdentity.merge(emptyList(), listOf(base, other, multi))
         assertEquals(3, merged.nodes.map { it.nodeId }.toSet().size)
+    }
+
+    @Test
+    fun `udp capability is part of node identity and never merges two live lines`() {
+        val udpOn = NodeIdentity.ensure(node("udp-on").copy(udp = true))
+        val udpOff = udpOn.copy(name = "udp-off", nodeId = "", sid = "", udp = false)
+        assertNotEquals(udpOn.sid, NodeIdentity.sid(udpOff))
+        // 同一份订阅里 udp=true / udp=false 是两条线路，不能按 SID 去重掉一条。
+        val both = NodeIdentity.merge(emptyList(), listOf(udpOn, udpOff))
+        assertEquals(2, both.nodes.size)
+        assertEquals(2, both.nodes.map { it.nodeId }.toSet().size)
+        assertEquals(2, Actions.dropSidDuplicates(listOf(udpOn, udpOff)).size)
+        // 刷新只回来一条时仍按同源同端点轮换保留原 nodeId，选择不丢。
+        val refreshed = NodeIdentity.merge(listOf(udpOn), listOf(udpOff))
+        assertEquals(udpOn.nodeId, refreshed.nodes.single().nodeId)
+        // 未声明 udp（null）与显式 true 语义相同。
+        val implied = udpOn.copy(name = "udp-default", nodeId = "", sid = "", udp = null)
+        assertEquals(udpOn.sid, NodeIdentity.sid(implied))
     }
 }

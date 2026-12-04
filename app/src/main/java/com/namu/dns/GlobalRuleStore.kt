@@ -247,13 +247,13 @@ object GlobalRuleStore {
         state = runCatching { State.fromJson(JSONObject(file(context).readText())) }.getOrDefault(State())
     }
 
-    fun persist(context: Context) {
-        ConfigStore.writeAtomicPublic(file(context), state.toJson().toString())
-    }
+    fun persist(context: Context): Boolean =
+        runCatching { ConfigStore.writeAtomicPublic(file(context), state.toJson().toString()) }
+            .getOrDefault(false)
 
-    fun update(context: Context, transform: (State) -> State) {
+    fun update(context: Context, transform: (State) -> State): Boolean {
         state = transform(state)
-        persist(context)
+        return persist(context)
     }
 
     fun orderedModules(): List<ModuleSource> =

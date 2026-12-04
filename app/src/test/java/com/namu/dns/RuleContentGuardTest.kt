@@ -240,4 +240,31 @@ class RuleContentGuardTest {
         assertEquals(1, DnsRuleContent.count(json))
         assertEquals(1, RuleContentGuard.dnsUsableCount(json))
     }
+
+    @Test
+    fun `single line html never counts as a domain rule`() {
+        val html = "<!DOCTYPE html><html><body>upstream error</body></html>"
+        org.junit.Assert.assertFalse(RuleContentGuard.validRuleValue("DOMAIN-SUFFIX", html))
+        assertEquals(0, RuleContentGuard.validRuleCount(listOf(RuleItem("DOMAIN-SUFFIX", html, "reject"))))
+    }
+
+    @Test
+    fun `cidr validation rejects hostnames and malformed prefixes`() {
+        assertTrue(RuleContentGuard.validRuleValue("IP-CIDR", "1.2.3.0/24"))
+        assertTrue(RuleContentGuard.validRuleValue("IP-CIDR6", "2001:db8::/32"))
+        org.junit.Assert.assertFalse(RuleContentGuard.validRuleValue("IP-CIDR", "example.com/24"))
+        org.junit.Assert.assertFalse(RuleContentGuard.validRuleValue("IP-CIDR", "999.2.3.0/24"))
+        org.junit.Assert.assertFalse(RuleContentGuard.validRuleValue("IP-CIDR", "1.2.3.0/33"))
+        org.junit.Assert.assertFalse(RuleContentGuard.validRuleValue("IP-CIDR6", "2001:db8::/129"))
+    }
+
+    @Test
+    fun `mixed valid and invalid values only count the usable ones`() {
+        val items = listOf(
+            RuleItem("DOMAIN", "ads.example", "reject"),
+            RuleItem("DOMAIN-SUFFIX", "<html>", "reject"),
+            RuleItem("IP-CIDR", "10.0.0.0/8", "direct"),
+        )
+        assertEquals(2, RuleContentGuard.validRuleCount(items))
+    }
 }

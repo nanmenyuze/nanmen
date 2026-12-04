@@ -90,12 +90,17 @@ object PresetStore {
 
     private fun activeFile(context: Context): File = File(context.filesDir, "preset-active.txt")
 
-    fun setActive(context: Context, id: String?) {
+    fun setActive(context: Context, id: String?): Boolean {
         activeId = id
-        runCatching {
-            if (id == null) activeFile(context).delete()
-            else ConfigStore.writeAtomicPublic(activeFile(context), id)
-        }
+        return runCatching {
+            if (id == null) {
+                val file = activeFile(context)
+                file.delete()
+                !file.exists()
+            } else {
+                ConfigStore.writeAtomicPublic(activeFile(context), id)
+            }
+        }.getOrDefault(false)
     }
 
     fun load(context: Context) {
@@ -107,17 +112,15 @@ object PresetStore {
             ?.takeIf { id -> state.any { it.id == id } }
     }
 
-    fun persist(context: Context) {
-        runCatching {
-            ConfigStore.writeAtomicPublic(file(context), JSONArray().apply {
-                state.forEach { put(it.toJson()) }
-            }.toString())
-        }
-    }
+    fun persist(context: Context): Boolean = runCatching {
+        ConfigStore.writeAtomicPublic(file(context), JSONArray().apply {
+            state.forEach { put(it.toJson()) }
+        }.toString())
+    }.getOrDefault(false)
 
-    fun update(context: Context, transform: (List<Preset>) -> List<Preset>) {
+    fun update(context: Context, transform: (List<Preset>) -> List<Preset>): Boolean {
         state = transform(state)
-        persist(context)
+        return persist(context)
     }
 
     /** 从当前管理页顺序快照（不含置顶的本地规则/本地重写；本地规则开关走 [Routing]）。 */

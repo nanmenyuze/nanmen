@@ -11,6 +11,14 @@ import org.json.JSONObject
 import java.io.File
 
 object ConfigStore {
+    /** 模块正文/依赖/聚合按版本目录发布；此锁保证同一时刻只有一个重建在抓取快照。 */
+    private val moduleBuildLock = Any()
+    private const val MODULE_VERSION_PREFIX = "modules-build-"
+    private const val MODULE_VERSION_POINTER = "modules-current.txt"
+
+    /** 模块正文写入与版本抓取共用一把锁，避免快照复制到写了一半的模块文件。 */
+    internal fun <T> withModuleBuildLock(block: () -> T): T = synchronized(moduleBuildLock) { block() }
+
     internal fun scriptNodeEnvironment(node: NodeInfo): Map<String, String> = mapOf(
         "nodeName" to node.name,
         "nodeType" to node.type,
@@ -266,6 +274,9 @@ object ConfigStore {
 
     fun buildNative(context: Context, cfg: AppConfig, profileName: String = ConfigFileStore.activeName(context)): String {
         val dir = context.filesDir
+        // 一次构建固定使用同一个模块版本：不能用当前指针逐个文件取路径，
+        // 否则构建中途发布新版本会拼出「新聚合 + 旧依赖」的混合配置。
+        val moduleVersion = moduleVersionDir(context)
         val ads = mutableListOf<File>()
         // 规则文件 → 归属名，只用于 DNS 命中归因（日志显示「哪份规则集命中」），不改匹配。
         val adsLabels = LinkedHashMap<String, String>()
@@ -293,7 +304,7 @@ object ConfigStore {
         }
 
         // 小火箭式模块：启用中的模块规则合并到本地过滤/分流。
-        val moduleBlock = moduleBlockFile(context)
+        val moduleBlock = moduleBlockFile(context, moduleVersion)
         if (GlobalRuleStore.enabledModules().isNotEmpty() && moduleBlock.exists() && moduleBlock.length() > 0) {
             ads.add(moduleBlock)
             adsLabels[moduleBlock.absolutePath] = "模块拦截"
@@ -302,7 +313,7 @@ object ConfigStore {
         val root = JSONObject()
         // MITM/Host 分区：active 配置 + 启用模块合并。DNS 也要读同一份 Host 映射。
         val moduleMitm = if (GlobalRuleStore.enabledModules().isNotEmpty()) {
-            runCatching { JSONObject(moduleMitmFile(context).readText()) }.getOrNull()
+            runCatching { JSONObject(moduleMitmFile(context, moduleVersion).readText()) }.getOrNull()
         } else null
         val hostMeta = LinkedHashMap<String, RuleMeta>()
         moduleMitm?.optJSONArray("ruleMeta")?.let { a ->
@@ -446,7 +457,7 @@ object ConfigStore {
             if (!nodelessMode) cfg.nodes.forEach { put(it.toJson(includeSource = false)) }
         })
         val moduleRules = if (GlobalRuleStore.enabledModules().isNotEmpty()) {
-            runCatching { JSONArray(moduleRulesFile(context).readText()) }.getOrNull()
+            runCatching { JSONArray(moduleRulesFile(context, moduleVersion).readText()) }.getOrNull()
         } else null
         root.put("proxy_groups", JSONArray().apply {
             if (!nodelessMode) cfg.proxyGroups.forEach { g ->
@@ -995,29 +1006,66 @@ object ConfigStore {
     }
 
     /** 规则集内容缓存：按 URL 哈希命名，拉取失败时保留旧内容继续展开。 */
-    fun ruleSetFile(context: Context, url: String): File {
+    fun ruleSetFile(context: Context, url: String): File =
+        File(context.filesDir, ruleSetFileName(url))
+
+    private fun ruleSetFile(version: File, url: String): File =
+        File(version, ruleSetFileName(url))
+
+    private fun ruleSetFileName(url: String): String {
         val digest = java.security.MessageDigest.getInstance("SHA-256")
             .digest(url.toByteArray()).joinToString("") { "%02x".format(it) }.take(16)
-        return File(context.filesDir, "ruleset_$digest.txt")
+        return "ruleset_$digest.txt"
     }
 
-    fun moduleFile(context: Context, id: String): File {
+    fun moduleFile(context: Context, id: String): File =
+        File(File(context.filesDir, "modules"), moduleFileName(id))
+
+    private fun moduleFile(version: File, id: String): File =
+        File(File(version, "modules"), moduleFileName(id))
+
+    private fun moduleFileName(id: String): String {
         val safe = id.lowercase().replace(Regex("[^a-z0-9_-]"), "_").take(40)
             .ifBlank { "module" }
-        return File(File(context.filesDir, "modules"), "module_$safe.sgmodule")
+        return "module_$safe.sgmodule"
     }
 
-    fun moduleBlockFile(context: Context): File = File(context.filesDir, "modules_block.txt")
+    /** 当前已发布的模块快照目录；没有指针时退回旧版文件位置。 */
+    private fun moduleVersionDir(context: Context): File? {
+        val name = runCatching {
+            File(context.filesDir, MODULE_VERSION_POINTER).readText().trim()
+        }.getOrNull().orEmpty()
+        if (name.isBlank() || name.contains('/') || name.contains("..")) return null
+        val dir = File(context.filesDir, name)
+        return dir.takeIf { it.isDirectory }
+    }
 
-    fun moduleRulesFile(context: Context): File = File(context.filesDir, "modules_rules.json")
+    fun moduleBlockFile(context: Context): File = moduleBlockFile(context, moduleVersionDir(context))
 
-    fun moduleMitmFile(context: Context): File = File(context.filesDir, "modules_mitm.json")
+    private fun moduleBlockFile(context: Context, version: File?): File =
+        File(version ?: context.filesDir, "modules_block.txt")
 
-    fun scriptCacheFile(context: Context, url: String): File {
+    fun moduleRulesFile(context: Context): File = moduleRulesFile(context, moduleVersionDir(context))
+
+    private fun moduleRulesFile(context: Context, version: File?): File =
+        File(version ?: context.filesDir, "modules_rules.json")
+
+    fun moduleMitmFile(context: Context): File = moduleMitmFile(context, moduleVersionDir(context))
+
+    private fun moduleMitmFile(context: Context, version: File?): File =
+        File(version ?: context.filesDir, "modules_mitm.json")
+
+    fun scriptCacheFile(context: Context, url: String): File =
+        File(File(context.filesDir, "scripts"), scriptCacheFileName(url))
+
+    private fun scriptCacheFile(version: File, url: String): File =
+        File(File(version, "scripts"), scriptCacheFileName(url))
+
+    private fun scriptCacheFileName(url: String): String {
         val digest = java.security.MessageDigest.getInstance("SHA-256")
             .digest(url.toByteArray())
             .joinToString("") { "%02x".format(it) }
-        return File(File(context.filesDir, "scripts"), "script_${digest.take(32)}.js")
+        return "script_${digest.take(32)}.js"
     }
 
     /**
@@ -1030,6 +1078,14 @@ object ConfigStore {
     fun cachedScriptBody(context: Context, scriptPath: String): String {
         if (scriptPath.isBlank()) return ""
         val cache = scriptCacheFile(context, scriptPath)
+        if (!cache.exists() || cache.length() == 0L) return ""
+        return runCatching { cache.readText() }.getOrDefault("")
+    }
+
+    /** 构建时从固定版本目录读脚本正文，不能和正文/聚合版本错开。 */
+    private fun cachedScriptBody(version: File, scriptPath: String): String {
+        if (scriptPath.isBlank()) return ""
+        val cache = scriptCacheFile(version, scriptPath)
         if (!cache.exists() || cache.length() == 0L) return ""
         return runCatching { cache.readText() }.getOrDefault("")
     }
@@ -1087,7 +1143,13 @@ object ConfigStore {
      * 把所有启用模块的规则重新合并成一份 DNS 阻断文件 + 一份分流规则 JSON。
      * 模块被关闭/删除时，旧聚合文件会被清空，不会继续生效。
      */
-    fun rebuildModules(context: Context, cfg: AppConfig): Boolean {
+    fun rebuildModules(context: Context, cfg: AppConfig): Boolean = synchronized(moduleBuildLock) {
+        val versionDir = createModuleVersionDir(context) ?: return false
+        if (!snapshotModuleAssets(context, versionDir)) {
+            versionDir.deleteRecursively()
+            return false
+        }
+        try {
         // 规则集展开缓存目录（3.9.3）：正文哈希命中就跳过重新解析。
         val expandCache = RuleSetExpandCache.directory(context)
         val blocks = LinkedHashSet<String>()
@@ -1116,7 +1178,7 @@ object ConfigStore {
         val ruleSetIssues = LinkedHashSet<String>()
         var ignored = 0
         GlobalRuleStore.orderedModules().filter { it.enabled }.forEach { src ->
-            val file = moduleFile(context, src.id)
+            val file = moduleFile(versionDir, src.id)
             if (!file.exists() || file.length() == 0L) return@forEach
             val parsed = runCatching { ModuleParser.parse(file.readText()) }.getOrNull()
             if (parsed == null) {
@@ -1144,7 +1206,7 @@ object ConfigStore {
             // 规则集：用已缓存内容展开；未缓存/为空时跳过（导入/同步阶段负责拉取）。
             // 展开结果与跳过原因统一进 modules_mitm.json，避免「一条都没生效」无人察觉。
             parsed.ruleSets.forEach rsLoop@{ rs ->
-                val cache = ruleSetFile(context, rs.url)
+                val cache = ruleSetFile(versionDir, rs.url)
                 val label = rs.url.substringAfterLast('/').ifBlank { rs.url }.take(36)
                 if (!cache.exists() || cache.length() == 0L) {
                     ruleSetIssues.add("${src.name.ifBlank { "模块" }}｜${label}：内容未缓存，整个规则集不会生效（同步模块后重试）")
@@ -1235,7 +1297,7 @@ object ConfigStore {
                 val body = if (rule.source.isNotBlank()) {
                     rule.source
                 } else {
-                    cachedScriptBody(context, rule.scriptPath)
+                    cachedScriptBody(versionDir, rule.scriptPath)
                 }
                 if (body.isBlank()) {
                     scriptIssues.add("${src.name.ifBlank { "模块" }}｜${rule.name}: 脚本正文未缓存，不会执行")
@@ -1330,61 +1392,83 @@ object ConfigStore {
                 })
                 put("ignoredRules", ignored)
             }.toString()
-        return writeModuleAggregates(context, blockText, rulesText, mitmText)
+        // 三份聚合写进本次版本目录；正文/依赖早在版本目录里，最后只切换指针。
+        if (!writeModuleAggregates(context, versionDir, blockText, rulesText, mitmText)) {
+            versionDir.deleteRecursively()
+            return false
+        }
+        if (!publishModuleVersion(context, versionDir)) {
+            versionDir.deleteRecursively()
+            return false
+        }
+        cleanupModuleVersions(context, versionDir)
+        true
+        } catch (_: Throwable) {
+            versionDir.deleteRecursively()
+            false
+        }
     }
 
     /**
-     * 三份模块聚合文件是一套快照：先写到同一个暂存目录，全部写完并校验后再逐个
-     * 原子替换。任一替换失败就按备份把已替换的文件回滚，调用方拿到 false 后
-     * 必须回滚内存状态，不能热重载或提示成功。
+     * 三份聚合只是版本目录里的文件；写入并逐字节校验后由调用方最后切指针。
+     * 不在原路径逐个替换，VPN 构建线程不会看到「第一份新、第二份旧」的中间态。
      */
     private fun writeModuleAggregates(
         context: Context,
+        version: File,
         blockText: String,
         rulesText: String,
         mitmText: String,
     ): Boolean {
-        val targets = listOf(moduleBlockFile(context), moduleRulesFile(context), moduleMitmFile(context))
-        val texts = listOf(blockText, rulesText, mitmText)
-        val staging = File(context.filesDir, ".modules-stage-${System.nanoTime()}")
-        if (!staging.mkdirs()) return false
-        try {
-            targets.forEachIndexed { index, target ->
-                val staged = File(staging, target.name)
-                staged.writeText(texts[index])
-                if (staged.readText() != texts[index]) return false
+        val targets = listOf(
+            File(version, "modules_block.txt") to blockText,
+            File(version, "modules_rules.json") to rulesText,
+            File(version, "modules_mitm.json") to mitmText,
+        )
+        return targets.all { (target, text) ->
+            ConfigStore.writeAtomicPublic(target, text) &&
+                target.isFile && target.readText() == text
+        }
+    }
+
+    private fun createModuleVersionDir(context: Context): File? {
+        val dir = File(context.filesDir, "$MODULE_VERSION_PREFIX${System.nanoTime()}")
+        return dir.takeIf { it.mkdirs() || it.isDirectory }
+    }
+
+    /** 把当前模块正文、脚本缓存和规则集依赖整体复制进新版本目录。 */
+    private fun snapshotModuleAssets(context: Context, version: File): Boolean = runCatching {
+        copyFiles(File(context.filesDir, "modules"), File(version, "modules"))
+        copyFiles(File(context.filesDir, "scripts"), File(version, "scripts"))
+        context.filesDir.listFiles()?.forEach { f ->
+            if (f.isFile && f.name.matches(Regex("ruleset_[0-9a-f]{16}\\.txt"))) {
+                f.copyTo(File(version, f.name), overwrite = true)
             }
-            val backups = HashMap<String, File?>()
-            targets.forEach { target ->
-                if (target.exists()) {
-                    val backup = File(staging, "${target.name}.bak")
-                    target.copyTo(backup, overwrite = true)
-                    backups[target.name] = backup
-                } else {
-                    backups[target.name] = null
-                }
-            }
-            val committed = mutableListOf<File>()
-            try {
-                targets.forEach { target ->
-                    moveReplace(File(staging, target.name), target)
-                    committed += target
-                }
-            } catch (_: Exception) {
-                committed.asReversed().forEach { target ->
-                    val backup = backups[target.name]
-                    runCatching {
-                        if (backup != null && backup.exists()) moveReplace(backup, target)
-                        else target.delete()
-                    }
-                }
-                return false
-            }
-            return true
-        } catch (_: Exception) {
-            return false
-        } finally {
-            staging.deleteRecursively()
+        }
+        true
+    }.getOrDefault(false)
+
+    private fun copyFiles(src: File, dst: File) {
+        if (!src.isDirectory) return
+        if (!dst.isDirectory && !dst.mkdirs()) error("创建模块版本目录失败")
+        src.listFiles()?.forEach { f ->
+            if (f.isFile) f.copyTo(File(dst, f.name), overwrite = true)
+        }
+    }
+
+    private fun publishModuleVersion(context: Context, version: File): Boolean {
+        val pointer = File(context.filesDir, MODULE_VERSION_POINTER)
+        return ConfigStore.writeAtomicPublic(pointer, version.name) &&
+            runCatching { pointer.readText().trim() == version.name }.getOrDefault(false)
+    }
+
+    /** 保留最近几个版本，避免构建线程刚取到旧指针就被清理。 */
+    private fun cleanupModuleVersions(context: Context, current: File) {
+        val dirs = context.filesDir.listFiles { f ->
+            f.isDirectory && f.name.startsWith(MODULE_VERSION_PREFIX)
+        }?.sortedByDescending { it.lastModified() } ?: return
+        dirs.drop(6).forEach { old ->
+            if (old != current) old.deleteRecursively()
         }
     }
 

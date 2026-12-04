@@ -68,10 +68,7 @@ fun BackupRestoreDialog(onDismiss: () -> Unit) {
             loading = true
             status = null
             try {
-                val text = withContext(Dispatchers.IO) {
-                    ctx.contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() }
-                        ?: error("无法读取备份文件")
-                }
+                val text = withContext(Dispatchers.IO) { M7Backup.read(ctx, uri) }
                 val info = M7Backup.inspect(text)
                 pendingSummary = "当前配置 ${info.activeConfig} · " +
                     "${info.files.size} 个配置 · ${info.config.nodes.size} 个节点 · " +

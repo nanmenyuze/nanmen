@@ -567,8 +567,12 @@ object Actions {
         } else {
             ClashRuleSets.Expansion(rules, emptyList(), emptyList())
         }
+        // 无 RULE-SET / DOMAIN-SET 时 ClashRuleSets 会把原列表原样返回。
+        // 不能直接 rules.clear() 再 addAll(expansion.rules)：两者可能是同一个对象，
+        // 会先把普通规则清空，再往空列表里加空列表。
+        val expandedRules = ArrayList(expansion.rules)
         rules.clear()
-        rules.addAll(expansion.rules)
+        rules.addAll(expandedRules)
         if (droppedNames.isNotEmpty() || emptiedGroups.isNotEmpty()) {
             var rewritten = 0
             rules.forEachIndexed { index, rule ->
@@ -734,10 +738,20 @@ object Actions {
             )
         }
         val replacesFinal = current.finalPolicySource == source
-        // 节点被重命名/去重后，旧选择仍以原名为值；按同一份 alias 先迁移，
-        // 再用最终成员名过滤，避免订阅一刷新就把组选择清空。
-        val mappedSelections = current.groupSelections.mapValues { (_, member) ->
-            nodeAliases[member] ?: member
+        // 只迁移本次订阅拥有的组。手动组/其他订阅组里的同名 A 不能被本订阅的
+        // A→B 别名改写，否则用户手动选中的出口会被另一份订阅悄悄换掉。
+        val ownedGroups = current.proxyGroups.filter { it.subscriptionSource == source }
+        val ownedGroupNames = ownedGroups.mapTo(HashSet()) { it.name }
+        val oldGroupToNew = ownedGroups.associate { it.name to (groupAliases[it.name] ?: it.name) }
+        val mappedSelections = buildMap {
+            current.groupSelections.forEach { (group, member) ->
+                if (group in ownedGroupNames) {
+                    val newGroup = oldGroupToNew[group] ?: group
+                    put(newGroup, nodeAliases[member] ?: member)
+                } else {
+                    put(group, member)
+                }
+            }
         }
         return current.copy(
             proxyGroups = mergedGroups,
@@ -1312,11 +1326,13 @@ object Actions {
                             throw RuntimeException("脚本语法校验失败: $error")
                         }
                         cache.parentFile?.mkdirs()
-                        val tmp = File(cache.parentFile, cache.name + ".tmp")
-                        tmp.writeText(source)
-                        if (!tmp.renameTo(cache)) {
-                            cache.writeText(source)
-                            tmp.delete()
+                        ConfigStore.withModuleBuildLock {
+                            val tmp = File(cache.parentFile, cache.name + ".tmp")
+                            tmp.writeText(source)
+                            if (!tmp.renameTo(cache)) {
+                                cache.writeText(source)
+                                tmp.delete()
+                            }
                         }
                     } catch (e: Exception) {
                         if (cached.isNotBlank()) {
@@ -1395,8 +1411,14 @@ object Actions {
                 if (expanded.items.isEmpty()) {
                     throw RuntimeException(expanded.note ?: "解析不出任何规则")
                 }
-                ConfigStore.writeAtomicPublic(file, text)
-                if (!file.exists() || file.readText() != text) throw RuntimeException("缓存写入失败")
+                // 单行 HTML 错误页会被宽松的域名分支算成一条规则，不能只用非空判断。
+                if (RuleContentGuard.validRuleCount(expanded.items) == 0) {
+                    throw RuntimeException("没有通过校验的域名/CIDR 规则")
+                }
+                ConfigStore.withModuleBuildLock {
+                    ConfigStore.writeAtomicPublic(file, text)
+                    if (!file.exists() || file.readText() != text) error("缓存写入失败")
+                }
                 updated++
             } catch (e: CancellationException) {
                 throw e
@@ -1411,13 +1433,15 @@ object Actions {
     }
 
     private fun saveModuleFile(id: String, text: String) {
-        val file = ConfigStore.moduleFile(App.context, id)
-        val tmp = File(file.parentFile, file.name + ".tmp")
-        tmp.parentFile?.mkdirs()
-        tmp.writeText(text)
-        if (!tmp.renameTo(file)) {
-            file.writeText(text)
-            tmp.delete()
+        ConfigStore.withModuleBuildLock {
+            val file = ConfigStore.moduleFile(App.context, id)
+            val tmp = File(file.parentFile, file.name + ".tmp")
+            tmp.parentFile?.mkdirs()
+            tmp.writeText(text)
+            if (!tmp.renameTo(file)) {
+                file.writeText(text)
+                tmp.delete()
+            }
         }
     }
 
