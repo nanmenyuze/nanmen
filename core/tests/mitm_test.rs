@@ -4604,3 +4604,102 @@ async fn h1_loon_duplicate_line_keeps_per_module_arguments() {
     .unwrap();
     let _ = std::fs::remove_file(&ca);
 }
+
+/// 与 `spawn_origin` 不同：默认按 keep-alive 处理多条请求，只有 `/close-after`
+/// 在应答后主动关闭连接（模拟源站空闲超时关连接）。
+async fn spawn_keepalive_origin() -> u16 {
+    let key = rcgen::KeyPair::generate().unwrap();
+    let mut params = rcgen::CertificateParams::new(vec!["api.test.local".to_string()]).unwrap();
+    params.not_before = rcgen::date_time_ymd(2024, 1, 1);
+    params.not_after = rcgen::date_time_ymd(2040, 1, 1);
+    let cert = params.self_signed(&key).unwrap();
+    let key_der = rustls::pki_types::PrivatePkcs8KeyDer::from(key.serialize_der());
+    let mut scfg = rustls::ServerConfig::builder()
+        .with_no_client_auth()
+        .with_single_cert(vec![cert.der().clone()], key_der.into())
+        .unwrap();
+    scfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(scfg));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        loop {
+            let Ok((sock, _)) = listener.accept().await else {
+                break;
+            };
+            let acceptor = acceptor.clone();
+            tokio::spawn(async move {
+                let Ok(tls) = acceptor.accept(sock).await else {
+                    return;
+                };
+                let mut io = Buffered::new(tls);
+                while let Ok(Some(req)) = http1::read_request(&mut io).await {
+                    let close = req.path == "/close-after";
+                    let body = if close { b"bye".to_vec() } else { b"hello".to_vec() };
+                    let headers: http1::Headers = vec![
+                        ("Content-Type".into(), "text/plain".into()),
+                        ("Content-Length".into(), body.len().to_string()),
+                        // 关键：即使马上要关 socket，也回 keep-alive，
+                        // 这样客户端会把「其实已关闭」的连接放进池。
+                        ("Connection".into(), "keep-alive".into()),
+                    ];
+                    let resp = http1::serialize_response(200, "OK", &headers, &body);
+                    if io.stream.write_all(&resp).await.is_err() {
+                        break;
+                    }
+                    let _ = io.stream.flush().await;
+                    if close {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+    port
+}
+
+#[tokio::test]
+async fn h1_pooled_connection_closed_by_origin_is_retried_once() {
+    // 回归：源站关掉空闲 keep-alive 连接后，池里仍是死 socket。下一条 GET
+    // 命中池后写头/读头失败，旧实现直接回 502；现在应换新连接重试一次。
+    let ca = tmp_ca("h1_pool_retry.pem");
+    let port = spawn_keepalive_origin().await;
+    let cfg = MitmConfig {
+        pool_enabled: true,
+        ..rule_context_config(&ca, "api.test.local")
+    };
+    let h1 = start_h1_mitm(&ca, port, cfg).await;
+    let mut io = Buffered::new(h1);
+    tokio::time::timeout(std::time::Duration::from_secs(8), async {
+        io.stream
+            .write_all(b"GET /close-after HTTP/1.1\r\nHost: api.test.local\r\n\r\n")
+            .await
+            .unwrap();
+        io.stream.flush().await.unwrap();
+        let first = http1::read_response_head(&mut io).await.unwrap();
+        assert_eq!(first.status, 200);
+        let len: usize = http1::get_header(&first.headers, "content-length")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
+        assert_eq!(io.read_n(len).await.unwrap(), b"bye");
+
+        // 源站已在应答后关闭连接；池仍把它当作可复用空闲连接。
+        io.stream
+            .write_all(b"GET /plain HTTP/1.1\r\nHost: api.test.local\r\n\r\n")
+            .await
+            .unwrap();
+        io.stream.flush().await.unwrap();
+        let second = http1::read_response_head(&mut io).await.unwrap();
+        assert_eq!(
+            second.status, 200,
+            "复用已关闭连接失败后必须换新连接重试，而不是回 502"
+        );
+        let len: usize = http1::get_header(&second.headers, "content-length")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
+        assert_eq!(io.read_n(len).await.unwrap(), b"hello");
+    })
+    .await
+    .unwrap();
+    let _ = std::fs::remove_file(&ca);
+}

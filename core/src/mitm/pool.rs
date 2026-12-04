@@ -14,7 +14,7 @@ use crate::mitm::http1::Buffered;
 use crate::outbound::BoxStream;
 use bytes::Bytes;
 use std::collections::HashMap;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -54,6 +54,8 @@ pub fn h1_key(
 pub struct H1Conn {
     pub up: Buffered<BoxStream>,
     last_used: Instant,
+    /// 已经确认关闭（读到 EOF / 复位 / 写失败）：绝不再放回池，也不参与复用。
+    closed: bool,
 }
 
 impl H1Conn {
@@ -61,7 +63,17 @@ impl H1Conn {
         Self {
             up,
             last_used: Instant::now(),
+            closed: false,
         }
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.closed
+    }
+
+    /// 交换失败后标记：这条 socket 已被对端关闭/复位，不能再当成可复用空闲连接。
+    pub fn mark_closed(&mut self) {
+        self.closed = true;
     }
 }
 
@@ -156,6 +168,10 @@ impl MitmPool {
             return None;
         }
         while let Some(conn) = list.pop() {
+            if conn.is_closed() {
+                self.bump_evict();
+                continue;
+            }
             if conn.last_used.elapsed() <= self.idle() {
                 if let Some(st) = &self.stats {
                     st.mitm_pool_h1_hit.fetch_add(1, Ordering::Relaxed);
@@ -170,10 +186,11 @@ impl MitmPool {
     }
 
     /// 完整消费响应后放回；调用方必须在确认可复用时才调用。
-    pub fn release_h1(&self, key: String, up: Buffered<BoxStream>) {
-        if !self.enabled {
+    pub fn release_h1(&self, key: String, mut conn: H1Conn) {
+        if !self.enabled || conn.is_closed() {
             return;
         }
+        conn.last_used = Instant::now();
         let mut g = self.h1.lock().unwrap_or_else(|p| p.into_inner());
         let exists = g.contains_key(&key);
         if g.len() >= MAX_H1_IDLE && !exists {
@@ -190,10 +207,7 @@ impl MitmPool {
         if let Some(st) = &self.stats {
             st.mitm_pool_h1_reuse.fetch_add(1, Ordering::Relaxed);
         }
-        list.push(H1Conn {
-            up,
-            last_used: Instant::now(),
-        });
+        list.push(conn);
     }
 
     fn bump_miss(&self, kind: MissKind) {
@@ -226,7 +240,10 @@ enum H2Eviction {
 
 pub struct H2Entry {
     pub send: ::h2::client::SendRequest<Bytes>,
-    max_streams: usize,
+    /// 对端当前允许的并发流上限。h2 握手返回时对端 SETTINGS 往往还没到，
+    /// 初始值按 1 保守处理；连接任务会把 `Connection::max_concurrent_send_streams`
+    /// 的实时值写回来，避免按「无限」把短请求排到长流后面。
+    max_streams: AtomicUsize,
     state: Mutex<H2State>,
     /// 空闲回收信号：上游连接任务 select 它。只把条目从池里摘掉时，
     /// 本地连接槽还持有同一个 Arc，引用计数不会归零，连接会一直挂到下游断开；
@@ -238,7 +255,7 @@ impl H2Entry {
     pub fn new(send: ::h2::client::SendRequest<Bytes>, max_streams: usize) -> Self {
         Self {
             send,
-            max_streams: max_streams.max(1),
+            max_streams: AtomicUsize::new(max_streams.max(1)),
             state: Mutex::new(H2State {
                 active: 0,
                 closed: false,
@@ -271,7 +288,14 @@ impl H2Entry {
     }
 
     pub fn reserve(self: &Arc<Self>) -> Option<H2Lease> {
-        self.reserve_with_limit(self.max_streams)
+        let limit = self.max_streams.load(Ordering::Relaxed).max(1);
+        self.reserve_with_limit(limit)
+    }
+
+    /// 连接任务把对端最新的 SETTINGS_MAX_CONCURRENT_STREAMS 写回来。
+    pub fn set_capacity(&self, limit: usize) {
+        self.max_streams
+            .store(limit.max(1), Ordering::Relaxed);
     }
 
     fn reserve_with_limit(self: &Arc<Self>, limit: usize) -> Option<H2Lease> {
@@ -524,13 +548,21 @@ impl H1Lease {
     pub fn mark_reusable(&mut self) {
         self.reusable = true;
     }
+
+    /// 交换失败：这条连接已确认不可用，Drop 时不得再放回池。
+    pub fn mark_closed(&mut self) {
+        if let Some(conn) = self.up.as_mut() {
+            conn.mark_closed();
+        }
+        self.reusable = false;
+    }
 }
 
 impl Drop for H1Lease {
     fn drop(&mut self) {
         if self.reusable {
             if let Some(conn) = self.up.take() {
-                self.pool.release_h1(std::mem::take(&mut self.key), conn.up);
+                self.pool.release_h1(std::mem::take(&mut self.key), conn);
             }
         }
     }
@@ -582,7 +614,7 @@ mod tests {
     async fn disabled_pool_never_reuses_h1() {
         let pool = MitmPool::new(false, 30, None);
         let stream = Box::new(tokio::io::duplex(16).0) as BoxStream;
-        pool.release_h1("k".into(), Buffered::new(stream));
+        pool.release_h1("k".into(), H1Conn::new(Buffered::new(stream)));
         assert!(pool.take_h1("k").is_none());
     }
 
@@ -595,7 +627,7 @@ mod tests {
         assert_eq!(stats.mitm_pool_h1_miss_new.load(Ordering::Relaxed), 1);
         // 放回后被取走：同一 key 第二次取必然空列表，归为并发
         let stream = Box::new(tokio::io::duplex(16).0) as BoxStream;
-        pool.release_h1("k1".into(), Buffered::new(stream));
+        pool.release_h1("k1".into(), H1Conn::new(Buffered::new(stream)));
         assert!(pool.take_h1("k1").is_some());
         assert!(pool.take_h1("k1").is_none());
         assert_eq!(stats.mitm_pool_h1_miss_busy.load(Ordering::Relaxed), 1);
@@ -676,11 +708,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn h2_capacity_follows_peer_settings_updates() {
+        // 建连时对端 SETTINGS 还没到，容量按 1 保守入池；连接任务把真实上限
+        // 写回后，同一条连接才允许并发第二条流。旧实现把「无限」写死，
+        // 第二条普通请求会排到长流后面。
+        let entry = h2_entry().await;
+        entry.set_capacity(1);
+        let first = entry.reserve().expect("容量 1 时可取第一条");
+        assert!(entry.reserve().is_none(), "满流不能再取");
+        entry.set_capacity(2);
+        let second = entry.reserve().expect("对端放宽后应能取第二条");
+        drop(first);
+        drop(second);
+        entry.set_capacity(1);
+        assert!(entry.reserve().is_some());
+    }
+
+    #[tokio::test]
+    async fn closed_h1_is_not_released_back_to_pool() {
+        let pool = MitmPool::new(true, 30, None);
+        let stream = Box::new(tokio::io::duplex(16).0) as BoxStream;
+        let mut conn = H1Conn::new(Buffered::new(stream));
+        conn.mark_closed();
+        pool.release_h1("dead".into(), conn);
+        assert!(pool.take_h1("dead").is_none(), "已确认关闭的连接不能再被复用");
+    }
+
+    #[tokio::test]
     async fn enabled_pool_reuses_h1_once() {
         let stats = Arc::new(crate::stats::Stats::new());
         let pool = MitmPool::new(true, 30, Some(stats.clone()));
         let stream = Box::new(tokio::io::duplex(16).0) as BoxStream;
-        pool.release_h1("k".into(), Buffered::new(stream));
+        pool.release_h1("k".into(), H1Conn::new(Buffered::new(stream)));
         assert!(pool.take_h1("k").is_some());
         assert_eq!(stats.mitm_pool_h1_reuse.load(Ordering::Relaxed), 1);
         assert_eq!(stats.mitm_pool_h1_hit.load(Ordering::Relaxed), 1);

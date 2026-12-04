@@ -416,18 +416,39 @@ pub fn load_shared(
     slot: i64,
     no_resolve: bool,
 ) -> LoadReport {
-    let stamp = std::fs::metadata(path)
-        .ok()
-        .and_then(|m| m.modified().ok())
-        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
+    // 缓存键必须能反映「内容换过了」：只绑 mtime 时，替换方保留原修改时间
+    // （拷贝/打包/同步工具的常见行为）会命中旧条目，文件从 1 条变 2 条仍按 1 条走。
+    // 这里补上文件大小与 inode（替换通常换 inode），成本只有一次 stat。
+    let (stamp, size, identity) = match std::fs::metadata(path) {
+        Ok(m) => (
+            m.modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_nanos())
+                .unwrap_or(0),
+            m.len(),
+            {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::MetadataExt;
+                    format!("{}:{}", m.dev(), m.ino())
+                }
+                #[cfg(not(unix))]
+                {
+                    String::new()
+                }
+            },
+        ),
+        Err(_) => (0, 0, String::new()),
+    };
     // 缓存键必须绑定来源身份（source_id/类型），否则同一份文件换绑来源后
     // 会命中旧条目、把旧 source_id 带回给规则诊断。
     let key = format!(
-        "{}\u{0}{}\u{0}{}\u{0}{}\u{0}{}\u{0}{}\u{0}{}\u{0}{}\u{0}{}\u{0}{}",
+        "{}\u{0}{}\u{0}{}\u{0}{}\u{0}{}\u{0}{}\u{0}{}\u{0}{}\u{0}{}\u{0}{}\u{0}{}\u{0}{}",
         path,
         stamp,
+        size,
+        identity,
         domain_set as u8,
         action,
         source.as_deref().unwrap_or(""),
@@ -602,6 +623,38 @@ mod tests {
             7_000_001,
             "排序槽位按本次 slot 重新绑定"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cache_key_catches_same_mtime_content_replacement() {
+        use std::fs::FileTimes;
+        let dir = std::env::temp_dir().join(format!("nm-ruleset-mtime-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("swap.txt");
+        std::fs::write(&path, "one.example\n").unwrap();
+        // 固定一个较早的修改时间，模拟「替换方保留原 mtime」。
+        let fixed = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_times(FileTimes::new().set_modified(fixed).set_accessed(fixed))
+            .unwrap();
+        let p = path.to_str().unwrap();
+        let first = load_shared(p, false, "proxy", Some("mod".into()), None, 1, false);
+        assert_eq!(first.rules.len(), 1);
+
+        // 内容从 1 条扩到 2 条，随后把 mtime 改回同一个值：只按 mtime 做键会读到旧结果。
+        std::fs::write(&path, "one.example\ntwo.example\n").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_times(FileTimes::new().set_modified(fixed).set_accessed(fixed))
+            .unwrap();
+        let second = load_shared(p, false, "proxy", Some("mod".into()), None, 1, false);
+        assert_eq!(second.rules.len(), 2, "内容变了必须重新加载，不能命中旧缓存");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

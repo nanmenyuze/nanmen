@@ -13,6 +13,7 @@
 //! 客户端→上游的帧解 mask 后按需重写，再用随机 mask 重新编码；上游→客户端
 //! 保持不掩码。二进制一律透传；文本消息聚合完成后再改写，失败则原帧回放。
 
+use crate::logging;
 use regex::bytes::Regex;
 use std::io;
 use std::time::Duration;
@@ -469,6 +470,11 @@ async fn send_close<W: AsyncWrite + Unpin>(
 /// 关闭握手等待回执的上限：一端发 Close 后，另一端超过这个时间没回就强制收尾。
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// 发送 Close 并把等待回执限制在 CLOSE_TIMEOUT 内：一端不读数据时不能无限挡住退出。
+async fn close_bounded<W: AsyncWrite + Unpin>(out: &mut W, masked: bool, reason: &[u8]) {
+    let _ = tokio::time::timeout(CLOSE_TIMEOUT, send_close(out, 1001, masked, reason)).await;
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct CloseState {
     client: bool,
@@ -554,7 +560,7 @@ where
         tokio::select! {
             // 规则已热重载：已升级连接不能继续用旧 plan，走关闭握手让客户端重连。
             _ = &mut reload => {
-                let _ = send_close(&mut dst, 1001, relay.masked, b"rules reloaded").await;
+                close_bounded(&mut dst, relay.masked, b"rules reloaded").await;
                 break;
             }
             changed = close_rx.changed() => {
@@ -573,13 +579,42 @@ where
                 match read {
                     Ok(0) => break,
                     Ok(n) => {
-                        if relay.feed(&buf[..n], &mut dst, plan).await? == WsFlow::Closed {
+                        // 帧写回对端可能被「对端暂时不读数据」卡住：这段写入必须
+                        // 可被热重载/对端关闭信号打断，否则退出信号发出后仍会挂住。
+                        let mut reloaded = false;
+                        let mut peer_gone = false;
+                        // 内层块保证 feed 在块结束时析构：写入可能被卡住，
+                        // 但退出决策一旦做出就不能再持有 dst/relay 的借用。
+                        let flow = {
+                            let feed = relay.feed(&buf[..n], &mut dst, plan);
+                            tokio::pin!(feed);
+                            tokio::select! {
+                                r = &mut feed => Some(r?),
+                                _ = &mut reload => {
+                                    reloaded = true;
+                                    None
+                                }
+                                changed = close_rx.changed() => {
+                                    peer_gone = true;
+                                    let _ = changed;
+                                    None
+                                }
+                            }
+                        };
+                        if reloaded {
+                            close_bounded(&mut dst, relay.masked, b"rules reloaded").await;
+                            break;
+                        }
+                        if peer_gone {
+                            break;
+                        }
+                        if matches!(flow, Some(WsFlow::Closed)) {
                             closed_self = true;
                             link.mark(side);
                             if deadline.is_none() {
                                 deadline = Some(tokio::time::Instant::now() + CLOSE_TIMEOUT);
                             }
-                            let _ = dst.flush().await;
+                            let _ = tokio::time::timeout(CLOSE_TIMEOUT, dst.flush()).await;
                         }
                     }
                     Err(e) if e.kind() == io::ErrorKind::ConnectionReset => break,
@@ -588,13 +623,13 @@ where
             }
             _ = expiry, if deadline.is_some() => {
                 // 对端迟迟不回 Close：补一发 1001 再收尾，避免连接悬着。
-                let _ = send_close(&mut dst, 1001, relay.masked, b"close timeout").await;
+                close_bounded(&mut dst, relay.masked, b"close timeout").await;
                 break;
             }
         }
     }
-    let _ = dst.flush().await;
-    let _ = dst.shutdown().await;
+    let _ = tokio::time::timeout(CLOSE_TIMEOUT, dst.flush()).await;
+    let _ = tokio::time::timeout(CLOSE_TIMEOUT, dst.shutdown()).await;
     Ok(())
 }
 
@@ -618,10 +653,19 @@ where
     RF: std::future::Future<Output = ()>,
 {
     if plan.block {
-        send_close(client, 1008, false, b"blocked by WebSocket rule").await?;
-        send_close(upstream, 1008, true, b"blocked by WebSocket rule").await?;
-        let _ = client.shutdown().await;
-        let _ = upstream.shutdown().await;
+        // 拦截时的关闭握手同样要有限时：对端不读数据不能把连接卡死。
+        let _ = tokio::time::timeout(
+            CLOSE_TIMEOUT,
+            send_close(client, 1008, false, b"blocked by WebSocket rule"),
+        )
+        .await;
+        let _ = tokio::time::timeout(
+            CLOSE_TIMEOUT,
+            send_close(upstream, 1008, true, b"blocked by WebSocket rule"),
+        )
+        .await;
+        let _ = tokio::time::timeout(CLOSE_TIMEOUT, client.shutdown()).await;
+        let _ = tokio::time::timeout(CLOSE_TIMEOUT, upstream.shutdown()).await;
         return Ok(());
     }
 
@@ -651,6 +695,77 @@ where
     let (c2s_res, s2c_res) = tokio::join!(c2s, s2c);
     c2s_res?;
     s2c_res?;
+    Ok(())
+}
+
+/// 纯透传 WebSocket：没有帧改写规则，但仍要跟随热重载。
+///
+/// 已建立的隧道在规则变化后不会自动变成改写/拦截，客户端还以为旧规则有效。
+/// 这里持续监听热重载：当该 URL 的有效形态（透传 ↔ 改写/拦截）变化时，
+/// 用有限时的关闭握手结束旧隧道，让客户端重连后按新规则重新协商。
+pub async fn relay_passthrough<C, U, RL, RF, RP>(
+    client: &mut C,
+    upstream: &mut U,
+    plan: WsPlan,
+    reload: RL,
+    replan: RP,
+) -> io::Result<()>
+where
+    C: AsyncRead + AsyncWrite + Unpin,
+    U: AsyncRead + AsyncWrite + Unpin,
+    RL: Fn() -> RF,
+    RF: std::future::Future<Output = ()>,
+    RP: Fn() -> WsPlan,
+{
+    let (mut cr, mut cw) = tokio::io::split(client);
+    let (mut ur, mut uw) = tokio::io::split(upstream);
+    // 当前生效形态：透传=false/block=false；只要它变成改写或拦截，就必须断开重来。
+    let mut current = plan;
+    loop {
+        let mut finished = false;
+        let mut reloaded = false;
+        {
+            let c2s = tokio::io::copy(&mut cr, &mut uw);
+            let s2c = tokio::io::copy(&mut ur, &mut cw);
+            tokio::pin!(c2s);
+            tokio::pin!(s2c);
+            let mut wait = std::pin::pin!(reload());
+            tokio::select! {
+                _ = &mut c2s => finished = true,
+                _ = &mut s2c => finished = true,
+                _ = &mut wait => reloaded = true,
+            }
+        }
+        if finished {
+            break;
+        }
+        if reloaded {
+            let next = replan();
+            let shape_changed = next.active != current.active
+                || next.block != current.block
+                || next.has_replacements() != current.has_replacements();
+            if shape_changed {
+                logging::info(
+                    "mitm",
+                    "WebSocket 透传连接的有效规则已变化，关闭旧隧道等待客户端重连",
+                );
+                let _ = tokio::time::timeout(
+                    CLOSE_TIMEOUT,
+                    send_close(&mut cw, 1001, false, b"rules reloaded"),
+                )
+                .await;
+                let _ = tokio::time::timeout(
+                    CLOSE_TIMEOUT,
+                    send_close(&mut uw, 1001, true, b"rules reloaded"),
+                )
+                .await;
+                break;
+            }
+            current = next;
+        }
+    }
+    let _ = tokio::time::timeout(CLOSE_TIMEOUT, cw.shutdown()).await;
+    let _ = tokio::time::timeout(CLOSE_TIMEOUT, uw.shutdown()).await;
     Ok(())
 }
 

@@ -40,6 +40,26 @@ fn negative_ttl(msg: &Message) -> Option<u32> {
 }
 
 /// 缓存键：域名 + 类型 + 类别 + DO/CD 标志，避免不同查询语义复用同一应答。
+/// 把整包应答外壳改成「当前请求」的：ID、RD、问题段。答案/权威/附加区原样复用。
+/// 解析失败时退回只改 ID，至少不会让客户端按 ID 直接丢弃。
+fn rebase_response(mut bytes: Vec<u8>, req: &Message) -> Vec<u8> {
+    if let Ok(mut msg) = Message::from_vec(&bytes) {
+        msg.set_id(req.id());
+        msg.set_recursion_desired(req.recursion_desired());
+        if let Some(q) = req.queries().first() {
+            msg.queries_mut().clear();
+            msg.add_query(q.clone());
+        }
+        if let Ok(out) = msg.to_vec() {
+            return out;
+        }
+    }
+    if bytes.len() >= 2 {
+        bytes[0..2].copy_from_slice(&req.id().to_be_bytes());
+    }
+    bytes
+}
+
 fn cache_key(
     qname: &str,
     qtype: RecordType,
@@ -111,6 +131,16 @@ impl Cache {
 
     /// 返回 (应答, 是否过期条目)。过期条目在窗口内保留，供后台刷新。
     fn get(&mut self, key: &str, id: u16) -> Option<(Vec<u8>, bool)> {
+        self.get_for(key, id, None)
+    }
+
+    /// 带当前请求的命中：外壳（ID/RD/问题段）按本次查询重建。
+    fn get_for(
+        &mut self,
+        key: &str,
+        id: u16,
+        req: Option<&Message>,
+    ) -> Option<(Vec<u8>, bool)> {
         let now = Instant::now();
         let entry = self.map.get(key)?;
         let stale = entry.expire <= now;
@@ -131,6 +161,16 @@ impl Cache {
         }
         if let Some(mut msg) = msg {
             msg.set_id(id);
+            // RFC 1035：应答必须复制「当前这条查询」的 RD 与问题段。
+            // 缓存键按规范化域名共享，大小写拼写/递归期望可能不同，
+            // 原样回发上一条查询的外壳会被客户端当成不匹配。
+            if let Some(req) = req {
+                msg.set_recursion_desired(req.recursion_desired());
+                if let Some(q) = req.queries().first() {
+                    msg.queries_mut().clear();
+                    msg.add_query(q.clone());
+                }
+            }
             // 应答、权威区、附加区都要递减：否定缓存带 SOA，SOA TTL 不减会让下游
             // 继续按原始负缓存时间判定，地址变更后仍然拿旧结果。
             let shrink = |r: &mut Record| {
@@ -1027,7 +1067,8 @@ impl DnsEngine {
             .map(|f| f.clone())
             .unwrap_or_else(|p| p.into_inner().clone());
         let mut out: Vec<IpAddr> = Vec::new();
-        let mut min_ttl: u32 = 300;
+        // None = 还没读到任何记录；0 = 链上有 TTL 0（不缓存）。
+        let mut min_ttl: Option<u32> = None;
         for qtype in qtypes {
             let mut msg = Message::new();
             msg.set_id(rand::random())
@@ -1046,7 +1087,7 @@ impl DnsEngine {
             }
             // Fake-IP 直连同样要查 CNAME 链：查询名正常、链上目标命中拦截时
             // 不能给出可拨号地址，否则 TCP/UDP 直连会绕过 DNS 拦截。
-            if let Some((target, _meta)) = blocked_cname_target(&resp, &filter, *qtype) {
+            if let Some((target, _meta)) = blocked_cname_target(&resp, &filter, *qtype, &key) {
                 logging::info(
                     "dns",
                     format!("CNAME 伪装拦截(直连解析) {} -> {}", key, target),
@@ -1057,35 +1098,52 @@ impl DnsEngine {
                 continue;
             };
             for ans in rmsg.answers() {
-                let ip = match ans.data() {
-                    Some(RData::A(a)) => IpAddr::V4(a.0),
-                    Some(RData::AAAA(a)) => IpAddr::V6(a.0),
-                    _ => continue,
-                };
-                min_ttl = min_ttl.min(ans.ttl().max(5));
-                if !out.contains(&ip) {
-                    out.push(ip);
+                // CNAME 的短 TTL 也在同一条解析链上：只按地址记录算寿命，
+                // 上游换目标后旧 IP 会一直留到地址记录的 300 秒。
+                let ttl = ans.ttl();
+                match ans.data() {
+                    Some(RData::CNAME(_)) => {
+                        min_ttl = Some(min_ttl.map_or(ttl, |m| m.min(ttl)));
+                    }
+                    Some(RData::A(a)) => {
+                        min_ttl = Some(min_ttl.map_or(ttl, |m| m.min(ttl)));
+                        let ip = IpAddr::V4(a.0);
+                        if !out.contains(&ip) {
+                            out.push(ip);
+                        }
+                    }
+                    Some(RData::AAAA(a)) => {
+                        min_ttl = Some(min_ttl.map_or(ttl, |m| m.min(ttl)));
+                        let ip = IpAddr::V6(a.0);
+                        if !out.contains(&ip) {
+                            out.push(ip);
+                        }
+                    }
+                    _ => {}
                 }
             }
         }
         if out.is_empty() {
             return None;
         }
-        if let Ok(mut cache) = self.real_cache.lock() {
-            if cache.len() >= 4096 {
-                let now = Instant::now();
-                cache.retain(|_, (_, exp)| *exp > now);
+        // TTL 0 = 不缓存（每跳都重新解析），与 DNS 缓存语义保持一致。
+        if let Some(ttl) = min_ttl.filter(|t| *t > 0) {
+            if let Ok(mut cache) = self.real_cache.lock() {
                 if cache.len() >= 4096 {
-                    cache.clear();
+                    let now = Instant::now();
+                    cache.retain(|_, (_, exp)| *exp > now);
+                    if cache.len() >= 4096 {
+                        cache.clear();
+                    }
                 }
+                cache.insert(
+                    key,
+                    (
+                        out.clone(),
+                        Instant::now() + Duration::from_secs(ttl.min(600) as u64),
+                    ),
+                );
             }
-            cache.insert(
-                key,
-                (
-                    out.clone(),
-                    Instant::now() + Duration::from_secs(min_ttl.min(600) as u64),
-                ),
-            );
         }
         Some(
             out.into_iter()
@@ -1147,7 +1205,9 @@ impl DnsEngine {
 
         let filter = self.filter_snapshot();
         let filter_match = filter.match_detail(&qname);
-        if self.block_enabled && filter_match.is_block() {
+        // 广告开关只约束「广告订阅/模块」来源的拦截：用户显式写的分流 REJECT
+        // 是明确指令，DNS-only 模式连接层不会再有拦截机会，必须继续生效。
+        if filter_match.is_block() && (self.block_enabled || filter_match.route) {
             self.stats.dns_blocked.fetch_add(1, Ordering::Relaxed);
             self.stats.hits.record_blocked();
             self.stats
@@ -1319,13 +1379,13 @@ impl DnsEngine {
         }
 
         self.stats.dns_cache_lookups.fetch_add(1, Ordering::Relaxed);
-        let mut cached = self.cache.lock().ok().and_then(|mut c| c.get(&key, id));
+        let mut cached = self.cache.lock().ok().and_then(|mut c| c.get_for(&key, id, Some(&req)));
         // 旧规则下写入的缓存可能包含现在已被拦截的 CNAME 目标。
         // 放行前用当前规则复查答案链，命中就作废该键、重新解析，
         // 不能让旧地址在规则热加载后继续生效。
         let cached_blocked = cached
             .as_ref()
-            .and_then(|(resp, _)| blocked_cname_target(resp, &filter, qtype));
+            .and_then(|(resp, _)| blocked_cname_target(resp, &filter, qtype, &qname));
         if let Some((target, _meta)) = cached_blocked {
             logging::info(
                 "dns",
@@ -1415,7 +1475,7 @@ impl DnsEngine {
                             logging::warn("dns", format!("rebind 防护拦截 {}", qname2));
                             Some((engine.blocked_response(&req2, qtype), "rebind"))
                         } else if let Some((target, meta)) =
-                            blocked_cname_target(&r, &filter, qtype)
+                            blocked_cname_target(&r, &filter, qtype, &qname2)
                         {
                             // CNAME 伪装：查询名是第一方正常域名，广告域名藏在应答链里。
                             // 只查 qname 会整条放过去，这里对链上目标再过一遍规则。
@@ -1502,9 +1562,12 @@ impl DnsEngine {
                 );
             }
         }
-        // single-flight 复用的是 leader 的应答字节，ID 必须改回本查询自己的，
-        // 否则跟随者的客户端会因为 ID 不匹配直接丢弃应答（表现为偶发解析超时）。
-        if resp.len() >= 2 {
+        // single-flight 复用的是 leader 的应答字节：ID、问题段与 RD 都属于 leader 的
+        // 查询，跟随者必须按自己的请求重建外壳，否则客户端会按 ID 不匹配丢包，
+        // 或收到「名称拼写/递归标志」与本次查询不一致的应答。
+        if !leader {
+            resp = rebase_response(resp, &req);
+        } else if resp.len() >= 2 {
             resp[0..2].copy_from_slice(&id.to_be_bytes());
         }
         Some(resp)
@@ -1643,7 +1706,7 @@ impl DnsEngine {
                     // 后台刷新也必须过同一套 rebind 检查，否则坏应答会绕过防护进缓存。
                     engine.stats.dns_rebind.fetch_add(1, Ordering::Relaxed);
                     logging::warn("dns", format!("rebind 防护拦截(刷新) {}", qname2));
-                } else if let Some((target, meta)) = blocked_cname_target(&r, &filter, qt) {
+                } else if let Some((target, meta)) = blocked_cname_target(&r, &filter, qt, &qname2) {
                     // 刷新路径同样要查 CNAME，否则坏应答会先进缓存、绕过首次查询的检查。
                     engine
                         .stats
@@ -2121,8 +2184,8 @@ impl DnsEngine {
     async fn host_alias_response(
         &self,
         req: &Message,
-        _qtype: RecordType,
-        _qname: &str,
+        qtype: RecordType,
+        qname: &str,
         alias: &str,
     ) -> Vec<u8> {
         let Ok(alias_name) = Name::from_ascii(alias) else {
@@ -2142,6 +2205,57 @@ impl DnsEngine {
         let Ok(msg) = Message::from_vec(&upstream) else {
             return self.servfail_response(req);
         };
+        // 别名不能成为绕过过滤的另一条路径：原查询名没被显式放行时，
+        // 别名链上的每一个名字（别名本身 + 上游应答里的 CNAME 目标）都要过规则。
+        let filter = self.filter_snapshot();
+        if !filter.is_allowed(qname) {
+            let alias_hit = filter.match_detail(alias);
+            if alias_hit.is_block() && (self.block_enabled || alias_hit.route) {
+                self.stats.dns_blocked.fetch_add(1, Ordering::Relaxed);
+                self.stats.hits.record_blocked();
+                self.stats
+                    .hits
+                    .record_hit(&alias_hit.meta.identity(), alias, "block");
+                logging::info(
+                    "dns",
+                    format!("Host 别名拦截 {} -> {}（别名命中规则）", qname, alias),
+                );
+                if self.query_log {
+                    dns_log::add(
+                        qname,
+                        "A/AAAA",
+                        "拦截",
+                        &format!("Host·别名 · {}", block_source_label(&alias_hit.meta)),
+                        0,
+                    );
+                }
+                return self.blocked_response(req, qtype);
+            }
+            if let Some((target, meta)) = blocked_cname_target(&upstream, &filter, qtype, qname) {
+                self.stats
+                    .dns_cname_blocked
+                    .fetch_add(1, Ordering::Relaxed);
+                self.stats.dns_blocked.fetch_add(1, Ordering::Relaxed);
+                self.stats.hits.record_blocked();
+                self.stats
+                    .hits
+                    .record_hit(&meta.identity(), &target, "block");
+                logging::info(
+                    "dns",
+                    format!("CNAME 伪装拦截(Host 别名) {} -> {}", qname, target),
+                );
+                if self.query_log {
+                    dns_log::add(
+                        qname,
+                        "A/AAAA",
+                        "拦截",
+                        &format!("CNAME 伪装 · {}", block_source_label(&meta)),
+                        0,
+                    );
+                }
+                return self.blocked_response(req, qtype);
+            }
+        }
         let Some(original) = req.queries().first().map(|q| q.name().clone()) else {
             return self.servfail_response(req);
         };
@@ -2357,8 +2471,14 @@ fn blocked_cname_target(
     bytes: &[u8],
     filter: &FilterEngine,
     qtype: RecordType,
+    qname: &str,
 ) -> Option<(String, crate::hits::RuleIdentity)> {
     if qtype != RecordType::A && qtype != RecordType::AAAA {
+        return None;
+    }
+    // 原查询名在 @@ 白名单里：首次解析已经明确放行，链上目标不能再用
+    // 普通广告规则把它拦回去（$important 的高优先级语义仍由外层维持）。
+    if filter.is_allowed(qname) {
         return None;
     }
     let msg = Message::from_vec(bytes).ok()?;
@@ -3058,6 +3178,76 @@ mod tests {
     }
 
     #[test]
+    fn cache_hit_rebuilds_id_question_and_recursion_desired() {
+        // 缓存键按规范化域名共享：第二条查询的大小写拼写与 RD 都不同，
+        // 命中后必须按当前查询重建外壳（RFC 1035：应答复制当前查询的 RD）。
+        let engine = DnsEngine::new(
+            &crate::config::DnsConfig::default(),
+            Arc::new(crate::engine::FilterEngine::new()),
+            Arc::new(Stats::new()),
+            "nxdomain",
+            true,
+            false,
+            false,
+        );
+        let first = query(1, "example.com");
+        let mut cached = response_of(&first);
+        cached.add_answer(Record::from_rdata(
+            Name::from_str("example.com").unwrap(),
+            300,
+            RData::A(hickory_proto::rr::rdata::A(Ipv4Addr::new(9, 9, 9, 9))),
+        ));
+        engine.cache.lock().unwrap().put(
+            "example.com|1".into(),
+            cached.to_vec().unwrap(),
+            300,
+        );
+
+        let mut second = query(7, "example.com");
+        second.queries_mut()[0].set_name(Name::from_ascii("EXAMPLE.com").unwrap());
+        second.set_recursion_desired(false);
+        let (bytes, stale) = engine
+            .cache
+            .lock()
+            .unwrap()
+            .get_for("example.com|1", 7, Some(&second))
+            .expect("cache hit");
+        assert!(!stale);
+        let msg = Message::from_vec(&bytes).unwrap();
+        assert_eq!(msg.id(), 7);
+        assert!(!msg.recursion_desired());
+        assert_eq!(msg.queries().len(), 1);
+        assert_eq!(msg.queries()[0].name().to_utf8(), "EXAMPLE.com.");
+        assert_eq!(msg.queries()[0].query_type(), RecordType::A);
+        assert_eq!(msg.answers().len(), 1);
+    }
+
+    #[test]
+    fn cname_check_exempts_whitelisted_query_name() {
+        // @@ 白名单是「明确放行」：首次匹配已放行，链上目标不能再用普通广告规则拦回去。
+        let mut filter = FilterEngine::new();
+        filter.add_line("||ads.example.com^");
+        filter.add_line("@@||first.example.com^");
+        let mut resp = Message::new();
+        resp.set_message_type(MessageType::Response);
+        resp.add_query(Query::query(
+            Name::from_str("first.example.com").unwrap(),
+            RecordType::A,
+        ));
+        resp.add_answer(Record::from_rdata(
+            Name::from_str("first.example.com").unwrap(),
+            300,
+            RData::CNAME(CNAME(Name::from_str("ads.example.com").unwrap())),
+        ));
+        let bytes = resp.to_vec().unwrap();
+        assert!(blocked_cname_target(&bytes, &filter, RecordType::A, "first.example.com").is_none());
+        // 没有白名单时仍拦链上目标。
+        assert!(
+            blocked_cname_target(&bytes, &filter, RecordType::A, "other.example.com").is_some()
+        );
+    }
+
+    #[test]
     fn cache_key_isolates_query_semantics() {
         use hickory_proto::rr::{DNSClass, RecordType};
         let plain = cache_key("a.example", RecordType::A, DNSClass::IN, false, false);
@@ -3144,14 +3334,14 @@ mod tests {
         ));
         let bytes = resp.to_vec().unwrap();
         assert_eq!(
-            blocked_cname_target(&bytes, &filter, RecordType::A)
+            blocked_cname_target(&bytes, &filter, RecordType::A, "cname.example.com")
                 .map(|(t, _)| t)
                 .as_deref(),
             Some("adserver.example"),
             "查询名正常、CNAME 目标命中规则时必须拦截"
         );
         // 非 A/AAAA 查询没有连接目标语义，不检查 CNAME，避免误伤 MX/TXT。
-        assert!(blocked_cname_target(&bytes, &filter, RecordType::MX).is_none());
+        assert!(blocked_cname_target(&bytes, &filter, RecordType::MX, "cname.example.com").is_none());
     }
 
     #[test]
@@ -3168,7 +3358,7 @@ mod tests {
             )),
         ));
         let bytes = resp.to_vec().unwrap();
-        assert!(blocked_cname_target(&bytes, &filter, RecordType::A).is_none());
+        assert!(blocked_cname_target(&bytes, &filter, RecordType::A, "cname.example.com").is_none());
     }
 
     #[test]

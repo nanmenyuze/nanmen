@@ -189,30 +189,41 @@ async fn connect_upstream(
     let (send, conn) = ::h2::client::handshake(tls)
         .await
         .map_err(|e| outbound::io_err(format!("h2 上游握手失败: {}", e)))?;
-    // 对端 SETTINGS_MAX_CONCURRENT_STREAMS：池化时严格按此发流；关闭池化时保持
-    // 原有 h2 客户端队列语义，不额外限制。
-    let max = if state.pool.enabled() {
-        conn.max_concurrent_send_streams().max(1)
-    } else {
-        usize::MAX
-    };
+    // 对端 SETTINGS_MAX_CONCURRENT_STREAMS：h2 握手返回时对端 SETTINGS 通常还没到，
+    // 此时 `max_concurrent_send_streams` 是「无限」的占位值，直接写进池会让多个
+    // 请求挤在同一条连接上排队（长流堵住短请求）。池化时先按 1 保守入池，
+    // 连接任务随后把对端真实上限写回条目。
+    let max = if state.pool.enabled() { 1 } else { usize::MAX };
     let entry = Arc::new(super::pool::H2Entry::new(send, max));
     let close = entry.close_signal();
+    let driver_entry = entry.clone();
     tokio::spawn(async move {
         // 空闲回收时直接丢掉连接任务（socket 随之关闭），不等所有 Arc 归零：
         // 本地连接槽还持有条目时，仅靠引用计数会挂到下游断开才释放。
-        tokio::select! {
-            result = conn => {
-                if let Err(e) = result {
-                    logging::warn("mitm", format!("#{} h2 上游连接结束: {}", conn_id, e));
+        tokio::pin!(conn);
+        // 100ms 一次把对端当前流上限同步进池：既覆盖握手后 SETTINGS 才到达的
+        // 首个窗口，也跟随运行期对端调整 SETTINGS。
+        let mut tick = tokio::time::interval(Duration::from_millis(100));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                result = &mut conn => {
+                    if let Err(e) = result {
+                        logging::warn("mitm", format!("#{} h2 上游连接结束: {}", conn_id, e));
+                    }
+                    break;
                 }
+                _ = close.notified() => {
+                    logging::info(
+                        "mitm",
+                        format!("#{} h2 上游连接按空闲回收关闭", conn_id),
+                    );
+                    break;
+                }
+                _ = tick.tick() => {}
             }
-            _ = close.notified() => {
-                logging::info(
-                    "mitm",
-                    format!("#{} h2 上游连接按空闲回收关闭", conn_id),
-                );
-            }
+            // select 结束即释放对 conn 的可变借用，这里可安全读取实时值。
+            driver_entry.set_capacity(conn.as_ref().get_ref().max_concurrent_send_streams());
         }
     });
     Ok(entry)

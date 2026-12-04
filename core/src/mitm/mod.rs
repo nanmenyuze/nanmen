@@ -2257,8 +2257,11 @@ where
         route.generation,
     );
     let pooled = state.pool.take_h1(&pool_key);
-    let conn = match pooled {
-        Some(conn) => conn,
+    // 池里取的连接可能是「源站已关闭、我们这边还没察觉」的 socket：首包写完才
+    // 发现对端已关，表现为偶发 502（重连即恢复）。这里记录来源，供失败后换新连接重试。
+    let mut from_pool = pooled.is_some();
+    let mut lease = match pooled {
+        Some(conn) => pool::H1Lease::new(state.pool.clone(), pool_key.clone(), conn),
         None => {
             let raw = outbound::connect(
                 &route.action,
@@ -2269,11 +2272,13 @@ where
             )
             .await?;
             let tls = outbound::tls_wrap(raw, host, state.engine.upstream_insecure).await?;
-            pool::H1Conn::new(Buffered::new(Box::new(tls) as outbound::BoxStream))
+            pool::H1Lease::new(
+                state.pool.clone(),
+                pool_key.clone(),
+                pool::H1Conn::new(Buffered::new(Box::new(tls) as outbound::BoxStream)),
+            )
         }
     };
-    let mut lease = pool::H1Lease::new(state.pool.clone(), pool_key, conn);
-    let up = lease.up();
     let ws_plan = if websocket {
         state.engine.ws_rules.plan(host, target.port, &req.path)
     } else {
@@ -2384,47 +2389,98 @@ where
         keep_alive: upstream_pool,
         body: req.body,
     };
-    up.stream
-        .write_all(&http1::serialize_request_head(&up_req))
-        .await?;
-    if expect_continue {
-        // 客户端在等 100；先本地应答，避免它一直不发送大请求体。
-        cio.stream
-            .write_all(b"HTTP/1.1 100 Continue\r\n\r\n")
-            .await?;
-        cio.stream.flush().await?;
-    }
-    if let Some(body) = buffered_body {
-        up.stream.write_all(body).await?;
-    } else {
-        tokio::time::timeout(
-            Duration::from_secs(300),
-            http1::forward_request_body(cio, &mut up.stream, req.body),
-        )
-        .await
-        .map_err(|_| outbound::io_err("上游请求体转发超时"))??;
-    }
-    up.stream.flush().await?;
-
-    let mut head = tokio::time::timeout(Duration::from_secs(30), async {
-        loop {
-            let head = http1::read_response_head(up).await?;
-            if !(100..200).contains(&head.status) || head.status == 101 {
-                break Ok::<_, io::Error>(head);
+    // 只对「无正文的安全读请求」允许复用失败后重试：没读过客户端正文，也没有向
+    // 客户端发出任何应答字节，换一条新连接重放一次不会产生重复副作用。
+    let retry_safe = req.body == http1::BodyKind::None
+        && !expect_continue
+        && matches!(
+            req.method.to_ascii_uppercase().as_str(),
+            "GET" | "HEAD" | "OPTIONS" | "TRACE"
+        );
+    let head_bytes = http1::serialize_request_head(&up_req);
+    let mut attempt = 0u8;
+    let mut head = loop {
+        let up = lease.up();
+        let exchange = async {
+            up.stream.write_all(&head_bytes).await?;
+            if expect_continue {
+                // 客户端在等 100；先本地应答，避免它一直不发送大请求体。
+                cio.stream
+                    .write_all(b"HTTP/1.1 100 Continue\r\n\r\n")
+                    .await?;
+                cio.stream.flush().await?;
             }
-            cio.stream
-                .write_all(&http1::serialize_response(
-                    head.status,
-                    &head.reason,
-                    &head.headers,
-                    &[],
-                ))
-                .await?;
-            cio.stream.flush().await?;
+            if let Some(body) = buffered_body {
+                up.stream.write_all(body).await?;
+            } else {
+                tokio::time::timeout(
+                    Duration::from_secs(300),
+                    http1::forward_request_body(cio, &mut up.stream, req.body),
+                )
+                .await
+                .map_err(|_| outbound::io_err("上游请求体转发超时"))??;
+            }
+            up.stream.flush().await?;
+
+            tokio::time::timeout(Duration::from_secs(30), async {
+                loop {
+                    let head = http1::read_response_head(up).await?;
+                    if !(100..200).contains(&head.status) || head.status == 101 {
+                        break Ok::<_, io::Error>(head);
+                    }
+                    cio.stream
+                        .write_all(&http1::serialize_response(
+                            head.status,
+                            &head.reason,
+                            &head.headers,
+                            &[],
+                        ))
+                        .await?;
+                    cio.stream.flush().await?;
+                }
+            })
+            .await
+            .map_err(|_| outbound::io_err("上游响应头超时"))?
         }
-    })
-    .await
-    .map_err(|_| outbound::io_err("上游响应头超时"))??;
+        .await;
+
+        match exchange {
+            Ok(head) => break head,
+            Err(e) => {
+                // 这条连接已确认不可复用，Drop 时不得回池。
+                lease.mark_closed();
+                if attempt >= 1 || !from_pool || !retry_safe {
+                    return Err(e);
+                }
+                attempt += 1;
+                logging::info(
+                    "mitm",
+                    format!(
+                        "#{} 池化连接已被源站关闭（{}），换新连接重试一次",
+                        conn_id, e
+                    ),
+                );
+                drop(lease);
+                let raw = outbound::connect(
+                    &route.action,
+                    &route.nodes,
+                    route.selected.as_deref(),
+                    target.clone(),
+                    Some(&dns),
+                )
+                .await?;
+                let tls = outbound::tls_wrap(raw, host, state.engine.upstream_insecure).await?;
+                lease = pool::H1Lease::new(
+                    state.pool.clone(),
+                    pool_key.clone(),
+                    pool::H1Conn::new(Buffered::new(Box::new(tls) as outbound::BoxStream)),
+                );
+                from_pool = false;
+                continue;
+            }
+        }
+    };
+    let up = lease.up();
 
     // WebSocket/HTTP Upgrade：101 后不再按 HTTP 解析，客户端与上游双向搬运。
     if head.status == 101 && http1::is_upgrade_response(&head.headers) {
@@ -2514,7 +2570,26 @@ where
                 http1::redact_path(&req.path)
             ),
         );
-        let _ = tokio::io::copy_bidirectional(&mut cio.stream, &mut up.stream).await;
+        // 纯透传也要跟热重载：规则对该 URL 从「透传」变成「改写/拦截」时，
+        // 旧隧道不能继续按原文搬运，必须断开让客户端重连后重新协商。
+        let ws_host = host.to_string();
+        let ws_path = req.path.clone();
+        let ws_port = target.port;
+        // 走到这里时生效形态就是「纯透传」：没命中改写规则，或改写名额已满降级。
+        // 用空的当前形态比较，热重载后一旦该 URL 变成改写/拦截就断开重连。
+        ws::relay_passthrough(
+            &mut cio.stream,
+            &mut up.stream,
+            ws::WsPlan::default(),
+            || ctx.wait_for_mitm_reload(state),
+            || {
+                ctx.mitm()
+                    .engine
+                    .ws_rules
+                    .plan(&ws_host, ws_port, &ws_path)
+            },
+        )
+        .await?;
         return Ok(false);
     }
 

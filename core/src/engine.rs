@@ -45,6 +45,9 @@ pub enum FilterDecision {
 pub struct FilterMatch {
     pub decision: FilterDecision,
     pub meta: crate::hits::RuleIdentity,
+    /// 命中来自「分流规则顺序表」（用户显式写的 DOMAIN/DOMAIN-SUFFIX REJECT），
+    /// 而不是广告订阅/模块规则。分流 REJECT 是明确的拦截指令，不受广告开关影响。
+    pub route: bool,
 }
 
 impl FilterMatch {
@@ -837,6 +840,7 @@ impl FilterEngine {
         let none = FilterMatch {
             decision: FilterDecision::None,
             meta: crate::hits::RuleIdentity::config_fallback("dns", "", -1),
+            route: false,
         };
         if domain.is_empty() {
             return none;
@@ -853,6 +857,7 @@ impl FilterEngine {
                     FilterDecision::Allow
                 },
                 meta: r.meta.clone(),
+                route: true,
             };
             if r.block {
                 return hit;
@@ -868,6 +873,7 @@ impl FilterEngine {
             return FilterMatch {
                 decision: FilterDecision::Important,
                 meta,
+                route: false,
             };
         }
         if let Some(key) = self.allow.lookup(&domain) {
@@ -879,6 +885,7 @@ impl FilterEngine {
             return FilterMatch {
                 decision: FilterDecision::Allow,
                 meta,
+                route: false,
             };
         }
         if let Some(key) = self.block.lookup(&domain) {
@@ -890,6 +897,7 @@ impl FilterEngine {
             return FilterMatch {
                 decision: FilterDecision::Block,
                 meta,
+                route: false,
             };
         }
         if !self.keywords.is_empty() {
@@ -927,6 +935,7 @@ impl FilterEngine {
                 return FilterMatch {
                     decision: FilterDecision::Block,
                     meta,
+                    route: false,
                 };
             }
         }
@@ -937,6 +946,7 @@ impl FilterEngine {
             return FilterMatch {
                 decision: FilterDecision::Block,
                 meta,
+                route: false,
             };
         }
         // 广告源没有命中：分流表的 DIRECT 生效（归因仍是那条分流规则）。
@@ -3424,6 +3434,29 @@ mod tests {
         assert!(f.is_blocked("imp.example.test"), "$important 也不能被 DIRECT 盖掉");
         assert!(!f.is_blocked("plain.example.test"), "无广告命中的走 DIRECT");
         let _ = std::fs::remove_file(&ads);
+    }
+
+    #[test]
+    fn route_reject_is_marked_and_survives_disabled_ad_filter() {
+        // 用户显式写的 DOMAIN,REJECT 属于分流语义，不能被「广告开关」关掉：
+        // DNS 应答判断按 FilterMatch.route 放行这类拦截。
+        let cfg = crate::config::Config {
+            block_enabled: false,
+            rules: vec![crate::config::RuleConf {
+                kind: "DOMAIN".into(),
+                value: "blocked.example.test".into(),
+                action: "REJECT".into(),
+                source: None,
+                meta: None,
+                no_resolve: false,
+            }],
+            ..Default::default()
+        };
+        let f = build_filter(&cfg);
+        let m = f.match_detail("blocked.example.test");
+        assert!(m.is_block());
+        assert!(m.route, "分流 REJECT 必须带 route 标记");
+        assert!(!f.match_detail("ok.example.test").is_block());
     }
 
     #[test]

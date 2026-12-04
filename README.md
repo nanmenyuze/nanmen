@@ -1,22 +1,21 @@
-# 南门 DNS 4.5.2（内核 1.20.0，versionCode 244）
+# 南门 DNS 4.5.3（内核 1.20.1，versionCode 245）
 
-> **最新版下载**：[APK](https://github.com/nanmenyuze/nanmen/releases/download/v4.5.2/NanmenDNS-4.5.2-official.apk) · [完整源码](https://github.com/nanmenyuze/nanmen/releases/download/v4.5.2/NanmenDNS-4.5.2-source.zip) · [mapping](https://github.com/nanmenyuze/nanmen/releases/download/v4.5.2/NanmenDNS-4.5.2-mapping.zip) · [Release 说明](https://github.com/nanmenyuze/nanmen/releases/tag/v4.5.2)
+> **最新版下载**：[APK](https://github.com/nanmenyuze/nanmen/releases/download/v4.5.3/NanmenDNS-4.5.3-official.apk) · [完整源码](https://github.com/nanmenyuze/nanmen/releases/download/v4.5.3/NanmenDNS-4.5.3-source.zip) · [mapping](https://github.com/nanmenyuze/nanmen/releases/download/v4.5.3/NanmenDNS-4.5.3-mapping.zip) · [Release 说明](https://github.com/nanmenyuze/nanmen/releases/tag/v4.5.3)
 >
-> **历史版本**：[4.5.1](https://github.com/nanmenyuze/nanmen/releases/tag/v4.5.1) · [4.5](https://github.com/nanmenyuze/nanmen/releases/tag/v4.5) · [4.4.8](https://github.com/nanmenyuze/nanmen/releases/tag/v4.4.8) · [4.4.4](https://github.com/nanmenyuze/nanmen/releases/tag/v4.4.4) · [4.4.3](https://github.com/nanmenyuze/nanmen/releases/tag/v4.4.3) · [全部 Release](https://github.com/nanmenyuze/nanmen/releases)
+> **历史版本**：[4.5.2](https://github.com/nanmenyuze/nanmen/releases/tag/v4.5.2) · [4.5.1](https://github.com/nanmenyuze/nanmen/releases/tag/v4.5.1) · [4.5](https://github.com/nanmenyuze/nanmen/releases/tag/v4.5) · [4.4.8](https://github.com/nanmenyuze/nanmen/releases/tag/v4.4.8) · [4.4.4](https://github.com/nanmenyuze/nanmen/releases/tag/v4.4.4) · [全部 Release](https://github.com/nanmenyuze/nanmen/releases)
 
-> 2026-12-04 4.5.2 正式版。MITM 组帧/改址 6 项 + 脚本参数与配置合并 5 项，共 11 项实测问题：
-> ① **H1 脚本改正文后同连接下一条请求异常**（`mitm/mod.rs`）：预读返回「已回填进连接缓冲的原始组帧字节数」，脚本换成新正文前按该长度抵掉残留；定长污染方法、分块收不到下一条响应都不再出现。
-> ② **H2 经 Loon 改址后目标路径规则不执行**（`mitm/h2.rs`、`mod.rs`）：候选从「只看旧 URL 命中」改为全部规则，改址后按最终 URL 重推请求/响应候选并保留顺序。
-> ③ **改址后目标规则需要的请求正文没有预读**：H1/H2 的 Loon 预读取值同步改为全量候选，由 `plan.needs_request_body` 精确门控。
-> ④ **脚本改址后 Loon 响应规则仍用旧路径**：新增 `refresh_response_rules`，按最终 URL 清空重推响应规则并重算正文规则。
-> ⑤ **改址后 Surge 正文规则改错目标**：新增 `surge_body_rules(engine, url)`，只取最终 URL 命中的正文规则，缓存预判与正文阶段共用同一份。
-> ⑥ **H1 脚本把 HEAD 改成 GET 后客户端收到正文**：分开保存客户端原始方法与最终上游方法，所有出流点按客户端语义发头/排空正文。
-> ⑦ **两个模块同名脚本共用参数开关**（`script.rs`、`ConfigStore.kt`）：参数键改为「模块 ID + 模块内稳定规则身份」，配置保存、热更新、内核查找统一用这个键；旧键仅在唯一对应时迁移。
-> ⑧ **只改无关参数把默认关闭的脚本打开**：参数覆盖改为在「默认值+配置值」基线上增量叠加，不再整份替换，`enabled=false` 不会丢。
-> ⑨ **响应脚本预判漏模块参数**：预判上下文注入模块实际参数；参数条件满足时仍会为响应脚本预读请求正文。
-> ⑩ **脚本 max-size 只在输出后检查**：执行前按单脚本上限检查输入正文，超限跳过并记诊断，输出检查独立保留。
-> ⑪ **Android 配置合并两处丢规则**：Loon `[Rewrite]` 按「来源 ID + 原始行」保留并逐条绑定参数；脚本去重键加入完整 `condition` 与来源身份。
-> 内核 1.20.0；Rust 523 项、集成测试 72 项全过。
+> 2026-12-04 4.5.3 正式版。连接池、WebSocket 与 DNS 应答 10 项实测问题：
+> ① **H1 把源站已关闭的连接当作可复用**（`mitm/pool.rs`、`mod.rs`）：池条目标记关闭状态，取出时淘汰；复用失败只对可安全重试的读请求（GET/HEAD/OPTIONS/TRACE、无正文、无 Expect）在尚未向客户端发响应前换新连接重试一次，不再回 502。
+> ② **H2 长流堵住同一源站的短请求**（`mitm/pool.rs`、`h2.rs`）：池化连接按对端 SETTINGS 实时更新并发流上限（建连先按 1 保守），申请时读当前值，连接已满改取另一条，短请求不再排到长流结束。
+> ③ **WS 纯透传不跟热重载**（`mitm/ws.rs`、`mod.rs`）：透传隧道也监听重载，URL 有效规则形态变化时双向 Close 1001，由客户端重连后按新规则协商；形态未变继续同一条隧道。
+> ④ **正在改写的 WebSocket 退不掉**（`mitm/ws.rs`）：转发写入可被退场信号打断，关闭握手与收尾 shutdown 全部限时 5 秒，热重载不再卡在阻塞写。
+> ⑤ **规则集缓存键忽略内容变化**（`ruleset.rs`）：缓存键在路径+修改时间外加文件大小与 `dev:ino`，保留时间戳的替换也会重新加载。
+> ⑥ **关闭广告过滤后显式 `DOMAIN,REJECT` 失效**（`engine.rs`、`dns.rs`）：分流顺序表命中的 REJECT 标记为 `route`，拦截判定只看规则本身，广告总开关不再压掉显式分流规则。
+> ⑦ **查询名在 `@@` 白名单仍被 CNAME 目标拦截**（`dns.rs`）：CNAME 判定带入原查询名白名单结果，首次解析、缓存复查、后台刷新与 Fake-IP 直连复用同一判定。
+> ⑧ **Fake-IP 直连忽略 CNAME 的短 TTL**（`dns.rs`）：直连缓存寿命取解析链上 CNAME 与地址记录的最短 TTL，TTL 为 0 时不缓存。
+> ⑨ **`[Host]` 别名绕过过滤**（`dns.rs`）：合成别名应答前统一校验别名本身与完整别名链，命中拦截照常返回拦截应答。
+> ⑩ **DNS 缓存命中沿用上一条查询的名称拼写与 RD**（`dns.rs`）：命中只复用答案数据，事务 ID、问题段与 RD 按当前请求重建，符合 RFC 1035。
+> 内核 1.20.1；Rust 529 项、集成测试 73 项全过。
 
 > 2026-12-03 4.5.1 正式版。MITM 的 H2 缓存/脚本判定、编码协商与 H1 组帧 10 项实测问题：
 > ① **H2 正文正则未命中仍跳过响应脚本**（`mitm/h2.rs`）：脚本互斥条件改为 `scripts_for_url && !body_changed`，与 H1 对齐——未真正改正文时响应脚本照常执行。
