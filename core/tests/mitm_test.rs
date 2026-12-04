@@ -144,7 +144,10 @@ async fn spawn_origin() -> (u16, Arc<rcgen::KeyPair>) {
                         let headers: http1::Headers = vec![
                             ("ETag".into(), "\"v1\"".into()),
                             ("Content-Type".into(), "text/plain".into()),
-                            ("Content-Length".into(), if inm { "0".into() } else { "5".into() }),
+                            (
+                                "Content-Length".into(),
+                                if inm { "0".into() } else { "5".into() },
+                            ),
                             ("Connection".into(), "close".into()),
                         ];
                         let body: &[u8] = if inm { b"" } else { b"hello" };
@@ -186,9 +189,11 @@ async fn spawn_origin() -> (u16, Arc<rcgen::KeyPair>) {
                             let plain = br#"{"list":[1],"ad_items":[7],"tail":2}"#;
                             (200, "application/json", http1::gzip_encode(plain).unwrap())
                         }
-                        "/deflate" | "/deflate-digest" => {
-                            (200, "text/plain", http1::deflate_encode(b"hello ad").unwrap())
-                        }
+                        "/deflate" | "/deflate-digest" => (
+                            200,
+                            "text/plain",
+                            http1::deflate_encode(b"hello ad").unwrap(),
+                        ),
                         "/cond-put" => (
                             if http1::get_header(&req.headers, "if-none-match").is_some() {
                                 412
@@ -752,19 +757,13 @@ async fn spawn_h2_origin_with_body(
                             let Ok(mut send) = respond.send_response(response, false) else {
                                 return;
                             };
-                            let _ = send.send_data(
-                                bytes::Bytes::from(grpc_frame(&payload)),
-                                false,
-                            );
+                            let _ = send.send_data(bytes::Bytes::from(grpc_frame(&payload)), false);
                             let mut trailers = http::HeaderMap::new();
                             trailers.insert(
                                 "content-digest",
                                 http::HeaderValue::from_static("sha-256=:AAAA:"),
                             );
-                            trailers.insert(
-                                "grpc-status",
-                                http::HeaderValue::from_static("0"),
-                            );
+                            trailers.insert("grpc-status", http::HeaderValue::from_static("0"));
                             trailers.insert("x-keep", http::HeaderValue::from_static("1"));
                             let _ = send.send_trailers(trailers);
                         });
@@ -1612,10 +1611,7 @@ async fn h1_conditional_put_keeps_if_none_match_precondition() {
         Some(b"ad"),
     )
     .await;
-    assert_eq!(
-        status, 412,
-        "写请求的 If-None-Match 前置条件必须保留"
-    );
+    assert_eq!(status, 412, "写请求的 If-None-Match 前置条件必须保留");
     let _ = std::fs::remove_file(&ca_path);
 }
 
@@ -2537,7 +2533,9 @@ async fn h2_counts_decompressed_over_limit_and_preserves_original_gzip() {
     let (_, stats, tls) = start_h2_mitm(&ca_path, port, cfg).await;
     let (mut send, connection) = h2::client::handshake(tls).await.unwrap();
     tokio::spawn(connection);
-    let req = http::Request::get("https://grpc.test.local/gz-big").body(()).unwrap();
+    let req = http::Request::get("https://grpc.test.local/gz-big")
+        .body(())
+        .unwrap();
     let (response, _) = send.send_request(req, true).unwrap();
     let response = response.await.unwrap();
     assert_eq!(response.headers().get("content-encoding").unwrap(), "gzip");
@@ -2621,7 +2619,12 @@ async fn mitm_h2_grpc_streaming_sends_first_message_before_end() {
         enabled: true,
         ca_file: ca_path.clone(),
         hostnames: vec!["grpc.test.local".into()],
-        rules: vec![rule(r"^https://grpc\.test\.local/grpc-stream", "body", "ad", "x")],
+        rules: vec![rule(
+            r"^https://grpc\.test\.local/grpc-stream",
+            "body",
+            "ad",
+            "x",
+        )],
         upstream_insecure: true,
         body_limit: 4096,
         ..Default::default()
@@ -2682,7 +2685,12 @@ async fn h2_grpc_header_script_204_sends_no_data_frames() {
         enabled: true,
         ca_file: ca_path.clone(),
         hostnames: vec!["grpc.test.local".into()],
-        rules: vec![rule(r"^https://grpc\.test\.local/grpc-stream", "body", "ad", "x")],
+        rules: vec![rule(
+            r"^https://grpc\.test\.local/grpc-stream",
+            "body",
+            "ad",
+            "x",
+        )],
         scripts: vec![ScriptRuleConf {
             name: "204 headers".into(),
             phase: "response".into(),
@@ -2728,7 +2736,12 @@ async fn h2_grpc_over_limit_message_passthrough_resumes_rewrite() {
         enabled: true,
         ca_file: ca_path.clone(),
         hostnames: vec!["grpc.test.local".into()],
-        rules: vec![rule(r"^https://grpc\.test\.local/grpc-big-small", "body", "ad", "x")],
+        rules: vec![rule(
+            r"^https://grpc\.test\.local/grpc-big-small",
+            "body",
+            "ad",
+            "x",
+        )],
         upstream_insecure: true,
         body_limit: 4096,
         ..Default::default()
@@ -2767,7 +2780,12 @@ async fn h2_deflate_rewrite_keeps_client_accepted_encoding() {
         enabled: true,
         ca_file: ca_path.clone(),
         hostnames: vec!["grpc.test.local".into()],
-        rules: vec![rule(r"^https://grpc\.test\.local/deflate", "body", "ad", "x")],
+        rules: vec![rule(
+            r"^https://grpc\.test\.local/deflate",
+            "body",
+            "ad",
+            "x",
+        )],
         upstream_insecure: true,
         body_limit: 4096,
         ..Default::default()
@@ -2811,7 +2829,12 @@ async fn h2_grpc_post_only_script_does_not_buffer_get_stream() {
         enabled: true,
         ca_file: ca_path.clone(),
         hostnames: vec!["grpc.test.local".into()],
-        rules: vec![rule(r"^https://grpc\.test\.local/grpc-stream", "body", "ad", "x")],
+        rules: vec![rule(
+            r"^https://grpc\.test\.local/grpc-stream",
+            "body",
+            "ad",
+            "x",
+        )],
         scripts: vec![ScriptRuleConf {
             name: "post only".into(),
             phase: "response".into(),
@@ -2864,7 +2887,12 @@ async fn grpc_bidi_first_message_is_rewritten_while_upload_open() {
         enabled: true,
         ca_file: ca_path.clone(),
         hostnames: vec!["grpc.test.local".into()],
-        rules: vec![rule(r"^https://grpc\.test\.local/grpc-bidi", "body", "ad", "x")],
+        rules: vec![rule(
+            r"^https://grpc\.test\.local/grpc-bidi",
+            "body",
+            "ad",
+            "x",
+        )],
         upstream_insecure: true,
         body_limit: 4096,
         ..Default::default()
@@ -2922,7 +2950,12 @@ async fn grpc_header_only_script_does_not_buffer_stream() {
         enabled: true,
         ca_file: ca_path.clone(),
         hostnames: vec!["grpc.test.local".into()],
-        rules: vec![rule(r"^https://grpc\.test\.local/grpc-stream", "body", "ad", "x")],
+        rules: vec![rule(
+            r"^https://grpc\.test\.local/grpc-stream",
+            "body",
+            "ad",
+            "x",
+        )],
         scripts: vec![ScriptRuleConf {
             name: "gRPC header only".into(),
             phase: "response".into(),
@@ -3755,11 +3788,16 @@ async fn loon_response_body_predicates_wait_for_the_decoded_body() {
         assert_eq!(collect_h2_payload(response.into_body()).await, b"created");
         let gzip_body = h2_get_body(&mut sender, "/gz").await;
         assert!(String::from_utf8(gzip_body).unwrap().contains("rewritten"));
-        let req = http::Request::get("https://grpc.test.local/big").body(()).unwrap();
+        let req = http::Request::get("https://grpc.test.local/big")
+            .body(())
+            .unwrap();
         let (response, _) = sender.send_request(req, true).unwrap();
         let response = response.await.unwrap();
         assert!(!response.headers().contains_key("x-no-x"));
-        assert_eq!(collect_h2_payload(response.into_body()).await, vec![b'x'; 9000]);
+        assert_eq!(
+            collect_h2_payload(response.into_body()).await,
+            vec![b'x'; 9000]
+        );
     })
     .await
     .unwrap();
@@ -3819,7 +3857,10 @@ async fn h2_response_script_runs_when_body_rule_misses() {
     assert_eq!(response.status(), 200);
     // 正文规则存在但正则没匹配：脚本必须接手（H1 同口径）。
     assert_eq!(
-        response.headers().get("x-audit").map(|v| v.to_str().unwrap()),
+        response
+            .headers()
+            .get("x-audit")
+            .map(|v| v.to_str().unwrap()),
         Some("1"),
         "正文规则未命中时不能连累脚本"
     );
@@ -3865,7 +3906,10 @@ async fn h2_request_script_url_change_keeps_cache_probe_on_new_url() {
     // 改址后的 URL 有响应脚本：缓存预判必须按新 URL 删掉校验头，
     // 否则源站回 304，脚本只能拿到空正文。
     assert_eq!(response.status(), 200);
-    assert_eq!(collect_h2_payload(response.into_body()).await, b"script:hello");
+    assert_eq!(
+        collect_h2_payload(response.into_body()).await,
+        b"script:hello"
+    );
     let _ = std::fs::remove_file(&ca);
 }
 
@@ -3897,7 +3941,9 @@ async fn h2_cache_probe_sees_buffered_request_body() {
         .body(())
         .unwrap();
     let (response, mut upload) = send.send_request(req, false).unwrap();
-    upload.send_data(bytes::Bytes::from_static(b"ad"), true).unwrap();
+    upload
+        .send_data(bytes::Bytes::from_static(b"ad"), true)
+        .unwrap();
     let wait = std::time::Duration::from_secs(4);
     let response = tokio::time::timeout(wait, response).await.unwrap().unwrap();
     // 已缓冲的请求正文必须传给缓存预判：条件可能看 $request.body，
@@ -4580,7 +4626,10 @@ async fn h2_accept_encoding_passthrough_without_body_rewrite() {
     let response = response.await.unwrap();
     // 没有正文改写时不能替客户端重协商：`identity;q=0` 只接受 br，
     // 改成 identity 会让源站回 406。
-    assert_eq!(collect_h2_payload(response.into_body()).await, b"br, identity;q=0");
+    assert_eq!(
+        collect_h2_payload(response.into_body()).await,
+        b"br, identity;q=0"
+    );
     let _ = std::fs::remove_file(&ca);
 }
 
@@ -4588,11 +4637,13 @@ async fn h2_accept_encoding_passthrough_without_body_rewrite() {
 async fn h2_accept_encoding_rewrite_negotiates_supported_coding() {
     let ca = tmp_ca("h2_accept_encoding_rewrite.pem");
     let (port, _, _) = spawn_h2_origin().await;
-    let rule_for_probe = |ca: &str| MitmConfig {
+    let rule_for_probe = |ca: &str| {
+        MitmConfig {
         loon_rewrites: vec![
             r#"response if ${url} ~= /^https:\/\/grpc\.test\.local\/echo-encoding$/ && ${response.body} ~= /nope/ then response.body.replace("nope", "x")"#.into(),
         ],
         ..rule_context_config(ca, "grpc.test.local")
+    }
     };
     let (_, _, tls) = start_h2_mitm(&ca, port, rule_for_probe(&ca)).await;
     let (mut send, connection) = h2::client::handshake(tls).await.unwrap();
@@ -4628,7 +4679,10 @@ async fn h2_accept_encoding_without_intersection_skips_rewrite() {
     let (response, _) = send.send_request(req, true).unwrap();
     let response = response.await.unwrap();
     // 只接受 br 且拒绝 identity：没有交集，保留原协商并跳过正文改写。
-    assert_eq!(collect_h2_payload(response.into_body()).await, b"br, identity;q=0");
+    assert_eq!(
+        collect_h2_payload(response.into_body()).await,
+        b"br, identity;q=0"
+    );
     let _ = std::fs::remove_file(&ca);
 }
 
@@ -4691,7 +4745,8 @@ async fn h1_gzip_upload_mock_body_matches_for_length_and_chunked() {
     let (port, _) = spawn_origin().await;
     let cfg = || MitmConfig {
         loon_rewrites: vec![
-            r#"^https://api\.test\.local/echo$ mock-request-body data-type=text data="mock-body""#.into(),
+            r#"^https://api\.test\.local/echo$ mock-request-body data-type=text data="mock-body""#
+                .into(),
         ],
         ..rule_context_config(&ca, "api.test.local")
     };
@@ -5050,10 +5105,7 @@ async fn h1_response_script_argument_condition_still_previews_request_body() {
             phase: "response".into(),
             pattern: r"/echo$".into(),
             condition: r#"${mode} == 'on' && ${request.body} ~= /up/"#.into(),
-            arguments: std::collections::HashMap::from([(
-                "mode".to_string(),
-                "on".to_string(),
-            )]),
+            arguments: std::collections::HashMap::from([("mode".to_string(), "on".to_string())]),
             source: "$done({body:'rewritten'});".into(),
             ..Default::default()
         }],
@@ -5192,7 +5244,11 @@ async fn spawn_keepalive_origin() -> u16 {
                 let mut io = Buffered::new(tls);
                 while let Ok(Some(req)) = http1::read_request(&mut io).await {
                     let close = req.path == "/close-after";
-                    let body = if close { b"bye".to_vec() } else { b"hello".to_vec() };
+                    let body = if close {
+                        b"bye".to_vec()
+                    } else {
+                        b"hello".to_vec()
+                    };
                     let headers: http1::Headers = vec![
                         ("Content-Type".into(), "text/plain".into()),
                         ("Content-Length".into(), body.len().to_string()),
@@ -5262,11 +5318,7 @@ async fn h1_pooled_connection_closed_by_origin_is_retried_once() {
 }
 
 fn tmp_dir(name: &str) -> std::path::PathBuf {
-    let dir = std::env::temp_dir().join(format!(
-        "namu_mitm_e2e_{}_{}",
-        std::process::id(),
-        name
-    ));
+    let dir = std::env::temp_dir().join(format!("namu_mitm_e2e_{}_{}", std::process::id(), name));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     dir
@@ -5407,7 +5459,10 @@ async fn h1_header_only_script_keeps_deflate_and_digest() {
         http1::get_header(&headers, "Content-Digest").is_some(),
         "只改头时源站 Content-Digest 必须保留"
     );
-    assert_eq!(http1::decode_content(&body, "deflate").unwrap(), b"hello ad");
+    assert_eq!(
+        http1::decode_content(&body, "deflate").unwrap(),
+        b"hello ad"
+    );
     let _ = std::fs::remove_file(&ca);
 }
 
@@ -5447,7 +5502,10 @@ async fn h2_header_only_script_keeps_deflate_and_digest() {
         "sha-256=:AAAA:"
     );
     let wire = collect_h2_payload(resp.into_body()).await;
-    assert_eq!(http1::decode_content(&wire, "deflate").unwrap(), b"hello ad");
+    assert_eq!(
+        http1::decode_content(&wire, "deflate").unwrap(),
+        b"hello ad"
+    );
     let _ = std::fs::remove_file(&ca);
 }
 
@@ -5513,7 +5571,10 @@ async fn h2_204_buffered_response_sends_no_trailers() {
     let (status, body, trailers) = h2_response_with_trailers(&mut send, "/digest-trailer").await;
     assert_eq!(status, 204);
     assert!(body.is_empty(), "204 不得带正文");
-    assert!(trailers.is_none(), "204 在响应头结束，不得再发源站 trailers");
+    assert!(
+        trailers.is_none(),
+        "204 在响应头结束，不得再发源站 trailers"
+    );
     let _ = std::fs::remove_file(&ca);
 }
 
@@ -5596,7 +5657,12 @@ async fn h2_grpc_streaming_survives_header_only_loon_rule() {
         enabled: true,
         ca_file: ca_path.clone(),
         hostnames: vec!["grpc.test.local".into()],
-        rules: vec![rule(r"^https://grpc\.test\.local/grpc-stream", "body", "ad", "x")],
+        rules: vec![rule(
+            r"^https://grpc\.test\.local/grpc-stream",
+            "body",
+            "ad",
+            "x",
+        )],
         loon_rewrites: vec![
             r"^https://grpc\.test\.local/grpc-stream response-header-add X-Loon-Stream yes"
                 .to_string(),
@@ -5797,7 +5863,10 @@ async fn compression_fallback_still_runs_header_only_script_on_h1() {
             .map(|(_, v)| v.as_str()),
         Some("gzip")
     );
-    assert_eq!(body, http1::gzip_encode(br#"{"list":[1],"ad_items":[7],"tail":2}"#).unwrap());
+    assert_eq!(
+        body,
+        http1::gzip_encode(br#"{"list":[1],"ad_items":[7],"tail":2}"#).unwrap()
+    );
     let _ = std::fs::remove_file(&ca);
 }
 
@@ -5894,13 +5963,12 @@ async fn h1_get_to_head_rebuilds_empty_downstream_body() {
         ..rule_context_config(&ca, "api.test.local")
     };
     let mut h1 = start_h1_mitm(&ca, port, cfg).await;
-    let (status, body, headers) =
-        tokio::time::timeout(
-            std::time::Duration::from_secs(3),
-            client_request_headers(&mut h1, "GET", "/plain", &[], None),
-        )
-        .await
-        .expect("GET 改 HEAD 后不能等一个不会来的正文");
+    let (status, body, headers) = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        client_request_headers(&mut h1, "GET", "/plain", &[], None),
+    )
+    .await
+    .expect("GET 改 HEAD 后不能等一个不会来的正文");
     assert_eq!(status, 200);
     assert!(body.is_empty());
     assert_eq!(
@@ -6112,10 +6180,7 @@ async fn h1_multi_line_accept_encoding_is_merged_for_upstream() {
         &mut h1,
         "GET",
         "/echo-encoding",
-        &[
-            ("accept-encoding", "br"),
-            ("accept-encoding", "gzip"),
-        ],
+        &[("accept-encoding", "br"), ("accept-encoding", "gzip")],
         None,
     )
     .await;
@@ -6333,5 +6398,129 @@ async fn h2_head_body_rule_keeps_cache_validation() {
     let (resp_fut, _req_body) = send.send_request(req, true).unwrap();
     let resp = resp_fut.await.unwrap();
     assert_eq!(resp.status(), 304);
+    let _ = std::fs::remove_file(&ca_path);
+}
+
+#[tokio::test]
+async fn h2_oversized_upload_with_body_condition_does_not_502() {
+    let ca_path = tmp_ca("h2_oversized_condition.pem");
+    let (origin_port, _origin_key, _origin_accepts) = spawn_h2_origin().await;
+    let cfg = MitmConfig {
+        body_limit: 4096,
+        loon_rewrites: vec![
+            r#"request if ${url} ~= /^https:\/\/grpc\.test\.local\/echo$/ && ${request.body} ~= /hello/ then request.body.replace("hello", "seen")"#.to_string(),
+        ],
+        ..rule_context_config(&ca_path, "grpc.test.local")
+    };
+    let (_, _, tls) = start_h2_mitm(&ca_path, origin_port, cfg).await;
+    let (mut send, conn) = h2::client::handshake(tls).await.unwrap();
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    let mut payload = b"hello".to_vec();
+    payload.resize(5000, b'x');
+    let request = http::Request::post("https://grpc.test.local/echo")
+        .header("content-length", payload.len().to_string())
+        .body(())
+        .unwrap();
+    let (response, mut upload) = send.send_request(request, false).unwrap();
+    upload
+        .send_data(bytes::Bytes::copy_from_slice(&payload), true)
+        .unwrap();
+    let body = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        let response = response.await.unwrap();
+        if response.status() != 200 {
+            for item in nanmen_core::logging::dump_since(0) {
+                eprintln!("LOG {} {} {}", item.level, item.tag, item.msg);
+            }
+        }
+        assert_eq!(response.status(), 200);
+        collect_h2_payload(response.into_body()).await
+    })
+    .await
+    .unwrap();
+    assert_eq!(body, payload);
+    let _ = std::fs::remove_file(&ca_path);
+}
+
+#[tokio::test]
+async fn h2_oversized_upload_with_response_body_condition_does_not_502() {
+    let ca_path = tmp_ca("h2_oversized_response_condition.pem");
+    let (origin_port, _origin_key, _origin_accepts) = spawn_h2_origin().await;
+    let cfg = MitmConfig {
+        body_limit: 4096,
+        loon_rewrites: vec![
+            r#"response if ${url} ~= /^https:\/\/grpc\.test\.local\/echo$/ && ${request.body} ~= /hello/ then response.body.replace("hello", "seen")"#.to_string(),
+        ],
+        ..rule_context_config(&ca_path, "grpc.test.local")
+    };
+    let (_, _, tls) = start_h2_mitm(&ca_path, origin_port, cfg).await;
+    let (mut send, conn) = h2::client::handshake(tls).await.unwrap();
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    let mut payload = b"hello".to_vec();
+    payload.resize(5000, b'x');
+    let request = http::Request::post("https://grpc.test.local/echo")
+        .header("content-length", payload.len().to_string())
+        .body(())
+        .unwrap();
+    let (response, mut upload) = send.send_request(request, false).unwrap();
+    upload
+        .send_data(bytes::Bytes::copy_from_slice(&payload), true)
+        .unwrap();
+    let body = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        let response = response.await.unwrap();
+        assert_eq!(response.status(), 200);
+        collect_h2_payload(response.into_body()).await
+    })
+    .await
+    .unwrap();
+    assert_eq!(body, payload);
+    let _ = std::fs::remove_file(&ca_path);
+}
+
+#[tokio::test]
+async fn h2_url_rewrite_preview_keeps_request_trailers() {
+    let ca_path = tmp_ca("h2_rewrite_trailers.pem");
+    let (origin_port, _origin_key, _origin_accepts) = spawn_h2_origin().await;
+    let cfg = MitmConfig {
+        scripts: vec![ScriptRuleConf {
+            name: "rewrite url".into(),
+            phase: "request".into(),
+            pattern: r"/old$".into(),
+            source: "$done({url:'https://grpc.test.local/upload-trailer/read'});".into(),
+            ..Default::default()
+        }],
+        loon_rewrites: vec![
+            r#"response if ${url} ~= /^https:\/\/grpc\.test\.local\/upload-trailer\/read$/ && ${request.body} ~= /hello/ then response.header.add("X-Body-Rule", "1")"#.to_string(),
+        ],
+        ..rule_context_config(&ca_path, "grpc.test.local")
+    };
+    let (_, _, tls) = start_h2_mitm(&ca_path, origin_port, cfg).await;
+    let (mut send, conn) = h2::client::handshake(tls).await.unwrap();
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    let request = http::Request::post("https://grpc.test.local/old")
+        .body(())
+        .unwrap();
+    let (response, mut upload) = send.send_request(request, false).unwrap();
+    upload
+        .send_data(bytes::Bytes::from_static(b"hello"), false)
+        .unwrap();
+    let mut trailers = http::HeaderMap::new();
+    trailers.insert("x-checksum", http::HeaderValue::from_static("verified"));
+    upload.send_trailers(trailers).unwrap();
+    let (status, body) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        let response = response.await.unwrap();
+        let status = response.status();
+        let body = collect_h2_payload(response.into_body()).await;
+        (status, body)
+    })
+    .await
+    .unwrap();
+    assert_eq!(status, 200);
+    assert_eq!(body, b"hello:verified");
     let _ = std::fs::remove_file(&ca_path);
 }

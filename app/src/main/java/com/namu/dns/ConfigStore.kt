@@ -47,7 +47,11 @@ object ConfigStore {
             prepareRoutingRule(rule, "本地规则", GlobalRuleStore.ID_LOCAL_RULES, "dns", order++)
         } + expand(config).map { rule ->
             prepareRoutingRule(rule, "当前配置", "config", "route", order++)
-        } + modules + expand(subscriptions).map { rule ->
+        } + modules.map { rule ->
+            // 模块规则与手写规则共用同一套 action 转换：布尔字段只用于壳层
+            // 去重/展示，内核只认 action 里的修饰符尾段。
+            rule.copy(action = ruleActionWithModifiers(rule))
+        } + expand(subscriptions).map { rule ->
             prepareRoutingRule(rule, "订阅", rule.subscriptionSource.ifBlank { "config" }, "route", order++)
         }
     }
@@ -95,16 +99,29 @@ object ConfigStore {
         section: String,
         order: Long,
     ): RuleItem = rule.copy(
-        action = buildString {
-            append(rule.action)
-            if (rule.extendedMatch) append(",extended-matching")
-            if (rule.preMatch && rule.action == "block") append(",pre-matching")
-        },
+        action = ruleActionWithModifiers(rule),
         source = rule.source.ifBlank { sourceName },
         meta = rule.meta ?: makeMeta(
             section, "${rule.type}|${rule.value}|${rule.action}", sourceId, sourceName, order,
         ),
     )
+
+    /**
+     * 内核只从 action 尾段识别 pre-matching / extended-matching；RuleItem 的布尔
+     * 字段必须在最终下发前合入 action，模块规则和模块规则集引用同样走这里。
+     */
+    private fun ruleActionWithModifiers(rule: RuleItem): String = buildString {
+        val baseAction = rule.action.substringBefore(',').trim()
+        append(rule.action)
+        if (rule.extendedMatch && !rule.action.split(',').any { it.trim().equals("extended-matching", true) }) {
+            append(",extended-matching")
+        }
+        if (rule.preMatch && baseAction.equals("block", true) &&
+            !rule.action.split(',').any { it.trim().equals("pre-matching", true) }
+        ) {
+            append(",pre-matching")
+        }
+    }
 
     private fun shortRuleId(vararg parts: String): String {
         val digest = java.security.MessageDigest.getInstance("SHA-256")
@@ -1150,6 +1167,9 @@ object ConfigStore {
                         value = cache.absolutePath,
                         action = rs.action,
                         source = ruleSetLabel,
+                        extendedMatch = rs.extendedMatch,
+                        preMatch = rs.preMatch,
+                        noResolve = rs.noResolve,
                         meta = makeMeta(
                             "route",
                             "${rs.kind}|${rs.url}|${rs.action}",
@@ -1280,7 +1300,7 @@ object ConfigStore {
         written = writeAtomic(
             moduleRulesFile(context),
             JSONArray().apply {
-                routes.distinctBy { "${it.type}|${it.value}|${it.action}" }
+                routes.distinctBy { "${it.type}|${it.value}|${it.action}|${it.extendedMatch}|${it.preMatch}|${it.noResolve}" }
                     .forEach { put(it.toJson()) }
             }.toString(),
         ) && written

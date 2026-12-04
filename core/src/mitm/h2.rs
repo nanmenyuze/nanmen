@@ -13,6 +13,7 @@ use ::h2::server::SendResponse;
 use ::h2::{RecvStream, SendStream};
 use bytes::Bytes;
 use http::{HeaderMap, HeaderName, HeaderValue, Request, Response, Version};
+use std::future::Future;
 use std::io;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -118,7 +119,11 @@ fn is_ip_literal(host: &str) -> bool {
 /// 同一条连接出现**别的域名**时不能沿用连接域名套规则：
 /// 那会让 A 域名的 REJECT 命中 B 的请求，或把 B 的正文按 A 的规则改写。
 /// IP 字面量 authority 视为同一目标（客户端用 IP 直连、TLS SNI 仍是连接域名）。
-fn authority_within_connection(conn_host: &str, conn_port: u16, authority: &(String, Option<u16>)) -> bool {
+fn authority_within_connection(
+    conn_host: &str,
+    conn_port: u16,
+    authority: &(String, Option<u16>),
+) -> bool {
     let (host, stream_port) = authority;
     if is_ip_literal(host) {
         return true;
@@ -201,29 +206,26 @@ async fn connect_upstream(
         // 空闲回收时直接丢掉连接任务（socket 随之关闭），不等所有 Arc 归零：
         // 本地连接槽还持有条目时，仅靠引用计数会挂到下游断开才释放。
         tokio::pin!(conn);
-        // 100ms 一次把对端当前流上限同步进池：既覆盖握手后 SETTINGS 才到达的
-        // 首个窗口，也跟随运行期对端调整 SETTINGS。
-        let mut tick = tokio::time::interval(Duration::from_millis(100));
-        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        loop {
-            tokio::select! {
-                result = &mut conn => {
-                    if let Err(e) = result {
-                        logging::warn("mitm", format!("#{} h2 上游连接结束: {}", conn_id, e));
-                    }
-                    break;
-                }
-                _ = close.notified() => {
-                    logging::info(
-                        "mitm",
-                        format!("#{} h2 上游连接按空闲回收关闭", conn_id),
-                    );
-                    break;
-                }
-                _ = tick.tick() => {}
-            }
-            // select 结束即释放对 conn 的可变借用，这里可安全读取实时值。
+        // 不再用 100ms 定时器轮询：每次 poll 连接 future（包括协议帧到达后
+        // 返回 Pending 的那次）都同步一次对端流配额，SETTINGS 变更即时生效，
+        // 空闲时也不会周期性唤醒事件循环。
+        let mut conn_done = std::future::poll_fn(|cx| {
+            let result = conn.as_mut().poll(cx);
             driver_entry.set_capacity(conn.as_ref().get_ref().max_concurrent_send_streams());
+            result
+        });
+        tokio::select! {
+            result = &mut conn_done => {
+                if let Err(e) = result {
+                    logging::warn("mitm", format!("#{} h2 上游连接结束: {}", conn_id, e));
+                }
+            }
+            _ = close.notified() => {
+                logging::info(
+                    "mitm",
+                    format!("#{} h2 上游连接按空闲回收关闭", conn_id),
+                );
+            }
         }
     });
     Ok(entry)
@@ -283,14 +285,18 @@ impl UpstreamHandle {
         }
         if let Some((entry, generation)) = slot.entry.as_ref() {
             if let Some(lease) = entry.reserve() {
-                ctx.stats.mitm_pool_h2_local_hit.fetch_add(1, Ordering::Relaxed);
+                ctx.stats
+                    .mitm_pool_h2_local_hit
+                    .fetch_add(1, Ordering::Relaxed);
                 return Ok((lease, *generation));
             }
             // 当前连接流配额已满：池化模式允许再建一条，旧连接继续服务已有流。
             if !state.pool.enabled() {
                 // 非池化保持既有行为：由 h2 客户端内部排队/报错，不主动拆连接。
                 if let Some(lease) = entry.reserve_unbounded() {
-                    ctx.stats.mitm_pool_h2_local_hit.fetch_add(1, Ordering::Relaxed);
+                    ctx.stats
+                        .mitm_pool_h2_local_hit
+                        .fetch_add(1, Ordering::Relaxed);
                     return Ok((lease, *generation));
                 }
             }
@@ -683,6 +689,10 @@ async fn handle_stream(
     );
     let mut preview_body = None;
     let mut prefetched_upload = Vec::new();
+    // `is_end_stream` 在「DATA 与 END_STREAM 同帧到达」时也会为 true：
+    // 此时正文仍在 RecvStream 缓冲里，不能据此把请求当成空正文。预读只要
+    // 看到字节却没读完整（超限/超时），就必须继续按流式上传，不能走 END_STREAM。
+    let mut body_preview_truncated = false;
     if let Some(original) = original.filter(|_| plan.needs_request_body) {
         let limit = state.engine.body_limit.min(super::BODY_PASSTHROUGH_LIMIT);
         let content_length = super::http1::get_header(&original.headers, "content-length")
@@ -690,17 +700,15 @@ async fn handle_stream(
         if !super::request_body_is_encoded(&original.headers)
             && content_length.is_none_or(|length| length <= limit as u64)
         {
-            let (body, overflow, complete) = read_h2_request_prefix_until(
-                &mut request_body,
-                limit,
-                H2_REQUEST_PREVIEW_WAIT,
-            )
-            .await?;
+            let (body, overflow, complete) =
+                read_h2_request_prefix_until(&mut request_body, limit, H2_REQUEST_PREVIEW_WAIT)
+                    .await?;
             if let Some(chunk) = overflow {
                 if !body.is_empty() {
                     prefetched_upload.push(Bytes::from(body));
                 }
                 prefetched_upload.push(chunk);
+                body_preview_truncated = true;
             } else if complete {
                 rh = original;
                 plan = super::plan_loon_request(
@@ -721,6 +729,7 @@ async fn handle_stream(
                 if !body.is_empty() {
                     prefetched_upload.push(Bytes::from(body));
                 }
+                body_preview_truncated = true;
                 rh = original;
                 plan = super::plan_loon_request(
                     &loon_all,
@@ -858,20 +867,16 @@ async fn handle_stream(
 
     let encoded_request = super::request_body_is_encoded(&rh.headers);
     // 响应阶段的条件若要读请求正文，转发这趟就得把正文留下（与 h1 同口径）。
-    let response_needs_request_body = plan
-        .response_rules
-        .iter()
-        .any(|(rule, _)| {
-            rule.cond
-                .as_ref()
-                .map(|c| c.needs_request_body())
-                .unwrap_or(false)
-        })
-        || state.engine.scripts.needs_request_body_for_response(
-            &script_url,
-            &rh.method,
-            &rh.headers,
-        );
+    let response_needs_request_body = plan.response_rules.iter().any(|(rule, _)| {
+        rule.cond
+            .as_ref()
+            .map(|c| c.needs_request_body())
+            .unwrap_or(false)
+    }) || state.engine.scripts.needs_request_body_for_response(
+        &script_url,
+        &rh.method,
+        &rh.headers,
+    );
     // 压缩请求体保留原样，只有 mock 可以整体替换。
     let wants_body_work = preview_body.is_some()
         || plan.request_mock.is_some()
@@ -883,10 +888,8 @@ async fn handle_stream(
     // 否则 requires_body 脚本会把双向流卡到上传结束。
     // 只有「必须完整正文才能正确改写」的路径才无限等上传：mock 与 Loon 正文改写。
     // 响应条件/响应脚本要读请求正文时只做有界采集——单条响应规则不该把双向流卡住。
-    let needs_full_body = preview_body.is_some()
-        || plan.request_mock.is_some()
-        || !plan.request_body_ops.is_empty();
-    let mut body_preview_truncated = false;
+    let needs_full_body =
+        preview_body.is_some() || plan.request_mock.is_some() || !plan.request_body_ops.is_empty();
     let pre_body = if wants_body_work
         && prefetched_upload.is_empty()
         && !(preview_body.is_none() && encoded_request && plan.request_mock.is_none())
@@ -894,8 +897,6 @@ async fn handle_stream(
         let limit = state.engine.body_limit;
         let original = if let Some(body) = preview_body {
             body
-        } else if end {
-            Vec::new()
         } else if needs_full_body {
             match read_h2_request_prefix(&mut request_body, limit).await {
                 Ok((body, None)) => body,
@@ -904,7 +905,10 @@ async fn handle_stream(
                     // 那一块按序交给流式转发，只跳过这次改写。
                     logging::info(
                         "mitm",
-                        format!("#{} {} h2 请求体超过改写上限，按原始上传转发", conn_id, host),
+                        format!(
+                            "#{} {} h2 请求体超过改写上限，按原始上传转发",
+                            conn_id, host
+                        ),
                     );
                     if !body.is_empty() {
                         prefetched_upload.push(Bytes::from(body));
@@ -925,7 +929,10 @@ async fn handle_stream(
                     // 客户端不必结束上传就能收到响应。
                     logging::info(
                         "mitm",
-                        format!("#{} {} h2 请求脚本正文未在窗口内收齐，按流式转发", conn_id, host),
+                        format!(
+                            "#{} {} h2 请求脚本正文未在窗口内收齐，按流式转发",
+                            conn_id, host
+                        ),
                     );
                     if !body.is_empty() {
                         prefetched_upload.push(Bytes::from(body));
@@ -959,43 +966,46 @@ async fn handle_stream(
         if body_preview_truncated {
             None
         } else {
-        let (body, changed) = if let Some(mock) = &plan.request_mock {
-            // 与 h1 同口径：data-path/file 型请求 mock 在运行时读文件；
-            // 读不到就保留原始上传，不能把解析阶段的空正文发给源站。
-            match super::read_mock_file(mock, &state.engine.mock_base_dir) {
-                Ok(loaded) => {
-                    headers.insert(
-                        http::header::CONTENT_TYPE,
-                        HeaderValue::from_str(&mock.content_type).map_err(|e| e.to_string())?,
-                    );
-                    (loaded, true)
+            let (body, changed) = if let Some(mock) = &plan.request_mock {
+                // 与 h1 同口径：data-path/file 型请求 mock 在运行时读文件；
+                // 读不到就保留原始上传，不能把解析阶段的空正文发给源站。
+                match super::read_mock_file(mock, &state.engine.mock_base_dir) {
+                    Ok(loaded) => {
+                        headers.insert(
+                            http::header::CONTENT_TYPE,
+                            HeaderValue::from_str(&mock.content_type).map_err(|e| e.to_string())?,
+                        );
+                        (loaded, true)
+                    }
+                    Err(e) => {
+                        logging::warn(
+                            "mitm",
+                            format!(
+                                "#{} h2 请求体 mock 文件读取失败，保留原始上传: {}",
+                                conn_id, e
+                            ),
+                        );
+                        (original, false)
+                    }
                 }
-                Err(e) => {
-                    logging::warn(
-                        "mitm",
-                        format!("#{} h2 请求体 mock 文件读取失败，保留原始上传: {}", conn_id, e),
-                    );
-                    (original, false)
+            } else {
+                let refs: Vec<&BodyOp> = plan.request_body_ops.iter().collect();
+                loon::apply_body_ops(&original, &refs, limit).unwrap_or((original, false))
+            };
+            if changed {
+                request_trailers = None;
+                headers.remove(http::header::CONTENT_ENCODING);
+                headers.remove(http::header::CONTENT_LENGTH);
+                headers.insert(
+                    http::header::CONTENT_LENGTH,
+                    HeaderValue::from_str(&body.len().to_string()).map_err(|e| e.to_string())?,
+                );
+                // 上传字节已变：旧摘要失效，源站按摘要校验会判定不一致。
+                for name in ["content-digest", "digest", "content-md5"] {
+                    headers.remove(name);
                 }
             }
-        } else {
-            let refs: Vec<&BodyOp> = plan.request_body_ops.iter().collect();
-            loon::apply_body_ops(&original, &refs, limit).unwrap_or((original, false))
-        };
-        if changed {
-            request_trailers = None;
-            headers.remove(http::header::CONTENT_ENCODING);
-            headers.remove(http::header::CONTENT_LENGTH);
-            headers.insert(
-                http::header::CONTENT_LENGTH,
-                HeaderValue::from_str(&body.len().to_string()).map_err(|e| e.to_string())?,
-            );
-            // 上传字节已变：旧摘要失效，源站按摘要校验会判定不一致。
-            for name in ["content-digest", "digest", "content-md5"] {
-                headers.remove(name);
-            }
-        }
-        Some(body)
+            Some(body)
         }
     } else {
         if encoded_request && !plan.request_body_ops.is_empty() {
@@ -1078,8 +1088,7 @@ async fn handle_stream(
             Ok(changed) => {
                 rh = rh_try;
                 if changed {
-                    let body_replaced =
-                        body_available && batch.message.body_bytes() != body_now;
+                    let body_replaced = body_available && batch.message.body_bytes() != body_now;
                     if body_available {
                         if body_replaced {
                             request_trailers = None;
@@ -1154,16 +1163,25 @@ async fn handle_stream(
         &rh.method,
         &rh.headers,
     );
-    if final_needs_body && !end && pre_body.is_none() {
+    if final_needs_body
+        && pre_body.is_none()
+        && !body_preview_truncated
+        && prefetched_upload.is_empty()
+    {
         let limit = state.engine.body_limit;
-        match read_h2_request_prefix_until(
-            &mut request_body,
-            limit,
-            H2_REQUEST_PREVIEW_WAIT,
-        )
-        .await
+        match read_h2_request_prefix_until(&mut request_body, limit, H2_REQUEST_PREVIEW_WAIT).await
         {
-            Ok((body, None, true)) => pre_body = Some(body),
+            Ok((body, None, true)) => {
+                pre_body = Some(body);
+                // 补读把正文读到了 EOF：尾字段必须在这里一起取走，
+                // 否则后面按「正文完整」直接 END_STREAM，源站收不到校验尾字段。
+                if request_trailers.is_none() {
+                    request_trailers = request_body
+                        .trailers()
+                        .await
+                        .map_err(|e| format!("h2 请求 trailers 读取失败: {}", e))?;
+                }
+            }
             Ok((body, None, false)) => {
                 if !body.is_empty() {
                     prefetched_upload.push(Bytes::from(body));
@@ -1180,10 +1198,10 @@ async fn handle_stream(
             Err(error) => return Err(error),
         }
     }
-    // 空的缓冲正文已经读完，可在请求头上直接发送 END_STREAM。
-    let wire_end = pre_body
-        .as_ref()
-        .map_or(end, |body| body.is_empty() && request_trailers.is_none());
+    // 不再凭 `is_end_stream()` 预判 END_STREAM：DATA 与 END_STREAM 同帧到达时
+    // 正文可能仍在 RecvStream 缓冲里。只有正文已完整缓冲（pre_body）才由本地
+    // 直接收尾；其余一律交给流式转发任务读到真正的 EOF。
+    let wire_end = false;
 
     // URL 改写后必须以 plan.host + 改写后的 path 为准；不能继续复用
     // 客户端原始 :scheme/:authority，否则跨域改写只改了本地变量、线上仍打旧域名。
@@ -1353,14 +1371,14 @@ async fn handle_stream(
     // 请求上传与上游响应必须并发：半双工客户端/双向 gRPC 可能先发一条消息，
     // 等服务端回话后才继续发送；若先等上传结束再读响应，两边会互相等待。
     // 请求体已被 Loon 改写时正文已在内存里，直接写完再读响应即可。
-    // 请求正文是否完整已知：客户端已 END_STREAM，或已整体缓冲（含改写后）。
-    // 不能用「正文非空」判：真的收到 0 字节空正文也是已知。
-    let request_body_known = end || pre_body.is_some();
+    // 请求正文是否完整已知：已整体缓冲（含改写后），或确认流已结束且没有
+    // 任何待转发字节。仅凭 `is_end_stream()` 不能代表正文已读空。
+    let request_body_known = pre_body.is_some() || (end && !body_preview_truncated);
     let pre_body = pre_body.map(Bytes::from);
     // 已完整缓冲的请求正文：响应脚本的 $request.body 和 Loon 响应条件共用。
     let request_script_body = pre_body.clone();
     // 请求体已完整读完时才能顺序先发再读响应；流式上传必须与响应并发。
-    let mut upload_done = end || pre_body.is_some();
+    let mut upload_done = pre_body.is_some();
     let mut upload_task = if let Some(body) = pre_body {
         if !body.is_empty() {
             send_chunked(&mut upstream_body, body).await?;
@@ -1375,9 +1393,9 @@ async fn handle_stream(
                 .map_err(|e| format!("{}h2 请求体结束失败: {}", UPSTREAM_ERROR, e))?;
         }
         None
-    } else if end {
-        None
     } else {
+        // 即使 `end` 为 true 也必须转发：END_STREAM 可能和 DATA 同帧到达，
+        // 正文还留在 RecvStream 里；由转发任务读到 EOF 后再结束上游流。
         Some(tokio::spawn(forward_request_body(
             request_body,
             upstream_body,
@@ -1506,8 +1524,9 @@ async fn forward_request_body(
         send.send_trailers(trailers)
             .map_err(|e| ForwardBodyError::Fatal(format!("h2 请求 trailers 发送失败: {}", e)))?;
     } else {
-        send.send_data(Bytes::new(), true)
-            .map_err(|e| ForwardBodyError::Fatal(format!("{}h2 请求体结束失败: {}", UPSTREAM_ERROR, e)))?;
+        send.send_data(Bytes::new(), true).map_err(|e| {
+            ForwardBodyError::Fatal(format!("{}h2 请求体结束失败: {}", UPSTREAM_ERROR, e))
+        })?;
     }
     Ok(())
 }
@@ -1550,10 +1569,9 @@ async fn copy_response(
         ] {
             parts.headers.remove(name);
         }
-        parts.headers.insert(
-            http::header::CONTENT_LENGTH,
-            HeaderValue::from_static("0"),
-        );
+        parts
+            .headers
+            .insert(http::header::CONTENT_LENGTH, HeaderValue::from_static("0"));
     }
     // 下游仍是 GET，但源站响应按 HEAD 无正文：后续发送一律走「只发头」
     // 分支，源站若多推了 DATA 也只能排空，不能透给客户端。
@@ -1576,10 +1594,7 @@ async fn copy_response(
         && !super::h1_bodyless(parts.status.as_u16())
     {
         let mut headers = HeaderMap::new();
-        headers.insert(
-            http::header::CONTENT_LENGTH,
-            HeaderValue::from_static("0"),
-        );
+        headers.insert(http::header::CONTENT_LENGTH, HeaderValue::from_static("0"));
         send_final(
             responder,
             http::StatusCode::NOT_ACCEPTABLE,
@@ -1610,8 +1625,13 @@ async fn copy_response(
         .to_ascii_lowercase();
     let content_length =
         header_str(&parts.headers, "content-length").and_then(|v| v.trim().parse::<usize>().ok());
-    let (header_ops, mut response_body_ops, deferred_rules) =
-        plan.response_ops(req, parts.status.as_u16(), &input_headers, request_body_for_rules, None);
+    let (header_ops, mut response_body_ops, deferred_rules) = plan.response_ops(
+        req,
+        parts.status.as_u16(),
+        &input_headers,
+        request_body_for_rules,
+        None,
+    );
     if !header_ops.is_empty() {
         let mut headers = input_headers.clone();
         loon::apply_header_ops(&mut headers, &header_ops);
@@ -1667,10 +1687,8 @@ async fn copy_response(
     } else {
         allow_loon_body
     };
-    let response_scripts = !body_encoding_skip
-        && !response_body_rewrite
-        && scripts_for_url
-        && script_can_read_body;
+    let response_scripts =
+        !body_encoding_skip && !response_body_rewrite && scripts_for_url && script_can_read_body;
     let defer_until_body = !body_encoding_skip && deferred_rules && allow_loon_body;
     // 206 的正文与 Content-Range 绑定（脚本改字节数会让分段/续传拼错）：
     // 正文一律不进改写，响应头脚本仍照常执行。
@@ -1727,13 +1745,8 @@ async fn copy_response(
         // 头再也改不了（此前这类规则会把整条流拖成整包缓冲）。
         let mut hs = header_values(&headers);
         if !plan.response_rules.is_empty() {
-            let (ops, body_ops, _) = plan.response_ops(
-                req,
-                status.as_u16(),
-                &hs,
-                request_body_for_rules,
-                None,
-            );
+            let (ops, body_ops, _) =
+                plan.response_ops(req, status.as_u16(), &hs, request_body_for_rules, None);
             debug_assert!(
                 body_ops.is_empty(),
                 "response_rules_allow_streaming 应排除正文规则"
@@ -1983,7 +1996,11 @@ async fn copy_response(
                 drop(rewrite_permit);
                 bypass(&format!(
                     "无法解码正文 encoding={} 压缩字节={}",
-                    if encoding.is_empty() { "identity" } else { &encoding },
+                    if encoding.is_empty() {
+                        "identity"
+                    } else {
+                        &encoding
+                    },
                     raw.len()
                 ));
                 let (headers, status, aborted) = headers_only_scripts(
@@ -2046,8 +2063,13 @@ async fn copy_response(
             return Ok(());
         }
         if defer_until_body {
-            let (ops, body_ops, _) =
-                plan.response_ops(req, parts.status.as_u16(), &input_headers, request_body_for_rules, Some(&plain));
+            let (ops, body_ops, _) = plan.response_ops(
+                req,
+                parts.status.as_u16(),
+                &input_headers,
+                request_body_for_rules,
+                Some(&plain),
+            );
             if !ops.is_empty() {
                 let mut headers = input_headers;
                 loon::apply_header_ops(&mut headers, &ops);
@@ -2161,10 +2183,9 @@ async fn copy_response(
             // 脚本头是键值视图，同名多值会被折叠：只写脚本真正改过的字段，
             // 没动的 Set-Cookie 等保留源站全部条目。
             let mut hm = HeaderMap::new();
-            for (k, v) in super::merge_script_headers(
-                &header_values(&script_headers),
-                &batch.message.headers,
-            ) {
+            for (k, v) in
+                super::merge_script_headers(&header_values(&script_headers), &batch.message.headers)
+            {
                 let Ok(n) = HeaderName::from_bytes(k.as_bytes()) else {
                     continue;
                 };
@@ -2619,7 +2640,8 @@ async fn stream_grpc_frames(
     let mut skip_remaining = 0usize;
     let mut rewritten_any = false;
     while let Some(chunk) = body.data().await {
-        let chunk = chunk.map_err(|e| format!("{}h2 gRPC 响应体读取失败: {}", UPSTREAM_ERROR, e))?;
+        let chunk =
+            chunk.map_err(|e| format!("{}h2 gRPC 响应体读取失败: {}", UPSTREAM_ERROR, e))?;
         let len = chunk.len();
         pending.extend_from_slice(&chunk);
         body.flow_control()
@@ -2667,7 +2689,11 @@ async fn stream_grpc_frames(
             // 逐帧申请、发完即释放：长流不再从开始到结束占着整份额度，
             // 普通请求不会因为两条 gRPC 长流而拿不到预算被原样放行。
             let need = frame.len().saturating_mul(super::REWRITE_BUFFER_COPIES);
-            let permit = if need == 0 { None } else { budget.try_acquire(need) };
+            let permit = if need == 0 {
+                None
+            } else {
+                budget.try_acquire(need)
+            };
             let rewritten = if need > 0 && permit.is_none() {
                 // 预算被其他流占满：这一帧原样发，不能为了改写把流卡住。
                 None
@@ -2997,7 +3023,11 @@ mod tests {
         };
         msg.set_body_bytes(vec![0xff, 0x00, 0xfe, 0x01]);
         let body = super::script_local_body(&msg, 200, false);
-        assert_eq!(body, vec![0xff, 0x00, 0xfe, 0x01], "H2 不能把二进制替换成 U+FFFD");
+        assert_eq!(
+            body,
+            vec![0xff, 0x00, 0xfe, 0x01],
+            "H2 不能把二进制替换成 U+FFFD"
+        );
         assert_eq!(super::script_local_body(&msg, 204, false), Vec::<u8>::new());
         assert_eq!(super::script_local_body(&msg, 200, true), Vec::<u8>::new());
     }

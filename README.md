@@ -1,8 +1,22 @@
-# 南门 DNS 4.5.7（内核 1.20.5，versionCode 249）
+# 南门 DNS 4.5.8（内核 1.20.6，versionCode 250）
 
-> **最新版下载**：[APK](https://github.com/nanmenyuze/nanmen/releases/download/v4.5.7/NanmenDNS-4.5.7-official.apk) · [完整源码](https://github.com/nanmenyuze/nanmen/releases/download/v4.5.7/NanmenDNS-4.5.7-source.zip) · [mapping](https://github.com/nanmenyuze/nanmen/releases/download/v4.5.7/NanmenDNS-4.5.7-mapping.zip) · [Release 说明](https://github.com/nanmenyuze/nanmen/releases/tag/v4.5.7)
+> **最新版下载**：[APK](https://github.com/nanmenyuze/nanmen/releases/download/v4.5.8/NanmenDNS-4.5.8-official.apk) · [完整源码](https://github.com/nanmenyuze/nanmen/releases/download/v4.5.8/NanmenDNS-4.5.8-source.zip) · [mapping](https://github.com/nanmenyuze/nanmen/releases/download/v4.5.8/NanmenDNS-4.5.8-mapping.zip) · [Release 说明](https://github.com/nanmenyuze/nanmen/releases/tag/v4.5.8)
+> **历史版本**：[4.5.7](https://github.com/nanmenyuze/nanmen/releases/tag/v4.5.7) · [4.5.6](https://github.com/nanmenyuze/nanmen/releases/tag/v4.5.6) · [4.5.5](https://github.com/nanmenyuze/nanmen/releases/tag/v4.5.5) · [4.5.4](https://github.com/nanmenyuze/nanmen/releases/tag/v4.5.4) · [全部 Release](https://github.com/nanmenyuze/nanmen/releases)
 >
-> **历史版本**：[4.5.6](https://github.com/nanmenyuze/nanmen/releases/tag/v4.5.6) · [4.5.5](https://github.com/nanmenyuze/nanmen/releases/tag/v4.5.5) · [4.5.4](https://github.com/nanmenyuze/nanmen/releases/tag/v4.5.4) · [4.5.3](https://github.com/nanmenyuze/nanmen/releases/tag/v4.5.3) · [4.5.2](https://github.com/nanmenyuze/nanmen/releases/tag/v4.5.2) · [4.5.1](https://github.com/nanmenyuze/nanmen/releases/tag/v4.5.1) · [4.5](https://github.com/nanmenyuze/nanmen/releases/tag/v4.5) · [4.4.8](https://github.com/nanmenyuze/nanmen/releases/tag/v4.4.8) · [全部 Release](https://github.com/nanmenyuze/nanmen/releases)
+
+> 2026-12-04 4.5.8 正式版。DNS/规则边界与 H2 大上传、热重载唤醒、测速去重、连接池回收、脚本通知交接 11 项实测问题：
+> ① **规则集缓存重绑丢逐条修饰符**（`core/src/ruleset.rs`）：缓存命中重绑只替换基础动作，保留每条 `pre-matching` / `extended-matching`。
+> ② **模块规则集的 no-resolve / pre-matching / extended-matching 未下发**（`ModuleParser.kt`、`ConfigStore.kt`）：RULE-SET 与 JSON 对象路径把尾随选项写入动作，模块合并与去重键同步纳入三个修饰符。
+> ③ **本地精确 DIRECT 遇到 CNAME/[Host] 别名仍被拦**（`engine.rs`、`dns.rs`）：统一 `is_explicit_allow` 判定，`@@` 白名单、关键词/正则白名单与本地 DIRECT 共用同一放行结论。
+> ④ **NOT 把 no-resolve 的跳过条件翻成命中**（`engine.rs`）：AND/OR/NOT 改为三态传播，缺域名目标的 IP/GEOIP 条件返回不可判定，只有确定命中才执行动作。
+> ⑤ **DNS 缓存恢复不补反向映射 / 反向映射被 5 秒下限延寿**（`dns.rs`）：恢复路径按剩余 TTL 重建反向映射，下限 1 秒，不再套运行时 5 秒下限与 60–600 秒截断。
+> ⑥ **H2 5000 字节上传仍返回 502、改址后丢尾字段**（`mitm/h2.rs`）：预读截断后不再二次读空吞正文，END_STREAM 交给转发任务读到真正 EOF；改址补读完整时一并读取并转发 trailers。
+> ⑦ **热重载漏唤醒定时脚本或自动测速**（`cron.rs`、`strategy.rs`、`lib.rs`）：`Notify` 改会话级 `watch` 广播，两个循环各自订阅重算，晚订阅也能看到最新版本。
+> ⑧ **跨策略组测速重复拨号**（`outbound.rs`）：所有调用者统一 `OnceCell::get_or_init` 等待同一次在途探测，领跑任务取消后才由等待者接手。
+> ⑨ **H2 池同键淘汰不关连接、诊断计数记错协议**（`mitm/pool.rs`）：同键淘汰复用空闲关闭逻辑，活跃连接退租后回收；周期回收按 H1 / H2 / H2-idle 分别计数。
+> ⑩ **H2 上游空闲每连接 100ms 定时器**（`mitm/h2.rs`）：删除固定轮询，改为每次协议事件 poll 后同步对端流配额，空闲时不再周期唤醒。
+> ⑪ **脚本通知交接仍可能漏最后一条**（`script.rs`、`NativeCore.kt`、`NamuVpnService.kt`）：写端与消费端共用同一把 JNI 队列锁，`rename + 批量取出` 完成后再逐条投递系统通知。
+> 内核 1.20.6；Rust 558 项、MITM 114 项、Android 单测 398 项全过。
 
 > 2026-12-04 4.5.7 正式版。DNS/规则引擎 13 项与 Android 模块导入 1 项实测问题：
 > ① **重叠关键词让 DNS 选错规则**（`engine.rs`）：关键词 AC 改为重叠遍历，命中后按配置序号取最早一条，后置 DIRECT 不再盖掉前置换 REJECT。

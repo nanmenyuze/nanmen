@@ -1337,6 +1337,9 @@ pub async fn run_health_loop(
     // 触发叠上去，否则同组会对同一节点重复拨号。
     let running: Arc<std::sync::Mutex<std::collections::HashSet<String>>> =
         Arc::new(std::sync::Mutex::new(std::collections::HashSet::new()));
+    // cron 与健康检查各自订阅同一份 watch：一次热重载必须同时唤醒两个循环，
+    // 不能再用 notify_one 抢唯一 permit。
+    let mut wake = crate::cron::SCHED_WAKE.subscribe();
     loop {
         if shutdown.load(Ordering::Relaxed) {
             break;
@@ -1468,7 +1471,7 @@ pub async fn run_health_loop(
         if targets.is_empty() {
             tokio::select! {
                 _ = crate::cron::SCHED_STOP.notified() => break,
-                _ = crate::cron::SCHED_WAKE.notified() => {}
+                _ = wake.changed() => {}
             }
             continue;
         }
@@ -1484,7 +1487,7 @@ pub async fn run_health_loop(
         }
         tokio::select! {
             _ = crate::cron::SCHED_STOP.notified() => break,
-            _ = crate::cron::SCHED_WAKE.notified() => {}
+            _ = wake.changed() => {}
             _ = tokio::time::sleep(wait.max(Duration::from_millis(1))) => {}
         }
     }

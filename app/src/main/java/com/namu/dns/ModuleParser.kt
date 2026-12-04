@@ -448,7 +448,7 @@ object ModuleParser {
             app = app,
             blockLines = blocks.toList(),
             routeRules = routes.distinctBy { "${it.type}|${it.value}|${it.action}|${it.extendedMatch}|${it.preMatch}|${it.noResolve}" },
-            ruleSets = ruleSets.distinctBy { "${it.kind}|${it.url}" },
+            ruleSets = ruleSets.distinctBy { "${it.kind}|${it.url}|${it.action}|${it.extendedMatch}|${it.preMatch}|${it.noResolve}" },
             dnsPolicies = dnsPolicies.toList(),
             ignored = ignoredReasons.values.sum(),
             mitmHostnames = mitmHosts.toList(),
@@ -532,7 +532,17 @@ object ModuleParser {
                         val type = item.optString("type").uppercase()
                         val value = item.optString("value")
                         val action = item.optString("action", "block")
-                        val parsed = makeRule(type, value, action)
+                        val trailing = mutableListOf<String>()
+                        if (item.optBoolean("noResolve", item.optBoolean("no_resolve", false))) {
+                            trailing.add("no-resolve")
+                        }
+                        if (item.optBoolean("preMatch", item.optBoolean("pre_matching", false))) {
+                            trailing.add("pre-matching")
+                        }
+                        if (item.optBoolean("extendedMatch", item.optBoolean("extended_matching", false))) {
+                            trailing.add("extended-matching")
+                        }
+                        val parsed = makeRule(type, value, action, trailing)
                         if (parsed.block != null) blocks.add(parsed.block)
                         if (parsed.route != null) routes.add(parsed.route)
                         parsed.ignoredReason?.let(::ignore)
@@ -692,7 +702,16 @@ object ModuleParser {
                 a == "PROXY" -> "proxy"
                 else -> return ParsedRule(ignoredReason = "unsupported_rule_target", lostTarget = rawAction.trim())
             }
-            return ParsedRule(ruleSet = RuleSetRef(type, value, policy))
+            return ParsedRule(
+                ruleSet = RuleSetRef(
+                    kind = type,
+                    url = value,
+                    action = policy,
+                    noResolve = trailing.any { it.equals("no-resolve", ignoreCase = true) },
+                    preMatch = isReject && trailing.any { it.equals("pre-matching", ignoreCase = true) },
+                    extendedMatch = trailing.any { it.equals("extended-matching", ignoreCase = true) },
+                ),
+            )
         }
         if (type !in supportedRouteTypes) return ParsedRule(ignoredReason = "unsupported_rule_type")
         val action = rawAction.trim().uppercase()

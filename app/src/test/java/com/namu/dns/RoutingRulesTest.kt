@@ -73,6 +73,43 @@ class RoutingRulesTest {
     }
 
     @Test
+    fun `module rules merge trailing modifiers into action`() {
+        val module = RuleItem(
+            "DOMAIN-SUFFIX",
+            "ads.example",
+            "block",
+            extendedMatch = true,
+            preMatch = true,
+            noResolve = true,
+        )
+        val out = ConfigStore.routingRules(
+            AppConfig(mode = "rule"),
+            GlobalRuleStore.State(),
+            listOf(module),
+        ) { it }
+        assertEquals("block,extended-matching,pre-matching", out.single().action)
+        assertTrue(out.single().preMatch)
+        assertTrue(out.single().extendedMatch)
+        assertTrue(out.single().noResolve)
+    }
+
+    @Test
+    fun `pre matching survives existing extended modifier`() {
+        val module = RuleItem(
+            "DOMAIN-SUFFIX",
+            "ads.example",
+            "block,extended-matching",
+            preMatch = true,
+        )
+        val out = ConfigStore.routingRules(
+            AppConfig(mode = "rule"),
+            GlobalRuleStore.State(),
+            listOf(module),
+        ) { it }
+        assertEquals("block,extended-matching,pre-matching", out.single().action)
+    }
+
+    @Test
     fun `subscription group names colliding with builtin actions get aliases`() {
         val groups = listOf(
             ProxyGroup(name = "proxy", type = "select", members = listOf("n")),

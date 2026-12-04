@@ -730,9 +730,15 @@ impl std::fmt::Display for ProbeError {
 fn classify_proxy_err(e: io::Error) -> ProbeError {
     let m = e.to_string();
     let lower = m.to_ascii_lowercase();
-    let kind = if e.get_ref().is_some_and(|cause| cause.is::<crate::proto::wg_tunnel::ProbeConflict>()) {
+    let kind = if e
+        .get_ref()
+        .is_some_and(|cause| cause.is::<crate::proto::wg_tunnel::ProbeConflict>())
+    {
         ProbeFail::Skipped
-    } else if e.kind() == io::ErrorKind::TimedOut || m.contains("超时") || lower.contains("timed out") {
+    } else if e.kind() == io::ErrorKind::TimedOut
+        || m.contains("超时")
+        || lower.contains("timed out")
+    {
         ProbeFail::Timeout
     } else if lower.contains("tls") || lower.contains("certificate") || m.contains("证书") {
         // TLS/证书失败要和「TCP 连不上」分开，否则节点看起来都像连接失败。
@@ -776,7 +782,10 @@ static PROBE_SHARED: std::sync::OnceLock<
 > = std::sync::OnceLock::new();
 
 fn probe_shared() -> &'static tokio::sync::Mutex<
-    std::collections::HashMap<String, std::sync::Arc<tokio::sync::OnceCell<Result<u16, ProbeError>>>>,
+    std::collections::HashMap<
+        String,
+        std::sync::Arc<tokio::sync::OnceCell<Result<u16, ProbeError>>>,
+    >,
 > {
     PROBE_SHARED.get_or_init(|| tokio::sync::Mutex::new(std::collections::HashMap::new()))
 }
@@ -787,33 +796,26 @@ pub async fn probe_node_shared(
     timeout: Duration,
 ) -> Result<u16, ProbeError> {
     let key = format!("{}\u{1}{}", node.name, url);
-    let (cell, leader) = {
+    let cell = {
         let mut map = probe_shared().lock().await;
-        match map.get(&key) {
-            Some(cell) => (cell.clone(), false),
-            None => {
-                let cell = std::sync::Arc::new(tokio::sync::OnceCell::new());
-                map.insert(key.clone(), cell.clone());
-                (cell, true)
-            }
-        }
+        map.entry(key.clone())
+            .or_insert_with(|| std::sync::Arc::new(tokio::sync::OnceCell::new()))
+            .clone()
     };
-    if leader {
-        let result = probe_node(node, url, timeout).await;
-        let _ = cell.set(result.clone());
-        probe_shared().lock().await.remove(&key);
-        return result;
-    }
-    match cell.get() {
-        Some(result) => result.clone(),
-        // leader 在写入结果前被取消：自己补一次，避免等待永远不会完成。
-        None => probe_node(node, url, timeout).await,
-    }
+    // 所有调用者都等同一个 OnceCell：先到者初始化，后到者等结果而不是各自
+    // 再拨一次。初始化 future 被取消（领跑任务 abort）时 OnceCell 会回到
+    // 未初始化状态，恰好由一个仍在等待的调用者接手重试。
+    let result = cell
+        .get_or_init(|| async { probe_node(node, url, timeout).await })
+        .await
+        .clone();
+    probe_shared().lock().await.remove(&key);
+    result
 }
 
 pub async fn probe_node(node: &Node, url: &str, timeout: Duration) -> Result<u16, ProbeError> {
-    let parsed =
-        url::Url::parse(url).map_err(|e| ProbeError::new(ProbeFail::Parse, format!("测速 URL 无效: {}", e)))?;
+    let parsed = url::Url::parse(url)
+        .map_err(|e| ProbeError::new(ProbeFail::Parse, format!("测速 URL 无效: {}", e)))?;
     // `host_str()` 对 IPv6 返回带方括号的 `[::1]`：直接 parse 会失败并留下
     // 0.0.0.0 占位，TLS 校验也会收到带方括号的 SNI。这里用类型化的 Host
     // 归一化——target.ip 与 TLS 拿裸地址，只有 HTTP Host 头保留方括号。
@@ -836,7 +838,9 @@ pub async fn probe_node(node: &Node, url: &str, timeout: Duration) -> Result<u16
             port,
             domain: Some(host.clone()),
         };
-        let stream = if node.kind.eq_ignore_ascii_case("wireguard") || node.kind.eq_ignore_ascii_case("wg") {
+        let stream = if node.kind.eq_ignore_ascii_case("wireguard")
+            || node.kind.eq_ignore_ascii_case("wg")
+        {
             let epoch = crate::proto::wg_tunnel::epoch_now();
             let params = crate::proto::wireguard::params(node).map_err(classify_proxy_err)?;
             // DNS 也计入探测时限。任何解析错误都结束探测，禁止回到普通拨号的直连路径。
@@ -853,7 +857,8 @@ pub async fn probe_node(node: &Node, url: &str, timeout: Duration) -> Result<u16
             crate::proto::wg_tunnel::connect_with_params(node, &params, target, epoch, true).await
         } else {
             proxy(node, target).await
-        }.map_err(classify_proxy_err)?;
+        }
+        .map_err(classify_proxy_err)?;
         let mut stream: BoxStream = if https {
             wrap_tls(stream, &host, false)
                 .await
@@ -1037,7 +1042,13 @@ impl rustls::client::danger::ServerCertVerifier for PinnedVerifier {
             ));
         }
         if self.verify_chain {
-            return WEB_PKI.verify_server_cert(end_entity, intermediates, server_name, ocsp_response, now);
+            return WEB_PKI.verify_server_cert(
+                end_entity,
+                intermediates,
+                server_name,
+                ocsp_response,
+                now,
+            );
         }
         Ok(rustls::client::danger::ServerCertVerified::assertion())
     }
@@ -1065,12 +1076,18 @@ impl rustls::client::danger::ServerCertVerifier for PinnedVerifier {
     }
 }
 
-pub(crate) fn tls_config_with_pin(insecure: bool, alpn: &[u8], pin: [u8; 32]) -> Arc<rustls::ClientConfig> {
+pub(crate) fn tls_config_with_pin(
+    insecure: bool,
+    alpn: &[u8],
+    pin: [u8; 32],
+) -> Arc<rustls::ClientConfig> {
     let mut config = (**TLS_SECURE).clone();
-    config.dangerous().set_certificate_verifier(Arc::new(PinnedVerifier {
-        pin,
-        verify_chain: !insecure,
-    }));
+    config
+        .dangerous()
+        .set_certificate_verifier(Arc::new(PinnedVerifier {
+            pin,
+            verify_chain: !insecure,
+        }));
     config.alpn_protocols = vec![alpn.to_vec()];
     Arc::new(config)
 }
@@ -1468,13 +1485,15 @@ mod tests {
             ProbeFail::Tls,
         );
         assert_eq!(
-            classify_proxy_err(io::Error::new(io::ErrorKind::InvalidData, "TLS 握手失败"))
-                .kind,
+            classify_proxy_err(io::Error::new(io::ErrorKind::InvalidData, "TLS 握手失败")).kind,
             ProbeFail::Tls,
         );
         assert_eq!(
-            classify_proxy_err(io::Error::new(io::ErrorKind::TimedOut, "operation timed out"))
-                .kind,
+            classify_proxy_err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "operation timed out"
+            ))
+            .kind,
             ProbeFail::Timeout,
         );
         assert_eq!(

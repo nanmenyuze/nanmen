@@ -337,23 +337,35 @@ class NamuVpnService : VpnService() {
         mainHandler.removeCallbacks(scriptTick)
     }
 
-    /** 读取内核脚本写出的 JSONL 队列，转成真实系统通知；先 rename 再消费，避免并发重复。 */
+    /** 读取内核脚本写出的 JSONL 队列，转成真实系统通知。
+     *  写入与「rename + 批量取出」必须共用内核那把队列锁：否则写端已打开旧文件时，
+     * 读端改名删除，写端随后追加会落进已删除的 inode，最后一条通知丢失。
+     *  取出后立刻释放锁，再把文本逐条投递系统通知，避免通知耗时阻塞脚本写队列。 */
     private fun drainScriptNotifications() {
+        if (!NativeCore.available) return
         val queue = File(filesDir, "script_notifications.jsonl")
-        if (!queue.exists() || queue.length() == 0L) return
         val drain = File(filesDir, "script_notifications.drain")
-        runCatching { drain.delete() }
-        if (!queue.renameTo(drain)) return
-        if (Build.VERSION.SDK_INT >= 33 &&
-            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) !=
-            PackageManager.PERMISSION_GRANTED
-        ) {
+        val lines = ArrayList<String>()
+        NativeCore.nativeLockScriptNotifications()
+        try {
+            if (!queue.exists() || queue.length() == 0L) return
+            runCatching { drain.delete() }
+            if (!queue.renameTo(drain)) return
+            if (Build.VERSION.SDK_INT >= 33 &&
+                ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) !=
+                PackageManager.PERMISSION_GRANTED
+            ) {
+                drain.delete()
+                return
+            }
+            runCatching { drain.forEachLine { lines.add(it) } }
             drain.delete()
-            return
+        } finally {
+            NativeCore.nativeUnlockScriptNotifications()
         }
-        runCatching {
-            drain.forEachLine { line ->
-                val o = runCatching { JSONObject(line) }.getOrNull() ?: return@forEachLine
+        for (line in lines) {
+            runCatching {
+                val o = JSONObject(line)
                 val title = o.optString("title").ifBlank { "脚本通知" }
                 val subtitle = o.optString("subtitle")
                 val body = o.optString("body")
@@ -372,8 +384,7 @@ class NamuVpnService : VpnService() {
                 val id = SCRIPT_NOTIF_ID + ((line.hashCode() and Int.MAX_VALUE) % 8)
                 NotificationManagerCompat.from(this).notify(id, notif)
             }
-        }.onFailure { /* 通知权限/ROM 限制：静默，脚本主流程不受影响 */ }
-        drain.delete()
+        }
     }
 
     // 三个 PendingIntent 内容固定：缓存复用，避免每次刷新通知都做三次跨进程 Binder 调用。

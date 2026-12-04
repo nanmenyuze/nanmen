@@ -79,7 +79,11 @@ fn is_trailing(token: &str) -> bool {
 }
 
 fn unquote(text: &str) -> String {
-    text.trim().trim_matches('"').trim_matches('\'').trim().to_string()
+    text.trim()
+        .trim_matches('"')
+        .trim_matches('\'')
+        .trim()
+        .to_string()
 }
 
 /// 与壳层 `RuleLineParser.split` 同口径：策略优先取末段，其次第三段；
@@ -187,7 +191,13 @@ fn split_inline_list(line: &str) -> Vec<String> {
     }
     let text = line.replace("\", \"", "', '");
     text.split("', '")
-        .map(|p| p.trim_matches(',').trim_matches('\'').trim_matches('"').trim().to_string())
+        .map(|p| {
+            p.trim_matches(',')
+                .trim_matches('\'')
+                .trim_matches('"')
+                .trim()
+                .to_string()
+        })
         .filter(|p| !p.is_empty())
         .collect()
 }
@@ -220,7 +230,9 @@ fn meta_for(
     action: &str,
     order: i64,
 ) -> RuleMeta {
-    let mut m = base.cloned().unwrap_or_else(|| RuleMeta::config_fallback("route", "", order));
+    let mut m = base
+        .cloned()
+        .unwrap_or_else(|| RuleMeta::config_fallback("route", "", order));
     m.section = "route".to_string();
     m.key = format!("{kind}|{value}|{action}");
     if m.source_type.is_empty() {
@@ -317,7 +329,11 @@ impl<'a> Builder<'a> {
 fn parse_domain_list(content: &str, b: &mut Builder) {
     for raw in content.lines() {
         let line = unquote(raw);
-        if line.is_empty() || line.starts_with('#') || line.starts_with("//") || line.starts_with(';') {
+        if line.is_empty()
+            || line.starts_with('#')
+            || line.starts_with("//")
+            || line.starts_with(';')
+        {
             continue;
         }
         if line.chars().any(|c| c.is_whitespace()) {
@@ -337,7 +353,11 @@ fn parse_domain_list(content: &str, b: &mut Builder) {
 fn parse_text(content: &str, b: &mut Builder) {
     for raw in content.lines() {
         let mut line = raw.trim();
-        if line.is_empty() || line.starts_with('#') || line.starts_with("//") || line.starts_with(';') {
+        if line.is_empty()
+            || line.starts_with('#')
+            || line.starts_with("//")
+            || line.starts_with(';')
+        {
             continue;
         }
         // `payload:` 单独一行，或 Clash 简写的 `payload: ['DOMAIN,a', ...]`。
@@ -516,7 +536,9 @@ pub fn load_shared(
             return rebind(hit.clone(), action, source, base_meta, slot);
         }
     }
-    let report = load(path, domain_set, action, source, base_meta, slot, no_resolve);
+    let report = load(
+        path, domain_set, action, source, base_meta, slot, no_resolve,
+    );
     if report.format == "missing" {
         // 读取失败（权限/文件暂不可读）不写缓存：恢复可读后必须能重新加载，
         // 不能一直返回 0 条。
@@ -534,6 +556,29 @@ pub fn load_shared(
     report
 }
 
+/// 缓存重绑只替换引用动作，逐条 `pre-matching` / `extended-matching` 必须保留。
+/// 这些修饰符是展开阶段写进 action 的，直接覆盖成裸动作会让热重载后的优先级
+/// 与首次加载不一致。
+fn preserve_action_modifiers(base: &str, expanded: &str) -> String {
+    let mut action = base.to_string();
+    for token in expanded.split(',').skip(1) {
+        let token = token.trim();
+        if !token.eq_ignore_ascii_case("pre-matching")
+            && !token.eq_ignore_ascii_case("extended-matching")
+        {
+            continue;
+        }
+        if !action
+            .split(',')
+            .any(|part| part.trim().eq_ignore_ascii_case(token))
+        {
+            action.push(',');
+            action.push_str(token);
+        }
+    }
+    action
+}
+
 /// 把缓存命中的解析结果重新绑定到本次调用的来源身份。
 fn rebind(
     mut report: LoadReport,
@@ -543,32 +588,31 @@ fn rebind(
     slot: i64,
 ) -> LoadReport {
     for (i, rule) in report.rules.iter_mut().enumerate() {
-        let order = slot
-            .saturating_mul(1_000_000)
-            .saturating_add(i as i64);
-        rule.action = action.to_string();
+        let order = slot.saturating_mul(1_000_000).saturating_add(i as i64);
+        let rebound_action = preserve_action_modifiers(action, &rule.action);
+        rule.action = rebound_action.clone();
         rule.source = source.clone();
         rule.meta = Some(meta_for(
             base_meta,
             &rule.kind,
             &rule.value,
-            action,
+            &rebound_action,
             order,
         ));
     }
     report
 }
 
-static CACHE: std::sync::OnceLock<
-    std::sync::Mutex<std::collections::HashMap<String, LoadReport>>,
-> = std::sync::OnceLock::new();
+static CACHE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, LoadReport>>> =
+    std::sync::OnceLock::new();
 
 fn cache() -> &'static std::sync::Mutex<std::collections::HashMap<String, LoadReport>> {
     CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
 }
 
 /// 读文件并展开成可下发的规则行。
-pub fn load(    path: &str,
+pub fn load(
+    path: &str,
     domain_set: bool,
     action: &str,
     source: Option<String>,
@@ -581,7 +625,11 @@ pub fn load(    path: &str,
         Err(e) => {
             crate::logging::warn(
                 "rule",
-                format!("规则集直读失败 {}：{}（该规则集本次不生效）", file_name(path), e),
+                format!(
+                    "规则集直读失败 {}：{}（该规则集本次不生效）",
+                    file_name(path),
+                    e
+                ),
             );
             return LoadReport {
                 rules: Vec::new(),
@@ -591,7 +639,10 @@ pub fn load(    path: &str,
         }
     };
     // UTF-8 BOM 会让首行（可能是 `# NAME` 或第一条规则）识别不到，读入即去掉。
-    let text = text.strip_prefix('\u{feff}').map(|t| t.to_string()).unwrap_or(text);
+    let text = text
+        .strip_prefix('\u{feff}')
+        .map(|t| t.to_string())
+        .unwrap_or(text);
     if text.trim().is_empty() {
         return LoadReport {
             rules: Vec::new(),
@@ -676,6 +727,33 @@ mod tests {
     }
 
     #[test]
+    fn cache_rebind_keeps_per_line_modifiers() {
+        let dir = std::env::temp_dir().join(format!("nm-ruleset-mod-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("mods.txt");
+        std::fs::write(
+            &path,
+            "DOMAIN-SUFFIX,ads.example.test,REJECT,pre-matching\n\
+             DOMAIN-SUFFIX,track.example.test,REJECT,extended-matching\n",
+        )
+        .unwrap();
+        let p = path.to_str().unwrap();
+        let first = load_shared(p, false, "block", Some("mod_a".into()), None, 7, false);
+        assert_eq!(first.rules.len(), 2);
+        assert!(first.rules[0].action.contains("pre-matching"));
+        assert!(first.rules[1].action.contains("extended-matching"));
+
+        // 命中缓存后只换来源：逐条修饰符不能被裸引用动作覆盖，否则首次加载
+        // 会拦、热重载后同样的规则却因优先级退化而放行。
+        let second = load_shared(p, false, "block", Some("mod_b".into()), None, 8, false);
+        assert_eq!(second.rules[0].action, "block,pre-matching");
+        assert_eq!(second.rules[1].action, "block,extended-matching");
+        assert_eq!(second.rules[0].source.as_deref(), Some("mod_b"));
+        assert_eq!(second.rules[0].meta.as_ref().unwrap().order, 8_000_000);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn cache_key_catches_same_mtime_content_replacement() {
         use std::fs::FileTimes;
         let dir = std::env::temp_dir().join(format!("nm-ruleset-mtime-{}", std::process::id()));
@@ -683,7 +761,8 @@ mod tests {
         let path = dir.join("swap.txt");
         std::fs::write(&path, "one.example\n").unwrap();
         // 固定一个较早的修改时间，模拟「替换方保留原 mtime」。
-        let fixed = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        let fixed =
+            std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
         std::fs::File::options()
             .write(true)
             .open(&path)
@@ -703,7 +782,11 @@ mod tests {
             .set_times(FileTimes::new().set_modified(fixed).set_accessed(fixed))
             .unwrap();
         let second = load_shared(p, false, "proxy", Some("mod".into()), None, 1, false);
-        assert_eq!(second.rules.len(), 2, "内容变了必须重新加载，不能命中旧缓存");
+        assert_eq!(
+            second.rules.len(),
+            2,
+            "内容变了必须重新加载，不能命中旧缓存"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -741,7 +824,10 @@ URL-REGEX,^https://x,REJECT
             vec!["DOMAIN-SUFFIX", "DOMAIN-REGEX", "IP-CIDR"],
             "URL-REGEX 不在连接级规则内"
         );
-        assert_eq!(r.rules[1].value, "^ads{1,3}\\.foo\\.com$", "正则量词里的逗号不能被切走");
+        assert_eq!(
+            r.rules[1].value, "^ads{1,3}\\.foo\\.com$",
+            "正则量词里的逗号不能被切走"
+        );
         assert!(r.rules[2].no_resolve);
         assert!(r.skipped >= 1, "URL-REGEX 计为跳过");
     }
@@ -826,7 +912,12 @@ bad line
 
     #[test]
     fn utf8_bom_does_not_swallow_first_rule() {
-        let r = load_from_text("\u{feff}DOMAIN-SUFFIX,bom.example\nDOMAIN,a.example\n", false, "block", 9);
+        let r = load_from_text(
+            "\u{feff}DOMAIN-SUFFIX,bom.example\nDOMAIN,a.example\n",
+            false,
+            "block",
+            9,
+        );
         assert_eq!(r.rules.len(), 2);
         assert_eq!(r.rules[0].value, "bom.example");
     }
@@ -904,12 +995,25 @@ bad line
 DOMAIN-REGEX,^ads[ab]$,REJECT,pre-matching
 DOMAIN-SUFFIX,ext.example,PROXY,extended-matching
 ";
-        let block = load_from_text("DOMAIN-REGEX,^ads[ab]$,REJECT,pre-matching\n", false, "REJECT", 7);
+        let block = load_from_text(
+            "DOMAIN-REGEX,^ads[ab]$,REJECT,pre-matching\n",
+            false,
+            "REJECT",
+            7,
+        );
         assert_eq!(block.rules.len(), 1);
-        assert_eq!(block.rules[0].value, "^ads[ab]$", "正则末尾的 ] 不能被当成列表括号截掉");
+        assert_eq!(
+            block.rules[0].value, "^ads[ab]$",
+            "正则末尾的 ] 不能被当成列表括号截掉"
+        );
         assert_eq!(block.rules[0].action, "REJECT,pre-matching");
 
-        let extended = load_from_text("DOMAIN-SUFFIX,ext.example,PROXY,extended-matching\n", false, "PROXY", 7);
+        let extended = load_from_text(
+            "DOMAIN-SUFFIX,ext.example,PROXY,extended-matching\n",
+            false,
+            "PROXY",
+            7,
+        );
         assert_eq!(extended.rules.len(), 1);
         assert_eq!(extended.rules[0].action, "PROXY,extended-matching");
         assert_eq!(extended.rules[0].value, "ext.example");
@@ -923,5 +1027,4 @@ DOMAIN-SUFFIX,ext.example,PROXY,extended-matching
         assert_eq!(r.rules[0].kind, "DOMAIN");
         assert_eq!(r.rules[1].kind, "DOMAIN-SUFFIX");
     }
-
 }

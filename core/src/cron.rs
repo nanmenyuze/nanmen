@@ -16,7 +16,15 @@ use std::time::{SystemTime, UNIX_EPOCH};
 /// 不会出现「通知早于等待」的丢唤醒。
 pub static SCHED_STOP: Lazy<tokio::sync::Notify> = Lazy::new(tokio::sync::Notify::new);
 /// 配置/策略热重载后唤醒调度循环，让新增或改写的 cron 规则立即生效。
-pub static SCHED_WAKE: Lazy<tokio::sync::Notify> = Lazy::new(tokio::sync::Notify::new);
+/// 用 watch 而不是 Notify：cron 与自动测速两个循环各自持有一个接收端，
+/// `notify_one` 只够唤醒其中一个，另一个会漏掉这次热重载。
+pub static SCHED_WAKE: Lazy<tokio::sync::watch::Sender<u64>> =
+    Lazy::new(|| tokio::sync::watch::channel(0).0);
+
+/// 广播一次调度配置变化。watch 会保留最新版本，晚订阅的循环也能看到变化。
+pub fn wake_scheduler() {
+    SCHED_WAKE.send_modify(|version| *version = version.wrapping_add(1));
+}
 
 /// cron 与 network-changed/generic 共用的串行闸：同一脚本上一轮未完成时跳过。
 static INFLIGHT: Lazy<Mutex<std::collections::HashSet<String>>> =
@@ -58,6 +66,7 @@ pub async fn run_cron_loop(
     mitm: Arc<RwLock<Arc<crate::mitm::MitmState>>>,
 ) {
     let mut next: HashMap<String, u64> = HashMap::new();
+    let mut wake = SCHED_WAKE.subscribe();
     loop {
         if shutdown.load(Ordering::Relaxed) {
             break;
@@ -116,14 +125,14 @@ pub async fn run_cron_loop(
                 let secs = nearest.saturating_sub(now_secs()).clamp(1, 30);
                 tokio::select! {
                     _ = SCHED_STOP.notified() => break,
-                    _ = SCHED_WAKE.notified() => {}
+                    _ = wake.changed() => {}
                     _ = tokio::time::sleep(Duration::from_secs(secs)) => {}
                 }
             }
             None => {
                 tokio::select! {
                     _ = SCHED_STOP.notified() => break,
-                    _ = SCHED_WAKE.notified() => {}
+                    _ = wake.changed() => {}
                 }
             }
         }

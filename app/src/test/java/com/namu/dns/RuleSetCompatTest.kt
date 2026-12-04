@@ -32,6 +32,23 @@ class RuleSetCompatTest {
     }
 
     @Test
+    fun ruleSetReferencesKeepTrailingModifiers() {
+        val p = ModuleParser.parse(
+            """
+            [Rule]
+            RULE-SET,https://example.com/list.txt,REJECT,pre-matching,extended-matching
+            DOMAIN-SET,https://example.com/domains.txt,REJECT,no-resolve
+            RULE-SET,https://example.com/list.txt,REJECT
+            """.trimIndent(),
+        )
+        assertEquals("修饰符不同的规则集引用不能互相去重", 3, p.ruleSets.size)
+        val routed = p.ruleSets.first { it.kind == "RULE-SET" && it.preMatch }
+        assertEquals(true, routed.extendedMatch)
+        val domainSet = p.ruleSets.first { it.kind == "DOMAIN-SET" }
+        assertEquals(true, domainSet.noResolve)
+    }
+
+    @Test
     fun ruleSetInvalidPolicyOrUrlIsDiagnosed() {
         val p = ModuleParser.parse(
             "[Rule]\nRULE-SET,https://example.com/l.txt,SomeGroup\nDOMAIN-SET,ftp://x/y,REJECT"

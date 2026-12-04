@@ -347,6 +347,9 @@ data class RuleSetRef(
     val kind: String,
     val url: String,
     val action: String,
+    val noResolve: Boolean = false,
+    val preMatch: Boolean = false,
+    val extendedMatch: Boolean = false,
 )
 
 /** D0 归因身份：内核与壳层共用的稳定规则标识，不下发到 UI 以外的位置。 */

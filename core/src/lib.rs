@@ -427,10 +427,7 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeStart<'local>(
                 if pool_shutdown.load(Ordering::Relaxed) {
                     break;
                 }
-                let state = pool_mitm
-                    .read()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .clone();
+                let state = pool_mitm.read().unwrap_or_else(|p| p.into_inner()).clone();
                 state.pool.sweep_idle();
             }
         });
@@ -524,7 +521,10 @@ fn engine_stats_json(include_groups: bool) -> String {
             let history = engine.ctx.mitm().engine.bypass_history_snapshot();
             let stats_json = engine.stats.to_json_with(&snapshot, &history);
             let groups = if include_groups {
-                engine.ctx.strategy_snapshot().health_json(&engine.ctx.health)
+                engine
+                    .ctx
+                    .strategy_snapshot()
+                    .health_json(&engine.ctx.health)
             } else {
                 serde_json::Value::Array(Vec::new())
             };
@@ -700,9 +700,7 @@ fn probe_key(name: &str, url: &str) -> String {
 }
 
 fn claim_probe(name: &str, url: &str) -> bool {
-    let mut set = probe_inflight()
-        .lock()
-        .unwrap_or_else(|p| p.into_inner());
+    let mut set = probe_inflight().lock().unwrap_or_else(|p| p.into_inner());
     set.insert(probe_key(name, url))
 }
 
@@ -712,9 +710,7 @@ struct ProbeInflightGuard {
 
 impl Drop for ProbeInflightGuard {
     fn drop(&mut self) {
-        let mut set = probe_inflight()
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
+        let mut set = probe_inflight().lock().unwrap_or_else(|p| p.into_inner());
         set.remove(&self.key);
     }
 }
@@ -1211,8 +1207,8 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeReloadRules<'local>(
         if let Ok(mut st) = engine.ctx.strategy.write() {
             *st = strategy;
         }
-        // 新增/改写的 cron 与测速组可能刚生效，唤醒调度循环重算时间表。
-        crate::cron::SCHED_WAKE.notify_one();
+        // 新增/改写的 cron 与测速组可能刚生效，广播一次唤醒两个调度循环重算时间表。
+        crate::cron::wake_scheduler();
         // 运行配置/节点/选中线路一并热更：sniff、无节点策略、节点参数修改
         // 都走热重载路径，只换 DNS/规则引擎会让这些改动静默失效。
         let mut mitm_route_changed = false;
@@ -1225,9 +1221,7 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeReloadRules<'local>(
                     .nodes
                     .iter()
                     .find(|x| x.name == old.name)
-                    .map(|x| {
-                        serde_json::to_string(old).ok() != serde_json::to_string(x).ok()
-                    })
+                    .map(|x| serde_json::to_string(old).ok() != serde_json::to_string(x).ok())
                     .unwrap_or(true);
                 if changed {
                     engine.ctx.health.forget(&old.name);
@@ -1635,13 +1629,13 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeVersion<'local>(
     mut env: JNIEnv<'local>,
     _class: JClass<'local>,
 ) -> jstring {
-    to_jstring(&mut env, "1.20.5".into())
+    to_jstring(&mut env, "1.20.6".into())
 }
 
 /// 给发布产物做独立校验用：即使 JNI 入口被裁剪，`llvm-strings` 仍能在
 /// libnanmen_core.so 里读到 `nanmen_core-1.18.2`，不必只信清单文件。
 #[no_mangle]
-pub static NAMU_CORE_VERSION: [u8; 18] = *b"nanmen_core-1.20.5";
+pub static NAMU_CORE_VERSION: [u8; 18] = *b"nanmen_core-1.20.6";
 
 #[cfg(test)]
 mod rule_test_transport_tests {

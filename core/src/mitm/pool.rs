@@ -123,31 +123,44 @@ impl MitmPool {
             return;
         }
         let idle = self.idle();
-        let mut evicted = 0usize;
+        let mut h1_evicted = 0usize;
+        let mut h2_evicted = 0usize;
+        let mut h2_idle_evicted = 0usize;
         {
             let mut g = self.h1.lock().unwrap_or_else(|p| p.into_inner());
             g.retain(|_, list| {
                 let before = list.len();
                 list.retain(|c| c.last_used.elapsed() <= idle);
-                evicted += before - list.len();
+                h1_evicted += before - list.len();
                 !list.is_empty()
             });
         }
         {
             let mut g = self.h2.lock().unwrap_or_else(|p| p.into_inner());
             g.retain(|_, list| {
-                list.retain(|e| {
-                    let keep = e.evict_if_expired(idle).is_none();
-                    if !keep {
-                        evicted += 1;
+                list.retain(|e| match e.evict_if_expired(idle) {
+                    Some(reason) => {
+                        h2_evicted += 1;
+                        if matches!(reason, H2Eviction::Idle) {
+                            h2_idle_evicted += 1;
+                        }
+                        false
                     }
-                    keep
+                    None => true,
                 });
                 !list.is_empty()
             });
         }
-        for _ in 0..evicted {
+        for _ in 0..h1_evicted {
             self.bump_evict();
+        }
+        for _ in 0..h2_evicted {
+            self.bump_h2_evict();
+        }
+        if let Some(st) = &self.stats {
+            for _ in 0..h2_idle_evicted {
+                st.mitm_pool_h2_evict_idle.fetch_add(1, Ordering::Relaxed);
+            }
         }
     }
 
@@ -230,6 +243,8 @@ impl MitmPool {
 struct H2State {
     active: usize,
     closed: bool,
+    /// 已从池中摘下、等活跃流退租后关闭；避免把正在服务的连接直接掐断。
+    retire: bool,
     idle_since: Instant,
 }
 
@@ -259,6 +274,7 @@ impl H2Entry {
             state: Mutex::new(H2State {
                 active: 0,
                 closed: false,
+                retire: false,
                 idle_since: Instant::now(),
             }),
             close: Arc::new(tokio::sync::Notify::new()),
@@ -294,8 +310,7 @@ impl H2Entry {
 
     /// 连接任务把对端最新的 SETTINGS_MAX_CONCURRENT_STREAMS 写回来。
     pub fn set_capacity(&self, limit: usize) {
-        self.max_streams
-            .store(limit.max(1), Ordering::Relaxed);
+        self.max_streams.store(limit.max(1), Ordering::Relaxed);
     }
 
     fn reserve_with_limit(self: &Arc<Self>, limit: usize) -> Option<H2Lease> {
@@ -334,8 +349,9 @@ impl H2Entry {
     }
 
     fn close_if_idle(&self) {
-        let closed = {
+        let close = {
             let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            state.retire = true;
             if state.active == 0 {
                 state.closed = true;
                 true
@@ -343,7 +359,7 @@ impl H2Entry {
                 false
             }
         };
-        if closed {
+        if close {
             self.signal_close();
         }
     }
@@ -361,10 +377,23 @@ impl H2Lease {
 
 impl Drop for H2Lease {
     fn drop(&mut self) {
-        let mut state = self.entry.state.lock().unwrap_or_else(|p| p.into_inner());
-        state.active -= 1;
-        if state.active == 0 {
-            state.idle_since = Instant::now();
+        let close = {
+            let mut state = self.entry.state.lock().unwrap_or_else(|p| p.into_inner());
+            state.active -= 1;
+            if state.active == 0 {
+                state.idle_since = Instant::now();
+                if state.retire && !state.closed {
+                    state.closed = true;
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        };
+        if close {
+            self.entry.signal_close();
         }
     }
 }
@@ -437,7 +466,10 @@ impl MitmPool {
                 .enumerate()
                 .min_by_key(|(_, item)| item.eviction_priority())
             {
-                list.remove(idx);
+                let removed = list.remove(idx);
+                // 同键淘汰也必须发关闭信号：只摘池引用不会让连接任务退出，
+                // 空闲连接会一直挂到下游断开。活跃连接由 lease drop 退租后关闭。
+                removed.close_if_idle();
                 self.bump_h2_evict();
             }
         }
@@ -731,7 +763,10 @@ mod tests {
         let mut conn = H1Conn::new(Buffered::new(stream));
         conn.mark_closed();
         pool.release_h1("dead".into(), conn);
-        assert!(pool.take_h1("dead").is_none(), "已确认关闭的连接不能再被复用");
+        assert!(
+            pool.take_h1("dead").is_none(),
+            "已确认关闭的连接不能再被复用"
+        );
     }
 
     #[tokio::test]

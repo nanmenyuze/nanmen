@@ -506,7 +506,11 @@ impl ScriptEngine {
                     && self.match_condition(
                         rule,
                         &context,
-                        if request { body_known } else { request_body_known },
+                        if request {
+                            body_known
+                        } else {
+                            request_body_known
+                        },
                         response && body_known,
                     ) == Some(true)
             })
@@ -998,12 +1002,57 @@ fn b64_decode(s: &str) -> String {
 static NOTIFY_WRITE_LOCK: once_cell::sync::Lazy<std::sync::Mutex<()>> =
     once_cell::sync::Lazy::new(|| std::sync::Mutex::new(()));
 
+/// 与 Kotlin 消费端共用的队列锁：写端（Rust）与 rename/批量取出端（Kotlin）
+/// 必须互斥，否则写端在 rename 前已打开旧文件时，追加会落进已改名的 inode，
+/// 被消费端读完删除，最后一条通知就永久丢失。JNI 入口见文件底部。
+static NOTIFY_QUEUE_LOCK: AtomicBool = AtomicBool::new(false);
+
+struct NotifyQueueGuard;
+
+impl NotifyQueueGuard {
+    fn acquire() -> Self {
+        while NOTIFY_QUEUE_LOCK
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            std::thread::yield_now();
+        }
+        Self
+    }
+}
+
+impl Drop for NotifyQueueGuard {
+    fn drop(&mut self) {
+        NOTIFY_QUEUE_LOCK.store(false, Ordering::Release);
+    }
+}
+
+/// Kotlin 侧 `NativeCore.nativeLockScriptNotifications()`：获取队列锁，
+/// 返回后到 `nativeUnlockScriptNotifications()` 之前，脚本写通知会阻塞等待。
+#[no_mangle]
+pub extern "system" fn Java_com_namu_dns_NativeCore_nativeLockScriptNotifications(
+    _env: jni::JNIEnv,
+    _class: jni::objects::JClass,
+) {
+    // 守卫不能在这里 drop；所有权交给 unlock 入口，靠原子标记释放。
+    std::mem::forget(NotifyQueueGuard::acquire());
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_namu_dns_NativeCore_nativeUnlockScriptNotifications(
+    _env: jni::JNIEnv,
+    _class: jni::objects::JClass,
+) {
+    NOTIFY_QUEUE_LOCK.store(false, Ordering::Release);
+}
+
 fn append_notification_queue(options: &ScriptOptions, items: &[ScriptNotification]) {
     let path = options.notification_file.trim();
     if path.is_empty() || items.is_empty() {
         return;
     }
     use std::io::Write as _;
+    let _queue_guard = NotifyQueueGuard::acquire();
     let p = std::path::Path::new(path);
     if let Some(parent) = p.parent() {
         let _ = std::fs::create_dir_all(parent);
@@ -3284,10 +3333,7 @@ mod tests {
             legacy_chain: true,
             ..Default::default()
         };
-        let engine = ScriptEngine::from_config(
-            &[mk("modA|x", "a"), mk("modB|x", "b")],
-            "",
-        );
+        let engine = ScriptEngine::from_config(&[mk("modA|x", "a"), mk("modB|x", "b")], "");
         assert_eq!(engine.rules.len(), 2);
         assert_eq!(
             engine
@@ -3498,13 +3544,7 @@ mod cache_precheck_tests {
     fn status_dependent_rule_is_not_excluded_before_response() {
         let engine = engine("${status} == 200");
         assert!(
-            engine.response_body_possible(
-                "https://api.example.com/v1",
-                "GET",
-                &[],
-                &[],
-                false,
-            ),
+            engine.response_body_possible("https://api.example.com/v1", "GET", &[], &[], false,),
             "状态未知时不能判定为不命中"
         );
     }
@@ -3638,11 +3678,7 @@ mod request_body_for_response_tests {
     #[test]
     fn response_condition_reads_request_body() {
         let engine = engine();
-        assert!(engine.needs_request_body_for_response(
-            "https://api.example.com/v1",
-            "POST",
-            &[]
-        ));
+        assert!(engine.needs_request_body_for_response("https://api.example.com/v1", "POST", &[]));
 
         let hit = engine.hits_with_context(
             "https://api.example.com/v1",
