@@ -989,8 +989,15 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeUidRulesNeeded<'local>
 pub extern "system" fn Java_com_namu_dns_NativeCore_nativeUidPendingFlows<'local>(
     mut env: JNIEnv<'local>,
     _class: JClass<'local>,
+    session: jlong,
 ) -> jstring {
     let json = catch_unwind(AssertUnwindSafe(|| {
+        // 旧线程不得取走新会话的查询：会话不符只返回空，不清队列。
+        // 否则旧线程取走后回传 -2，新线程再来时队列已空，原本该拦的包被放行。
+        let current = UID_SESSION.load(Ordering::Relaxed) as i64;
+        if session != current {
+            return "[]".to_string();
+        }
         let guard = match ENGINE.lock() {
             Ok(g) => g,
             Err(p) => p.into_inner(),

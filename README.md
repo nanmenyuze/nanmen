@@ -1,8 +1,18 @@
-# 南门 DNS 4.6.4（内核 1.20.6，versionCode 264）
+# 南门 DNS 4.6.5（内核 1.20.6，versionCode 265）
 
-> **最新版下载**：[APK](https://github.com/nanmenyuze/nanmen/releases/download/v4.6.4/NanmenDNS-4.6.4-official.apk) · [完整源码](https://github.com/nanmenyuze/nanmen/releases/download/v4.6.4/NanmenDNS-4.6.4-source.zip) · [mapping](https://github.com/nanmenyuze/nanmen/releases/download/v4.6.4/NanmenDNS-4.6.4-mapping.zip) · [Release 说明](https://github.com/nanmenyuze/nanmen/releases/tag/v4.6.4)
-> **历史版本**：[4.6.3](https://github.com/nanmenyuze/nanmen/releases/tag/v4.6.3) · [4.6.2](https://github.com/nanmenyuze/nanmen/releases/tag/v4.6.2) · [4.6.1](https://github.com/nanmenyuze/nanmen/releases/tag/v4.6.1) · [4.6](https://github.com/nanmenyuze/nanmen/releases/tag/v4.6) · [4.5.9](https://github.com/nanmenyuze/nanmen/releases/tag/v4.5.9) · [4.5.8](https://github.com/nanmenyuze/nanmen/releases/tag/v4.5.8) · [4.5.7](https://github.com/nanmenyuze/nanmen/releases/tag/v4.5.7) · [4.5.6](https://github.com/nanmenyuze/nanmen/releases/tag/v4.5.6) · [全部 Release](https://github.com/nanmenyuze/nanmen/releases)
+> **最新版下载**：[APK](https://github.com/nanmenyuze/nanmen/releases/download/v4.6.5/NanmenDNS-4.6.5-official.apk) · [完整源码](https://github.com/nanmenyuze/nanmen/releases/download/v4.6.5/NanmenDNS-4.6.5-source.zip) · [mapping](https://github.com/nanmenyuze/nanmen/releases/download/v4.6.5/NanmenDNS-4.6.5-mapping.zip) · [Release 说明](https://github.com/nanmenyuze/nanmen/releases/tag/v4.6.5)
+> **历史版本**：[4.6.4](https://github.com/nanmenyuze/nanmen/releases/tag/v4.6.4) · [4.6.3](https://github.com/nanmenyuze/nanmen/releases/tag/v4.6.3) · [4.6.2](https://github.com/nanmenyuze/nanmen/releases/tag/v4.6.2) · [4.6.1](https://github.com/nanmenyuze/nanmen/releases/tag/v4.6.1) · [4.6](https://github.com/nanmenyuze/nanmen/releases/tag/v4.6) · [4.5.9](https://github.com/nanmenyuze/nanmen/releases/tag/v4.5.9) · [4.5.8](https://github.com/nanmenyuze/nanmen/releases/tag/v4.5.8) · [4.5.7](https://github.com/nanmenyuze/nanmen/releases/tag/v4.5.7) · [4.5.6](https://github.com/nanmenyuze/nanmen/releases/tag/v4.5.6) · [全部 Release](https://github.com/nanmenyuze/nanmen/releases)
 >
+
+> 2026-12-04 4.6.5 正式版。UID 等待不再堵 TUN、归属查询按会话隔离，QUIC 判定与直连熔断 7 项：
+> ① **12 条 TCP 并发时最后一条等 2.41s**（`netstack.rs`）：UID 查询改为非阻塞状态机，未归属连接先挂起并每 20ms 回主循环收包，不再逐条 `await`；归属回来立刻继续，超时才按未知放行。
+> ② **TLS 首包在等 UID 时被判超时漏改写**（`netstack.rs`）：嗅探窗口从「连接建立」改为「UID 结果返回」起算，200ms 的等待不再吃掉 60ms 的 ClientHello 窗口。
+> ③ **旧线程取走新会话的 UID 查询**（`lib.rs`、`NativeCore.kt`、`UidTablePublisher.kt`）：查询队列加会话号，会话不符直接返回空且不清队列，旧线程无法消费新会话的待查流。
+> ④ **旧缓存盖过新归属、过期只在查询成功时清**（`uidmap.rs`、`UidTablePublisher.kt`）：覆盖层带 120s 时间戳，查询时校验有效期；新整表与旧覆盖冲突时以新表为准；`::ffff:a.b.c.d` 归一成 IPv4 匹配；覆盖层清理移到每轮推送前，不再依赖下一次成功查询。
+> ⑤ **普通 UDP 443 被当成 QUIC 丢进黑洞**（`netstack.rs`）：只有首包具备 QUIC Initial 特征、或该流已被识别为 QUIC，才建立探测与黑洞；普通 UDP 443 不再被静默丢弃，同端点新流也不受连坐。
+> ⑥ **三个关闭端口连带熔断正常端口**（`netstack.rs`）：`ECONNREFUSED` 说明地址可达、只是端口没开，不再计入 IP 级多端口熔断；IP 冷却只静音真正失败过的端口，没失败过的端口保留探测机会；QUIC 假活判定从 10s 扫描改为 500ms 检查，5s 门槛不再被拖到 10s 以上。
+> ⑦ **同一域名换正常 IP 仍继承旧 IP 冷却**（`netstack.rs`）：熔断键从「域名+端口」改为「域名+实际拨号 IP+端口」，同一域名解析到另一个正常地址时独立尝试。
+> 内核 1.20.6；Rust 583 项、MITM 114 项、Android 单测全过。
 
 > 2026-12-04 4.6.4 正式版。UID 等待与耗电、升级后命中恢复、订阅与规则源一致性 11 项：
 > ① **同一未知 UDP 流每个包各等一次，把 TUN 主循环堵住**（`netstack.rs`）：按五元组把等待合并成一条共享截止时间，后续包只等剩余时间；UDP 每批未知流一次性并发等待，整批只承受一个预算；已识别归属的包优先处理，未知归属结果做 3 秒负缓存；等待表上限 512，过期即清。

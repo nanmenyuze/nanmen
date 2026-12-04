@@ -632,12 +632,22 @@ const SNI_WAIT_MS: u64 = 60;
 /// smoltcp 的 poll_delay 只覆盖重传/握手/keepalive，看不到半开连接还在等
 /// ClientHello 嗅探——ESTABLISHED 且对端未发数据时它给不出截止时间，
 /// 只看它就会把首包拖到兜底上限（2s）。
-fn app_deadline_in(pending_accept: &[Instant], now: Instant) -> Option<Duration> {
+fn app_deadline_in(
+    pending_accept: &[(IpAddress, u16, SocketHandle, Instant, Instant, Option<Instant>)],
+    now: Instant,
+) -> Option<Duration> {
     let window = Duration::from_millis(SNI_WAIT_MS);
     pending_accept
         .iter()
-        .filter_map(|at| {
-            let remain = window.saturating_sub(now.duration_since(*at));
+        .filter_map(|(_, _, _, _, sniff_at, uid_deadline)| {
+            // 还在等 UID 的连接不消耗 SNI 预算：主循环按 20ms 一步醒来查看
+            // 归属是否回来，归属回来后才重新开始 SNI 计时。
+            let remain = match uid_deadline {
+                Some(deadline) => deadline
+                    .saturating_duration_since(now)
+                    .min(UID_WAIT_STEP),
+                None => window.saturating_sub(now.duration_since(*sniff_at)),
+            };
             if remain.is_zero() {
                 None
             } else {
@@ -1312,13 +1322,15 @@ fn drain_relay_to_pending(conn: &mut TcpConn, budget: &mut usize) -> bool {
 /// 同 IP 的另一个域名也被冷却，而它们的真实可达性未必相同。
 #[derive(Clone, Debug, Hash, PartialEq, Eq)]
 enum DialKey {
-    Name(String, u16),
+    /// 域名 + 实际拨号地址 + 端口：同一域名换到另一个正常 IP 时必须独立尝试，
+    /// 不能继承旧 IP 的冷却。
+    Name(String, IpAddr, u16),
     Addr(IpAddr, u16),
 }
 
 fn dial_key(domain: Option<&str>, ip: IpAddr, port: u16) -> DialKey {
     match domain {
-        Some(d) if !d.is_empty() => DialKey::Name(d.to_ascii_lowercase(), port),
+        Some(d) if !d.is_empty() => DialKey::Name(d.to_ascii_lowercase(), ip, port),
         _ => DialKey::Addr(ip, port),
     }
 }
@@ -1342,6 +1354,9 @@ struct DialFails {
 struct IpFails {
     /// 窗口内失败过的端口 → 最近失败时刻。
     ports: HashMap<u16, Instant>,
+    /// 本轮冷却实际压制过的端口。只有真正失败过的端口才被静音，
+    /// 没失败过的端口仍保留探测机会（避免三个关闭端口连坐健康端口）。
+    blocked: std::collections::HashSet<u16>,
     /// 触发轮次，用于冷却升级。
     strikes: u32,
     /// 冷却截止。
@@ -1373,8 +1388,7 @@ fn ip_breaker_armed(fails: &DialFails, ip: IpAddr, port: u16, now: Instant) -> b
     fails
         .ip_fails
         .get(&ip)
-        .and_then(|s| s.until)
-        .map(|u| now < u)
+        .map(|st| st.until.map(|u| now < u).unwrap_or(false) && st.blocked.contains(&port))
         .unwrap_or(false)
 }
 
@@ -1385,6 +1399,11 @@ fn ip_breaker_record(fails: &mut DialFails, ip: IpAddr, port: u16, now: Instant)
     }
     let window = Duration::from_secs(IP_BREAKER_WINDOW_SECS);
     let st = fails.ip_fails.entry(ip).or_default();
+    // 已在冷却：只把这次也失败的端口加入静音集合，没失败过的端口不动。
+    if st.until.map(|u| now < u).unwrap_or(false) {
+        st.blocked.insert(port);
+        return false;
+    }
     st.ports
         .retain(|_, t| now.saturating_duration_since(*t) <= window);
     st.ports.insert(port, now);
@@ -1395,6 +1414,7 @@ fn ip_breaker_record(fails: &mut DialFails, ip: IpAddr, port: u16, now: Instant)
     let exp = (st.strikes - 1).min(3);
     let cd = (IP_BREAKER_BASE_SECS << exp).min(IP_BREAKER_CAP_SECS);
     st.until = Some(now + Duration::from_secs(cd));
+    st.blocked = st.ports.keys().copied().collect();
     st.ports.clear();
     true
 }
@@ -1403,6 +1423,8 @@ fn ip_breaker_record(fails: &mut DialFails, ip: IpAddr, port: u16, now: Instant)
 fn ip_breaker_clear(fails: &mut DialFails, ip: IpAddr, port: u16) {
     if let Some(st) = fails.ip_fails.get_mut(&ip) {
         st.ports.remove(&port);
+        // 成功拨通说明这个端口是健康的：即便 IP 还在冷却，也不再压制它。
+        st.blocked.remove(&port);
     }
 }
 
@@ -1463,6 +1485,19 @@ fn dial_breaker_record(fails: &mut DialFails, key: DialKey, now: Instant) -> boo
     false
 }
 
+/// 端口拒绝（ECONNREFUSED）只累计目标自身的连续失败，不进入链路自愈判据，
+/// 也不参与 IP 级熔断——收到 RST 说明地址可达，只是端口没开。
+fn dial_breaker_record_refused(fails: &mut DialFails, key: DialKey, now: Instant) {
+    if fails.suspend_until.map(|u| now < u).unwrap_or(false) {
+        return;
+    }
+    let e = fails.fails.entry(key).or_insert((0, now));
+    e.0 = e.0.saturating_add(1);
+    if let Some(cd) = dial_cooldown(e.0) {
+        e.1 = now + cd;
+    }
+}
+
 fn dial_breaker_clear(fails: &mut DialFails, key: &DialKey) {
     fails.fails.remove(key);
 }
@@ -1476,7 +1511,10 @@ fn dial_breaker_sweep(fails: &mut DialFails) {
     let stale = Duration::from_secs(300);
     fails.ip_fails.retain(|_, st| {
         st.ports.retain(|_, t| t.elapsed() < stale);
-        !st.ports.is_empty() || st.until.map(|u| u.elapsed() < stale).unwrap_or(false)
+        let live: std::collections::HashSet<u16> = st.ports.keys().copied().collect();
+        let cooling = st.until.map(|u| u.elapsed() < stale).unwrap_or(false);
+        st.blocked.retain(|p| live.contains(p) || cooling);
+        !st.ports.is_empty() || !st.blocked.is_empty() || cooling
     });
 }
 
@@ -1547,6 +1585,9 @@ impl QuicPath {
 
 struct UdpClient {
     quic_path: Option<QuicPath>,
+    /// 这条流已被识别为 QUIC（首包像 Initial，或后续包属于已知 QUIC 流）。
+    /// 普通 UDP:443 不能被 QUIC 黑洞判定误杀。
+    quic: bool,
     tx: mpsc::Sender<(Target, Vec<u8>)>,
     mode: UdpMode,
     task: tokio::task::JoinHandle<()>,
@@ -1909,7 +1950,7 @@ fn half_open_downgrade(half_open: usize, real_big_used: usize) -> bool {
 /// 入场时实时计算（而非读 500ms 前的采样），否则风暴前半秒预算形同虚设。
 fn half_open_big_count(
     sockets: &SocketSet<'_>,
-    pending: &[(IpAddress, u16, SocketHandle, Instant)],
+    pending: &[(IpAddress, u16, SocketHandle, Instant, Instant, Option<Instant>)],
 ) -> usize {
     // 两部分都要算，缺一段就会超发名额：
     // ①还在握手的（Listen / SynReceived）—— 旧口径完全看不到，同批次新建的
@@ -1921,7 +1962,7 @@ fn half_open_big_count(
     // 大档名额占满、触发本不该发生的降档。
     let mut counted: Vec<SocketHandle> = Vec::with_capacity(pending.len());
     let mut total = 0usize;
-    for (_, _, h, _) in pending {
+    for (_, _, h, _, _, _) in pending {
         if sockets.get::<tcp::Socket>(*h).recv_capacity() == TCP_SOCKET_BUFFER {
             counted.push(*h);
             total += 1;
@@ -2056,6 +2097,7 @@ fn spawn_udp_client(
     let task = tokio::spawn(crate::udp::run(client, mode.clone(), rx, reply, dns));
     UdpClient {
         quic_path: None,
+        quic: false,
         tx,
         mode,
         task,
@@ -2693,7 +2735,8 @@ pub async fn run(fd: RawFd, ctx: Arc<Ctx>) -> io::Result<()> {
     let mut quic_blackhole: HashMap<QuicPath, Instant> = HashMap::new();
     let mut quic_initial = crate::quic::InitialSniffer::new();
     let mut sniff_buffer = [0u8; TLS_SNI_PEEK_MAX];
-    let mut pending_accept: Vec<(IpAddress, u16, SocketHandle, Instant)> = Vec::new();
+    let mut pending_accept: Vec<(IpAddress, u16, SocketHandle, Instant, Instant, Option<Instant>)> =
+        Vec::new();
     let mut conns: Vec<TcpConn> = Vec::new();
     // 判别仪表节拍：每 500ms 扫一次连接队列水位。
     let mut last_meter = Instant::now();
@@ -2715,6 +2758,7 @@ pub async fn run(fd: RawFd, ctx: Arc<Ctx>) -> io::Result<()> {
     let mut pending_out: VecDeque<Vec<u8>> = VecDeque::new();
     let mut write_blocked = false;
     let mut last_sweep = Instant::now();
+    let mut last_quic_check = Instant::now();
     // 全局暂存停搬标志（合计 ≥32MB 置位、≤24MB 清零，滞回防振荡）。
     let mut global_drain_paused = false;
     // 直连拨号失败冷却表：主循环判定 + 拨号任务记录，跨任务共享。
@@ -2790,13 +2834,7 @@ pub async fn run(fd: RawFd, ctx: Arc<Ctx>) -> io::Result<()> {
         let read_starved = pending_out.len() >= device.pending_cap.saturating_mul(4);
         // 嗅探窗口的截止时间必须在分支之前算：空闲分支原来固定 250ms，
         // 「只有一条正在等 SNI 的连接」时会被误判成空闲，首包白等约 250ms。
-        let app_deadline = app_deadline_in(
-            &pending_accept
-                .iter()
-                .map(|(_, _, _, at)| *at)
-                .collect::<Vec<_>>(),
-            Instant::now(),
-        );
+        let app_deadline = app_deadline_in(&pending_accept, Instant::now());
         let wait = if write_blocked
             || !pending_out.is_empty()
             || !dns_pending.is_empty()
@@ -2991,7 +3029,7 @@ pub async fn run(fd: RawFd, ctx: Arc<Ctx>) -> io::Result<()> {
             // 半开连接也要封顶：每个 socket 带 256K 缓冲，只靠 listeners 上限兜不住。
             // 超限时先清掉最早那一条（它等首包/握手的时间最长，基本已经废了）。
             if pending_accept.len() >= MAX_PENDING_ACCEPT {
-                let (a, p, h, _) = pending_accept.remove(0);
+                let (a, p, h, _, _, _) = pending_accept.remove(0);
                 logging::warn(
                     "tun",
                     format!(
@@ -3003,7 +3041,7 @@ pub async fn run(fd: RawFd, ctx: Arc<Ctx>) -> io::Result<()> {
                 );
                 release_tcp_socket(&mut sockets, h);
             }
-            pending_accept.push((addr, port, handle, accepted_at));
+            pending_accept.push((addr, port, handle, accepted_at, Instant::now(), None));
         }
         // 不再为已消费端口预建 standby listener：收包路径只在 SYN&&!ACK 时按需建，
         // 下一条新连接的 SYN 自己会拿到 socket。预建的 standby 每个白占 512K+256K 大档，
@@ -3013,7 +3051,7 @@ pub async fn run(fd: RawFd, ctx: Arc<Ctx>) -> io::Result<()> {
         let mut still_pending = Vec::new();
         let tier_tight =
             BIG_TIER_IN_USE.load(Ordering::Relaxed) >= TCP_BUFFER_HIGH_TIER_MAX * 3 / 4;
-        for (addr, port, handle, accepted_at) in pending_accept.into_iter() {
+        for (addr, port, handle, accepted_at, sniff_at, uid_deadline) in pending_accept.into_iter() {
             // 大档名额紧张（≥96/128）时快清陈旧半开：SNI 等待只有 60ms，
             // linger 到 5s 仍未完成握手/首包判定的基本是客户端已放弃的预连/弃连，
             // 回收它们把大档名额还给真实传输。名额宽裕时不动，仍走 180s 超时，
@@ -3087,24 +3125,58 @@ pub async fn run(fd: RawFd, ctx: Arc<Ctx>) -> io::Result<()> {
                     // App 归属：首次选路前做一次限时查询。管道读表有轮询间隔，
                     // 若不等这一下，首包会先按「未知」放出去，UID 回传后同一连接
                     // 仍然能继续发数据——按 UID 拒绝的规则等于失效。
-                    let client_uid = match remote {
-                        Some(r) => {
-                            ctx.lookup_uid_wait(
-                                crate::uidmap::UidProto::Tcp,
-                                IpAddr::from(r.addr),
-                                r.port,
-                                local_ip,
-                                port,
-                                UID_WAIT_TCP,
-                            )
-                            .await
-                        }
-                        None => None,
-                    };
-                    if client_uid.is_some() {
+                    // UID 查询不再阻塞主循环：第一次遇到未知归属时只登记查询并
+                    // 把连接放回等待队列，期间主循环继续收包（ClientHello 留在
+                    // socket 里不会被消费）。归属回来或到达该连接自己的截止时间后，
+                    // 才进入分流/嗅探；嗅探预算从这一刻重新计时。
+                    let client_uid = remote.and_then(|r| {
+                        ctx.peek_uid(
+                            crate::uidmap::UidProto::Tcp,
+                            IpAddr::from(r.addr),
+                            r.port,
+                            local_ip,
+                            port,
+                        )
+                    });
+                    let mut sniff_at = sniff_at;
+                    let mut uid_deadline = uid_deadline;
+                    if let Some(uid) = client_uid {
+                        let _ = uid;
                         ctx.stats.uid_resolved.fetch_add(1, Ordering::Relaxed);
+                        if uid_deadline.take().is_some() {
+                            // 等过归属才拿到的连接：SNI 计时从现在开始，
+                            // 不能把等待的 200ms 算进 60ms 嗅探窗口。
+                            sniff_at = Instant::now();
+                        }
                     } else if ctx.uid_needed() {
+                        let now = Instant::now();
+                        let deadline = *uid_deadline.get_or_insert_with(|| {
+                            if let Some(r) = remote {
+                                ctx.note_uid_pending(UidPendingFlow {
+                                    proto: crate::uidmap::UidProto::Tcp,
+                                    client_ip: IpAddr::from(r.addr),
+                                    client_port: r.port,
+                                    server_ip: local_ip,
+                                    server_port: port,
+                                });
+                            }
+                            now + UID_WAIT_TCP
+                        });
+                        if now < deadline {
+                            still_pending.push((
+                                addr,
+                                port,
+                                handle,
+                                accepted_at,
+                                sniff_at,
+                                Some(deadline),
+                            ));
+                            continue;
+                        }
+                        // 到期仍未知：走明确的未知分支，不再让连接继续等。
                         ctx.stats.uid_unknown.fetch_add(1, Ordering::Relaxed);
+                        sniff_at = now;
+                        uid_deadline = None;
                     }
                     let mut domain = ctx
                         .dns()
@@ -3149,14 +3221,14 @@ pub async fn run(fd: RawFd, ctx: Arc<Ctx>) -> io::Result<()> {
                             .unwrap_or(true);
                         if sni.is_none()
                             && n < peek_limit
-                            && accepted_at.elapsed() < Duration::from_millis(SNI_WAIT_MS)
+                            && sniff_at.elapsed() < Duration::from_millis(SNI_WAIT_MS)
                             && wait_for_sniff_payload(
                                 &sniff_buffer[..n],
                                 dns_could_match,
                                 https_could_intercept,
                             )
                         {
-                            still_pending.push((addr, port, handle, accepted_at));
+                            still_pending.push((addr, port, handle, accepted_at, sniff_at, uid_deadline));
                             continue;
                         }
                         // 嗅探结果仅属于当前连接。写回 DNS 反查会让下一条
@@ -3166,7 +3238,7 @@ pub async fn run(fd: RawFd, ctx: Arc<Ctx>) -> io::Result<()> {
                         }
                     }
                     if sniff_attempted {
-                        let elapsed = accepted_at.elapsed();
+                        let elapsed = sniff_at.elapsed();
                         let timed_out =
                             sni.is_none() && elapsed >= Duration::from_millis(SNI_WAIT_MS);
                         // ⑦ 验收钩子：超时且客户端零字节 = server-first 协议被白等满预算，
@@ -3237,13 +3309,13 @@ pub async fn run(fd: RawFd, ctx: Arc<Ctx>) -> io::Result<()> {
                             }
                             // 头部还没收全：最多再等 SNI_WAIT_MS，避免探测请求分包漏判。
                             if !first[..n].windows(4).any(|w| w == b"\r\n\r\n")
-                                && accepted_at.elapsed() < Duration::from_millis(SNI_WAIT_MS)
+                                && sniff_at.elapsed() < Duration::from_millis(SNI_WAIT_MS)
                             {
-                                still_pending.push((addr, port, handle, accepted_at));
+                                still_pending.push((addr, port, handle, accepted_at, sniff_at, uid_deadline));
                                 continue;
                             }
-                        } else if accepted_at.elapsed() < Duration::from_millis(SNI_WAIT_MS) {
-                            still_pending.push((addr, port, handle, accepted_at));
+                        } else if sniff_at.elapsed() < Duration::from_millis(SNI_WAIT_MS) {
+                            still_pending.push((addr, port, handle, accepted_at, sniff_at, uid_deadline));
                             continue;
                         }
                     }
@@ -3601,15 +3673,38 @@ pub async fn run(fd: RawFd, ctx: Arc<Ctx>) -> io::Result<()> {
                                     // 同一地址多个高端口轮番超时会触发 IP 级熔断。
                                     if matches!(health_action, Action::Direct) {
                                         let now = Instant::now();
+                                        // 端口拒绝（收到 RST）说明 IP 本身可达，只是该端口没开：
+                                        // 不能计入 IP 级「多端口超时」熔断，否则三个关闭端口
+                                        // 会把同一 IP 上原本健康的第四个端口一起静音。
+                                        // 只按域名/IP 的普通冷却处理，且不参与链路自愈判据。
+                                        let refused = e.kind()
+                                            == std::io::ErrorKind::ConnectionRefused;
                                         let (healed, ip_armed) = {
                                             let mut br = dial_fails2
                                                 .lock()
                                                 .unwrap_or_else(|p| p.into_inner());
-                                            let healed =
-                                                dial_breaker_record(&mut br, breaker_key, now);
-                                            let armed =
-                                                ip_breaker_record(&mut br, local_ip, port, now);
-                                            (healed, armed)
+                                            if refused {
+                                                dial_breaker_record_refused(
+                                                    &mut br,
+                                                    breaker_key,
+                                                    now,
+                                                );
+                                                ip_breaker_clear(&mut br, local_ip, port);
+                                                (false, false)
+                                            } else {
+                                                let healed = dial_breaker_record(
+                                                    &mut br,
+                                                    breaker_key,
+                                                    now,
+                                                );
+                                                let armed = ip_breaker_record(
+                                                    &mut br,
+                                                    local_ip,
+                                                    port,
+                                                    now,
+                                                );
+                                                (healed, armed)
+                                            }
                                         };
                                         if healed {
                                             logging::warn(
@@ -3697,7 +3792,7 @@ pub async fn run(fd: RawFd, ctx: Arc<Ctx>) -> io::Result<()> {
                     release_tcp_socket(&mut sockets, handle);
                 }
                 _ => {
-                    still_pending.push((addr, port, handle, accepted_at));
+                    still_pending.push((addr, port, handle, accepted_at, sniff_at, uid_deadline));
                 }
             }
         }
@@ -4202,7 +4297,13 @@ pub async fn run(fd: RawFd, ctx: Arc<Ctx>) -> io::Result<()> {
                     port: dst.port,
                     domain: sniffed.map(str::to_owned).or(outbound_domain),
                 };
-                let quic_path = if dst.port == 443
+                // 先确认这条流是 QUIC，再谈探测与黑洞丢包：
+                // 普通 UDP 443（自建服务、游戏、探测报文）没有 Initial 特征，
+                // 不能因为端口是 443 就被当成 QUIC 静默丢弃。
+                let quic_flow = dst.port == 443
+                    && (quic_like
+                        || udp_clients.get(&key).is_some_and(|sess| sess.quic));
+                let quic_path = if quic_flow
                     && ctx
                         .cfg
                         .read()
@@ -4252,6 +4353,9 @@ pub async fn run(fd: RawFd, ctx: Arc<Ctx>) -> io::Result<()> {
                     .entry(key)
                     .or_insert_with(|| spawn_udp_client(client, mode, udp_resp_tx.clone(), dns));
                 sess.last = Instant::now();
+                if quic_like {
+                    sess.quic = true;
+                }
                 match sess.tx.try_send((target, data)) {
                     Ok(()) => {
                         if let Some(path) = &quic_path {
@@ -4308,6 +4412,59 @@ pub async fn run(fd: RawFd, ctx: Arc<Ctx>) -> io::Result<()> {
             udp_replies.pop_front();
         }
 
+        // QUIC 假活判定不能跟着 10s 扫描走：门槛是 2.5s/5s，等到 10s 才检查
+        // 会让判定晚 5 秒以上。这里 500ms 检查一次，命中后立即压制。
+        if last_quic_check.elapsed() >= Duration::from_millis(500) {
+            last_quic_check = Instant::now();
+            let now_q = Instant::now();
+            // QUIC 假活判定：探测窗口内一次回包都没有 → 判黑洞，压制一段时间。
+            if ctx
+                .cfg
+                .read()
+                .unwrap_or_else(|p| p.into_inner())
+                .quic_fallback
+            {
+                let mut judged = Vec::new();
+                let mut idle = Vec::new();
+                for (key, (first, last, saw_down)) in quic_probe.iter() {
+                    if now_q.duration_since(*last) >= Duration::from_millis(QUIC_PROBE_WAIT_MS) {
+                        // 已经静默了：纯空闲会话不判死，只丢掉探测记录，下次上行重新计时。
+                        idle.push(key.clone());
+                    } else if !saw_down
+                        && now_q.duration_since(*first)
+                            >= Duration::from_millis(QUIC_HANDSHAKE_WAIT_MS)
+                    {
+                        // 窗口内一直有上行、却从头到尾没见过任何下行 = 握手无回包 → 判黑洞。
+                        // 已建立流（saw_down）豁免：纯上传阶段（同步/备份/上报）本来就没有
+                        // 下行，判死会把健康 QUIC 白拆成 TCP。
+                        judged.push(key.clone());
+                    }
+                }
+                for key in idle {
+                    quic_probe.remove(&key);
+                }
+                for key in judged {
+                    quic_probe.remove(&key);
+                    if !quic_blackhole.contains_key(&key) {
+                        quic_blackhole.insert(key.clone(), now_q);
+                        ctx.stats.quic_blackholed.fetch_add(1, Ordering::Relaxed);
+                        logging::warn(
+                            "tun",
+                            format!(
+                                "QUIC 握手无回包：{}:{} 持续 {}ms 有上行但无任何下行回包（握手未完成），{}s 内丢弃它的 QUIC 让客户端回落 TCP；已建立流豁免此判定",
+                                key.ip, key.port, QUIC_HANDSHAKE_WAIT_MS, QUIC_BLACKHOLE_TTL_SECS
+                            ),
+                        );
+                    }
+                }
+                // 过期黑洞重新试探。
+                quic_blackhole.retain(|_, at| {
+                    now_q.duration_since(*at) < Duration::from_secs(QUIC_BLACKHOLE_TTL_SECS)
+                });
+            }
+
+        }
+
         // 定期回收闲置监听器 / UDP 会话，避免长期运行累积 socket
         if last_sweep.elapsed() >= Duration::from_secs(10) {
             // 熔断表清陈旧：冷却结束超过 5 分钟且无新失败的条目丢弃，
@@ -4343,52 +4500,6 @@ pub async fn run(fd: RawFd, ctx: Arc<Ctx>) -> io::Result<()> {
             }
             last_sweep = Instant::now();
             let now_i = Instant::now();
-
-            // QUIC 假活判定：探测窗口内一次回包都没有 → 判黑洞，压制一段时间。
-            if ctx
-                .cfg
-                .read()
-                .unwrap_or_else(|p| p.into_inner())
-                .quic_fallback
-            {
-                let mut judged = Vec::new();
-                let mut idle = Vec::new();
-                for (key, (first, last, saw_down)) in quic_probe.iter() {
-                    if now_i.duration_since(*last) >= Duration::from_millis(QUIC_PROBE_WAIT_MS) {
-                        // 已经静默了：纯空闲会话不判死，只丢掉探测记录，下次上行重新计时。
-                        idle.push(key.clone());
-                    } else if !saw_down
-                        && now_i.duration_since(*first)
-                            >= Duration::from_millis(QUIC_HANDSHAKE_WAIT_MS)
-                    {
-                        // 窗口内一直有上行、却从头到尾没见过任何下行 = 握手无回包 → 判黑洞。
-                        // 已建立流（saw_down）豁免：纯上传阶段（同步/备份/上报）本来就没有
-                        // 下行，判死会把健康 QUIC 白拆成 TCP。
-                        judged.push(key.clone());
-                    }
-                }
-                for key in idle {
-                    quic_probe.remove(&key);
-                }
-                for key in judged {
-                    quic_probe.remove(&key);
-                    if !quic_blackhole.contains_key(&key) {
-                        quic_blackhole.insert(key.clone(), now_i);
-                        ctx.stats.quic_blackholed.fetch_add(1, Ordering::Relaxed);
-                        logging::warn(
-                            "tun",
-                            format!(
-                                "QUIC 握手无回包：{}:{} 持续 {}ms 有上行但无任何下行回包（握手未完成），{}s 内丢弃它的 QUIC 让客户端回落 TCP；已建立流豁免此判定",
-                                key.ip, key.port, QUIC_HANDSHAKE_WAIT_MS, QUIC_BLACKHOLE_TTL_SECS
-                            ),
-                        );
-                    }
-                }
-                // 过期黑洞重新试探。
-                quic_blackhole.retain(|_, at| {
-                    now_i.duration_since(*at) < Duration::from_secs(QUIC_BLACKHOLE_TTL_SECS)
-                });
-            }
 
             // 诊断口径：真实大档占用（分配/释放处维护），不再用 min(socket 总数,128)
             // 代理——总数含 listener/降级档/关闭中，既虚占名额也骗仪表。
@@ -4880,11 +4991,42 @@ mod tests {
         let now = Instant::now();
         assert!(app_deadline_in(&[], now).is_none());
         // 刚进入嗅探窗口：必须给出接近整窗的截止，主循环兜底不能把这个等待吃掉。
-        let d = app_deadline_in(&[now], now).expect("应给出截止时间");
+        let ip = IpAddress::v4(10, 0, 0, 1);
+        let row = (ip, 443, SocketHandle::default(), now, now, None);
+        let d = app_deadline_in(&[row], now).expect("应给出截止时间");
         assert!(d >= Duration::from_millis(50) && d <= Duration::from_millis(SNI_WAIT_MS));
         // 已过窗口：不必再为它额外唤醒。
         let old = now - Duration::from_millis(SNI_WAIT_MS + 5);
-        assert!(app_deadline_in(&[old], now).is_none());
+        let expired = (ip, 443, SocketHandle::default(), old, old, None);
+        assert!(app_deadline_in(&[expired], now).is_none());
+    }
+
+    #[test]
+    fn app_deadline_polls_uid_wait_every_step() {
+        let now = Instant::now();
+        let ip = IpAddress::v4(10, 0, 0, 1);
+        // 连接还在等 UID：主循环必须 20ms 一步醒来查看归属，
+        // 不能一口气睡到 260ms 截止，否则期间收不到新包。
+        let row = (
+            ip,
+            443,
+            SocketHandle::default(),
+            now,
+            now,
+            Some(now + UID_WAIT_TCP),
+        );
+        let d = app_deadline_in(&[row], now).expect("应给出 UID 轮询节拍");
+        assert!(d > Duration::ZERO && d <= UID_WAIT_STEP);
+    }
+
+    #[test]
+    fn app_deadline_wakes_while_waiting_uid() {
+        let now = Instant::now();
+        let ip = IpAddress::v4(10, 0, 0, 1);
+        let deadline = now + Duration::from_millis(260);
+        let row = (ip, 443, SocketHandle::default(), now, now, Some(deadline));
+        let d = app_deadline_in(&[row], now).expect("等 UID 时必须定期唤醒");
+        assert!(d <= UID_WAIT_STEP && !d.is_zero());
     }
 
     #[test]
@@ -5332,6 +5474,56 @@ mod tests {
     }
 
     #[test]
+    fn ip_breaker_only_blocks_ports_that_failed() {
+        let mut f = DialFails::default();
+        let ip = IpAddr::V4(std::net::Ipv4Addr::new(42, 81, 252, 154));
+        let now = Instant::now();
+        assert!(!ip_breaker_record(&mut f, ip, 63861, now));
+        assert!(!ip_breaker_record(&mut f, ip, 63862, now));
+        assert!(ip_breaker_record(&mut f, ip, 63863, now));
+        // 三个失败过的端口被静音，没失败过的健康端口仍可探测。
+        assert!(ip_breaker_armed(&f, ip, 63861, now));
+        assert!(ip_breaker_armed(&f, ip, 63862, now));
+        assert!(!ip_breaker_armed(&f, ip, 443, now));
+        assert!(!ip_breaker_armed(&f, ip, 19999, now));
+        // 冷却期内第四个端口也失败：只追加它自己，不影响其他端口。
+        assert!(!ip_breaker_record(&mut f, ip, 19999, now));
+        assert!(ip_breaker_armed(&f, ip, 19999, now));
+        assert!(!ip_breaker_armed(&f, ip, 20000, now));
+    }
+
+    #[test]
+    fn dial_breaker_isolates_same_domain_across_ips() {
+        let mut f = DialFails::default();
+        let now = Instant::now();
+        let ip1 = IpAddr::V4(std::net::Ipv4Addr::new(1, 1, 1, 1));
+        let ip2 = IpAddr::V4(std::net::Ipv4Addr::new(2, 2, 2, 2));
+        let a1 = dial_key(Some("cdn.example.com"), ip1, 443);
+        let a2 = dial_key(Some("cdn.example.com"), ip2, 443);
+        dial_breaker_record(&mut f, a1.clone(), now);
+        dial_breaker_record(&mut f, a1.clone(), now);
+        assert!(dial_breaker_active(&f, &a1, now));
+        // 同一域名换到另一个正常 IP：必须能独立尝试。
+        assert!(!dial_breaker_active(&f, &a2, now));
+    }
+
+    #[test]
+    fn refused_records_do_not_trigger_link_self_heal() {
+        let mut f = DialFails::default();
+        let now = Instant::now();
+        for i in 0..LINK_FAIL_DISTINCT_TARGETS {
+            let k = dial_key(
+                Some(&format!("closed{}.example.com", i)),
+                IpAddr::V4(std::net::Ipv4Addr::new(3, 3, 3, 3)),
+                10000 + i as u16,
+            );
+            dial_breaker_record_refused(&mut f, k, now);
+        }
+        assert!(f.suspend_until.is_none(), "端口拒绝不是链路故障");
+        assert!(f.recent.is_empty(), "拒绝不应进入链路自愈窗口");
+    }
+
+    #[test]
     fn ip_breaker_arms_on_multiple_high_ports() {
         let mut f = DialFails::default();
         let ip = IpAddr::V4(std::net::Ipv4Addr::new(42, 81, 252, 154));
@@ -5355,10 +5547,17 @@ mod tests {
         assert!(ip_breaker_armed(
             &f,
             ip,
+            63861,
+            now + Duration::from_secs(120)
+        ));
+        // 没失败过的端口保留探测机会：不能连坐健康端口。
+        assert!(!ip_breaker_armed(
+            &f,
+            ip,
             53861,
             now + Duration::from_secs(120)
         ));
-        // 冷却期内换任何高端口都直接命中
+        // 冷却期内失败过的端口继续命中
         assert!(ip_breaker_armed(
             &f,
             ip,
@@ -5435,13 +5634,21 @@ mod tests {
         assert!(!ip_breaker_armed(&f, ip, 30003, now));
         // 再补两个端口才触发
         assert!(ip_breaker_record(&mut f, ip, 30004, now));
-        assert!(ip_breaker_armed(&f, ip, 30005, now));
+        assert!(ip_breaker_armed(&f, ip, 30002, now));
+        // 没参与过失败的端口不被静音
+        assert!(!ip_breaker_armed(&f, ip, 30005, now));
         // 上一轮冷却结束后再触发一次：冷却从 60s 升级到 120s
         let later = now + Duration::from_secs(IP_BREAKER_BASE_SECS + 1);
         ip_breaker_record(&mut f, ip, 31001, later);
         ip_breaker_record(&mut f, ip, 31002, later);
         assert!(ip_breaker_record(&mut f, ip, 31003, later));
         assert!(ip_breaker_armed(
+            &f,
+            ip,
+            31001,
+            later + Duration::from_secs(IP_BREAKER_BASE_SECS + 1)
+        ));
+        assert!(!ip_breaker_armed(
             &f,
             ip,
             31004,
@@ -5523,6 +5730,7 @@ mod tests {
     fn dummy_udp_client(last: Instant) -> UdpClient {
         UdpClient {
             quic_path: None,
+            quic: false,
             tx: mpsc::channel(1).0,
             mode: UdpMode::Direct,
             task: tokio::spawn(std::future::pending()),

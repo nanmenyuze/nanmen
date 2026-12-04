@@ -46,7 +46,7 @@ object NativeCore {
     /** 编译后的规则（含模块与嵌套条件）是否真的需要 UID。 */
     @JvmStatic external fun nativeUidRulesNeeded(): Boolean
     /** 取走「查不到归属」的新连接清单，供 getConnectionOwnerUid 逐条反查。 */
-    @JvmStatic external fun nativeUidPendingFlows(): String
+    @JvmStatic external fun nativeUidPendingFlows(session: Long): String
     /** 无 root 时按连接查到的精确归属（覆盖层），整表替换。 */
     @JvmStatic external fun nativeSetUidOverlay(tableJson: String, session: Long): Int
     @JvmStatic external fun nativeStop()

@@ -151,11 +151,14 @@ internal object UidTablePublisher {
                 try {
                     // 快车道：内核把「查不到归属的新流」排进队列，这里逐条反查。
                     // 无 root 时这是唯一的归属来源，必须一直跑，不能因为 su 不可用就退出。
-                    val resolved = resolvePending(overlay)
+                    val resolved = resolvePending(overlay, session)
                     if (resolved > 0) {
                         failures = 0
                         lastError = null
                     }
+                    // 过期淘汰每轮都做：不能等下一次查询成功才顺带清理，
+                    // 否则旧归属会一直压住新表。
+                    pruneOverlay(overlay)
                     // 覆盖层只有内容变化才下发：空队列时不再每 200ms 跨一次 JNI。
                     pushOverlay(overlay, session)
                     // 慢车道：按间隔读整表（root）。退避只影响整表，不影响上面的快车道。
@@ -232,11 +235,12 @@ internal object UidTablePublisher {
      * 取走内核记录的「查不到归属」的新连接，逐条反查。
      * 每条连接只查一次：查不到就保持未知，不做周期重试（避免给系统服务打高频 binder）。
      */
-    private fun resolvePending(overlay: LinkedHashMap<String, Pair<Int, Long>>): Int {
+    private fun resolvePending(overlay: LinkedHashMap<String, Pair<Int, Long>>, session: Long): Int {
         val cm = appContext?.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
             ?: return 0
         if (!NativeCore.available) return 0
-        val raw = runCatching { NativeCore.nativeUidPendingFlows() }.getOrNull() ?: return 0
+        // 带上会话号：内核换代后旧线程只能拿到空队列，不能把新会话的查询取走。
+        val raw = runCatching { NativeCore.nativeUidPendingFlows(session) }.getOrNull() ?: return 0
         if (raw.isBlank() || raw == "[]") {
             lastPendingSeen = 0
             return 0
@@ -257,7 +261,6 @@ internal object UidTablePublisher {
             overlay[key] = uid to System.currentTimeMillis()
             resolved++
         }
-        if (resolved > 0) pruneOverlay(overlay)
         return resolved
     }
 

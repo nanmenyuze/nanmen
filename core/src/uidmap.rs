@@ -16,7 +16,24 @@
 //!   未知 UID 一律返回 None，让规则层显式处理「不知道」而不是猜一个 0（0 是 root）。
 
 use std::collections::HashMap;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr};
+use std::time::{Duration, Instant};
+
+/// 覆盖层结果的有效期。归属跟随连接生命周期：查表时按时间判断，
+/// 不再依赖「下一次查询成功」才顺带清理。
+pub const OVERLAY_TTL: Duration = Duration::from_secs(120);
+
+/// IPv4 映射地址（`::ffff:a.b.c.d`）与普通 IPv4 必须视为同一个地址：
+/// Android 的 socket 表与 TUN 包在不同路径上会给出两种写法，不归一化就会漏匹配。
+pub fn normalize_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => IpAddr::V4(v4),
+            None => IpAddr::V6(v6),
+        },
+        v4 => v4,
+    }
+}
 
 /// (客户端地址, 客户端端口, 目标地址, 目标端口)
 pub type FlowKey = (IpAddr, u16, IpAddr, u16);
@@ -101,14 +118,23 @@ fn merge<K: std::hash::Hash + Eq>(map: &mut HashMap<K, Option<u32>>, key: K, uid
     }
 }
 
+fn normalize_key(key: FlowKey) -> FlowKey {
+    (
+        normalize_ip(key.0),
+        key.1,
+        normalize_ip(key.2),
+        key.3,
+    )
+}
+
 #[derive(Default)]
 pub struct UidMap {
     tcp: ProtoIndex,
     udp: ProtoIndex,
     /// 无 root 时由 `getConnectionOwnerUid` 解析出的精确五元组，按协议分开。
     /// 与整表分开：整表替换不能把这份结果冲掉。
-    overlay_tcp: HashMap<FlowKey, u32>,
-    overlay_udp: HashMap<FlowKey, u32>,
+    overlay_tcp: HashMap<FlowKey, (u32, Instant)>,
+    overlay_udp: HashMap<FlowKey, (u32, Instant)>,
 }
 
 impl UidMap {
@@ -116,6 +142,18 @@ impl UidMap {
         self.tcp.clear();
         self.udp.clear();
         for (key, proto, uid) in entries.into_iter().take(MAX_FLOWS) {
+            let key = normalize_key(key);
+            // 新整表与旧覆盖层冲突时以新表为准：先删掉旧覆盖项，
+            // 让这条流重新按当前事实判定；下次查询会重新核实。
+            let overlay = match proto {
+                UidProto::Tcp => &mut self.overlay_tcp,
+                UidProto::Udp => &mut self.overlay_udp,
+            };
+            if let Some((old, _)) = overlay.get(&key) {
+                if *old != uid {
+                    overlay.remove(&key);
+                }
+            }
             self.index_mut(proto).insert(key, uid);
         }
     }
@@ -124,10 +162,11 @@ impl UidMap {
     pub fn replace_overlay(&mut self, entries: Vec<(FlowKey, UidProto, u32)>) {
         self.overlay_tcp.clear();
         self.overlay_udp.clear();
+        let now = Instant::now();
         for (key, proto, uid) in entries.into_iter().take(MAX_FLOWS) {
             match proto {
-                UidProto::Tcp => self.overlay_tcp.insert(key, uid),
-                UidProto::Udp => self.overlay_udp.insert(key, uid),
+                UidProto::Tcp => self.overlay_tcp.insert(normalize_key(key), (uid, now)),
+                UidProto::Udp => self.overlay_udp.insert(normalize_key(key), (uid, now)),
             };
         }
     }
@@ -153,7 +192,7 @@ impl UidMap {
         }
     }
 
-    fn overlay(&self, proto: UidProto) -> &HashMap<FlowKey, u32> {
+    fn overlay(&self, proto: UidProto) -> &HashMap<FlowKey, (u32, Instant)> {
         match proto {
             UidProto::Tcp => &self.overlay_tcp,
             UidProto::Udp => &self.overlay_udp,
@@ -170,9 +209,13 @@ impl UidMap {
         server_ip: IpAddr,
         server_port: u16,
     ) -> Option<u32> {
-        let key = (client_ip, client_port, server_ip, server_port);
-        if let Some(uid) = self.overlay(proto).get(&key) {
-            return Some(*uid);
+        let key = normalize_key((client_ip, client_port, server_ip, server_port));
+        if let Some((uid, at)) = self.overlay(proto).get(&key) {
+            // 查表时就检查有效期，过期覆盖项不参与判定；
+            // 不能等下一次查询成功才清，否则旧归属会一直压住新表。
+            if at.elapsed() < OVERLAY_TTL {
+                return Some(*uid);
+            }
         }
         let index = self.index(proto);
         match index.exact_uid(&key) {
@@ -217,9 +260,15 @@ impl UidMap {
                 bad += 1;
                 continue;
             }
-            let lip = row[0].as_str().and_then(|s| s.parse::<IpAddr>().ok());
+            let lip = row[0]
+                .as_str()
+                .and_then(|s| s.parse::<IpAddr>().ok())
+                .map(normalize_ip);
             let lp = row[1].as_u64().and_then(|n| u16::try_from(n).ok());
-            let rip = row[2].as_str().and_then(|s| s.parse::<IpAddr>().ok());
+            let rip = row[2]
+                .as_str()
+                .and_then(|s| s.parse::<IpAddr>().ok())
+                .map(normalize_ip);
             let rp = row[3].as_u64().and_then(|n| u16::try_from(n).ok());
             let uid = row[4].as_u64().and_then(|n| u32::try_from(n).ok());
             let proto = match row.get(5) {
@@ -544,5 +593,45 @@ mod tests {
             .collect();
         m.replace(entries);
         assert!(m.len() <= MAX_FLOWS);
+    }
+
+    #[test]
+    fn ipv4_mapped_matches_plain_ipv4() {
+        assert_eq!(
+            normalize_ip("::ffff:192.168.1.20".parse().unwrap()),
+            IpAddr::V4("192.168.1.20".parse::<Ipv4Addr>().unwrap())
+        );
+        let mut m = UidMap::default();
+        m.replace(vec![(
+            key("192.168.1.20", 54321, "1.2.3.4", 443),
+            UidProto::Tcp,
+            10200,
+        )]);
+        assert_eq!(
+            m.lookup_flow(
+                UidProto::Tcp,
+                "::ffff:192.168.1.20".parse().unwrap(),
+                54321,
+                "::ffff:1.2.3.4".parse().unwrap(),
+                443
+            ),
+            Some(10200)
+        );
+    }
+
+    #[test]
+    fn new_table_wins_over_conflicting_overlay() {
+        let mut m = UidMap::default();
+        let k = key("10.10.10.1", 5001, "1.1.1.1", 443);
+        m.replace_overlay(vec![(k, UidProto::Tcp, 10100)]);
+        assert_eq!(
+            m.lookup_flow(UidProto::Tcp, k.0, k.1, k.2, k.3),
+            Some(10100)
+        );
+        m.replace(vec![(k, UidProto::Tcp, 10200)]);
+        assert_eq!(
+            m.lookup_flow(UidProto::Tcp, k.0, k.1, k.2, k.3),
+            Some(10200)
+        );
     }
 }
