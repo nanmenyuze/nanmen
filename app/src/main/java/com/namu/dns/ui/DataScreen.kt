@@ -55,6 +55,7 @@ import androidx.compose.ui.platform.LocalContext
 import android.content.Intent
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
+import com.namu.dns.NamuVpnService
 import com.namu.dns.NetworkStatus
 import com.namu.dns.PrivateDnsController
 import com.namu.dns.core.DataSection
@@ -339,23 +340,9 @@ fun DataAnalyticsScreen(
                         color = NamuColors.Orange,
                         modifier = Modifier
                             .clickable {
-                                scope.launch {
-                                    val ok = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-                                        PrivateDnsController.disable(ctx.applicationContext)
-                                    }
-                                    if (ok) {
-                                        vm.showMessage("已关闭私人 DNS，正在重连")
-                                        onRestart()
-                                    } else {
-                                        vm.showMessage("Root 授权失败，已打开系统私人 DNS 设置")
-                                        runCatching {
-                                            ctx.startActivity(
-                                                Intent("android.settings.PRIVATE_DNS_SETTINGS")
-                                                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
-                                            )
-                                        }
-                                    }
-                                }
+                                // 与服务启动路径一致：由服务登记本次会话的接管，断开时恢复。
+                                NamuVpnService.takeOverPrivateDns(ctx.applicationContext)
+                                vm.showMessage("正在关闭私人 DNS…")
                             }
                             .padding(horizontal = 16.dp, vertical = 10.dp),
                     )

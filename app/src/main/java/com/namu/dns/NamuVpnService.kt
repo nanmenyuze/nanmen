@@ -72,6 +72,23 @@ class NamuVpnService : VpnService() {
         const val ACTION_START = "com.namu.dns.START"
         const val ACTION_STOP = "com.namu.dns.STOP"
         const val ACTION_RELOAD = "com.namu.dns.RELOAD"
+        /** 首页/数据页的「关闭私人 DNS」入口统一交给服务接管，停止时由服务恢复。 */
+        const val ACTION_PRIVATE_DNS_OFF = "com.namu.dns.PRIVATE_DNS_OFF"
+
+        /**
+         * 用户手动停止 / 系统撤销 / 重建失败停止的时刻。
+         * 自动连接请求会带上发出时刻，早于这个时刻的请求一律不执行，
+         * 避免「手动断开后，2.5 秒前排队的那次自动连接又把 VPN 拉起来」。
+         */
+        @Volatile private var lastStopAt = 0L
+
+        /** 纯函数：自动启动请求是否已经过期，或开关已被关闭。 */
+        fun shouldRejectAutoStart(
+            autoIssuedAt: Long,
+            lastStopAt: Long,
+            autoConnect: Boolean,
+            ssidTriggerEnabled: Boolean,
+        ): Boolean = autoIssuedAt <= lastStopAt || (!autoConnect && !ssidTriggerEnabled)
 
         // Android 可在同一进程创建新的 Service 实例，JNI 引擎和外壳状态仍然共用。
         // 持 nativeLock 时可以再取 lifecycleLock，反向禁止。
@@ -105,6 +122,8 @@ class NamuVpnService : VpnService() {
         }
 
         fun stop(context: android.content.Context) {
+            // 手动停止：先取消已排队的自动连接，再让服务停止。
+            AutoConnect.cancelPending()
             // 用显式 ACTION_STOP 而不是只 stopService：即使 Activity 被重建、
             // App.connected 状态丢失，也一定能走到 stopVpn() 清理 TUN。
             try {
@@ -116,6 +135,19 @@ class NamuVpnService : VpnService() {
                     context.stopService(Intent(context, NamuVpnService::class.java))
                 } catch (_: Exception) {
                 }
+            }
+        }
+
+        /**
+         * 首页 / 数据页的「关闭私人 DNS」：不在 UI 里直接改系统设置，
+         * 而是交给运行中的服务登记为本次 VPN 会话的接管，断开时统一恢复。
+         */
+        fun takeOverPrivateDns(context: android.content.Context) {
+            try {
+                context.startService(
+                    Intent(context, NamuVpnService::class.java).setAction(ACTION_PRIVATE_DNS_OFF),
+                )
+            } catch (_: Exception) {
             }
         }
         /** 供 QS 磁贴等外壳入口复用：与 MainActivity.startVpnService 行为一致。 */
@@ -246,8 +278,11 @@ class NamuVpnService : VpnService() {
         if (!isCurrent(gen)) return@synchronized
         if (cfg.autoDisablePrivateDns) {
             if (PrivateDnsController.disable(this)) privateDnsOwner = this
-            else messages.show("关闭私人 DNS 失败：需要 Root 授权")
-        } else {
+            else messages.show("关闭私人 DNS 失败：需要 Root 授权或备份未能落盘")
+        } else if (privateDnsOwner !== this) {
+            // 没开「私人 DNS 接管」，且本会话也没有显式接管：恢复系统原值。
+            // 若用户刚在首页/数据页点过「关闭私人 DNS」，privateDnsOwner 已是本会话，
+            // 这里必须保持接管，否则一次重载就把刚关掉的 DoT 又打开。
             PrivateDnsController.restore(this)
             privateDnsOwner = null
             if (PrivateDnsController.bypassing(this)) messages.show("系统私人 DNS 已开启，DNS 会被 DoT 绕过")
@@ -304,15 +339,49 @@ class NamuVpnService : VpnService() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_STOP -> {
+                AutoConnect.cancelPending()
                 stopVpn()
                 return START_NOT_STICKY
             }
             ACTION_RELOAD -> {
                 if (owner === this) reloadConfig() else stopSelf(startId)
+                return START_STICKY
             }
-            else -> if (!stopping) startVpn()
+            ACTION_PRIVATE_DNS_OFF -> {
+                takeOverPrivateDnsNow()
+                return START_STICKY
+            }
         }
+        val autoIssuedAt = intent?.getLongExtra(AutoConnect.EXTRA_AUTO_ISSUED_AT, 0L) ?: 0L
+        if (autoIssuedAt > 0L) {
+            val cfg = settings.current()
+            if (shouldRejectAutoStart(autoIssuedAt, lastStopAt, cfg.autoConnect, cfg.ssidTriggerEnabled)) {
+                // 手动停止之前发出的自动启动请求，不能把服务重新拉起来。
+                stopSelf(startId)
+                return START_NOT_STICKY
+            }
+        }
+        if (!stopping) startVpn()
         return START_STICKY
+    }
+
+    private fun takeOverPrivateDnsNow() {
+        if (owner !== this || !running || stopping) {
+            stopSelf()
+            return
+        }
+        Thread {
+            val ok = synchronized(privateDnsLock) {
+                if (!running || stopping) return@synchronized false
+                val taken = PrivateDnsController.disable(this)
+                if (taken) privateDnsOwner = this
+                taken
+            }
+            mainHandler.post {
+                if (!ok) messages.show("关闭私人 DNS 失败：Root 授权失败或备份未能落盘")
+                else messages.show("已接管私人 DNS，断开 VPN 后自动恢复")
+            }
+        }.start()
     }
 
     private fun createChannel() {
@@ -855,6 +924,10 @@ class NamuVpnService : VpnService() {
     @Suppress("DEPRECATION")
     private fun pickUnderlyingNetwork(): Network? {
         val cm = getSystemService(ConnectivityManager::class.java) ?: return null
+        // 声明的底层网络必须与内核实际出口一致。setUnderlyingNetworks() 只是告知
+        // 系统「VPN 用了哪些网络」，并不会把上游 TCP/UDP/DNS 套接字绑过去；
+        // native 侧走的是系统默认网络，所以这里优先返回 activeNetwork。
+        cm.activeNetwork?.let { if (isUnderlyingUsable(cm, it)) return it }
         val candidates = cm.allNetworks.mapNotNull { network ->
             val caps = cm.getNetworkCapabilities(network) ?: return@mapNotNull null
             if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) return@mapNotNull null
@@ -871,6 +944,13 @@ class NamuVpnService : VpnService() {
             Triple(network, validated, rank)
         }.sortedWith(compareBy<Triple<Network, Int, Int>> { it.second }.thenBy { it.third })
         return candidates.firstOrNull()?.first
+    }
+
+    private fun isUnderlyingUsable(cm: ConnectivityManager, network: Network): Boolean {
+        val caps = cm.getNetworkCapabilities(network) ?: return false
+        if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) return false
+        if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) return false
+        return true
     }
 
     private fun startNetworkMonitor() {
@@ -931,8 +1011,14 @@ class NamuVpnService : VpnService() {
         )) {
             NetSwitchDecision.NONE -> {
                 // 无变化或抖动已还原：撤销待确认的切换。
-                // 全部网络丢失时也走这里；等网络恢复后 currentUsable=false 会立即重建。
                 mainHandler.removeCallbacks(confirmSwitchRunnable)
+                if (picked == null && targetNetwork != null) {
+                    // 已排队的重建指向一张已经消失的网络：撤销它，别去拆还能用的旧隧道。
+                    // 等网络恢复（onAvailable）后再重新评估。
+                    targetNetwork = null
+                    pendingNetworkRebuild = false
+                    mainHandler.removeCallbacks(rebuildRunnable)
+                }
             }
             NetSwitchDecision.REBUILD_NOW -> {
                 // 当前网络真正丢失：立即切换，不等确认窗口。
@@ -1002,6 +1088,9 @@ class NamuVpnService : VpnService() {
             var success = false
             var configRejected = false
             var abortMessage: String? = null
+            /** 排队的目标网络已经消失且当前没有任何可用网络：保留旧隧道，等网络恢复再重建。 */
+            var noNetworkAbort = false
+            var target = requestedNetwork
             try {
                 synchronized(nativeLock) {
                     if (!isCurrent(gen) || !running) return@synchronized
@@ -1023,6 +1112,18 @@ class NamuVpnService : VpnService() {
                         return@synchronized
                     }
                     if (!isCurrent(gen) || !running) return@synchronized
+                    // 拆旧隧道前再核对一次目标网络：500ms 排队窗口里 Wi-Fi 可能已经掉线。
+                    // 目标失效就改用当前可用网络；一个都没有则放弃本次重建，
+                    // 绝不能先拆掉还能用的旧隧道。
+                    if (!isNetworkUsable(target)) {
+                        val repicked = pickUnderlyingNetwork()
+                        if (repicked == null) {
+                            noNetworkAbort = true
+                            return@synchronized
+                        }
+                        target = repicked
+                        targetNetwork = repicked
+                    }
                     try {
                         stopNativeIfOwned()
                     } catch (_: Throwable) {
@@ -1035,7 +1136,7 @@ class NamuVpnService : VpnService() {
                     App.container.stats.resetSession()
                     Thread.sleep(120)
                     if (!isCurrent(gen) || !running) return@synchronized
-                    val applied = establishTun(attempt, requestedNetwork ?: currentNetwork)
+                    val applied = establishTun(attempt, target ?: currentNetwork)
                         ?: return@synchronized
                     val pfd = applied.pfd
                     var transferred = false
@@ -1094,7 +1195,7 @@ class NamuVpnService : VpnService() {
                     // 重建成功但期间已经停止：只保留内核状态，不再发布「已连接」。
                     android.util.Log.i("NamuVpn", "重建完成前已停止，跳过状态发布")
                 }
-            } else if (running && isCurrent(gen)) {
+            } else if (!noNetworkAbort && running && isCurrent(gen)) {
                 if (!rebuildRetried) {
                     // 自动重试一次：切网瞬间 establish 偶发失败，第二次通常即成。
                     rebuildRetried = true
@@ -1117,7 +1218,13 @@ class NamuVpnService : VpnService() {
                 } else {
                     rebuilding = false
                     val rejected = configRejected || rejectedMessage != null
-                    if (rejected && targetNetwork == requestedNetwork) targetNetwork = null
+                    if (noNetworkAbort) {
+                        // 没有可用网络：旧隧道仍在，目标清空，等 onAvailable 重新评估。
+                        targetNetwork = null
+                        pendingNetworkRebuild = false
+                    } else if (rejected && targetNetwork == requestedNetwork) {
+                        targetNetwork = null
+                    }
                     if (success || rejected) schedulePendingReload(gen)
                     if (pendingNetworkRebuild) {
                         pendingNetworkRebuild = false
@@ -1129,6 +1236,10 @@ class NamuVpnService : VpnService() {
     }
 
     private fun stopVpn() {
+        // 任何一次停止（手动、系统撤销、重建失败）都让「停止前发出」的自动启动请求作废，
+        // 并取消还在排队的自动连接，避免刚断开就自己连回去。
+        lastStopAt = System.currentTimeMillis()
+        AutoConnect.cancelPending()
         val stopGen = synchronized(lifecycleLock) {
             if (stopping) return
             if (owner !== this && !running && !starting) {

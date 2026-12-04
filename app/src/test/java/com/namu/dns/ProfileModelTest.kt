@@ -120,10 +120,22 @@ class ProfileModelTest {
 
     @Test
     fun `ssid matching rejects blank unknown and empty list`() {
-        assertTrue(SsidTrigger.matches("Home", listOf("home")))
+        assertTrue(SsidTrigger.matches("Home", listOf("Home")))
         assertFalse(SsidTrigger.matches("", listOf("Home")))
         assertFalse(SsidTrigger.matches("<unknown ssid>", listOf("Home")))
         assertFalse(SsidTrigger.matches("Home", emptyList()))
+    }
+
+    @Test
+    fun `ssid matching is case sensitive and strips only one quote layer`() {
+        // HomeWiFi 与 homewifi 是两个不同的 SSID，不能按忽略大小写命中。
+        assertFalse(SsidTrigger.matches("HomeWiFi", listOf("homewifi")))
+        assertFalse(SsidTrigger.matches("homewifi", listOf("HomeWiFi")))
+        assertTrue(SsidTrigger.matches("\"HomeWiFi\"", listOf("HomeWiFi")))
+        assertTrue(SsidTrigger.matches("HomeWiFi", listOf("\"HomeWiFi\"")))
+        // 只剥一层：SSID 本身就带引号时，内层引号属于名字。
+        assertEquals("\"Home\"", SsidTrigger.normalizeSsid("\"\"Home\"\""))
+        assertEquals("Home", SsidTrigger.normalizeSsid("\"Home\""))
     }
 
     @Test

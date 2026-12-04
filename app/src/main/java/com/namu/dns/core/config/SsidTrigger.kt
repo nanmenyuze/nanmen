@@ -46,12 +46,12 @@ object SsidTrigger {
         }
         @Suppress("DEPRECATION")
         val ssid = runCatching {
-            (context.applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager)
-                .connectionInfo
-                ?.getSSID()
-                ?.trim()
-                ?.trim('"')
-                .orEmpty()
+            normalizeSsid(
+                (context.applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager)
+                    .connectionInfo
+                    ?.getSSID()
+                    .orEmpty(),
+            )
         }.getOrDefault("").takeUnless { it.equals("<unknown ssid>", ignoreCase = true) }.orEmpty()
         val matched = matches(ssid, names)
         return SsidState(
@@ -76,11 +76,25 @@ object SsidTrigger {
         return s.enabled && s.optedIn && s.hasPermission && s.matched
     }
 
-    /** 纯函数：空 SSID、占位符 `<unknown ssid>`、空名单一律不命中。 */
+    /**
+     * 只剥掉系统返回值最外层的一对引号，其余字符原样保留：
+     * Android 会给 SSID 加一层引号，但 SSID 本身允许大小写与空格，
+     * 不能再做忽略大小写或反复去引号，否则 HomeWiFi 与 homewifi 会被当成同一个。
+     */
+    fun normalizeSsid(raw: String): String {
+        val text = raw.trim()
+        return if (text.length >= 2 && text.startsWith('"') && text.endsWith('"')) {
+            text.substring(1, text.length - 1)
+        } else {
+            text
+        }
+    }
+
+    /** 纯函数：空 SSID、占位符 `<unknown ssid>`、空名单一律不命中；按原名精确匹配。 */
     fun matches(currentSsid: String, names: List<String>): Boolean {
-        val ssid = currentSsid.trim().trim('"')
+        val ssid = normalizeSsid(currentSsid)
         if (ssid.isBlank() || ssid.equals("<unknown ssid>", ignoreCase = true)) return false
-        return names.any { it.trim().trim('"').equals(ssid, ignoreCase = true) }
+        return names.any { normalizeSsid(it) == ssid }
     }
 
     /**

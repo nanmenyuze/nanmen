@@ -3,6 +3,7 @@ package com.namu.dns
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.net.ConnectivityManager
@@ -29,10 +30,17 @@ object AutoConnect {
     private const val NOTIF_ID = 1002
     private const val MIN_ATTEMPT_GAP_MS = 5_000L
     private const val NETWORK_DEBOUNCE_MS = 2_500L
+    private const val BOOT_DECISION_DELAY_MS = 1_500L
+    /** 冷却结束后的补试误差：宁可晚 50ms，也不要在边界上又被判进冷却。 */
+    private const val COOLDOWN_SLACK_MS = 50L
+
+    /** 自动启动请求的发出时刻，服务用它拒绝「停止之前发出、停止之后才到」的请求。 */
+    const val EXTRA_AUTO_ISSUED_AT = "com.namu.dns.extra.AUTO_ISSUED_AT"
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var installed = false
     private var pending: Job? = null
+    private var retry: Job? = null
     private var lastAttemptAt = 0L
 
     fun install(context: Context) {
@@ -51,7 +59,32 @@ object AutoConnect {
     }
 
     fun onBoot(context: Context) {
-        schedule(context.applicationContext, 1_500L)
+        schedule(context.applicationContext, BOOT_DECISION_DELAY_MS)
+    }
+
+    /**
+     * 开机 / 覆盖安装：广播接收器必须等启动决策真正做完再返回。
+     * Android 允许在 onReceive 返回后回收进程；之前把启动丢给 1.5 秒后的协程，
+     * 接收器先 return，进程可能已经被回收，自动连接就再也不会发生。
+     */
+    fun onBootAsync(context: Context, result: BroadcastReceiver.PendingResult) {
+        val app = context.applicationContext
+        scope.launch {
+            try {
+                delay(BOOT_DECISION_DELAY_MS)
+                attempt(app)
+            } finally {
+                runCatching { result.finish() }
+            }
+        }
+    }
+
+    /** 用户手动停止：已排队的自动连接与冷却补试全部作废。 */
+    fun cancelPending() {
+        pending?.cancel()
+        pending = null
+        retry?.cancel()
+        retry = null
     }
 
     private fun schedule(context: Context, delayMs: Long) {
@@ -59,6 +92,7 @@ object AutoConnect {
         // S6 运行时接线：自动连接或 SSID 触发任一开启都要监听网络变化。
         if (!cfg.autoConnect && !cfg.ssidTriggerEnabled) return
         pending?.cancel()
+        retry?.cancel()
         pending = scope.launch {
             delay(delayMs)
             attempt(context)
@@ -80,7 +114,18 @@ object AutoConnect {
             if (!SsidTrigger.active(app, cfg, names)) return
         }
         val now = SystemClock.elapsedRealtime()
-        if (now - lastAttemptAt < MIN_ATTEMPT_GAP_MS) return
+        val remaining = MIN_ATTEMPT_GAP_MS - (now - lastAttemptAt)
+        if (remaining > 0) {
+            // 首次启动失败后 1 秒网络就恢复：2.5 秒的去抖执行时仍在 5 秒冷却内，
+            // 直接 return 会把这次机会彻底丢掉（网络稳定后不会再有回调）。
+            // 冷却结束时补一次重试，到时重新检查开关、网络与手动停止状态。
+            retry?.cancel()
+            retry = scope.launch {
+                delay(remaining + COOLDOWN_SLACK_MS)
+                attempt(context)
+            }
+            return
+        }
         lastAttemptAt = now
 
         if (VpnService.prepare(app) != null) {
@@ -103,7 +148,9 @@ object AutoConnect {
         try {
             ContextCompat.startForegroundService(
                 app,
-                Intent(app, NamuVpnService::class.java).setAction(NamuVpnService.ACTION_START),
+                Intent(app, NamuVpnService::class.java)
+                    .setAction(NamuVpnService.ACTION_START)
+                    .putExtra(EXTRA_AUTO_ISSUED_AT, System.currentTimeMillis()),
             )
         } catch (t: Throwable) {
             notify(app, "自动连接失败", t.message ?: "系统限制了后台启动，请手动打开 App 连接。")

@@ -219,6 +219,14 @@ class DataStoreSettingsRepository(private val context: Context) : SettingsReposi
         }
     }
 
+    /**
+     * 写锁与所有 DataStore 写入共用：拿到锁说明先前的快照写入已经落盘。
+     * 再从磁盘读一次 pending，确认备份确实存在后才允许改系统设置。
+     */
+    override suspend fun awaitPrivateDnsPending(): Boolean = writeLock.withLock {
+        dataStore.data.first()[Keys.PRIVATE_DNS_PENDING] == true
+    }
+
     /** 旧 SharedPreferences 一次性迁移；有 marker，重复启动不会覆盖新值。 */
     private suspend fun migrateLegacyOnce() {
         val existing = dataStore.data.first()

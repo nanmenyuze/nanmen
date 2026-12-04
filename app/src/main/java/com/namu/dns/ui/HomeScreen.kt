@@ -60,6 +60,7 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.namu.dns.Actions
+import com.namu.dns.NamuVpnService
 import com.namu.dns.NodeInfo
 import com.namu.dns.PrivateDnsController
 import com.namu.dns.UiPrefs
@@ -286,23 +287,10 @@ fun HomeScreen(
                     chevron = true,
                     showDivider = false,
                     onClick = {
-                        scope.launch {
-                            val ok = withContext(Dispatchers.IO) {
-                                PrivateDnsController.disable(context.applicationContext)
-                            }
-                            if (ok) {
-                                vm.showMessage("已关闭私人 DNS，正在重连")
-                                onRestart()
-                            } else {
-                                vm.showMessage("Root 授权失败，已打开系统私人 DNS 设置")
-                                runCatching {
-                                    context.startActivity(
-                                        android.content.Intent("android.settings.PRIVATE_DNS_SETTINGS")
-                                            .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK),
-                                    )
-                                }
-                            }
-                        }
+                        // 统一交给运行中的服务接管：服务登记 privateDnsOwner，
+                        // 断开时恢复；UI 不再直接改系统设置。
+                        NamuVpnService.takeOverPrivateDns(context.applicationContext)
+                        vm.showMessage("正在关闭私人 DNS…")
                     },
                 )
             }

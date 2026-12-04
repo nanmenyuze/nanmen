@@ -36,4 +36,10 @@ interface SettingsRepository {
     fun privateDnsHost(): String
     fun setPrivateDnsSnapshot(mode: String, host: String, pending: Boolean)
     fun setPrivateDnsPending(pending: Boolean)
+
+    /**
+     * 等本次私人 DNS 备份真正落到磁盘。默认实现供测试替身使用；
+     * DataStore 实现会排在写锁之后，返回时 pending 已持久化。
+     */
+    suspend fun awaitPrivateDnsPending(): Boolean = privateDnsPending()
 }

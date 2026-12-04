@@ -2,6 +2,8 @@ package com.namu.dns
 
 import android.content.Context
 import android.provider.Settings
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 
 /**
  * Root 设备上的私人 DNS 临时接管。
@@ -22,7 +24,13 @@ object PrivateDnsController {
 
     fun bypassing(context: Context): Boolean = currentMode(context) != "off"
 
-    /** 返回 true 表示已成功关闭；失败时不会留下 pending 状态。 */
+    /**
+     * 返回 true 表示已成功关闭；失败时不会留下 pending 状态。
+     *
+     * 备份必须先真正落盘再改系统设置：否则进程被回收后，全局 Private DNS
+     * 会永久停在 off。这里用写锁确认 DataStore 写完，超时就不动系统设置。
+     * 只在后台线程调用（服务启动线程 / Dispatchers.IO）。
+     */
     fun disable(context: Context): Boolean {
         val cr = context.contentResolver
         val mode = Settings.Global.getString(cr, "private_dns_mode") ?: "opportunistic"
@@ -31,7 +39,13 @@ object PrivateDnsController {
         val pending = settings.privateDnsPending()
         // 快速重连时继承原来的备份，不能用已被接管的 off 覆盖它。
         if (pending && mode == "off") return true
-        if (!pending) settings.setPrivateDnsSnapshot(mode, host, pending = true)
+        if (!pending) {
+            settings.setPrivateDnsSnapshot(mode, host, pending = true)
+            val persisted = runCatching {
+                runBlocking { withTimeout(1_500L) { settings.awaitPrivateDnsPending() } }
+            }.getOrDefault(false)
+            if (!persisted) return false
+        }
         val ok = su("settings put global private_dns_mode off") == 0
         if (!ok && !pending) settings.setPrivateDnsPending(false)
         return ok

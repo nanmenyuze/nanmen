@@ -1,7 +1,9 @@
 package com.namu.dns
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
@@ -118,6 +120,20 @@ class NamuVpnServiceSwitchTest {
                 queuedTargetConfirmed = true,
             ),
         )
+    }
+
+    @Test
+    fun rejectsAutoStartIssuedBeforeManualStop() {
+        val stop = 1_000L
+        // 停止前发出、停止后才到的自动请求：拒绝。
+        assertTrue(NamuVpnService.shouldRejectAutoStart(900L, stop, autoConnect = true, ssidTriggerEnabled = false))
+        assertTrue(NamuVpnService.shouldRejectAutoStart(stop, stop, autoConnect = true, ssidTriggerEnabled = false))
+        // 停止后重新发出的请求：放行。
+        assertFalse(NamuVpnService.shouldRejectAutoStart(1_100L, stop, autoConnect = true, ssidTriggerEnabled = false))
+        // 开关都关了：无论时间都不自动启动。
+        assertTrue(NamuVpnService.shouldRejectAutoStart(1_100L, stop, autoConnect = false, ssidTriggerEnabled = false))
+        // 仅 SSID 触发开启也算有效需求。
+        assertFalse(NamuVpnService.shouldRejectAutoStart(1_100L, stop, autoConnect = false, ssidTriggerEnabled = true))
     }
 
 }

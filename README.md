@@ -1,8 +1,18 @@
-# 南门 DNS 4.6.2（内核 1.20.6，versionCode 262）
+# 南门 DNS 4.6.3（内核 1.20.6，versionCode 263）
 
-> **最新版下载**：[APK](https://github.com/nanmenyuze/nanmen/releases/download/v4.6.2/NanmenDNS-4.6.2-official.apk) · [完整源码](https://github.com/nanmenyuze/nanmen/releases/download/v4.6.2/NanmenDNS-4.6.2-source.zip) · [mapping](https://github.com/nanmenyuze/nanmen/releases/download/v4.6.2/NanmenDNS-4.6.2-mapping.zip) · [Release 说明](https://github.com/nanmenyuze/nanmen/releases/tag/v4.6.2)
-> **历史版本**：[4.6.1](https://github.com/nanmenyuze/nanmen/releases/tag/v4.6.1) · [4.6](https://github.com/nanmenyuze/nanmen/releases/tag/v4.6) · [4.5.9](https://github.com/nanmenyuze/nanmen/releases/tag/v4.5.9) · [4.5.8](https://github.com/nanmenyuze/nanmen/releases/tag/v4.5.8) · [4.5.7](https://github.com/nanmenyuze/nanmen/releases/tag/v4.5.7) · [4.5.6](https://github.com/nanmenyuze/nanmen/releases/tag/v4.5.6) · [全部 Release](https://github.com/nanmenyuze/nanmen/releases)
+> **最新版下载**：[APK](https://github.com/nanmenyuze/nanmen/releases/download/v4.6.3/NanmenDNS-4.6.3-official.apk) · [完整源码](https://github.com/nanmenyuze/nanmen/releases/download/v4.6.3/NanmenDNS-4.6.3-source.zip) · [mapping](https://github.com/nanmenyuze/nanmen/releases/download/v4.6.3/NanmenDNS-4.6.3-mapping.zip) · [Release 说明](https://github.com/nanmenyuze/nanmen/releases/tag/v4.6.3)
+> **历史版本**：[4.6.2](https://github.com/nanmenyuze/nanmen/releases/tag/v4.6.2) · [4.6.1](https://github.com/nanmenyuze/nanmen/releases/tag/v4.6.1) · [4.6](https://github.com/nanmenyuze/nanmen/releases/tag/v4.6) · [4.5.9](https://github.com/nanmenyuze/nanmen/releases/tag/v4.5.9) · [4.5.8](https://github.com/nanmenyuze/nanmen/releases/tag/v4.5.8) · [4.5.7](https://github.com/nanmenyuze/nanmen/releases/tag/v4.5.7) · [4.5.6](https://github.com/nanmenyuze/nanmen/releases/tag/v4.5.6) · [全部 Release](https://github.com/nanmenyuze/nanmen/releases)
 >
+
+> 2026-12-04 4.6.3 正式版。网络切换与自动连接 7 项：
+> ① **Wi-Fi 已掉线仍按它重建隧道**（`NamuVpnService.kt`）：无可用网络时撤销已排队的重建；拆旧隧道前再核对一次目标网络，失效就改用当前可用网络，一个都没有则保留旧隧道等网络恢复。
+> ② **手动断开后 VPN 自己连回去**（`AutoConnect.kt`、`NamuVpnService.kt`）：手动/系统/失败停止都会取消排队的自动连接；自动启动请求带发出时刻，早于本次停止的请求一律拒绝。
+> ③ **短时间恢复网络丢掉自动连接机会**（`AutoConnect.kt`）：5 秒冷却内被跳过的尝试会在冷却结束时补一次，并重新检查开关、网络与停止状态。
+> ④ **声明的底层网络与实际出口不一致**（`NamuVpnService.kt`）：优先使用系统默认网络 `activeNetwork`，与内核上游套接字实际走的口径一致。
+> ⑤ **开机自连在真正执行前被系统收掉**（`AutoConnectReceiver.kt`）：广播改用 `goAsync()`，等启动决策处理完再 `finish()`。
+> ⑥ **首页临时关闭私人 DNS，断开后可能不恢复**（`HomeScreen.kt`、`DataScreen.kt`、`NamuVpnService.kt`、`PrivateDnsController.kt`）：入口统一交给运行中的服务登记接管；先确认备份已落盘（DataStore 写锁 + 超时）再改系统设置，停止时由服务恢复。
+> ⑦ **SSID 名单大小写被混为一谈**（`SsidTrigger.kt`）：只剥系统返回值最外层一对引号，其余按原名精确匹配。
+> 内核 1.20.6；Rust 575 项、MITM 114 项、Android 单测全过。
 
 > 2026-12-04 4.6.2 正式版。4.6.1 复核 7 项：内核清单一致性、UID 首包放行、归属采集生命周期、命中来源统计与实时连接游标：
 > ① **发布包自校验报 source hash mismatch**（`core/build-android.sh`、`build.gradle.kts`）：打 .so 时工作树混入 15 个纯格式化文件的差异，未进仓库导致重算哈希不一致；还原为仓库版本后用最终源码重编两个 ABI，重新生成 `kernel_version.txt`，重新解压发布包校验通过。
