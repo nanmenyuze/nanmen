@@ -1,8 +1,17 @@
-# 南门 DNS 4.5.8（内核 1.20.6，versionCode 250）
+# 南门 DNS 4.5.9（内核 1.20.6，versionCode 251）
 
-> **最新版下载**：[APK](https://github.com/nanmenyuze/nanmen/releases/download/v4.5.8/NanmenDNS-4.5.8-official.apk) · [完整源码](https://github.com/nanmenyuze/nanmen/releases/download/v4.5.8/NanmenDNS-4.5.8-source.zip) · [mapping](https://github.com/nanmenyuze/nanmen/releases/download/v4.5.8/NanmenDNS-4.5.8-mapping.zip) · [Release 说明](https://github.com/nanmenyuze/nanmen/releases/tag/v4.5.8)
-> **历史版本**：[4.5.7](https://github.com/nanmenyuze/nanmen/releases/tag/v4.5.7) · [4.5.6](https://github.com/nanmenyuze/nanmen/releases/tag/v4.5.6) · [4.5.5](https://github.com/nanmenyuze/nanmen/releases/tag/v4.5.5) · [4.5.4](https://github.com/nanmenyuze/nanmen/releases/tag/v4.5.4) · [全部 Release](https://github.com/nanmenyuze/nanmen/releases)
+> **最新版下载**：[APK](https://github.com/nanmenyuze/nanmen/releases/download/v4.5.9/NanmenDNS-4.5.9-official.apk) · [完整源码](https://github.com/nanmenyuze/nanmen/releases/download/v4.5.9/NanmenDNS-4.5.9-source.zip) · [mapping](https://github.com/nanmenyuze/nanmen/releases/download/v4.5.9/NanmenDNS-4.5.9-mapping.zip) · [Release 说明](https://github.com/nanmenyuze/nanmen/releases/tag/v4.5.9)
+> **历史版本**：[4.5.8](https://github.com/nanmenyuze/nanmen/releases/tag/v4.5.8) · [4.5.7](https://github.com/nanmenyuze/nanmen/releases/tag/v4.5.7) · [4.5.6](https://github.com/nanmenyuze/nanmen/releases/tag/v4.5.6) · [4.5.5](https://github.com/nanmenyuze/nanmen/releases/tag/v4.5.5) · [4.5.4](https://github.com/nanmenyuze/nanmen/releases/tag/v4.5.4) · [全部 Release](https://github.com/nanmenyuze/nanmen/releases)
 >
+
+> 2026-12-04 4.5.9 正式版。模块聚合事务、规则集缓存与订阅节点映射 6 项实测问题：
+> ① **模块聚合失败留下半套规则**（`ConfigStore.kt`、`Actions.kt`、`M7Backup.kt`）：三份聚合文件先写同一暂存目录，全部成功后逐个原子替换；任一失败按备份回滚，调用方同步回滚内存状态，不热重载、不提示成功、不删恢复备份。
+> ② **坏规则集响应覆盖上一份有效缓存**（`Actions.kt`、`ClashRuleSets.kt`）：模块规则集先按类型展开校验，Clash provider 先解析再写缓存；解析不出规则就继续用上一份缓存与 ETag。
+> ③ **不同 gRPC 节点被判重复**（`NodeIdentity.kt`）：SID 纳入实际传输类型、gRPC serviceName/multi、flow、REALITY、端口跳跃、WireGuard 等会改变连接的参数；永久 `nodeId` 沿用原值。
+> ④ **快速切换方案旧回调覆盖新方案徽标**（`PresetStore.kt`、`Actions.kt`）：方案应用加代际 token，异步补下载完成后只有最新一次操作能写徽标、提示成功或触发重启。
+> ⑤ **节点重命名误删策略组**（`SubscriptionNodeRules.kt`、`Actions.kt`）：先按原始名计算被筛掉节点，再执行重命名；用原节点→最终节点映射更新策略组成员、规则目标、FINAL 与组选择。
+> ⑥ **节点去重后规则指向另一条线路**（`SubscriptionNodeRules.kt`、`Actions.kt`）：按 SID 记录每个原始节点最终保留的是哪条线路，策略组、规则与 FINAL 统一按该映射改写，不再按下标错配。
+> 内核 1.20.6；Rust 558 项、MITM 114 项、Android 单测 402 项全过。
 
 > 2026-12-04 4.5.8 正式版。DNS/规则边界与 H2 大上传、热重载唤醒、测速去重、连接池回收、脚本通知交接 11 项实测问题：
 > ① **规则集缓存重绑丢逐条修饰符**（`core/src/ruleset.rs`）：缓存命中重绑只替换基础动作，保留每条 `pre-matching` / `extended-matching`。

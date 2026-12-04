@@ -77,4 +77,14 @@ class SubscriptionNodeRulesTest {
         val kept = SubscriptionNodeRules.filter(nodes, "剩余流量：1 GB 备用").map { it.name }
         assertEquals(listOf("剩余流量：1 GB 备用"), kept)
     }
+
+    @Test
+    fun aliasesMapOriginalNamesToRenamedNodes() {
+        val original = node("A")
+        val renamed = original.copy(name = "🇭🇰 A", nodeId = "id-a")
+        assertEquals(
+            mapOf("A" to "🇭🇰 A"),
+            SubscriptionNodeRules.aliasesAfterMerge(listOf(original), listOf(renamed)),
+        )
+    }
 }

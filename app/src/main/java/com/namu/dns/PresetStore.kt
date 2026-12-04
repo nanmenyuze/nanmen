@@ -164,3 +164,22 @@ object PresetStore {
     fun prune(presets: List<Preset>, validIds: Set<String>): List<Preset> =
         presets.map { p -> p.copy(items = p.items.filter { it.id in validIds }) }
 }
+
+/**
+ * 方案应用代际：应用方案会异步补下载规则集。若用户在 A 下载期间又应用 B，
+ * A 完成后不得再写徽标、提示成功或触发重启。所有完成态副作用都先核对 token。
+ */
+object PresetApplyGate {
+    private var generation: Long = 0L
+
+    fun begin(): Long {
+        generation += 1
+        return generation
+    }
+
+    fun isCurrent(token: Long): Boolean = token == generation
+
+    internal fun resetForTest() {
+        generation = 0L
+    }
+}

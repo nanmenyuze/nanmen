@@ -81,8 +81,23 @@ class ClashRuleSetsTest {
     }
 
     @Test
-    fun firstLoadFailureWithoutCacheIsPendingAndExplicit() = runBlocking {
+    fun invalidResponseKeepsPreviousCacheAndRules() = runBlocking {
+        val cache = MemoryCache()
+        val url = "https://example.com/ads.txt"
+        cache.entries[url] = ClashRuleSets.CachedProvider("cached.example", etag = "\"v1\"")
         val exp = ClashRuleSets.expand(
+            rules = listOf(ref("ads", "block")),
+            defs = listOf(def("ads", "domain")),
+            cache = cache,
+        ) { _, _ -> Actions.FetchResult("# upstream error\n", emptyMap()) }
+        assertEquals("cached", exp.statuses.single().state)
+        assertEquals(listOf("cached.example"), exp.rules.map { it.value })
+        assertEquals("cached.example", cache.entries[url]?.text)
+        assertTrue(exp.warnings.any { it.contains("继续使用上一份缓存") })
+    }
+
+    @Test
+    fun firstLoadFailureWithoutCacheIsPendingAndExplicit() = runBlocking {        val exp = ClashRuleSets.expand(
             rules = listOf(ref("ads")),
             defs = listOf(def("ads", "domain")),
             cache = MemoryCache(),

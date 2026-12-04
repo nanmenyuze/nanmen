@@ -1296,17 +1296,12 @@ object ConfigStore {
         // block 与 allow 必须写入同一个过滤文件：FilterEngine 按文件顺序处理 @@ 例外。
         // 三份聚合必须全部落盘成功才算重建完成：任何一份失败都返回 false，
         // 调用方不得据此提交状态或请求热重载（否则界面显示已生效、实际还是旧规则）。
-        var written = writeAtomic(moduleBlockFile(context), (blocks + allows).joinToString("\n"))
-        written = writeAtomic(
-            moduleRulesFile(context),
-            JSONArray().apply {
-                routes.distinctBy { "${it.type}|${it.value}|${it.action}|${it.extendedMatch}|${it.preMatch}|${it.noResolve}" }
-                    .forEach { put(it.toJson()) }
-            }.toString(),
-        ) && written
-        written = writeAtomic(
-            moduleMitmFile(context),
-            JSONObject().apply {
+        val blockText = (blocks + allows).joinToString("\n")
+        val rulesText = JSONArray().apply {
+            routes.distinctBy { "${it.type}|${it.value}|${it.action}|${it.extendedMatch}|${it.preMatch}|${it.noResolve}" }
+                .forEach { put(it.toJson()) }
+        }.toString()
+        val mitmText = JSONObject().apply {
                 put("hostnames", JSONArray(mitmHosts.toList()))
                 put("skipHostnames", JSONArray(mitmSkips.toList()))
                 put("generalOptions", JSONObject(generalOptions as Map<*, *>))
@@ -1334,9 +1329,78 @@ object ConfigStore {
                     put("forceCloseConnections", generalEffects.forceCloseConnections)
                 })
                 put("ignoredRules", ignored)
-            }.toString(),
-        ) && written
-        return written
+            }.toString()
+        return writeModuleAggregates(context, blockText, rulesText, mitmText)
+    }
+
+    /**
+     * 三份模块聚合文件是一套快照：先写到同一个暂存目录，全部写完并校验后再逐个
+     * 原子替换。任一替换失败就按备份把已替换的文件回滚，调用方拿到 false 后
+     * 必须回滚内存状态，不能热重载或提示成功。
+     */
+    private fun writeModuleAggregates(
+        context: Context,
+        blockText: String,
+        rulesText: String,
+        mitmText: String,
+    ): Boolean {
+        val targets = listOf(moduleBlockFile(context), moduleRulesFile(context), moduleMitmFile(context))
+        val texts = listOf(blockText, rulesText, mitmText)
+        val staging = File(context.filesDir, ".modules-stage-${System.nanoTime()}")
+        if (!staging.mkdirs()) return false
+        try {
+            targets.forEachIndexed { index, target ->
+                val staged = File(staging, target.name)
+                staged.writeText(texts[index])
+                if (staged.readText() != texts[index]) return false
+            }
+            val backups = HashMap<String, File?>()
+            targets.forEach { target ->
+                if (target.exists()) {
+                    val backup = File(staging, "${target.name}.bak")
+                    target.copyTo(backup, overwrite = true)
+                    backups[target.name] = backup
+                } else {
+                    backups[target.name] = null
+                }
+            }
+            val committed = mutableListOf<File>()
+            try {
+                targets.forEach { target ->
+                    moveReplace(File(staging, target.name), target)
+                    committed += target
+                }
+            } catch (_: Exception) {
+                committed.asReversed().forEach { target ->
+                    val backup = backups[target.name]
+                    runCatching {
+                        if (backup != null && backup.exists()) moveReplace(backup, target)
+                        else target.delete()
+                    }
+                }
+                return false
+            }
+            return true
+        } catch (_: Exception) {
+            return false
+        } finally {
+            staging.deleteRecursively()
+        }
+    }
+
+    private fun moveReplace(source: File, target: File) {
+        try {
+            java.nio.file.Files.move(
+                source.toPath(), target.toPath(),
+                java.nio.file.StandardCopyOption.ATOMIC_MOVE,
+                java.nio.file.StandardCopyOption.REPLACE_EXISTING,
+            )
+        } catch (_: java.nio.file.AtomicMoveNotSupportedException) {
+            java.nio.file.Files.move(
+                source.toPath(), target.toPath(),
+                java.nio.file.StandardCopyOption.REPLACE_EXISTING,
+            )
+        }
     }
 
     fun writeAtomicPublic(file: File, text: String) = writeAtomic(file, text)
@@ -1347,15 +1411,7 @@ object ConfigStore {
             val temporary = File.createTempFile(".${file.name}-", ".tmp", file.parentFile)
             try {
                 temporary.writeText(text)
-                try {
-                    java.nio.file.Files.move(
-                        temporary.toPath(), file.toPath(),
-                        java.nio.file.StandardCopyOption.ATOMIC_MOVE,
-                        java.nio.file.StandardCopyOption.REPLACE_EXISTING,
-                    )
-                } catch (_: java.nio.file.AtomicMoveNotSupportedException) {
-                    java.nio.file.Files.move(temporary.toPath(), file.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING)
-                }
+                moveReplace(temporary, file)
             } finally {
                 temporary.delete()
             }

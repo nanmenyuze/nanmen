@@ -248,7 +248,7 @@ object M7Backup {
             if (info.presets.isNotEmpty()) {
                 PresetStore.update(context) { info.presets }
             }
-            ConfigStore.rebuildModules(context, restored)
+            check(ConfigStore.rebuildModules(context, restored)) { "模块聚合写入失败" }
         } catch (t: Throwable) {
             // 回滚顺序：资产 → .conf → 持久状态。每一步都看结果，不做「失败也照删」。
             val assetsOk = rollbackAssets(context, staged)

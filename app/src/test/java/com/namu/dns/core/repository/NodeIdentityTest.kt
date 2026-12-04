@@ -90,4 +90,24 @@ class NodeIdentityTest {
         )
         assertEquals(NodeIdentity.sid(node("A")), NodeIdentity.sid(normalized))
     }
+
+    @Test
+    fun `grpc service name and mode separate nodes with same endpoint`() {
+        val base = node("grpc").copy(
+            type = "vless",
+            uuid = "11111111-1111-1111-1111-111111111111",
+            password = null,
+            wsPath = null,
+            wsHost = null,
+            transport = "grpc",
+            grpcServiceName = "service-a",
+            grpcMultiMode = false,
+        )
+        val other = base.copy(name = "grpc-b", grpcServiceName = "service-b")
+        val multi = base.copy(name = "grpc-multi", grpcMultiMode = true)
+        assertNotEquals(NodeIdentity.sid(base), NodeIdentity.sid(other))
+        assertNotEquals(NodeIdentity.sid(base), NodeIdentity.sid(multi))
+        val merged = NodeIdentity.merge(emptyList(), listOf(base, other, multi))
+        assertEquals(3, merged.nodes.map { it.nodeId }.toSet().size)
+    }
 }

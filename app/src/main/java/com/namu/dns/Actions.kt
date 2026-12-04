@@ -444,13 +444,19 @@ object Actions {
         val source = if (isUrl) subscriptionSourceId(input) else "local://manual"
         // 该来源上一次保存的筛选/重命名只作用于本来源节点，不污染其他订阅与手动节点。
         val sourceRules = settings.current().subscriptionSources.firstOrNull { it.id == source }
-        val filteredNodes = SubscriptionNodeRules.apply(
+        val filteredNodes = SubscriptionNodeRules.filter(
             nodes,
             sourceRules?.nodeFilter.orEmpty(),
+        )
+        // 先算「被筛掉」再改名：旧实现拿原始名和加前缀后的名字做差集，
+        // 只要用户配了重命名，所有原节点都会被当成已删除，单成员策略组被清空、
+        // 关联规则改 DIRECT。筛选与改名必须分两步，保持原始名映射。
+        val droppedNames = nodes.mapTo(HashSet()) { it.name } - filteredNodes.mapTo(HashSet()) { it.name }
+        val userRenamed = SubscriptionNodeRules.rename(
+            filteredNodes,
             sourceRules?.nodeRename.orEmpty(),
         )
-        val droppedNames = nodes.mapTo(HashSet()) { it.name } - filteredNodes.mapTo(HashSet()) { it.name }
-        val imported = filteredNodes.map { it.copy(group = groupName, source = source) }
+        val imported = userRenamed.map { it.copy(group = groupName, source = source) }
         val importedCount = imported.size
         val rulesArr = obj.optJSONArray("rules")
         val rules = mutableListOf<RuleItem>()
@@ -614,8 +620,10 @@ object Actions {
                     .filterNot { NodeIdentity.sid(it) in retainedSids }
                 val renamed = nameSubscriptionNodes(incoming, retained.mapTo(HashSet()) { it.name })
                 val merged = assembledNodes(retained, renamed)
-                val memberNames = imported.zip(renamed).distinctBy { it.first.name }
-                    .associate { (original, node) -> original.name to node.name }
+                // 订阅里的策略组/规则/FINAL 仍引用原始节点名；必须映射到这次真正
+                // 落库的名字（用户重命名 + 自动 (2) 后缀 + 去重保留下来的那条）。
+                // 旧实现把已改名的 imported 和 renamed 对齐，原始名根本不在键里。
+                val memberNames = SubscriptionNodeRules.aliasesAfterMerge(filteredNodes, merged)
                 val replaceRouting = isUrl || routing
                 val routingMerged = mergeSubscriptionRouting(
                     current, source, memberNames, groups, rules, finalPolicy,
@@ -726,6 +734,11 @@ object Actions {
             )
         }
         val replacesFinal = current.finalPolicySource == source
+        // 节点被重命名/去重后，旧选择仍以原名为值；按同一份 alias 先迁移，
+        // 再用最终成员名过滤，避免订阅一刷新就把组选择清空。
+        val mappedSelections = current.groupSelections.mapValues { (_, member) ->
+            nodeAliases[member] ?: member
+        }
         return current.copy(
             proxyGroups = mergedGroups,
             rules = mergedRules,
@@ -736,7 +749,7 @@ object Actions {
                 replacesFinal -> ""
                 else -> current.finalPolicySource
             },
-            groupSelections = current.groupSelections.filter { (group, member) ->
+            groupSelections = mappedSelections.filter { (group, member) ->
                 mergedGroups.any { it.name == group && member in it.members }
             },
         )
@@ -1331,6 +1344,24 @@ object Actions {
         return "mod_${digest.take(10)}"
     }
 
+    /**
+     * 重建三份模块聚合；失败时把内存状态回滚到调用前，并返回 false。
+     * 所有调用方都必须在 false 时放弃热重载、成功提示和后续文件删除。
+     */
+    private fun rebuildModulesOrRestore(
+        rulesBefore: GlobalRuleStore.State?,
+        cfgBefore: AppConfig?,
+        failure: String,
+    ): Boolean {
+        val ok = ConfigStore.rebuildModules(App.context, settings.current())
+        if (!ok) {
+            rulesBefore?.let { snapshot -> GlobalRuleStore.update(App.context) { snapshot } }
+            cfgBefore?.let { snapshot -> settings.set(snapshot) }
+            messages.show(failure)
+        }
+        return ok
+    }
+
     private data class RuleSetFetchResult(val updated: Int = 0, val errors: List<String> = emptyList())
 
     /**
@@ -1352,6 +1383,18 @@ object Actions {
                     headers = headerMapFor(settings.current(), rs.url),
                 ).removePrefix("\uFEFF")
                 if (text.isBlank()) throw RuntimeException("内容为空")
+                // 正文非空不代表可用：只含错误注释/错误页的响应也能过 isBlank。
+                // 先按内核同款展开器解析，解析不出规则就保留上一份有效缓存。
+                val expanded = RuleSetExpander.expandDetailed(
+                    rs.kind,
+                    text,
+                    rs.action,
+                    label,
+                    RuleSetExpandCache.directory(App.context),
+                )
+                if (expanded.items.isEmpty()) {
+                    throw RuntimeException(expanded.note ?: "解析不出任何规则")
+                }
                 ConfigStore.writeAtomicPublic(file, text)
                 if (!file.exists() || file.readText() != text) throw RuntimeException("缓存写入失败")
                 updated++
@@ -1487,6 +1530,8 @@ object Actions {
     ): ModuleResult {
         val existing = GlobalRuleStore.state.modules.firstOrNull { it.url == target }
         val id = existing?.id ?: moduleId(target)
+        val moduleFile = ConfigStore.moduleFile(App.context, id)
+        val oldModuleText = if (moduleFile.exists()) runCatching { moduleFile.readText() }.getOrNull() else null
         saveModuleFile(id, text)
         fetchRuleSets(parsed)
         val source = ModuleSource(
@@ -1513,11 +1558,14 @@ object Actions {
             order = existing?.order ?: -1,
         )
         withContext(Dispatchers.Main) {
+            val rulesBefore = GlobalRuleStore.state
             GlobalRuleStore.update(App.context) { st ->
                 st.copy(modules = st.modules.filterNot { it.url == target } + source)
             }
-            if (!ConfigStore.rebuildModules(App.context, settings.current())) {
-                messages.show("模块规则写入失败，本次导入暂未生效")
+            if (!rebuildModulesOrRestore(rulesBefore, null, "模块规则写入失败，本次导入未生效")) {
+                if (oldModuleText != null) ConfigStore.writeAtomicPublic(moduleFile, oldModuleText)
+                else runCatching { moduleFile.delete() }
+                throw IllegalStateException("模块规则写入失败，本次导入未生效")
             }
         }
         return ModuleResult(
@@ -1623,6 +1671,9 @@ object Actions {
         var updated = 0
         val errors = mutableListOf<String>()
         val results = mutableMapOf<String, ModuleSource>()
+        // 200 正文已替换的模块：聚合失败时连同模块文件一起回滚，避免状态是旧的、
+        // 下次启动却从磁盘读到新正文的半套结果。
+        val replacedFiles = mutableMapOf<String, File?>()
         GlobalRuleStore.state.modules.filter(matches).forEach { src ->
             val now = System.currentTimeMillis()
             val file = ConfigStore.moduleFile(App.context, src.id)
@@ -1714,7 +1765,13 @@ object Actions {
                 ModuleFetchPolicy.controlCharError(text)?.let { throw RuntimeException(it) }
                 val parsed = hydrateScripts(ModuleParser.parse(text), refresh = true)
                 if (!hasUsableRules(parsed)) throw RuntimeException("没有可用的 DNS/分流或 MITM/重写规则")
-                if (file.exists()) file.copyTo(File(file.parentFile, file.name + ".bak"), overwrite = true)
+                if (file.exists()) {
+                    val bak = File(file.parentFile, file.name + ".bak")
+                    file.copyTo(bak, overwrite = true)
+                    replacedFiles[src.id] = bak
+                } else {
+                    replacedFiles[src.id] = null
+                }
                 saveModuleFile(src.id, text)
                 val sets = fetchRuleSets(parsed, src.name)
                 errors.addAll(sets.errors)
@@ -1755,11 +1812,20 @@ object Actions {
         }
         withContext(Dispatchers.Main) {
             // 只合并同步字段，不在写回时复活用户刚关闭的模块。
+            val rulesBefore = GlobalRuleStore.state
             GlobalRuleStore.update(App.context) { st ->
                 st.copy(modules = mergeModuleSyncResults(st.modules, results))
             }
-            if (!ConfigStore.rebuildModules(App.context, settings.current())) {
+            if (!rebuildModulesOrRestore(rulesBefore, null, "模块规则写入失败，本次同步未生效")) {
+                replacedFiles.forEach { (id, bak) ->
+                    val target = ConfigStore.moduleFile(App.context, id)
+                    runCatching {
+                        if (bak != null && bak.exists()) bak.copyTo(target, overwrite = true)
+                        else target.delete()
+                    }
+                }
                 errors.add("模块规则写入失败，本次同步未生效")
+                updated = 0
             }
         }
         if (updated > 0 && runtime.current().connected) {
@@ -1791,8 +1857,9 @@ object Actions {
     /** U2：只改 Profile 内模块顺序，重建规则后热重载，identity 不变。 */
     suspend fun moveModule(from: Int, to: Int) = withContext(Dispatchers.Main) {
         val moved = ModuleOrder.move(GlobalRuleStore.orderedModules(), from, to)
+        val rulesBefore = GlobalRuleStore.state
         GlobalRuleStore.update(App.context) { st -> st.copy(modules = moved) }
-        ConfigStore.rebuildModules(App.context, settings.current())
+        if (!rebuildModulesOrRestore(rulesBefore, null, "模块顺序写入失败，已保持原顺序")) return@withContext
         if (runtime.current().connected) ApplyCoordinator.requestApply(App.context, "配置变更")
     }
 
@@ -1802,8 +1869,9 @@ object Actions {
         val from = ordered.indexOfFirst { it.id == id }
         if (from >= 0) {
             val moved = ModuleOrder.move(ordered, from, to)
+            val rulesBefore = GlobalRuleStore.state
             GlobalRuleStore.update(App.context) { st -> st.copy(modules = moved) }
-            ConfigStore.rebuildModules(App.context, settings.current())
+            if (!rebuildModulesOrRestore(rulesBefore, null, "模块顺序写入失败，已保持原顺序")) return@withContext
             if (runtime.current().connected) ApplyCoordinator.requestApply(App.context, "配置变更")
         }
     }
@@ -1816,8 +1884,9 @@ object Actions {
     }
 
     suspend fun deleteModule(id: String) = withContext(Dispatchers.Main) {
+        val rulesBefore = GlobalRuleStore.state
         GlobalRuleStore.update(App.context) { st -> st.copy(modules = st.modules.filterNot { it.id == id }) }
-        ConfigStore.rebuildModules(App.context, settings.current())
+        if (!rebuildModulesOrRestore(rulesBefore, null, "模块规则写入失败，删除已取消")) return@withContext
         runCatching { ConfigStore.moduleFile(App.context, id).delete() }
         if (runtime.current().connected) ApplyCoordinator.requestApply(App.context, "配置变更")
     }
@@ -1941,6 +2010,7 @@ object Actions {
         ConfigStore.writeAtomicPublic(file, text)
         check(file.readText() == text) { "规则缓存写入失败" }
         withContext(Dispatchers.Main) {
+            val rulesBefore = GlobalRuleStore.state
             GlobalRuleStore.update(App.context) { st ->
                 val exist = st.ruleSets.firstOrNull { it.url == url && !it.routingOnly }
                 val src = (exist ?: RuleSource(id = "legacy-ads-url", url = url)).copy(
@@ -1953,7 +2023,9 @@ object Actions {
                 )
                 st.copy(ruleSets = st.ruleSets.filterNot { it.url == url && !it.routingOnly } + src)
             }
-            ConfigStore.rebuildModules(App.context, settings.current())
+            if (!rebuildModulesOrRestore(rulesBefore, null, "模块规则写入失败，本次广告规则更新未生效")) {
+                throw IllegalStateException("模块规则写入失败，本次广告规则更新未生效")
+            }
         }
         text.lines().size
     }
@@ -2151,9 +2223,10 @@ object Actions {
         }
 
     private suspend fun updateScope(transform: (GlobalRuleStore.MitmScope) -> GlobalRuleStore.MitmScope) =
-        withContext(Dispatchers.IO) {
+        withContext(Dispatchers.Main) {
+            val rulesBefore = GlobalRuleStore.state
             GlobalRuleStore.update(App.context) { st -> st.copy(scope = transform(st.scope)) }
-            ConfigStore.rebuildModules(App.context, settings.current())
+            if (!rebuildModulesOrRestore(rulesBefore, null, "MITM 配置写入失败，已保持原设置")) return@withContext
             if (runtime.current().connected) ApplyCoordinator.requestApply(App.context, "配置变更")
         }
 
@@ -2161,8 +2234,9 @@ object Actions {
 
     private suspend fun applyGlobal(transform: (GlobalRuleStore.State) -> GlobalRuleStore.State) =
         withContext(Dispatchers.Main) {
+            val rulesBefore = GlobalRuleStore.state
             GlobalRuleStore.update(App.context, transform)
-            ConfigStore.rebuildModules(App.context, settings.current())
+            if (!rebuildModulesOrRestore(rulesBefore, null, "规则写入失败，已保持原配置")) return@withContext
             if (runtime.current().connected) ApplyCoordinator.requestApply(App.context, "配置变更")
         }
 
@@ -2202,6 +2276,8 @@ object Actions {
         val routing = !(a == "block" || a == "deny" || a.startsWith("reject"))
         withContext(Dispatchers.Main) {
             // 3.8.9：一个 URL 只保留一条源（id 是 URL 哈希，同 URL 异策略复用并切换 routingOnly）。
+            val rulesBefore = GlobalRuleStore.state
+            val cfgBefore = settings.current()
             GlobalRuleStore.update(App.context) { st ->
                 st.copy(
                     ruleSets = RuleSetImport.mergeSource(
@@ -2222,7 +2298,9 @@ object Actions {
             settings.update { cfg ->
                 cfg.copy(rules = RuleSetImport.syncReference(cfg.rules, kind, target, action, routing))
             }
-            ConfigStore.rebuildModules(App.context, settings.current())
+            if (!rebuildModulesOrRestore(rulesBefore, cfgBefore, "模块规则写入失败，本次规则集导入未生效")) {
+                throw IllegalStateException("模块规则写入失败，本次规则集导入未生效")
+            }
             if (runtime.current().connected) ApplyCoordinator.requestApply(App.context, "规则集导入")
         }
         text.lines().size
@@ -2267,6 +2345,8 @@ object Actions {
         check(file.readText() == text) { "规则缓存写入失败" }
         val routing = if (ref != null) ref.action != "block" else old.routingOnly
         withContext(Dispatchers.Main) {
+            val rulesBefore = GlobalRuleStore.state
+            val cfgBefore = settings.current()
             settings.update { cfg ->
                 // 3.8.9：引用行写 url 或旧 id 都一并改写，避免留下悬空引用。
                 cfg.copy(rules = RuleSetImport.rewireReference(cfg.rules, old.url, old.id, target))
@@ -2288,7 +2368,9 @@ object Actions {
                     ).filterNot { it.id == id },
                 )
             }
-            ConfigStore.rebuildModules(App.context, settings.current())
+            if (!rebuildModulesOrRestore(rulesBefore, cfgBefore, "模块规则写入失败，本次换源未生效")) {
+                throw IllegalStateException("模块规则写入失败，本次换源未生效")
+            }
             if (runtime.current().connected) ApplyCoordinator.requestApply(App.context, "规则集换源")
         }
         text.lines().size
@@ -2352,6 +2434,9 @@ object Actions {
      */
     suspend fun applyStatePreset(id: String): Boolean = withContext(Dispatchers.Main) {
         val preset = PresetStore.state.firstOrNull { it.id == id } ?: return@withContext false
+        val token = PresetApplyGate.begin()
+        val rulesBefore = GlobalRuleStore.state
+        val cfgBefore = settings.current()
         val orderOf = preset.items.withIndex().associate { (i, item) -> item.id to i }
         val enabledOf = preset.items.associate { it.id to it.enabled }
         val tailBase = preset.items.size
@@ -2395,12 +2480,20 @@ object Actions {
                 rules = ConfigStore.reorderRuleSetReferences(cur.rules, orderedSets),
             )
         }
-        ConfigStore.rebuildModules(App.context, settings.current())
+        if (!ConfigStore.rebuildModules(App.context, settings.current())) {
+            GlobalRuleStore.update(App.context) { rulesBefore }
+            settings.set(cfgBefore)
+            messages.show("方案规则写入失败，已保持原方案")
+            return@withContext false
+        }
+        if (!PresetApplyGate.isCurrent(token)) return@withContext false
         if (!restart && runtime.current().connected) ApplyCoordinator.requestApply(App.context, "规则方案")
         val need = GlobalRuleStore.state.ruleSets.filter {
             it.enabled && it.routingOnly && ConfigStore.globalRuleSetFile(App.context, it.url).length() == 0L
         }
         if (need.isNotEmpty()) syncRuleSources(need).errors.firstOrNull()?.let { messages.show(it) }
+        // 补下载是异步的：A 下载期间用户应用了 B，A 完成后不得覆盖 B 的徽标/提示/重启。
+        if (!PresetApplyGate.isCurrent(token)) return@withContext false
         PresetStore.setActive(App.context, id)
         messages.show("已应用方案「${preset.name}」")
         restart
@@ -2430,6 +2523,7 @@ object Actions {
         val item = ids.removeAt(from.coerceIn(0, ids.lastIndex))
         ids.add(to.coerceIn(0, ids.size), item)
         val orderOf = ids.withIndex().associate { (i, k) -> k to i }
+        val rulesBefore = GlobalRuleStore.state
         GlobalRuleStore.update(App.context) { st ->
             st.copy(
                 modules = st.modules.map { m -> orderOf[m.id]?.let { m.copy(order = it) } ?: m },
@@ -2437,7 +2531,7 @@ object Actions {
                 extraMitm = st.extraMitm.map { e -> orderOf[e.id]?.let { e.copy(order = it) } ?: e },
             )
         }
-        ConfigStore.rebuildModules(App.context, settings.current())
+        if (!rebuildModulesOrRestore(rulesBefore, null, "规则顺序写入失败，已保持原顺序")) return@withContext
         if (runtime.current().connected) ApplyCoordinator.requestApply(App.context, "配置变更")
     }
 
@@ -2464,6 +2558,8 @@ object Actions {
             ids.add(t, key)
         }
         val orderOf = ids.withIndex().associate { (i, k) -> k to i }
+        val rulesBefore = GlobalRuleStore.state
+        val cfgBefore = settings.current()
         GlobalRuleStore.update(App.context) { st ->
             st.copy(
                 ruleSets = moved.map { s ->
@@ -2479,7 +2575,7 @@ object Actions {
             } + cur.ruleSources.filter { c -> moved.none { it.id == c.id } }
             cur.copy(ruleSources = rs, rules = ConfigStore.reorderRuleSetReferences(cur.rules, moved))
         }
-        ConfigStore.rebuildModules(App.context, settings.current())
+        if (!rebuildModulesOrRestore(rulesBefore, cfgBefore, "规则顺序写入失败，已保持原顺序")) return@withContext
         if (runtime.current().connected) ApplyCoordinator.requestApply(App.context, "规则源顺序变更")
     }
 }

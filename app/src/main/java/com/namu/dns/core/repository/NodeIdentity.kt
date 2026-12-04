@@ -28,17 +28,44 @@ object NodeIdentity {
         val sni = node.sni?.trim()?.lowercase().orEmpty()
         // path 是协议语义的一部分，不做 trim/lowercase，避免把不同 WS 路由合并。
         val path = node.wsPath ?: ""
-        val transport = if (!node.wsPath.isNullOrBlank() || !node.wsHost.isNullOrBlank()) {
-            "ws|host=$host|path=$path"
-        } else {
-            "tcp"
+        // 实际传输类型优先看显式 transport：gRPC 节点也可能带 wsPath/wsHost 旧字段，
+        // 不能再只凭字段推断成 ws，否则只差 serviceName 的两条 gRPC 线路会撞同一 SID。
+        val actualTransport = node.transport?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }
+            ?: if (!node.grpcServiceName.isNullOrBlank() || node.grpcMultiMode != null) {
+                "grpc"
+            } else if (!node.wsPath.isNullOrBlank() || !node.wsHost.isNullOrBlank()) {
+                "ws"
+            } else {
+                "tcp"
+            }
+        val transport = when (actualTransport) {
+            "ws" -> "ws|host=$host|path=$path"
+            "grpc" -> "grpc|service=${node.grpcServiceName?.trim().orEmpty()}|multi=${node.grpcMultiMode == true}"
+            "h2", "http2" -> "h2|host=$host|path=$path"
+            "httpupgrade" -> "httpupgrade|host=$host|path=$path"
+            else -> actualTransport
         } + "|tls=${node.tls == true}|sni=$sni"
+        // 会改变连接语义的协议参数全部入指纹；显示名、分组、测速与来源不入。
+        val protocol = listOf(
+            "method" to node.method?.trim().orEmpty(),
+            "flow" to node.flow?.trim().orEmpty(),
+            "pbk" to node.realityPublicKey?.trim().orEmpty(),
+            "rsid" to node.realityShortId?.trim().orEmpty(),
+            "fp" to node.clientFingerprint?.trim().orEmpty(),
+            "mtu" to (node.mtu?.toString() ?: ""),
+            "psk" to node.presharedKey?.trim().orEmpty(),
+            "allowed" to node.allowedIps?.trim().orEmpty(),
+            "hop" to node.portHop?.trim().orEmpty(),
+            "pin" to node.pinSha256?.trim().orEmpty(),
+        ).filter { it.second.isNotEmpty() }
+            .joinToString("|") { "${it.first}=${it.second}" }
         val canonical = listOf(
             node.type.trim().lowercase(),
             node.server.trim().lowercase(),
             node.port.toString(),
             secret,
             transport,
+            protocol,
         ).joinToString("|")
         val digest = MessageDigest.getInstance("SHA-256").digest(canonical.toByteArray(Charsets.UTF_8))
         return digest.take(8).joinToString("") { "%02x".format(it) }

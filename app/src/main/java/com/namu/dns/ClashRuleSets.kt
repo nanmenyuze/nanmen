@@ -164,18 +164,36 @@ object ClashRuleSets {
                     cache.touch(def.url)
                     status = ProviderStatus(name, "cached", 0, "304，继续使用本地缓存")
                 } else {
-                    text = result.text
-                    runCatching {
-                        cache.write(
-                            def.url,
-                            result.text,
-                            result.headers["etag"].orEmpty(),
-                            result.headers["last-modified"].orEmpty(),
-                        )
-                    }.onFailure {
-                        warnings += "规则集 $name 已下载但缓存写入失败：${it.message}"
+                    // 必须先解析成功再写缓存：旧实现先 cache.write 再 expandPayload，
+                    // HTTP 200 的错误正文会覆盖上一份有效缓存，展开结果却是空，
+                    // 原本拦截的域名下次重载就变 DIRECT。
+                    val candidate = result.text
+                    val parsedCount = runCatching {
+                        expandPayload(def, candidate, "规则集 ${def.name}").size
+                    }.getOrDefault(0)
+                    if (parsedCount == 0) {
+                        text = cached?.text
+                        status = if (text != null) {
+                            warnings += "规则集 $name 响应解析不出规则，继续使用上一份缓存"
+                            ProviderStatus(name, "cached", 0, "响应解析不出规则，使用上一份缓存")
+                        } else {
+                            warnings += "规则集 $name 响应解析不出规则且无缓存"
+                            ProviderStatus(name, "pending", 0, "响应解析不出规则，无缓存")
+                        }
+                    } else {
+                        text = candidate
+                        runCatching {
+                            cache.write(
+                                def.url,
+                                candidate,
+                                result.headers["etag"].orEmpty(),
+                                result.headers["last-modified"].orEmpty(),
+                            )
+                        }.onFailure {
+                            warnings += "规则集 $name 已下载但缓存写入失败：${it.message}"
+                        }
+                        status = ProviderStatus(name, "fresh", 0, "已下载 ${candidate.length} 字节")
                     }
-                    status = ProviderStatus(name, "fresh", 0, "已下载 ${result.text.length} 字节")
                 }
             } else {
                 val error = fetched.exceptionOrNull()?.message ?: "下载失败"

@@ -96,6 +96,19 @@ object SubscriptionNodeRules {
     fun apply(nodes: List<NodeInfo>, filter: String, rename: String): List<NodeInfo> =
         rename(filter(nodes, filter), rename)
 
+    /**
+     * 原始订阅节点名 → 本次实际落库节点名。
+     * 按 SID 对齐，兼容用户重命名、自动 `(2)` 后缀和同线路去重；
+     * 策略组、规则目标、FINAL 与组选择都靠这份别名改写引用。
+     */
+    fun aliasesAfterMerge(originalNodes: List<NodeInfo>, merged: List<NodeInfo>): Map<String, String> {
+        val bySid = merged.associateBy { com.namu.dns.core.repository.NodeIdentity.sid(it) }
+        return originalNodes.map { original ->
+            val finalName = bySid[com.namu.dns.core.repository.NodeIdentity.sid(original)]?.name
+            original.name to (finalName ?: original.name)
+        }.toMap()
+    }
+
     /** `s/旧/新/`；旧串是正则，非法则返回 null（调用方按前缀处理并提示）。 */
     internal fun parseSubstitution(rule: String): Pair<Regex, String>? {
         if (!rule.startsWith("s/") && !rule.startsWith("s#") && !rule.startsWith("s|")) return null
