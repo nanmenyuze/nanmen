@@ -33,6 +33,8 @@ internal object UidTablePublisher {
     private const val BACKOFF_MS = 10000L
     /** 待查询队列的轮询节拍：内核新流只等 200–260ms，慢于此就白等。 */
     private const val PENDING_TICK_MS = 200L
+    /** 只有连接页在看归属、内核并不等待 UID 时，退到 1s 一次，省掉息屏空转。 */
+    private const val IDLE_TICK_MS = 1000L
     /** 覆盖层条目有效期：连接结束/端口复用后旧归属必须自己消失，宁可短暂未知。 */
     private const val OVERLAY_TTL_MS = 120_000L
     private const val OVERLAY_CAP = 256
@@ -56,6 +58,13 @@ internal object UidTablePublisher {
     /** 最近一次按连接反查（getConnectionOwnerUid）成功解析的条数，供诊断区分来源。 */
     @Volatile var lastOverlayCount: Int = 0
         private set
+
+    /** 上一轮真正下发的覆盖层 JSON：内容没变就不重复跨 JNI。 */
+    @Volatile private var lastOverlayJson: String? = null
+    /** 上一轮内核待查询队列长度：大于 0 时保持 200ms 快车道。 */
+    @Volatile private var lastPendingSeen = 0
+    /** 整表下发被内核以 -2 拒收：本轮会话已换代，需要换线程重新取会话号。 */
+    @Volatile private var staleSession = false
 
     /** 应用上下文：无 root 时要用它拿 ConnectivityManager 反查归属。 */
     fun configure(context: Context) {
@@ -90,6 +99,21 @@ internal object UidTablePublisher {
     }
 
     /** 连接页是否正在展示归属；对话框关闭必须释放。 */
+    /**
+     * 内核重建（切网/热重载）会换会话号：旧线程手里的号已失效。
+     * 必须主动换一条线程重新读取会话，否则旧线程整表下发收到 -2 后退出，
+     * 新流程再也没人查询，按 App 规则会一直「归属未知」。
+     */
+    fun restartSession() = synchronized(this) {
+        if (!vpnRunning || (!serviceNeeded && !uiNeeded)) return
+        val old = thread
+        running = false
+        generation++
+        old?.interrupt()
+        thread = null
+        startLocked()
+    }
+
     fun setUiDemand(value: Boolean) = synchronized(this) {
         uiNeeded = value
         pushDemand(serviceNeeded || value)
@@ -103,6 +127,9 @@ internal object UidTablePublisher {
     private fun startLocked() {
         if (running && thread?.isAlive == true) return
         running = true
+        staleSession = false
+        lastOverlayJson = null
+        lastPendingSeen = 0
         pushDemand(serviceNeeded || uiNeeded)
         val token = ++generation
         val t = Thread({
@@ -129,6 +156,7 @@ internal object UidTablePublisher {
                         failures = 0
                         lastError = null
                     }
+                    // 覆盖层只有内容变化才下发：空队列时不再每 200ms 跨一次 JNI。
                     pushOverlay(overlay, session)
                     // 慢车道：按间隔读整表（root）。退避只影响整表，不影响上面的快车道。
                     val now = android.os.SystemClock.elapsedRealtime()
@@ -165,10 +193,20 @@ internal object UidTablePublisher {
                     if (failures >= 3) fullEvery = BACKOFF_MS
                     Log.w(TAG, "UID 表下发异常", t)
                 }
+                // 内核确实在等 UID（有 UID 规则/按 App MITM）时保持 200ms；
+                // 只有连接页在看归属时退到 1s，避免息屏后台固定 5Hz 空转。
+                val tick = if (serviceNeeded || lastPendingSeen > 0) PENDING_TICK_MS else IDLE_TICK_MS
                 try {
-                    Thread.sleep(PENDING_TICK_MS)
+                    Thread.sleep(tick)
                 } catch (_: InterruptedException) {
                     break
+                }
+            }
+            // 整表被 -2 拒收：会话已换代，换一条线程重新取号继续采集。
+            synchronized(this) {
+                if (staleSession && generation == token && vpnRunning && (serviceNeeded || uiNeeded)) {
+                    running = false
+                    startLocked()
                 }
             }
         }, "namu-uid-table")
@@ -185,6 +223,8 @@ internal object UidTablePublisher {
         thread = null
         lastCount = -1
         lastOverlayCount = 0
+        lastOverlayJson = null
+        lastPendingSeen = 0
         lastError = null
     }
 
@@ -197,8 +237,12 @@ internal object UidTablePublisher {
             ?: return 0
         if (!NativeCore.available) return 0
         val raw = runCatching { NativeCore.nativeUidPendingFlows() }.getOrNull() ?: return 0
-        if (raw.isBlank() || raw == "[]") return 0
+        if (raw.isBlank() || raw == "[]") {
+            lastPendingSeen = 0
+            return 0
+        }
         val arr = runCatching { JSONArray(raw) }.getOrNull() ?: return 0
+        lastPendingSeen = arr.length()
         var resolved = 0
         for (i in 0 until arr.length()) {
             val o = arr.optJSONObject(i) ?: continue
@@ -254,7 +298,10 @@ internal object UidTablePublisher {
             sb.append(']')
         }
         sb.append(']')
-        runCatching { NativeCore.nativeSetUidOverlay(sb.toString(), session) }
+        val json = sb.toString()
+        if (json == lastOverlayJson) return
+        runCatching { NativeCore.nativeSetUidOverlay(json, session) }
+            .onSuccess { lastOverlayJson = json }
             .onFailure { Log.w(TAG, "nativeSetUidOverlay 失败", it) }
     }
 
@@ -264,7 +311,8 @@ internal object UidTablePublisher {
             val r = NativeCore.nativeSetUidMap(json, session)
             // -2：内核已换代。旧线程立即退出，由新一轮会话重新拉起。
             if (r == SESSION_STALE) {
-                Log.i(TAG, "UID 表会话已换代，停止旧轮询")
+                Log.i(TAG, "UID 表会话已换代，换线程重新采集")
+                staleSession = true
                 running = false
             }
             r >= 0

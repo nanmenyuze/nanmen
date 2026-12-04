@@ -265,6 +265,8 @@ impl HitStore {
         match serde_json::from_str::<HistoryFile>(&text) {
             Ok(v) => {
                 let mut buckets = v.buckets;
+                // 4.6.1 及更早的落盘只有小时桶与最近记录，没有按来源的累计。
+                let backfilled = v.sources.is_empty() && !buckets.is_empty();
                 // 2.9.2 早期测试包用本地小时写盘；v3 起改存 UTC。
                 // 读完立刻按当前偏移校正，并在下面落盘为 v3；否则用户在写盘前改时区会二次校正。
                 let migrated_v2 = v.version < 3;
@@ -281,7 +283,7 @@ impl HitStore {
                 while buckets.len() > HOUR_KEEP + 1 {
                     buckets.remove(0);
                 }
-                *self.history.lock().unwrap_or_else(|p| p.into_inner()) = buckets;
+                *self.history.lock().unwrap_or_else(|p| p.into_inner()) = buckets.clone();
                 // 序号必须接着旧文件的最大值：早期文件没有 seq/totalHits 字段，
                 // 用 ring 里的最大 seq 兜底，至少保证新命中不会排到旧命中前面。
                 // 来源统计同样要恢复：今日计数只在同一天有效，跨天读取按 0 起算，
@@ -289,18 +291,23 @@ impl HitStore {
                 {
                     let today = local_day_key();
                     let same_day = v.day == today;
+                    // 4.6.1 及更早的落盘只有小时桶与最近记录，没有按来源的累计。
+                    // 升级后不能直接显示「今日 0 / 来源 0」：从小时桶回填可恢复的
+                    // 计数，再用最近记录补来源名称与排序。回填的今日计数本身
+                    // 就按本地自然日过滤，无需再受 same_day 清零。
+                    let mut sources = if backfilled {
+                        backfill_sources(&buckets, &v.ring)
+                    } else {
+                        v.sources
+                    };
                     let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
                     inner.day = today;
-                    inner.sources = v
-                        .sources
-                        .into_iter()
-                        .map(|(k, mut c)| {
-                            if !same_day {
-                                c.hits_today = 0;
-                            }
-                            (k, c)
-                        })
-                        .collect();
+                    if !same_day && !backfilled {
+                        for c in sources.values_mut() {
+                            c.hits_today = 0;
+                        }
+                    }
+                    inner.sources = sources;
                     inner.rules = v.rules;
                 }
                 let max_ring_seq = v.ring.iter().map(|e| e.seq).max().unwrap_or(0);
@@ -775,6 +782,51 @@ fn local_tm() -> libc::tm {
     }
 }
 
+/// 旧版本历史文件没有按来源的计数：用小时桶回填累计与今日，
+/// 用最近命中补名称与 order。只用于升级一次性恢复，运行期仍以 record_hit 为准。
+fn backfill_sources(
+    buckets: &[HourBucket],
+    ring: &[HitEvent],
+) -> HashMap<String, SourceCounter> {
+    let day_start_hour = (local_day_start_ms() / 1000 / 3600) * 3600;
+    let mut out: HashMap<String, SourceCounter> = HashMap::new();
+    let mut next_order = 0i64;
+    for bucket in buckets {
+        for (key, hits) in &bucket.per_source_hits {
+            let entry = out.entry(key.clone()).or_insert_with(|| {
+                next_order += 1;
+                SourceCounter { order: next_order, ..Default::default() }
+            });
+            entry.hits_total = entry.hits_total.saturating_add(*hits);
+            if bucket.hour_ts >= day_start_hour {
+                entry.hits_today = entry.hits_today.saturating_add(*hits);
+            }
+        }
+    }
+    // ring 越靠后越新：用最近一条记录的名称覆盖，并取最小 order。
+    for ev in ring.iter().rev() {
+        let key = format!(
+            "{}|{}",
+            ev.source_type.trim().to_ascii_lowercase(),
+            ev.source_id.trim()
+        );
+        if let Some(entry) = out.get_mut(&key) {
+            if entry.source_name.is_empty() && !ev.source_name.is_empty() {
+                entry.source_name = ev.source_name.clone();
+            }
+            if ev.order >= 0 && (entry.order < 0 || ev.order < entry.order) {
+                entry.order = ev.order;
+            }
+        }
+    }
+    for entry in out.values_mut() {
+        if entry.source_name.is_empty() {
+            entry.source_name = "未归因".into();
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1097,5 +1149,52 @@ mod tests {
         s.record_hit(&RuleIdentity::default(), "x.test", "block");
         let v: Value = serde_json::from_str(&s.snapshot_json(-1)).unwrap();
         assert_eq!(v["sources"][0]["sourceType"], "unknown");
+    }
+
+    /// 4.6.1 及更早的 history.json 只有小时桶与 ring，没有 day/sources。
+    /// 升级后必须从桶里回填今日与累计，并用最近记录补来源名称，
+    /// 否则界面会显示「累计 2、今日 0、来源 0 项」。
+    #[test]
+    fn legacy_history_backfills_sources_from_buckets() {
+        let dir = std::env::temp_dir().join(format!("namu-hits-legacy-{}", now_ms()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("history.json");
+        let hour = utc_hour_ts();
+        let mut per_source = BTreeMap::new();
+        per_source.insert("dns|mod1".to_string(), 2u64);
+        let legacy = json!({
+            "version": 3,
+            "buckets": [{
+                "hourTs": hour,
+                "queries": 10,
+                "blocked": 2,
+                "cacheLookups": 3,
+                "cacheHit": 1,
+                "perSourceHits": per_source,
+            }],
+            "ring": [{
+                "seq": 2,
+                "ts": now_ms(),
+                "domain": "ads.test",
+                "action": "block",
+                "ruleId": "r1",
+                "sourceType": "dns",
+                "sourceId": "mod1",
+                "sourceName": "模块A",
+                "order": 3,
+            }],
+            "seq": 2,
+            "totalHits": 2,
+        });
+        fs::write(&path, serde_json::to_string(&legacy).unwrap()).unwrap();
+        let s = HitStore::default();
+        s.set_history_path(Some(path.to_string_lossy().into_owned()));
+        let v: Value = serde_json::from_str(&s.snapshot_json(-1)).unwrap();
+        assert_eq!(v["hitsToday"], 2, "今日应从小时桶回填");
+        assert_eq!(v["hitsTotal"], 2);
+        let sources = v["sources"].as_array().unwrap();
+        assert_eq!(sources.len(), 1);
+        assert_eq!(sources[0]["sourceName"], "模块A", "名称应从最近记录补");
+        assert_eq!(sources[0]["hitsToday"], 2);
     }
 }

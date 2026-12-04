@@ -95,6 +95,7 @@ fn test_ctx(state: Arc<MitmState>, stats: Arc<nanmen_core::stats::Stats>) -> Arc
         mitm_route_generation: std::sync::atomic::AtomicU64::new(1),
         uid_map: Arc::new(RwLock::new(nanmen_core::uidmap::UidMap::default())),
         uid_pending: Arc::new(Mutex::new(std::collections::VecDeque::new())),
+        uid_waits: Arc::new(Mutex::new(std::collections::HashMap::new())),
         conns: Arc::new(RwLock::new(nanmen_core::conns::ConnTable::new())),
         quic_clear: Arc::new(AtomicBool::new(false)),
     })

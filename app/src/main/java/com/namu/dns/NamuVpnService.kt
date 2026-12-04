@@ -262,7 +262,11 @@ class NamuVpnService : VpnService() {
     private fun startNative(pfd: ParcelFileDescriptor, json: String): Boolean {
         if (nativeOwner != null && nativeOwner !== this) NativeCore.nativeStop()
         nativeOwner = this
-        return NativeCore.nativeStart(pfd.fd, json)
+        val ok = NativeCore.nativeStart(pfd.fd, json)
+        // 每次 nativeStart 都会换内核会话号：UID 采集线程必须换号重来，
+        // 否则旧线程的整表会被 -2 拒收并退出，新会话再没人查归属。
+        if (ok) UidTablePublisher.restartSession()
+        return ok
     }
 
     private fun stopNativeIfOwned() {
@@ -1123,6 +1127,15 @@ class NamuVpnService : VpnService() {
                         }
                         target = repicked
                         targetNetwork = repicked
+                    }
+                    // 纯切网任务：重新选中的就是当前仍在用的网络（例如 Wi-Fi 消失后
+                    // 回到蜂窝），说明没有切换必要，直接取消，别白拆一次正常隧道。
+                    // MTU/路由范围变化（prepared != null）仍按需重建。
+                    if (prepared == null && tun != null && target == currentNetwork &&
+                        isNetworkUsable(currentNetwork)
+                    ) {
+                        noNetworkAbort = true
+                        return@synchronized
                     }
                     try {
                         stopNativeIfOwned()

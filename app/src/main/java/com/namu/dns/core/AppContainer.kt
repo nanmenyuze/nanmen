@@ -71,40 +71,48 @@ class AppContainer(val context: Context) {
 
     private fun bindKernelRuleCounts(s: com.namu.dns.StatsData) {
         if (s.ruleSources.isEmpty() && s.adsSources.isEmpty()) return
-        val sources = GlobalRuleStore.state.ruleSets
-        if (sources.isEmpty()) return
-        var changed = false
-        val next = sources.map { src ->
-            val kernel = if (src.routingOnly) {
-                s.ruleSources[src.id]
-            } else {
-                s.adsSources[ConfigStore.globalRuleSetFile(context, src.url).absolutePath]
+        fun kernelLines(src: com.namu.dns.RuleSource): Int? = if (src.routingOnly) {
+            s.ruleSources[src.id]?.toInt()
+        } else {
+            s.adsSources[ConfigStore.globalRuleSetFile(context, src.url).absolutePath]?.toInt()
+        }
+        // 在 update 内部按当前列表计算：不能先拍快照再整表写回，
+        // 否则统计采集到写回之间用户删掉/停用的来源会被旧快照复活。
+        var wrote = false
+        GlobalRuleStore.update(context) { st ->
+            var changed = false
+            val next = st.ruleSets.map { src ->
+                val k = kernelLines(src)
+                if (k != null && k != src.lines) {
+                    changed = true
+                    src.copy(lines = k)
+                } else {
+                    src
+                }
             }
-            if (kernel != null && kernel.toInt() != src.lines) {
-                changed = true
-                src.copy(lines = kernel.toInt())
+            if (changed) {
+                wrote = true
+                st.copy(ruleSets = next)
             } else {
-                src
+                st
             }
         }
-        if (changed) {
-            GlobalRuleStore.update(context) { it.copy(ruleSets = next) }
-            // P2 分流页读 settings.config.ruleSources：内核实际条数同步回写 cfg，
-            // update 内部无变化不落盘，可安全每帧调用。
-            val byId = next.associateBy { it.id }
-            settings.update { cur ->
-                var cfgChanged = false
-                val rs = cur.ruleSources.map { s ->
-                    val k = byId[s.id]?.lines
-                    if (k != null && k != s.lines) {
-                        cfgChanged = true
-                        s.copy(lines = k)
-                    } else {
-                        s
-                    }
+        if (!wrote) return
+        // P2 分流页读 settings.config.ruleSources：用落盘后的当前列表合并，
+        // 只改条数，避免把刚删除的来源写回。
+        val byId = GlobalRuleStore.state.ruleSets.associateBy { it.id }
+        settings.update { cur ->
+            var cfgChanged = false
+            val rs = cur.ruleSources.map { src ->
+                val now = byId[src.id]?.takeIf { it.url == src.url }?.lines
+                if (now != null && now != src.lines) {
+                    cfgChanged = true
+                    src.copy(lines = now)
+                } else {
+                    src
                 }
-                if (cfgChanged) cur.copy(ruleSources = rs) else cur
             }
+            if (cfgChanged) cur.copy(ruleSources = rs) else cur
         }
     }
 

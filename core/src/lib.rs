@@ -392,6 +392,7 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeStart<'local>(
             mitm_route_generation: std::sync::atomic::AtomicU64::new(1),
             uid_map: uid_map.clone(),
             uid_pending: Arc::new(Mutex::new(std::collections::VecDeque::new())),
+            uid_waits: Arc::new(Mutex::new(std::collections::HashMap::new())),
             conns: Arc::new(std::sync::RwLock::new(crate::conns::ConnTable::new())),
             quic_clear: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         });

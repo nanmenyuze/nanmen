@@ -1,8 +1,22 @@
-# 南门 DNS 4.6.3（内核 1.20.6，versionCode 263）
+# 南门 DNS 4.6.4（内核 1.20.6，versionCode 264）
 
-> **最新版下载**：[APK](https://github.com/nanmenyuze/nanmen/releases/download/v4.6.3/NanmenDNS-4.6.3-official.apk) · [完整源码](https://github.com/nanmenyuze/nanmen/releases/download/v4.6.3/NanmenDNS-4.6.3-source.zip) · [mapping](https://github.com/nanmenyuze/nanmen/releases/download/v4.6.3/NanmenDNS-4.6.3-mapping.zip) · [Release 说明](https://github.com/nanmenyuze/nanmen/releases/tag/v4.6.3)
-> **历史版本**：[4.6.2](https://github.com/nanmenyuze/nanmen/releases/tag/v4.6.2) · [4.6.1](https://github.com/nanmenyuze/nanmen/releases/tag/v4.6.1) · [4.6](https://github.com/nanmenyuze/nanmen/releases/tag/v4.6) · [4.5.9](https://github.com/nanmenyuze/nanmen/releases/tag/v4.5.9) · [4.5.8](https://github.com/nanmenyuze/nanmen/releases/tag/v4.5.8) · [4.5.7](https://github.com/nanmenyuze/nanmen/releases/tag/v4.5.7) · [4.5.6](https://github.com/nanmenyuze/nanmen/releases/tag/v4.5.6) · [全部 Release](https://github.com/nanmenyuze/nanmen/releases)
+> **最新版下载**：[APK](https://github.com/nanmenyuze/nanmen/releases/download/v4.6.4/NanmenDNS-4.6.4-official.apk) · [完整源码](https://github.com/nanmenyuze/nanmen/releases/download/v4.6.4/NanmenDNS-4.6.4-source.zip) · [mapping](https://github.com/nanmenyuze/nanmen/releases/download/v4.6.4/NanmenDNS-4.6.4-mapping.zip) · [Release 说明](https://github.com/nanmenyuze/nanmen/releases/tag/v4.6.4)
+> **历史版本**：[4.6.3](https://github.com/nanmenyuze/nanmen/releases/tag/v4.6.3) · [4.6.2](https://github.com/nanmenyuze/nanmen/releases/tag/v4.6.2) · [4.6.1](https://github.com/nanmenyuze/nanmen/releases/tag/v4.6.1) · [4.6](https://github.com/nanmenyuze/nanmen/releases/tag/v4.6) · [4.5.9](https://github.com/nanmenyuze/nanmen/releases/tag/v4.5.9) · [4.5.8](https://github.com/nanmenyuze/nanmen/releases/tag/v4.5.8) · [4.5.7](https://github.com/nanmenyuze/nanmen/releases/tag/v4.5.7) · [4.5.6](https://github.com/nanmenyuze/nanmen/releases/tag/v4.5.6) · [全部 Release](https://github.com/nanmenyuze/nanmen/releases)
 >
+
+> 2026-12-04 4.6.4 正式版。UID 等待与耗电、升级后命中恢复、订阅与规则源一致性 11 项：
+> ① **同一未知 UDP 流每个包各等一次，把 TUN 主循环堵住**（`netstack.rs`）：按五元组把等待合并成一条共享截止时间，后续包只等剩余时间；UDP 每批未知流一次性并发等待，整批只承受一个预算；已识别归属的包优先处理，未知归属结果做 3 秒负缓存；等待表上限 512，过期即清。
+> ② **切网重建后 UID 采集停在旧会话**（`UidTablePublisher.kt`、`NamuVpnService.kt`）：`nativeStart` 成功即换线程重新读取会话号；整表下发收到 `-2` 不再原地退出，而是自动换号重来。
+> ③ **Wi-Fi 掉线后仍白拆正常隧道**（`NamuVpnService.kt`）：纯切网任务重选目标后发现就是当前仍在用的网络（如蜂窝）时直接取消，不拆隧道；MTU/路由范围变更仍按需重建。
+> ④ **从 4.6.1 升级后今日命中与来源仍归零**（`hits.rs`）：旧格式没有按来源计数时，从小时桶回填累计与今日，用最近命中补来源名称与排序；新增迁移单测。
+> ⑤ **UID 采集 200ms 空转、覆盖表无条件重发**（`UidTablePublisher.kt`）：只有 UID 规则真正在等归属时保持 200ms，仅连接页查看时退到 1s；覆盖层 JSON 内容不变不再跨 JNI。
+> ⑥ **无连接时每秒空转一次**（`netstack.rs`）：空闲兜底 1s→3s，新报文仍由 `readable` 立即唤醒。脚本通知 5s 轮询按你的要求保持不动。
+> ⑦ **订阅刷新丢掉节点筛选与重命名**（`Actions.kt`）：保存来源时复制旧对象，只更新下载状态与计数，不再把 `nodeFilter`/`nodeRename` 重建为空。
+> ⑧ **筛选后剩 0 个节点仍覆盖旧订阅**（`Actions.kt`）：提交前检查筛选后的有效节点数，空结果保留上一版并提示原因。
+> ⑨ **远端配置换了规则 URL 后新文件不生效**（`Actions.kt`）：规则源按 id 合并并允许登记新来源，文件校验通过才进入内核加载列表，随后触发热重载。
+> ⑩ **统计回写复活刚删除或停用的规则源**（`AppContainer.kt`）：改为在写锁内按当前列表合并，只改条数，不再整表写回旧快照。
+> ⑪ **远端配置挤掉独立规则集更新、模块 304 空重建**（`Actions.kt`、`PeriodicWorkers.kt`）：远端配置与独立规则集各自判断到期，失败交给 WorkManager 退避重试；模块 304 时比较正文与依赖指纹，内容没变不重建、不热重载。
+> 内核 1.20.6；Rust 576 项、MITM 114 项、Android 单测全过。
 
 > 2026-12-04 4.6.3 正式版。网络切换与自动连接 7 项：
 > ① **Wi-Fi 已掉线仍按它重建隧道**（`NamuVpnService.kt`）：无可用网络时撤销已排队的重建；拆旧隧道前再核对一次目标网络，失效就改用当前可用网络，一个都没有则保留旧隧道等网络恢复。

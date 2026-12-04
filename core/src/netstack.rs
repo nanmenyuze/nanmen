@@ -51,6 +51,10 @@ pub struct Ctx {
     /// 查不到归属的新连接（协议 + 五元组）。无 root 时壳层拿这份清单
     /// 逐条调用 getConnectionOwnerUid，再把结果作为覆盖层回传。
     pub uid_pending: Arc<Mutex<VecDeque<UidPendingFlow>>>,
+    /// 按流合并的归属等待：同一条流的多个包共用同一个截止时间；
+    /// 超时后进入短期负缓存，后续包不再逐包等待（否则一个 4 包突发
+    /// 会被串行拖成 4 个预算，主循环跟着停摆）。
+    pub uid_waits: Arc<Mutex<HashMap<String, UidWaitEntry>>>,
     /// 活跃 TCP 连接快照，供壳层「实时连接」页轮询。
     pub conns: Arc<std::sync::RwLock<crate::conns::ConnTable>>,
     /// 壳层切网（蜂窝↔Wi-Fi）时置位：主循环下一轮清空 QUIC 黑洞判定。
@@ -78,8 +82,30 @@ impl UidPendingFlow {
     }
 }
 
+/// 等待表的键：协议 + 五元组。客户端 IP 在 TUN 里是 VPN 地址，
+/// 同一应用可能用不同源端口，所以端口必须进键。
+fn uid_flow_key(flow: &UidPendingFlow) -> String {
+    format!(
+        "{:?}|{}:{}|{}:{}",
+        flow.proto, flow.client_ip, flow.client_port, flow.server_ip, flow.server_port
+    )
+}
+
 /// 待解析清单上限：壳层每秒轮询，32 条足够覆盖一轮新连接突发。
 pub const UID_PENDING_CAP: usize = 32;
+
+/// 同一条流的归属等待状态。截止时间在首个包到达时确定，
+/// 后续包只等剩余时间，不再各自续一个完整预算。
+#[derive(Debug, Clone, Copy)]
+pub struct UidWaitEntry {
+    deadline: Instant,
+    /// 超时后的负缓存截止：期间同流包直接按未知处理，
+    /// 避免每个包都再阻塞一轮。
+    unknown_until: Option<Instant>,
+}
+
+pub const UID_UNKNOWN_TTL: Duration = Duration::from_millis(3_000);
+const UID_WAITS_CAP: usize = 512;
 
 pub(crate) struct MitmRouteSnapshot {
     pub action: Action,
@@ -144,6 +170,8 @@ impl Ctx {
     /// 新流首次选路/决定 MITM 前的限时归属查询。
     /// 已有归属直接返回；未知时把该流排进待查询清单，最多等 [budget]：
     /// 壳层用 getConnectionOwnerUid 反查后经覆盖层回传，命中即返回。
+    /// 同一条流的多个包共用首个包确定的截止时间，超时后进入短期负缓存，
+    /// 不再逐包重复等待（4 包突发不会串成 4 个预算）。
     /// 超时返回 None，由调用方走明确的「归属未知」分支，绝不猜 UID 0。
     #[allow(clippy::too_many_arguments)]
     pub async fn lookup_uid_wait(
@@ -155,34 +183,185 @@ impl Ctx {
         server_port: u16,
         budget: Duration,
     ) -> Option<u32> {
-        let peek = || {
-            self.uid_map
-                .read()
-                .ok()
-                .and_then(|m| m.lookup_flow(proto, client_ip, client_port, server_ip, server_port))
-        };
-        if let Some(uid) = peek() {
+        if let Some(uid) = self.peek_uid(proto, client_ip, client_port, server_ip, server_port) {
             return Some(uid);
         }
         if !self.uid_needed() {
             return None;
         }
-        self.note_uid_pending(UidPendingFlow {
+        let flow = UidPendingFlow {
             proto,
             client_ip,
             client_port,
             server_ip,
             server_port,
-        });
-        let mut waited = Duration::ZERO;
-        while waited < budget {
-            tokio::time::sleep(UID_WAIT_STEP).await;
-            waited += UID_WAIT_STEP;
-            if let Some(uid) = peek() {
+        };
+        let key = uid_flow_key(&flow);
+        let now = Instant::now();
+        let deadline = {
+            let mut waits = self.uid_waits.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(entry) = waits.get(&key) {
+                if entry.unknown_until.is_some_and(|until| until > now) {
+                    return None;
+                }
+                if entry.deadline > now {
+                    entry.deadline
+                } else {
+                    let d = now + budget;
+                    waits.insert(
+                        key.clone(),
+                        UidWaitEntry { deadline: d, unknown_until: None },
+                    );
+                    d
+                }
+            } else {
+                if waits.len() >= UID_WAITS_CAP {
+                    waits.retain(|_, e| {
+                        e.deadline > now || e.unknown_until.is_some_and(|u| u > now)
+                    });
+                }
+                let d = now + budget;
+                waits.insert(key.clone(), UidWaitEntry { deadline: d, unknown_until: None });
+                d
+            }
+        };
+        self.note_uid_pending(flow);
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            tokio::time::sleep(UID_WAIT_STEP.min(left)).await;
+            if let Some(uid) =
+                self.peek_uid(proto, client_ip, client_port, server_ip, server_port)
+            {
+                if let Ok(mut waits) = self.uid_waits.lock() {
+                    waits.remove(&key);
+                }
                 return Some(uid);
             }
         }
+        // 超时：同一会话内给这条流 3 秒负缓存，后续包按未知直接放行判定，
+        // 既不猜 UID 0，也不会让每个包都再停住主循环。
+        if let Ok(mut waits) = self.uid_waits.lock() {
+            waits.insert(
+                key,
+                UidWaitEntry { deadline, unknown_until: Some(Instant::now() + UID_UNKNOWN_TTL) },
+            );
+        }
         None
+    }
+
+    /// UDP 批量入口：把本批所有未知归属的流一次性登记并**并发**等待，
+    /// 整批只承受一个预算，而不是每条新流各等一次。
+    /// 结束后已解析的直接命中，未解析的统一写 3 秒负缓存，后续逐包查询不再停顿。
+    pub async fn prime_uid_waits(&self, flows: &[UidPendingFlow]) {
+        if flows.is_empty() || !self.uid_needed() {
+            return;
+        }
+        let now = Instant::now();
+        let deadline = now + UID_WAIT_UDP;
+        let mut pending: Vec<UidPendingFlow> = Vec::new();
+        {
+            let mut waits = self.uid_waits.lock().unwrap_or_else(|p| p.into_inner());
+            if waits.len() >= UID_WAITS_CAP {
+                waits.retain(|_, e| {
+                    e.deadline > now || e.unknown_until.is_some_and(|u| u > now)
+                });
+            }
+            for flow in flows {
+                if self
+                    .peek_uid(
+                        flow.proto,
+                        flow.client_ip,
+                        flow.client_port,
+                        flow.server_ip,
+                        flow.server_port,
+                    )
+                    .is_some()
+                {
+                    continue;
+                }
+                let key = uid_flow_key(flow);
+                if waits
+                    .get(&key)
+                    .is_some_and(|e| e.unknown_until.is_some_and(|u| u > now))
+                {
+                    continue;
+                }
+                waits.insert(
+                    key,
+                    UidWaitEntry { deadline, unknown_until: None },
+                );
+                pending.push(flow.clone());
+            }
+        }
+        if pending.is_empty() {
+            return;
+        }
+        for flow in &pending {
+            self.note_uid_pending(flow.clone());
+        }
+        loop {
+            let all_known = pending.iter().all(|flow| {
+                self.peek_uid(
+                    flow.proto,
+                    flow.client_ip,
+                    flow.client_port,
+                    flow.server_ip,
+                    flow.server_port,
+                )
+                .is_some()
+            });
+            if all_known {
+                break;
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            tokio::time::sleep(UID_WAIT_STEP.min(left)).await;
+        }
+        let mut waits = self.uid_waits.lock().unwrap_or_else(|p| p.into_inner());
+        for flow in &pending {
+            let key = uid_flow_key(flow);
+            let known = self
+                .peek_uid(
+                    flow.proto,
+                    flow.client_ip,
+                    flow.client_port,
+                    flow.server_ip,
+                    flow.server_port,
+                )
+                .is_some();
+            if known {
+                waits.remove(&key);
+            } else {
+                waits.insert(
+                    key,
+                    UidWaitEntry {
+                        deadline,
+                        unknown_until: Some(Instant::now() + UID_UNKNOWN_TTL),
+                    },
+                );
+            }
+        }
+    }
+
+    /// 同步预览归属，不触发等待。UDP 批量处理用它把「已识别」的包排到前面，
+    /// 未知流的等待就不会把同批已识别流量堵在队首。
+    pub fn peek_uid(
+        &self,
+        proto: crate::uidmap::UidProto,
+        client_ip: IpAddr,
+        client_port: u16,
+        server_ip: IpAddr,
+        server_port: u16,
+    ) -> Option<u32> {
+        self.uid_map
+            .read()
+            .ok()
+            .and_then(|m| m.lookup_flow(proto, client_ip, client_port, server_ip, server_port))
     }
 
     /// 记录一条「查不到归属」的新连接。无 root 的设备由壳层拿这份清单
@@ -2626,10 +2805,11 @@ pub async fn run(fd: RawFd, ctx: Arc<Ctx>) -> io::Result<()> {
             Duration::from_millis(1)
         } else if idle {
             // 无任何连接时的兜底：新报文/新事件都由 readable 立即唤醒，这里只防漏唤醒。
-            // 250ms → 1s，后台息屏时少 3/4 的空轮（每轮都要读 TUN + poll）。
+            // 1s → 3s：息屏后台少 2/3 的空轮（每轮都要读 TUN + poll），
+            // 有嗅探/接入截止时间时仍按截止时间醒。
             match app_deadline {
                 Some(d) => Duration::from_millis(d.as_millis().clamp(1, 1000) as u64),
-                None => Duration::from_millis(1000),
+                None => Duration::from_millis(3000),
             }
         } else {
             // 空闲长连接不再每 20ms 空转：按 smoltcp 给出的最近截止时间醒，
@@ -3903,6 +4083,50 @@ pub async fn run(fd: RawFd, ctx: Arc<Ctx>) -> io::Result<()> {
                     }
                 }
             }
+            // 先把本批所有未知归属的流一次性并发等待：整批只承受一个 200ms 预算，
+            // 多条新流不会按顺序各等一次；已识别的包随后排到队首优先处理。
+            if ctx.uid_needed() {
+                let mut flows: Vec<UidPendingFlow> = Vec::new();
+                for (dst, client, _) in &incoming {
+                    let flow = UidPendingFlow {
+                        proto: crate::uidmap::UidProto::Udp,
+                        client_ip: IpAddr::from(client.addr),
+                        client_port: client.port,
+                        server_ip: IpAddr::from(dst.addr),
+                        server_port: dst.port,
+                    };
+                    if ctx
+                        .peek_uid(
+                            flow.proto,
+                            flow.client_ip,
+                            flow.client_port,
+                            flow.server_ip,
+                            flow.server_port,
+                        )
+                        .is_none()
+                        && !flows.iter().any(|f| f.same(&flow))
+                    {
+                        flows.push(flow);
+                    }
+                }
+                ctx.prime_uid_waits(&flows).await;
+            }
+            incoming.sort_by_key(|(dst, client, _)| {
+                if ctx
+                    .peek_uid(
+                        crate::uidmap::UidProto::Udp,
+                        IpAddr::from(client.addr),
+                        client.port,
+                        IpAddr::from(dst.addr),
+                        dst.port,
+                    )
+                    .is_some()
+                {
+                    0u8
+                } else {
+                    1u8
+                }
+            });
             for (dst, client, data) in incoming {
                 if let Some(target) = udp_dsts.get_mut(&(dst.addr, dst.port)) {
                     target.last = Instant::now();

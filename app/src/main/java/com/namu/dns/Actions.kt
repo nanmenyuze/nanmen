@@ -597,6 +597,13 @@ object Actions {
             warnings += "GEOIP：$badGeo 条值非法（应为两位国家码或 AS+数字），不会命中"
         }
 
+        // 筛选后一个都不剩时绝不能提交：nodesRetainedOnRefresh 会先删掉该来源旧节点，
+        // 随后没有新节点落库，等于用空结果覆盖上一份可用订阅。
+        if ((refresh || isUrl) && importedCount == 0) {
+            throw IllegalStateException(
+                "筛选后没有可用节点，已保留上一版配置；请检查来源的节点筛选规则",
+            )
+        }
         withContext(Dispatchers.Main) {
             settings.update { current ->
                 if (settings.activeConfigName() != profile) {
@@ -658,12 +665,14 @@ object Actions {
                     expectedSourceId == null || current.subscription.isBlank() || currentSourceId == source
                 )
                 val now = System.currentTimeMillis()
+                // 复制当前来源，只更新下载状态与计数：筛选/重命名字段若被重建为空值，
+                // 下一次自动刷新会把筛掉的节点带回来、重命名也会失效。
+                val prevSource = current.subscriptionSources.firstOrNull { it.id == source }
                 val sourceMeta = if (isUrl) {
-                    SubscriptionSource(
-                        id = source,
+                    (prevSource ?: SubscriptionSource(id = source, url = input)).copy(
                         url = input,
                         name = groupName,
-                        enabled = current.subscriptionSources.firstOrNull { it.id == source }?.enabled ?: true,
+                        enabled = prevSource?.enabled ?: true,
                         lastAttemptAt = now,
                         lastSuccessAt = now,
                         lastError = "",
@@ -1212,17 +1221,25 @@ object Actions {
         }
         withContext(Dispatchers.Main) {
             GlobalRuleStore.update(App.context) { st ->
-                st.copy(ruleSets = st.ruleSets.map { source ->
-                    // 同步期间用户可能把同一 URL 从「DNS 过滤」改成「分流」：用途以
-                    // 当前状态为准，不能拿同步开始时的快照把 routingOnly 写回旧值。
-                    results[source.id]?.takeIf { it.url == source.url }
-                        ?.copy(
-                            enabled = source.enabled,
-                            origin = source.origin,
-                            order = source.order,
-                            routingOnly = source.routingOnly,
-                        ) ?: source
-                })
+                // 按 id 合并，而不是 id+URL 双匹配：远端配置换规则 URL 时 id 不变，
+                // 只更新已存在条目的 URL 与内容，文件才会进入内核加载列表。
+                // results 只来自本次选中的来源，不会复活用户刚删除/停用的条目。
+                val known = st.ruleSets.mapTo(HashSet()) { it.id }
+                val merged = st.ruleSets.map { source ->
+                    val r = results[source.id] ?: return@map source
+                    r.copy(
+                        enabled = source.enabled,
+                        origin = source.origin,
+                        order = source.order,
+                        routingOnly = source.routingOnly,
+                    )
+                }
+                // 远端配置新登记的来源：先落盘校验成功（或有旧缓存）才注册，
+                // 否则内核会去加载一个不存在的文件。
+                val additions = results.values.filter {
+                    it.id !in known && (it.error.isBlank() || it.cacheBytes > 0L)
+                }
+                st.copy(ruleSets = merged + additions)
             }
             // 分流页（P2）读 cfg.ruleSources：同步结果元数据一并回写，避免页面停留在导入期旧值。
             settings.update { cur ->
@@ -1379,6 +1396,18 @@ object Actions {
     }
 
     private data class RuleSetFetchResult(val updated: Int = 0, val errors: List<String> = emptyList())
+
+    /** 模块依赖文件（规则集 + 脚本缓存）的内容指纹，用于判断 304 后依赖是否真的变化。 */
+    private fun dependencyFingerprint(parsed: ParsedModule): String {
+        val md = java.security.MessageDigest.getInstance("SHA-256")
+        fun feed(label: String, file: File) {
+            md.update(label.toByteArray())
+            if (file.exists() && file.length() > 0L) md.update(file.readBytes()) else md.update(byteArrayOf(0))
+        }
+        parsed.ruleSets.forEach { feed("rs:${it.url}", ConfigStore.ruleSetFile(App.context, it.url)) }
+        parsed.scripts.forEach { feed("sc:${it.scriptPath}", ConfigStore.scriptCacheFile(App.context, it.scriptPath)) }
+        return md.digest().joinToString("") { "%02x".format(it) }
+    }
 
     /**
      * 拉取模块引用的远程规则集并原子替换缓存。
@@ -1695,6 +1724,8 @@ object Actions {
         var updated = 0
         val errors = mutableListOf<String>()
         val results = mutableMapOf<String, ModuleSource>()
+        // 正文或依赖实际变化的模块；304 且依赖没变时不应重建/热重载。
+        val contentChanged = mutableSetOf<String>()
         // 200 正文已替换的模块：聚合失败时连同模块文件一起回滚，避免状态是旧的、
         // 下次启动却从磁盘读到新正文的半套结果。
         val replacedFiles = mutableMapOf<String, File?>()
@@ -1766,10 +1797,16 @@ object Actions {
                     // 规则集按各自 URL 刷新；脚本也必须按各自 script-path 刷新，
                     // 否则「只改了脚本」的模块永远拉不到新正文（脚本缓存一直是旧的）。
                     val parsedBase = ModuleParser.parse(file.readText())
+                    val before = dependencyFingerprint(parsedBase)
                     val parsed = hydrateScripts(parsedBase, refresh = true)
                     val sets = fetchRuleSets(parsed, src.name)
+                    val changed = dependencyFingerprint(parsed) != before
                     errors.addAll(sets.errors)
                     errors.addAll(parsed.scriptIssues)
+                    if (changed) {
+                        contentChanged.add(src.id)
+                        updated++
+                    }
                     results[src.id] = src.copy(
                         lastAttemptAt = now,
                         error = sets.errors.firstOrNull().orEmpty(),
@@ -1779,7 +1816,6 @@ object Actions {
                         etag = fetched.headers["etag"] ?: src.etag,
                         lastModified = fetched.headers["last-modified"] ?: src.lastModified,
                     )
-                    updated++
                     return@forEach
                 }
                 ModuleFetchPolicy.contentTypeError(fetched.headers["content-type"])
@@ -1797,6 +1833,7 @@ object Actions {
                     replacedFiles[src.id] = null
                 }
                 saveModuleFile(src.id, text)
+                contentChanged.add(src.id)
                 val sets = fetchRuleSets(parsed, src.name)
                 errors.addAll(sets.errors)
                 results[src.id] = src.copy(
@@ -1836,11 +1873,12 @@ object Actions {
         }
         withContext(Dispatchers.Main) {
             // 只合并同步字段，不在写回时复活用户刚关闭的模块。
-            val rulesBefore = GlobalRuleStore.state
-            GlobalRuleStore.update(App.context) { st ->
-                st.copy(modules = mergeModuleSyncResults(st.modules, results))
-            }
-            if (!rebuildModulesOrRestore(rulesBefore, null, "模块规则写入失败，本次同步未生效")) {
+            if (contentChanged.isNotEmpty()) {
+                val rulesBefore = GlobalRuleStore.state
+                GlobalRuleStore.update(App.context) { st ->
+                    st.copy(modules = mergeModuleSyncResults(st.modules, results))
+                }
+                if (!rebuildModulesOrRestore(rulesBefore, null, "模块规则写入失败，本次同步未生效")) {
                 replacedFiles.forEach { (id, bak) ->
                     val target = ConfigStore.moduleFile(App.context, id)
                     runCatching {
@@ -1848,11 +1886,17 @@ object Actions {
                         else target.delete()
                     }
                 }
-                errors.add("模块规则写入失败，本次同步未生效")
-                updated = 0
+                    errors.add("模块规则写入失败，本次同步未生效")
+                    updated = 0
+                }
+            } else {
+                // 内容没变也要合并同步元数据（etag/时间），但不重建聚合。
+                GlobalRuleStore.update(App.context) { st ->
+                    st.copy(modules = mergeModuleSyncResults(st.modules, results))
+                }
             }
         }
-        if (updated > 0 && runtime.current().connected) {
+        if (contentChanged.isNotEmpty() && runtime.current().connected) {
             withContext(Dispatchers.Main) { ApplyCoordinator.requestApply(App.context, "配置变更") }
         }
         return ModuleSyncResult(updated, errors)
@@ -2060,30 +2104,39 @@ object Actions {
             App.container.config.activeName() to settings.current()
         }
         if (!cfg.autoUpdateRules) return@withContext false
+        val failures = mutableListOf<String>()
+        var updated = false
+        val now = System.currentTimeMillis()
+        // 远端配置到期才拉；没到期不能挡住下面独立规则集的到期判断。
         if (cfg.remoteConfigUrl.isNotBlank()) {
-            val age = System.currentTimeMillis() - cfg.remoteConfigUpdatedAt
-            if (cfg.remoteConfigUpdatedAt > 0 && age < cfg.remoteConfigInterval) return@withContext false
-            return@withContext try {
-                importRemoteConfig(cfg.remoteConfigUrl, profileName)
-                true
-            } catch (_: Exception) {
-                false
+            val age = now - cfg.remoteConfigUpdatedAt
+            val due = cfg.remoteConfigUpdatedAt <= 0L || age >= cfg.remoteConfigInterval
+            if (due) {
+                try {
+                    importRemoteConfig(cfg.remoteConfigUrl, profileName)
+                    updated = true
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    failures.add("远端配置：${e.message ?: "拉取失败"}")
+                }
             }
         }
-        val globalSets = GlobalRuleStore.state.ruleSets
-        if (globalSets.isNotEmpty()) {
-            val now = System.currentTimeMillis()
-            val due = globalSets.filter { it.enabled && now - it.lastAttemptAt >= 12L * 60 * 60 * 1000 }
-            if (due.isEmpty()) return@withContext false
-            return@withContext try {
-                syncRuleSources(due, profileName).updated > 0
-            } catch (e: kotlinx.coroutines.CancellationException) {
-                throw e
-            } catch (_: Exception) {
-                false
-            }
+        // 独立规则集按各自 lastAttemptAt 判断：即使保留远端配置 URL，也要继续更新。
+        val dueSets = GlobalRuleStore.state.ruleSets.filter {
+            it.enabled && now - it.lastAttemptAt >= 12L * 60 * 60 * 1000
         }
-        false
+        if (dueSets.isNotEmpty()) {
+            val sync = syncRuleSources(dueSets, profileName)
+            if (sync.updated > 0) updated = true
+            failures.addAll(sync.errors)
+        }
+        // 临时失败交给 WorkManager 退避重试；成功的来源 lastAttemptAt 已刷新，
+        // 重试时只会再碰失败的条目。
+        if (failures.isNotEmpty()) {
+            throw IllegalStateException(failures.first().take(300))
+        }
+        updated
     }
 
     suspend fun updateCnIp(url: String): Int = withContext(Dispatchers.IO) {
