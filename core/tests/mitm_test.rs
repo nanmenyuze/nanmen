@@ -139,6 +139,26 @@ async fn spawn_origin() -> (u16, Arc<rcgen::KeyPair>) {
                         continue;
                     }
 
+                    if req.path == "/etag" {
+                        let inm = http1::get_header(&req.headers, "if-none-match").is_some();
+                        let headers: http1::Headers = vec![
+                            ("ETag".into(), "\"v1\"".into()),
+                            ("Content-Type".into(), "text/plain".into()),
+                            ("Content-Length".into(), if inm { "0".into() } else { "5".into() }),
+                            ("Connection".into(), "close".into()),
+                        ];
+                        let body: &[u8] = if inm { b"" } else { b"hello" };
+                        let resp = http1::serialize_response(
+                            if inm { 304 } else { 200 },
+                            if inm { "Not Modified" } else { "OK" },
+                            &headers,
+                            body,
+                        );
+                        let _ = io.stream.write_all(&resp).await;
+                        let _ = io.stream.flush().await;
+                        break;
+                    }
+
                     if req.path == "/chunked-trailer" {
                         let head = b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nTransfer-Encoding: chunked\r\nTrailer: X-Checksum, Content-Digest\r\nConnection: close\r\n\r\n";
                         io.stream.write_all(head).await.unwrap();
@@ -426,6 +446,40 @@ async fn spawn_h2_origin_with_body(
                                 return;
                             };
                             let _ = send.send_data(bytes::Bytes::from(got), true);
+                        });
+                        continue;
+                    }
+                    // /bin：二进制响应，用于验证二进制直通分支的 $done() 中止。
+                    if path == "/bin" {
+                        tokio::spawn(async move {
+                            let response = http::Response::builder()
+                                .status(200)
+                                .header("content-type", "application/octet-stream")
+                                .header("content-length", "5")
+                                .body(())
+                                .unwrap();
+                            let Ok(mut send) = respond.send_response(response, false) else {
+                                return;
+                            };
+                            let _ = send.send_data(bytes::Bytes::from_static(b"hello"), true);
+                        });
+                        continue;
+                    }
+                    // /grpc-slow-204：先发一段正文再拖 2s；脚本改 204 后必须立即
+                    // 结束下游流，不能等源站把剩余正文推完。
+                    if path == "/grpc-slow-204" {
+                        tokio::spawn(async move {
+                            let response = http::Response::builder()
+                                .status(200)
+                                .header("content-type", "application/octet-stream")
+                                .body(())
+                                .unwrap();
+                            let Ok(mut send) = respond.send_response(response, false) else {
+                                return;
+                            };
+                            let _ = send.send_data(bytes::Bytes::from_static(b"partial"), false);
+                            tokio::time::sleep(std::time::Duration::from_millis(2000)).await;
+                            let _ = send.send_data(bytes::Bytes::new(), true);
                         });
                         continue;
                     }
@@ -5493,4 +5547,791 @@ async fn grpc_stream_rewrite_drops_stale_digest_trailer() {
     assert_eq!(trailers.get("grpc-status").unwrap(), "0");
     assert_eq!(trailers.get("x-keep").unwrap(), "1");
     let _ = std::fs::remove_file(&ca);
+}
+
+#[tokio::test]
+async fn h1_header_replacement_restores_content_length_and_keepalive() {
+    let ca = tmp_ca("h1_header_replace_framing.pem");
+    let (port, _) = spawn_origin().await;
+    let cfg = MitmConfig {
+        scripts: vec![ScriptRuleConf {
+            name: "replace headers only".into(),
+            phase: "response".into(),
+            pattern: r"/plain$".into(),
+            requires_body: true,
+            source: "$done({headers:{'x-only':'1'}, body:$response.body});".into(),
+            ..Default::default()
+        }],
+        ..rule_context_config(&ca, "api.test.local")
+    };
+    let h1 = start_h1_mitm(&ca, port, cfg).await;
+    let mut io = Buffered::new(h1);
+    tokio::time::timeout(std::time::Duration::from_secs(6), async {
+        for round in 0..2 {
+            io.stream
+                .write_all(b"GET /plain HTTP/1.1\r\nHost: api.test.local\r\n\r\n")
+                .await
+                .unwrap();
+            io.stream.flush().await.unwrap();
+            let head = http1::read_response_head(&mut io).await.unwrap();
+            assert_eq!(head.status, 200);
+            assert_eq!(
+                http1::get_header(&head.headers, "content-length"),
+                Some("5"),
+                "只改头时必须按实际正文恢复 Content-Length，第 {round} 次"
+            );
+            assert_eq!(io.read_n(5).await.unwrap(), b"hello");
+        }
+    })
+    .await
+    .expect("客户端不能因为丢了长度一直等正文");
+    let _ = std::fs::remove_file(&ca);
+}
+
+#[tokio::test]
+async fn h2_grpc_streaming_survives_header_only_loon_rule() {
+    let ca_path = tmp_ca("e2e_h2_grpc_stream_header_rule.pem");
+    let (origin_port, _origin_key, _origin_accepts) = spawn_h2_origin().await;
+    let cfg = MitmConfig {
+        enabled: true,
+        ca_file: ca_path.clone(),
+        hostnames: vec!["grpc.test.local".into()],
+        rules: vec![rule(r"^https://grpc\.test\.local/grpc-stream", "body", "ad", "x")],
+        loon_rewrites: vec![
+            r"^https://grpc\.test\.local/grpc-stream response-header-add X-Loon-Stream yes"
+                .to_string(),
+        ],
+        upstream_insecure: true,
+        body_limit: 4096,
+        ..Default::default()
+    };
+    let (_, _, tls) = start_h2_mitm(&ca_path, origin_port, cfg).await;
+    let (mut send, conn) = h2::client::handshake(tls).await.unwrap();
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    let req = http::Request::builder()
+        .method("GET")
+        .uri("https://grpc.test.local/grpc-stream")
+        .body(())
+        .unwrap();
+    let (resp_fut, _req_body) = send.send_request(req, true).unwrap();
+    let resp = tokio::time::timeout(std::time::Duration::from_secs(5), resp_fut)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(resp.headers().get("x-loon-stream").unwrap(), "yes");
+    let mut body = resp.into_body();
+    let first = tokio::time::timeout(std::time::Duration::from_millis(400), body.data())
+        .await
+        .expect("只加头的 Loon 规则不能把 gRPC 单向流拖成整包缓冲")
+        .unwrap()
+        .unwrap();
+    assert!(first.windows(5).any(|w| w == b"top x"));
+    let _ = body.flow_control().release_capacity(first.len());
+    let mut rest = Vec::new();
+    while let Some(chunk) = body.data().await {
+        let chunk = chunk.unwrap();
+        let len = chunk.len();
+        rest.extend_from_slice(&chunk);
+        let _ = body.flow_control().release_capacity(len);
+    }
+    assert!(rest.windows(6).any(|w| w == b"tail x"));
+    let _ = std::fs::remove_file(&ca_path);
+}
+
+#[tokio::test]
+async fn h2_script_204_returns_without_waiting_for_origin_end() {
+    let ca_path = tmp_ca("e2e_h2_204_early.pem");
+    let (origin_port, _origin_key, _origin_accepts) = spawn_h2_origin().await;
+    let cfg = MitmConfig {
+        enabled: true,
+        ca_file: ca_path.clone(),
+        hostnames: vec!["grpc.test.local".into()],
+        scripts: vec![ScriptRuleConf {
+            name: "204 headers".into(),
+            phase: "response".into(),
+            pattern: r"/grpc-slow-204$".into(),
+            source: "$done({status:204});".into(),
+            ..Default::default()
+        }],
+        upstream_insecure: true,
+        ..Default::default()
+    };
+    let (_, _, tls) = start_h2_mitm(&ca_path, origin_port, cfg).await;
+    let (mut send, conn) = h2::client::handshake(tls).await.unwrap();
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    let req = http::Request::get("https://grpc.test.local/grpc-slow-204")
+        .body(())
+        .unwrap();
+    let started = std::time::Instant::now();
+    let (resp_fut, _req_body) = send.send_request(req, true).unwrap();
+    let resp = tokio::time::timeout(std::time::Duration::from_secs(1), resp_fut)
+        .await
+        .expect("脚本改 204 后必须立即返回，不能等源站把长流推完")
+        .unwrap();
+    assert_eq!(resp.status(), 204);
+    assert!(started.elapsed() < std::time::Duration::from_millis(700));
+    let _ = std::fs::remove_file(&ca_path);
+}
+
+#[tokio::test]
+async fn h1_binary_passthrough_honors_done_abort() {
+    let ca = tmp_ca("h1_bin_abort.pem");
+    let (port, _) = spawn_origin().await;
+    let cfg = MitmConfig {
+        scripts: vec![ScriptRuleConf {
+            name: "abort binary".into(),
+            phase: "response".into(),
+            pattern: r"/bin204$".into(),
+            source: "$done();".into(),
+            ..Default::default()
+        }],
+        ..rule_context_config(&ca, "api.test.local")
+    };
+    let h1 = start_h1_mitm(&ca, port, cfg).await;
+    let mut io = Buffered::new(h1);
+    io.stream
+        .write_all(b"GET /bin204 HTTP/1.1\r\nHost: api.test.local\r\n\r\n")
+        .await
+        .unwrap();
+    io.stream.flush().await.unwrap();
+    let read = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        http1::read_response_head(&mut io),
+    )
+    .await
+    .expect("$done() 中止必须立即断开，不能把二进制正文原样发完");
+    assert!(read.is_err(), "中止后不应收到正常响应头");
+    let _ = std::fs::remove_file(&ca);
+}
+
+#[tokio::test]
+async fn h2_binary_passthrough_honors_done_abort() {
+    let ca_path = tmp_ca("h2_bin_abort.pem");
+    let (origin_port, _origin_key, _origin_accepts) = spawn_h2_origin().await;
+    let cfg = MitmConfig {
+        enabled: true,
+        ca_file: ca_path.clone(),
+        hostnames: vec!["grpc.test.local".into()],
+        scripts: vec![ScriptRuleConf {
+            name: "abort binary".into(),
+            phase: "response".into(),
+            pattern: r"/bin$".into(),
+            source: "$done();".into(),
+            ..Default::default()
+        }],
+        upstream_insecure: true,
+        ..Default::default()
+    };
+    let (_, _, tls) = start_h2_mitm(&ca_path, origin_port, cfg).await;
+    let (mut send, conn) = h2::client::handshake(tls).await.unwrap();
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    let req = http::Request::get("https://grpc.test.local/bin")
+        .body(())
+        .unwrap();
+    let (resp_fut, _req_body) = send.send_request(req, true).unwrap();
+    let outcome = tokio::time::timeout(std::time::Duration::from_secs(2), resp_fut).await;
+    match outcome {
+        Ok(Err(_)) => {}
+        Ok(Ok(resp)) => {
+            let mut body = resp.into_body();
+            let next = tokio::time::timeout(std::time::Duration::from_secs(1), body.data()).await;
+            assert!(
+                matches!(next, Ok(None) | Ok(Some(Err(_))) | Err(_)),
+                "$done() 中止后不能继续下发二进制正文"
+            );
+        }
+        Err(_) => panic!("$done() 中止必须重置流，不能挂住"),
+    }
+    let _ = std::fs::remove_file(&ca_path);
+}
+
+#[tokio::test]
+async fn compression_fallback_still_runs_header_only_script_on_h1() {
+    let ca = tmp_ca("h1_encoding_skip_header_script.pem");
+    let (port, _) = spawn_origin().await;
+    let cfg = MitmConfig {
+        rules: vec![rule(
+            r"^https://api\.test\.local/gz$",
+            "body",
+            "not-present",
+            "x",
+        )],
+        scripts: vec![ScriptRuleConf {
+            name: "header only".into(),
+            phase: "response".into(),
+            pattern: r"/gz$".into(),
+            source: "const h={}; for (const k in $response.headers) h[k]=$response.headers[k]; h['x-header-script']='1'; $done({headers:h});".into(),
+            ..Default::default()
+        }],
+        ..rule_context_config(&ca, "api.test.local")
+    };
+    let mut h1 = start_h1_mitm(&ca, port, cfg).await;
+    let (status, body, headers) = client_request_headers(
+        &mut h1,
+        "GET",
+        "/gz",
+        &[("accept-encoding", "br, identity;q=0")],
+        None,
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(
+        headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("x-header-script"))
+            .map(|(_, v)| v.as_str()),
+        Some("1"),
+        "压缩协商回退只该跳过正文脚本，头脚本必须继续执行"
+    );
+    assert_eq!(
+        headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("content-encoding"))
+            .map(|(_, v)| v.as_str()),
+        Some("gzip")
+    );
+    assert_eq!(body, http1::gzip_encode(br#"{"list":[1],"ad_items":[7],"tail":2}"#).unwrap());
+    let _ = std::fs::remove_file(&ca);
+}
+
+#[tokio::test]
+async fn h2_encoding_skip_still_runs_header_only_script() {
+    let ca_path = tmp_ca("h2_encoding_skip_header_script.pem");
+    let (origin_port, _origin_key, _origin_accepts) = spawn_h2_origin().await;
+    let cfg = MitmConfig {
+        enabled: true,
+        ca_file: ca_path.clone(),
+        hostnames: vec!["grpc.test.local".into()],
+        rules: vec![rule(
+            r"^https://grpc\.test\.local/gz$",
+            "body",
+            "not-present",
+            "x",
+        )],
+        scripts: vec![ScriptRuleConf {
+            name: "header only".into(),
+            phase: "response".into(),
+            pattern: r"/gz$".into(),
+            source: "const h={}; for (const k in $response.headers) h[k]=$response.headers[k]; h['x-header-script']='1'; $done({headers:h});".into(),
+            ..Default::default()
+        }],
+        upstream_insecure: true,
+        ..Default::default()
+    };
+    let (_, _, tls) = start_h2_mitm(&ca_path, origin_port, cfg).await;
+    let (mut send, conn) = h2::client::handshake(tls).await.unwrap();
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    let req = http::Request::get("https://grpc.test.local/gz")
+        .header("accept-encoding", "br, identity;q=0")
+        .body(())
+        .unwrap();
+    let (resp_fut, _req_body) = send.send_request(req, true).unwrap();
+    let resp = resp_fut.await.unwrap();
+    assert_eq!(resp.headers().get("x-header-script").unwrap(), "1");
+    assert_eq!(resp.headers().get("content-encoding").unwrap(), "gzip");
+    let body = collect_h2_payload(resp.into_body()).await;
+    assert_eq!(
+        body,
+        http1::gzip_encode(br#"{"list":[1],"ad_items":[7],"tail":2}"#).unwrap()
+    );
+    let _ = std::fs::remove_file(&ca_path);
+}
+
+#[tokio::test]
+async fn h1_missing_mock_file_keeps_gzip_upload_bytes() {
+    let ca = tmp_ca("h1_missing_mock_gzip.pem");
+    let (port, _) = spawn_origin().await;
+    let cfg = MitmConfig {
+        loon_rewrites: vec![format!(
+            r"^https://api\.test\.local/echo mock-request-body data-type=text data-path={}",
+            "/nonexistent/nanmen-mock-body.txt"
+        )],
+        ..rule_context_config(&ca, "api.test.local")
+    };
+    let mut h1 = start_h1_mitm(&ca, port, cfg).await;
+    let plain = b"hello hello hello hello";
+    let gz = http1::gzip_encode(plain).unwrap();
+    let (status, body, _headers) = client_request_headers(
+        &mut h1,
+        "POST",
+        "/echo",
+        &[
+            ("content-type", "application/json"),
+            ("content-encoding", "gzip"),
+        ],
+        Some(&gz),
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(
+        body, gz,
+        "替换文件缺失时必须保留原始压缩上传，不能把定长 gzip 正文清空"
+    );
+    let _ = std::fs::remove_file(&ca);
+}
+
+#[tokio::test]
+async fn h1_get_to_head_rebuilds_empty_downstream_body() {
+    let ca = tmp_ca("h1_get_head.pem");
+    let (port, _) = spawn_origin().await;
+    let cfg = MitmConfig {
+        scripts: vec![ScriptRuleConf {
+            name: "get to head".into(),
+            phase: "request".into(),
+            pattern: r"/plain$".into(),
+            source: "$done({method:'HEAD'});".into(),
+            ..Default::default()
+        }],
+        ..rule_context_config(&ca, "api.test.local")
+    };
+    let mut h1 = start_h1_mitm(&ca, port, cfg).await;
+    let (status, body, headers) =
+        tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            client_request_headers(&mut h1, "GET", "/plain", &[], None),
+        )
+        .await
+        .expect("GET 改 HEAD 后不能等一个不会来的正文");
+    assert_eq!(status, 200);
+    assert!(body.is_empty());
+    assert_eq!(
+        headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("content-length"))
+            .map(|(_, v)| v.as_str()),
+        Some("0")
+    );
+    let _ = std::fs::remove_file(&ca);
+}
+
+#[tokio::test]
+async fn h2_get_to_head_rebuilds_empty_downstream_body() {
+    let ca_path = tmp_ca("h2_get_head.pem");
+    let (origin_port, _origin_key, _origin_accepts) = spawn_h2_origin().await;
+    let cfg = MitmConfig {
+        enabled: true,
+        ca_file: ca_path.clone(),
+        hostnames: vec!["grpc.test.local".into()],
+        scripts: vec![ScriptRuleConf {
+            name: "get to head".into(),
+            phase: "request".into(),
+            pattern: r"/plain$".into(),
+            source: "$done({method:'HEAD'});".into(),
+            ..Default::default()
+        }],
+        upstream_insecure: true,
+        ..Default::default()
+    };
+    let (_, _, tls) = start_h2_mitm(&ca_path, origin_port, cfg).await;
+    let (mut send, conn) = h2::client::handshake(tls).await.unwrap();
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    let req = http::Request::get("https://grpc.test.local/plain")
+        .body(())
+        .unwrap();
+    let (resp_fut, _req_body) = send.send_request(req, true).unwrap();
+    let resp = tokio::time::timeout(std::time::Duration::from_secs(3), resp_fut)
+        .await
+        .expect("GET 改 HEAD 后 h2 不能报 PROTOCOL_ERROR 或挂住")
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(resp.headers().get("content-length").unwrap(), "0");
+    let body = collect_h2_payload(resp.into_body()).await;
+    assert!(body.is_empty());
+    let _ = std::fs::remove_file(&ca_path);
+}
+
+#[tokio::test]
+async fn h1_rewritten_url_response_rule_sees_request_body() {
+    let ca = tmp_ca("h1_rewrite_body_rule.pem");
+    let (port, _) = spawn_origin().await;
+    let cfg = MitmConfig {
+        scripts: vec![ScriptRuleConf {
+            name: "rewrite url".into(),
+            phase: "request".into(),
+            pattern: r"/old$".into(),
+            source: "$done({url:'https://api.test.local/echo'});".into(),
+            ..Default::default()
+        }],
+        loon_rewrites: vec![
+            r#"response if ${url} ~= /^https:\/\/api\.test\.local\/echo$/ && ${request.body} ~= /hello/ then response.header.add("X-Body-Rule", "1")"#.to_string(),
+        ],
+        ..rule_context_config(&ca, "api.test.local")
+    };
+    let mut h1 = start_h1_mitm(&ca, port, cfg).await;
+    let (status, _body, headers) =
+        client_request_headers(&mut h1, "POST", "/old", &[], Some(b"hello")).await;
+    assert_eq!(status, 200);
+    assert!(
+        headers
+            .iter()
+            .any(|(k, v)| k.eq_ignore_ascii_case("x-body-rule") && v == "1"),
+        "改址后的目标响应规则必须能读到 $request.body: {headers:?}"
+    );
+    let _ = std::fs::remove_file(&ca);
+}
+
+#[tokio::test]
+async fn h2_rewritten_url_response_rule_sees_request_body() {
+    let ca_path = tmp_ca("h2_rewrite_body_rule.pem");
+    let (origin_port, _origin_key, _origin_accepts) = spawn_h2_origin().await;
+    let cfg = MitmConfig {
+        enabled: true,
+        ca_file: ca_path.clone(),
+        hostnames: vec!["grpc.test.local".into()],
+        scripts: vec![ScriptRuleConf {
+            name: "rewrite url".into(),
+            phase: "request".into(),
+            pattern: r"/old$".into(),
+            source: "$done({url:'https://grpc.test.local/echo'});".into(),
+            ..Default::default()
+        }],
+        loon_rewrites: vec![
+            r#"response if ${url} ~= /^https:\/\/grpc\.test\.local\/echo$/ && ${request.body} ~= /hello/ then response.header.add("X-Body-Rule", "1")"#.to_string(),
+        ],
+        upstream_insecure: true,
+        ..Default::default()
+    };
+    let (_, _, tls) = start_h2_mitm(&ca_path, origin_port, cfg).await;
+    let (mut send, conn) = h2::client::handshake(tls).await.unwrap();
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    let req = http::Request::post("https://grpc.test.local/old")
+        .body(())
+        .unwrap();
+    let (resp_fut, mut req_body) = send.send_request(req, false).unwrap();
+    req_body
+        .send_data(bytes::Bytes::from_static(b"hello"), true)
+        .unwrap();
+    let resp = resp_fut.await.unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(
+        resp.headers().get("x-body-rule").unwrap(),
+        "1",
+        "改址后的目标响应规则必须能读到 $request.body"
+    );
+    let _ = std::fs::remove_file(&ca_path);
+}
+
+#[tokio::test]
+async fn h1_request_script_done_empty_keeps_chunked_trailer() {
+    let ca = tmp_ca("h1_script_done_trailer.pem");
+    let (port, seen) = spawn_raw_h1_origin().await;
+    let cfg = MitmConfig {
+        scripts: vec![ScriptRuleConf {
+            name: "read but unchanged".into(),
+            phase: "request".into(),
+            pattern: r"/echo$".into(),
+            requires_body: true,
+            source: "$done({});".into(),
+            ..Default::default()
+        }],
+        ..rule_context_config(&ca, "api.test.local")
+    };
+    let mut tls = start_h1_mitm(&ca, port, cfg).await;
+    let raw = b"POST /echo HTTP/1.1\r\nHost: api.test.local\r\nTransfer-Encoding: chunked\r\nTrailer: X-Checksum\r\n\r\n5\r\nhello\r\n0\r\nX-Checksum: verified\r\n\r\n";
+    let (status, _) = h1_send_raw(&mut tls, raw).await;
+    assert_eq!(status, 200);
+    let got = seen.lock().unwrap().clone();
+    let text = String::from_utf8_lossy(&got);
+    assert!(
+        text.contains("X-Checksum: verified"),
+        "脚本只读正文、$done({{}}) 未改字节时必须保留原始分块尾字段，源站实际收到: {text}"
+    );
+    let _ = std::fs::remove_file(&ca);
+}
+
+#[tokio::test]
+async fn h2_response_rule_sees_mock_replaced_request_headers() {
+    let ca_path = tmp_ca("h2_final_req_headers.pem");
+    let (origin_port, _origin_key, _origin_accepts) = spawn_h2_origin().await;
+    let cfg = MitmConfig {
+        enabled: true,
+        ca_file: ca_path.clone(),
+        hostnames: vec!["grpc.test.local".into()],
+        loon_rewrites: vec![
+            r#"^https://grpc\.test\.local/echo-headers mock-request-body data-type=json data="{}""#.to_string(),
+            r#"response if ${url} ~= /^https:\/\/grpc\.test\.local\/echo-headers$/ && ${request.header['content-type']} == "application/json" then response.header.add("X-Final-Req", "1")"#.to_string(),
+        ],
+        upstream_insecure: true,
+        ..Default::default()
+    };
+    let (_, _, tls) = start_h2_mitm(&ca_path, origin_port, cfg).await;
+    let (mut send, conn) = h2::client::handshake(tls).await.unwrap();
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    let req = http::Request::post("https://grpc.test.local/echo-headers")
+        .header("content-type", "text/plain")
+        .body(())
+        .unwrap();
+    let (resp_fut, mut req_body) = send.send_request(req, false).unwrap();
+    req_body
+        .send_data(bytes::Bytes::from_static(b"original"), true)
+        .unwrap();
+    let resp = resp_fut.await.unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(
+        resp.headers().get("x-final-req").unwrap(),
+        "1",
+        "H2 响应规则必须看到替换后的请求头"
+    );
+    let body = collect_h2_payload(resp.into_body()).await;
+    let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(value["content-type"], "application/json");
+    assert_eq!(value["body"], "{}");
+    let _ = std::fs::remove_file(&ca_path);
+}
+
+#[tokio::test]
+async fn h1_multi_line_accept_encoding_is_merged_for_upstream() {
+    let ca = tmp_ca("h1_ae_merge.pem");
+    let (port, _) = spawn_origin().await;
+    let cfg = MitmConfig {
+        rules: vec![rule(
+            r"^https://api\.test\.local/echo-encoding$",
+            "body",
+            "not-present",
+            "x",
+        )],
+        ..rule_context_config(&ca, "api.test.local")
+    };
+    let mut h1 = start_h1_mitm(&ca, port, cfg).await;
+    let (status, body, _) = client_request_headers(
+        &mut h1,
+        "GET",
+        "/echo-encoding",
+        &[
+            ("accept-encoding", "br"),
+            ("accept-encoding", "gzip"),
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(
+        String::from_utf8_lossy(&body),
+        "gzip",
+        "两行 Accept-Encoding 必须先合并再协商，不能被第一行 br 带偏"
+    );
+    let _ = std::fs::remove_file(&ca);
+}
+
+#[tokio::test]
+async fn h2_multi_line_accept_encoding_is_merged_for_upstream() {
+    let ca_path = tmp_ca("h2_ae_merge.pem");
+    let (origin_port, _origin_key, _origin_accepts) = spawn_h2_origin().await;
+    let cfg = MitmConfig {
+        enabled: true,
+        ca_file: ca_path.clone(),
+        hostnames: vec!["grpc.test.local".into()],
+        rules: vec![rule(
+            r"^https://grpc\.test\.local/echo-encoding$",
+            "body",
+            "not-present",
+            "x",
+        )],
+        upstream_insecure: true,
+        ..Default::default()
+    };
+    let (_, _, tls) = start_h2_mitm(&ca_path, origin_port, cfg).await;
+    let (mut send, conn) = h2::client::handshake(tls).await.unwrap();
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    let req = http::Request::get("https://grpc.test.local/echo-encoding")
+        .header("accept-encoding", "br")
+        .header("accept-encoding", "gzip")
+        .body(())
+        .unwrap();
+    let (resp_fut, _req_body) = send.send_request(req, true).unwrap();
+    let resp = resp_fut.await.unwrap();
+    assert_eq!(resp.status(), 200);
+    let body = collect_h2_payload(resp.into_body()).await;
+    assert_eq!(
+        String::from_utf8_lossy(&body),
+        "gzip",
+        "H2 多行 Accept-Encoding 必须先合并再协商"
+    );
+    let _ = std::fs::remove_file(&ca_path);
+}
+
+#[tokio::test]
+async fn h1_plain_response_is_406_when_client_rejects_identity() {
+    let ca = tmp_ca("h1_identity_refusal.pem");
+    let (port, _) = spawn_origin().await;
+    let cfg = MitmConfig {
+        rules: vec![rule(
+            r"^https://api\.test\.local/plain$",
+            "body",
+            "not-present",
+            "x",
+        )],
+        ..rule_context_config(&ca, "api.test.local")
+    };
+    let mut h1 = start_h1_mitm(&ca, port, cfg).await;
+    let (status, body, _) = client_request_headers(
+        &mut h1,
+        "GET",
+        "/plain",
+        &[("accept-encoding", "gzip, identity;q=0")],
+        None,
+    )
+    .await;
+    assert_eq!(status, 406, "客户端拒绝 identity，明文 200 不能原样下发");
+    assert!(body.is_empty());
+    let _ = std::fs::remove_file(&ca);
+}
+
+#[tokio::test]
+async fn h2_plain_response_is_406_when_client_rejects_identity() {
+    let ca_path = tmp_ca("h2_identity_refusal.pem");
+    let (origin_port, _origin_key, _origin_accepts) = spawn_h2_origin().await;
+    let cfg = MitmConfig {
+        enabled: true,
+        ca_file: ca_path.clone(),
+        hostnames: vec!["grpc.test.local".into()],
+        rules: vec![rule(
+            r"^https://grpc\.test\.local/plain$",
+            "body",
+            "not-present",
+            "x",
+        )],
+        upstream_insecure: true,
+        ..Default::default()
+    };
+    let (_, _, tls) = start_h2_mitm(&ca_path, origin_port, cfg).await;
+    let (mut send, conn) = h2::client::handshake(tls).await.unwrap();
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    let req = http::Request::get("https://grpc.test.local/plain")
+        .header("accept-encoding", "gzip, identity;q=0")
+        .body(())
+        .unwrap();
+    let (resp_fut, _req_body) = send.send_request(req, true).unwrap();
+    let resp = resp_fut.await.unwrap();
+    assert_eq!(resp.status(), 406);
+    let _ = std::fs::remove_file(&ca_path);
+}
+
+#[tokio::test]
+async fn h1_body_condition_header_rule_bypasses_304() {
+    let ca = tmp_ca("h1_body_cond_304.pem");
+    let (port, _) = spawn_origin().await;
+    let cfg = MitmConfig {
+        loon_rewrites: vec![
+            r#"response if ${url} ~= /^https:\/\/api\.test\.local\/etag$/ && ${response.body} ~= /hello/ then response.header.add("X-Body-Cond", "1")"#.to_string(),
+        ],
+        ..rule_context_config(&ca, "api.test.local")
+    };
+    let mut h1 = start_h1_mitm(&ca, port, cfg).await;
+    let (status, body, headers) = client_request_headers(
+        &mut h1,
+        "GET",
+        "/etag",
+        &[("if-none-match", "\"v1\"")],
+        None,
+    )
+    .await;
+    assert_eq!(status, 200, "条件读正文的头规则必须绕开 304");
+    assert_eq!(body, b"hello");
+    assert!(headers
+        .iter()
+        .any(|(k, v)| k.eq_ignore_ascii_case("x-body-cond") && v == "1"));
+    let _ = std::fs::remove_file(&ca);
+}
+
+#[tokio::test]
+async fn h2_body_condition_header_rule_bypasses_304() {
+    let ca_path = tmp_ca("h2_body_cond_304.pem");
+    let (origin_port, _origin_key, _origin_accepts) = spawn_h2_origin().await;
+    let cfg = MitmConfig {
+        enabled: true,
+        ca_file: ca_path.clone(),
+        hostnames: vec!["grpc.test.local".into()],
+        loon_rewrites: vec![
+            r#"response if ${url} ~= /^https:\/\/grpc\.test\.local\/etag$/ && ${response.body} ~= /hello/ then response.header.add("X-Body-Cond", "1")"#.to_string(),
+        ],
+        upstream_insecure: true,
+        ..Default::default()
+    };
+    let (_, _, tls) = start_h2_mitm(&ca_path, origin_port, cfg).await;
+    let (mut send, conn) = h2::client::handshake(tls).await.unwrap();
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    let req = http::Request::get("https://grpc.test.local/etag")
+        .header("if-none-match", "\"v1\"")
+        .body(())
+        .unwrap();
+    let (resp_fut, _req_body) = send.send_request(req, true).unwrap();
+    let resp = resp_fut.await.unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(resp.headers().get("x-body-cond").unwrap(), "1");
+    assert_eq!(collect_h2_payload(resp.into_body()).await, b"hello");
+    let _ = std::fs::remove_file(&ca_path);
+}
+
+#[tokio::test]
+async fn h1_head_body_rule_keeps_cache_validation() {
+    let ca = tmp_ca("h1_head_304.pem");
+    let (port, _) = spawn_origin().await;
+    let cfg = MitmConfig {
+        loon_rewrites: vec![
+            r#"response if ${url} ~= /^https:\/\/api\.test\.local\/etag$/ then response.body.replace("hello", "x")"#.to_string(),
+        ],
+        ..rule_context_config(&ca, "api.test.local")
+    };
+    let mut h1 = start_h1_mitm(&ca, port, cfg).await;
+    let (status, _body, _) = client_request_headers(
+        &mut h1,
+        "HEAD",
+        "/etag",
+        &[("if-none-match", "\"v1\"")],
+        None,
+    )
+    .await;
+    assert_eq!(status, 304, "HEAD 执行不了正文规则时不能摘缓存校验");
+    let _ = std::fs::remove_file(&ca);
+}
+
+#[tokio::test]
+async fn h2_head_body_rule_keeps_cache_validation() {
+    let ca_path = tmp_ca("h2_head_304.pem");
+    let (origin_port, _origin_key, _origin_accepts) = spawn_h2_origin().await;
+    let cfg = MitmConfig {
+        enabled: true,
+        ca_file: ca_path.clone(),
+        hostnames: vec!["grpc.test.local".into()],
+        loon_rewrites: vec![
+            r#"response if ${url} ~= /^https:\/\/grpc\.test\.local\/etag$/ then response.body.replace("hello", "x")"#.to_string(),
+        ],
+        upstream_insecure: true,
+        ..Default::default()
+    };
+    let (_, _, tls) = start_h2_mitm(&ca_path, origin_port, cfg).await;
+    let (mut send, conn) = h2::client::handshake(tls).await.unwrap();
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    let req = http::Request::head("https://grpc.test.local/etag")
+        .header("if-none-match", "\"v1\"")
+        .body(())
+        .unwrap();
+    let (resp_fut, _req_body) = send.send_request(req, true).unwrap();
+    let resp = resp_fut.await.unwrap();
+    assert_eq!(resp.status(), 304);
+    let _ = std::fs::remove_file(&ca_path);
 }

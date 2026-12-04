@@ -1141,6 +1141,45 @@ async fn handle_stream(
         super::refresh_response_rules(&mut plan, &loon_all, &script_url);
         body_rules = super::surge_body_rules(&state.engine, &script_url);
     }
+    // 改址后目标 URL 的响应规则可能要读 $request.body：旧 URL 判定不需要
+    // 正文时这趟没有预读，必须在写上游前补一次有界预览（超时/超限仍按
+    // 流式上传继续，不因为读不完卡住双向流）。
+    let final_needs_body = plan.response_rules.iter().any(|(rule, _)| {
+        rule.cond
+            .as_ref()
+            .map(|c| c.needs_request_body())
+            .unwrap_or(false)
+    }) || state.engine.scripts.needs_request_body_for_response(
+        &script_url,
+        &rh.method,
+        &rh.headers,
+    );
+    if final_needs_body && !end && pre_body.is_none() {
+        let limit = state.engine.body_limit;
+        match read_h2_request_prefix_until(
+            &mut request_body,
+            limit,
+            H2_REQUEST_PREVIEW_WAIT,
+        )
+        .await
+        {
+            Ok((body, None, true)) => pre_body = Some(body),
+            Ok((body, None, false)) => {
+                if !body.is_empty() {
+                    prefetched_upload.push(Bytes::from(body));
+                }
+                body_preview_truncated = true;
+            }
+            Ok((body, Some(chunk), _)) => {
+                if !body.is_empty() {
+                    prefetched_upload.push(Bytes::from(body));
+                }
+                prefetched_upload.push(chunk);
+                body_preview_truncated = true;
+            }
+            Err(error) => return Err(error),
+        }
+    }
     // 空的缓冲正文已经读完，可在请求头上直接发送 END_STREAM。
     let wire_end = pre_body
         .as_ref()
@@ -1166,27 +1205,36 @@ async fn handle_stream(
                 .map(|value| (name.as_str().to_string(), value.to_string()))
         })
         .collect();
+    // 响应条件/脚本必须看到「最终发往源站」的请求头（含 mock 替换后的
+    // Content-Type/Length/Encoding），不能继续拿脚本改写前的旧快照。
+    rh.headers = final_request_headers.clone();
     // 已缓冲的请求正文要真实带给预判：脚本条件可能看 $request.body 决定是否改响应。
     // 未读到正文时第 5 参标记为「未知」，不能把「没读到」当成「确认空」。
     let cache_probe_body = pre_body.as_deref().unwrap_or(&[]);
     let cache_probe_known = pre_body.is_some() || rh.body == super::http1::BodyKind::None;
-    let mut has_body_rewrite = !body_rules.is_empty()
-        || plan.has_response_body_rules()
-        || state.engine.scripts.response_body_possible(
-            &script_url,
-            &rh.method,
-            &final_request_headers,
-            cache_probe_body,
-            cache_probe_known,
-        );
+    let method_takes_body = !rh.method.eq_ignore_ascii_case("HEAD");
+    let mut has_body_rewrite = method_takes_body
+        && (!body_rules.is_empty()
+            || plan.response_rules_need_body_for(&rh.method)
+            || state.engine.scripts.response_body_possible(
+                &script_url,
+                &rh.method,
+                &final_request_headers,
+                cache_probe_body,
+                cache_probe_known,
+            ));
     // 正文改写要解压：只协商内核能处理的编码。客户端只接受 br/zstd 且
     // `identity;q=0` 时没有交集——保留原协商、跳过正文改写，避免源站 406。
-    let upstream_accept_encoding = headers
-        .get(http::header::ACCEPT_ENCODING)
-        .and_then(|value| value.to_str().ok())
-        .map(|value| value.to_string());
+    // 多行同名字段按 RFC 合并成一个列表再协商；只取第一行会让
+    // `br, gzip` 与 `identity;q=0` 拆行时得出相反结论。
+    let upstream_accept_encoding = super::http1::merged_accept_encoding(
+        headers
+            .get_all(http::header::ACCEPT_ENCODING)
+            .iter()
+            .filter_map(|value| value.to_str().ok()),
+    );
     let mut body_encoding_skip = false;
-    let accept_override = if has_body_rewrite {
+    let mut accept_override = if has_body_rewrite {
         match upstream_accept_encoding.as_deref() {
             Some(raw) => match super::http1::rewrite_accept_encoding(raw) {
                 Some(value) => Some(value),
@@ -1208,6 +1256,16 @@ async fn handle_stream(
     if super::http1::strip_cache_validators(method.as_str(), has_body_rewrite) {
         headers.remove("if-none-match");
         headers.remove("if-modified-since");
+    }
+    // 协商结果只写一次：先删掉所有原始 Accept-Encoding 行，再把单行结果
+    // 放回 headers；否则 builder 会按原始行数重复写同一个值。
+    if let Some(text) = accept_override.take() {
+        headers.remove(http::header::ACCEPT_ENCODING);
+        if !text.is_empty() {
+            if let Ok(value) = HeaderValue::from_str(&text) {
+                headers.insert(http::header::ACCEPT_ENCODING, value);
+            }
+        }
     }
 
     // 请求体动作可能改了 Content-Type/Content-Length，必须在读取后再构造上游请求头；
@@ -1385,6 +1443,7 @@ async fn handle_stream(
         &rh,
         request_script_body.as_deref().unwrap_or_default(),
         request_body_known,
+        rh.method.eq_ignore_ascii_case("HEAD"),
         is_head,
         client_accept_encoding.as_deref(),
         host,
@@ -1398,6 +1457,7 @@ async fn handle_stream(
         // 二进制响应脚本因此被跳过。
         !upload_done,
         body_encoding_skip,
+        has_body_rewrite,
     )
     .await;
     // 响应已结束（客户端可能还在上传）：停止继续向已结束的请求流写数据。
@@ -1461,6 +1521,8 @@ async fn copy_response(
     req: &RequestHead,
     request_script_body: &[u8],
     request_body_known: bool,
+    // 上游最终方法（脚本可能把 GET 改成 HEAD）；与客户端原始 HEAD 分开看。
+    upstream_head: bool,
     is_head: bool,
     client_accept_encoding: Option<&str>,
     host: &str,
@@ -1472,8 +1534,64 @@ async fn copy_response(
     request_still_uploading: bool,
     // 编码无交集：正文不能解码，所有正文改写与读正文的脚本都必须跳过。
     body_encoding_skip: bool,
+    // 本次请求是否真的启用了正文改写：只有改写路径才需要替客户端
+    // 拒绝源站违规返回的 identity 明文。
+    body_rewrite_active: bool,
 ) -> Result<(), String> {
     let (mut parts, mut body) = response.into_parts();
+    // 脚本把客户端 GET 改成上游 HEAD 时，源站只回长度和空正文；下游仍是
+    // GET，必须按实际发出的空正文重建组帧，否则 h2 客户端会报 PROTOCOL_ERROR。
+    if upstream_head && !is_head {
+        for name in [
+            http::header::CONTENT_LENGTH,
+            http::header::TRANSFER_ENCODING,
+            http::header::CONTENT_ENCODING,
+            http::header::CONTENT_RANGE,
+        ] {
+            parts.headers.remove(name);
+        }
+        parts.headers.insert(
+            http::header::CONTENT_LENGTH,
+            HeaderValue::from_static("0"),
+        );
+    }
+    // 下游仍是 GET，但源站响应按 HEAD 无正文：后续发送一律走「只发头」
+    // 分支，源站若多推了 DATA 也只能排空，不能透给客户端。
+    let is_head = is_head || (upstream_head && !is_head);
+    // 客户端拒绝 identity 时，源站忽略协商回明文也不能下发：按最终响应
+    // 重新核对原始偏好，直接 406 并排空上游。
+    let client_rejects_identity = client_accept_encoding
+        .map(|value| !super::http1::identity_acceptable(value))
+        .unwrap_or(false);
+    let response_plain = parts
+        .headers
+        .get(http::header::CONTENT_ENCODING)
+        .and_then(|value| value.to_str().ok())
+        .map(|value| value.trim().is_empty() || value.eq_ignore_ascii_case("identity"))
+        .unwrap_or(true);
+    if body_rewrite_active
+        && client_rejects_identity
+        && response_plain
+        && !is_head
+        && !super::h1_bodyless(parts.status.as_u16())
+    {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            http::header::CONTENT_LENGTH,
+            HeaderValue::from_static("0"),
+        );
+        send_final(
+            responder,
+            http::StatusCode::NOT_ACCEPTABLE,
+            &headers,
+            true,
+            None,
+            Some(body),
+            None,
+        )
+        .await?;
+        return Ok(());
+    }
     let input_headers = header_values(&parts.headers);
     // 响应条件里的 $request.body：已缓冲的请求正文（含空正文）才算已知。
     let request_body_for_rules = if request_body_known {
@@ -1539,18 +1657,21 @@ async fn copy_response(
     let response_body_rewrite = !body_rules.is_empty() || !response_body_ops.is_empty();
     // 头脚本只看「这个 URL 有没有响应脚本」；能不能读正文是另一回事：
     // gRPC 只有 binary-body-mode 脚本能读二进制帧，文本脚本读不了。
-    let scripts_for_url = !body_encoding_skip
-        && state
-            .engine
-            .scripts
-            .has_phase(script_url, ScriptPhase::Response);
+    // 头脚本不读正文：压缩协商回退只关正文处理，头脚本继续走无正文路径。
+    let scripts_for_url = state
+        .engine
+        .scripts
+        .has_phase(script_url, ScriptPhase::Response);
     let script_can_read_body = if grpc_body {
         binary_response_scripts
     } else {
         allow_loon_body
     };
-    let response_scripts = !response_body_rewrite && scripts_for_url && script_can_read_body;
-    let defer_until_body = deferred_rules && allow_loon_body;
+    let response_scripts = !body_encoding_skip
+        && !response_body_rewrite
+        && scripts_for_url
+        && script_can_read_body;
+    let defer_until_body = !body_encoding_skip && deferred_rules && allow_loon_body;
     // 206 的正文与 Content-Range 绑定（脚本改字节数会让分段/续传拼错）：
     // 正文一律不进改写，响应头脚本仍照常执行。
     let partial_content = parts.status.as_u16() == 206;
@@ -1596,17 +1717,31 @@ async fn copy_response(
         && content_length.is_none()
         && !body_rules.is_empty()
         && !response_scripts_need_body
-        && plan.response_rules.is_empty()
+        && plan.response_rules_allow_streaming()
         && !is_head
         && !super::h1_bodyless(parts.status.as_u16());
     if grpc_streamable {
         let mut headers = parts.headers.clone();
         let mut status = parts.status;
-        // 只改头的响应脚本必须在发响应头前执行，否则流已经逐帧出去了，
-        // 头再也改不了（此前这类脚本会把整条流拖成整包缓冲）。
+        // 只改头的响应脚本/Loon 规则必须在发响应头前执行，否则流已经逐帧出去了，
+        // 头再也改不了（此前这类规则会把整条流拖成整包缓冲）。
+        let mut hs = header_values(&headers);
+        if !plan.response_rules.is_empty() {
+            let (ops, body_ops, _) = plan.response_ops(
+                req,
+                status.as_u16(),
+                &hs,
+                request_body_for_rules,
+                None,
+            );
+            debug_assert!(
+                body_ops.is_empty(),
+                "response_rules_allow_streaming 应排除正文规则"
+            );
+            super::loon::apply_header_ops(&mut hs, &ops);
+        }
         if scripts_for_url {
-            let mut hs = header_values(&headers);
-            if let Some(s) = state
+            let outcome = state
                 .run_response_header_scripts(
                     script_url,
                     &req.method,
@@ -1615,14 +1750,18 @@ async fn copy_response(
                     req,
                     request_body_for_rules,
                 )
-                .await
-            {
+                .await;
+            if outcome.aborted() {
+                responder.reset(h2::Reason::CANCEL);
+                return Ok(());
+            }
+            if let Some(s) = outcome.status() {
                 if let Ok(s) = http::StatusCode::from_u16(s) {
                     status = s;
                 }
-                headers = header_map(hs);
             }
         }
+        headers = header_map(hs);
         // 头脚本可能把状态改成 204/205/304：发头前先按最终状态码重新判定
         // 是否允许发正文。否则逐帧路径仍会下发 DATA，客户端收到 204+正文。
         if is_head || super::h1_bodyless(status.as_u16()) {
@@ -1711,7 +1850,7 @@ async fn copy_response(
         let mut status = parts.status;
         if scripts_for_url {
             let mut hs = header_values(&headers);
-            if let Some(s) = state
+            let outcome = state
                 .run_response_header_scripts(
                     script_url,
                     &req.method,
@@ -1720,13 +1859,17 @@ async fn copy_response(
                     req,
                     request_body_for_rules,
                 )
-                .await
-            {
+                .await;
+            if outcome.aborted() {
+                responder.reset(h2::Reason::CANCEL);
+                return Ok(());
+            }
+            headers = header_map(hs);
+            if let Some(s) = outcome.status() {
                 if let Ok(s) = http::StatusCode::from_u16(s) {
                     status = s;
                 }
             }
-            headers = header_map(hs);
         }
         send_final(responder, status, &headers, is_head, None, Some(body), None).await?;
         return Ok(());
@@ -1758,7 +1901,7 @@ async fn copy_response(
         let mut status = parts.status;
         if scripts_for_url {
             let mut hs = header_values(&headers);
-            if let Some(s) = state
+            let outcome = state
                 .run_response_header_scripts(
                     script_url,
                     &req.method,
@@ -1767,13 +1910,17 @@ async fn copy_response(
                     req,
                     request_body_for_rules,
                 )
-                .await
-            {
+                .await;
+            if outcome.aborted() {
+                responder.reset(h2::Reason::CANCEL);
+                return Ok(());
+            }
+            headers = header_map(hs);
+            if let Some(s) = outcome.status() {
                 if let Ok(s) = http::StatusCode::from_u16(s) {
                     status = s;
                 }
             }
-            headers = header_map(hs);
         }
         send_final(
             responder,
@@ -1799,7 +1946,7 @@ async fn copy_response(
             None => {
                 drop(rewrite_permit);
                 bypass("无法改写 gRPC 帧或改写后超限");
-                let (headers, status) = headers_only_scripts(
+                let (headers, status, aborted) = headers_only_scripts(
                     state,
                     scripts_for_url,
                     script_url,
@@ -1809,6 +1956,10 @@ async fn copy_response(
                     request_body_for_rules,
                 )
                 .await;
+                if aborted {
+                    responder.reset(h2::Reason::CANCEL);
+                    return Ok(());
+                }
                 send_final(
                     responder,
                     status,
@@ -1835,7 +1986,7 @@ async fn copy_response(
                     if encoding.is_empty() { "identity" } else { &encoding },
                     raw.len()
                 ));
-                let (headers, status) = headers_only_scripts(
+                let (headers, status, aborted) = headers_only_scripts(
                     state,
                     scripts_for_url,
                     script_url,
@@ -1845,6 +1996,10 @@ async fn copy_response(
                     request_body_for_rules,
                 )
                 .await;
+                if aborted {
+                    responder.reset(h2::Reason::CANCEL);
+                    return Ok(());
+                }
                 send_final(
                     responder,
                     status,
@@ -1864,7 +2019,7 @@ async fn copy_response(
             // 压缩字节按原头有界转发（raw 已受 limit 约束，不会无界缓存）。
             drop(rewrite_permit);
             bypass(&format!("解压后正文超过 {} 字节", limit));
-            let (headers, status) = headers_only_scripts(
+            let (headers, status, aborted) = headers_only_scripts(
                 state,
                 scripts_for_url,
                 script_url,
@@ -1874,6 +2029,10 @@ async fn copy_response(
                 request_body_for_rules,
             )
             .await;
+            if aborted {
+                responder.reset(h2::Reason::CANCEL);
+                return Ok(());
+            }
             send_final(
                 responder,
                 status,
@@ -1901,7 +2060,7 @@ async fn copy_response(
         else {
             drop(rewrite_permit);
             bypass("改写后正文超限");
-            let (headers, status) = headers_only_scripts(
+            let (headers, status, aborted) = headers_only_scripts(
                 state,
                 scripts_for_url,
                 script_url,
@@ -1911,6 +2070,10 @@ async fn copy_response(
                 request_body_for_rules,
             )
             .await;
+            if aborted {
+                responder.reset(h2::Reason::CANCEL);
+                return Ok(());
+            }
             send_final(
                 responder,
                 status,
@@ -2350,12 +2513,12 @@ async fn headers_only_scripts(
     status: http::StatusCode,
     headers: &HeaderMap,
     request_body: Option<&[u8]>,
-) -> (HeaderMap, http::StatusCode) {
+) -> (HeaderMap, http::StatusCode, bool) {
     if !scripts_for_url {
-        return (headers.clone(), status);
+        return (headers.clone(), status, false);
     }
     let mut hs = header_values(headers);
-    let changed_status = state
+    let outcome = state
         .run_response_header_scripts(
             script_url,
             &req.method,
@@ -2365,12 +2528,16 @@ async fn headers_only_scripts(
             request_body,
         )
         .await;
+    if outcome.aborted() {
+        return (header_map(hs), status, true);
+    }
     // 直通/二进制分支也必须应用脚本的合法状态码，否则头改了、状态码还是源站的。
-    let applied = changed_status
+    let applied = outcome
+        .status()
         .and_then(|s| http::StatusCode::from_u16(s).ok())
         .filter(|s| (200..=599).contains(&s.as_u16()))
         .unwrap_or(status);
-    (header_map(hs), applied)
+    (header_map(hs), applied, false)
 }
 
 fn header_map(headers: super::http1::Headers) -> HeaderMap {
@@ -2563,10 +2730,14 @@ async fn send_final(
 ) -> Result<(), String> {
     let head = response_head(status, headers)?;
     if is_head || super::h1_bodyless(status.as_u16()) {
-        if let Some(body) = body {
-            drain(body).await;
-        }
+        // 204/304/HEAD 的最终响应头就是终点：先结束下游流，再后台限时排空
+        // 上游。源站持续推送时，客户端不必等到源站结束才拿到 204。
         responder.send(head, true)?;
+        if let Some(body) = body {
+            tokio::spawn(async move {
+                let _ = tokio::time::timeout(Duration::from_secs(5), drain(body)).await;
+            });
+        }
         return Ok(());
     }
     let mut send = responder.send(head, false)?;

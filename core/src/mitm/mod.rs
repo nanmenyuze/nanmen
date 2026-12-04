@@ -237,6 +237,27 @@ pub struct MitmState {
     pub pool: Arc<pool::MitmPool>,
 }
 
+/// 响应头脚本的执行结果。中止必须与「未命中/未改动」区分开：
+/// 前者要求调用方立即关闭 h1 连接或 reset h2 流，不能先把响应头写出去。
+enum HeaderScriptOutcome {
+    Unchanged,
+    Status(u16),
+    Aborted,
+}
+
+impl HeaderScriptOutcome {
+    fn status(&self) -> Option<u16> {
+        match self {
+            Self::Status(s) => Some(*s),
+            _ => None,
+        }
+    }
+
+    fn aborted(&self) -> bool {
+        matches!(self, Self::Aborted)
+    }
+}
+
 impl MitmState {
     fn ca_revision(path: &str) -> Option<(std::time::SystemTime, u64)> {
         let metadata = std::fs::metadata(path).ok()?;
@@ -626,7 +647,7 @@ impl MitmState {
         headers: &mut Headers,
         req: &RequestHead,
         request_body: Option<&[u8]>,
-    ) -> Option<u16> {
+    ) -> HeaderScriptOutcome {
         let msg_in = response_script_message(url, method, status, headers, &[]);
         let request = request_script_message(url, req, request_body.unwrap_or_default());
         let body_known = request_body.is_some();
@@ -650,15 +671,18 @@ impl MitmState {
                 ),
             );
         }
-        if batch.matched == 0 || batch.aborted {
-            return None;
+        if batch.aborted {
+            return HeaderScriptOutcome::Aborted;
+        }
+        if batch.matched == 0 {
+            return HeaderScriptOutcome::Unchanged;
         }
         *headers = merge_script_headers(headers, &batch.message.headers);
         // 1xx 不进最终响应（h1/h2 组帧都不接受），其余合法码交给调用方应用。
         if (200..=599).contains(&batch.message.status) {
-            Some(batch.message.status)
+            HeaderScriptOutcome::Status(batch.message.status)
         } else {
-            None
+            HeaderScriptOutcome::Unchanged
         }
     }
 }
@@ -686,6 +710,36 @@ impl LoonRequestPlan<'_> {
         self.response_rules
             .iter()
             .any(|(rule, _)| matches!(rule.action, LoonAction::ResponseBody(_)))
+    }
+
+    /// 本次请求是否可能执行「需要响应正文」的 Loon 规则（正文动作，或条件读
+    /// `$response.body`）。HEAD 没有正文可读，这些规则本次执行不了，不能因此
+    /// 摘掉缓存校验头把源站的 304 变成 200。
+    fn response_rules_need_body_for(&self, method: &str) -> bool {
+        if method.eq_ignore_ascii_case("HEAD") {
+            return false;
+        }
+        self.response_rules.iter().any(|(rule, _)| {
+            matches!(rule.action, LoonAction::ResponseBody(_))
+                || rule
+                    .cond
+                    .as_ref()
+                    .map(|c| c.needs_response_body())
+                    .unwrap_or(false)
+        })
+    }
+
+    /// gRPC 逐帧流式只要求「没有必须等完整正文才能求值的规则」。
+    /// 只改响应头的 Loon 规则可以在发头前执行完，不应把整条流拖成整包缓冲。
+    fn response_rules_allow_streaming(&self) -> bool {
+        self.response_rules.iter().all(|(rule, _)| {
+            matches!(rule.action, LoonAction::ResponseHeader(_))
+                && !rule
+                    .cond
+                    .as_ref()
+                    .map(|c| c.needs_response_body())
+                    .unwrap_or(false)
+        })
     }
 
     fn response_ops(
@@ -1415,6 +1469,22 @@ where
         );
         return Ok(None);
     }
+    // 替换文件必须在消费原始上传之前确认可读：文件缺失时直接放行原始
+    // 上传（保留压缩字节、Content-Encoding 与 chunked 尾字段），不能先把
+    // 原文读空再拿着空 Vec 去兜底。
+    let loaded_mock = match &plan.request_mock {
+        Some(mock) => match read_mock_file(mock, mock_base_dir) {
+            Ok(loaded) => Some(loaded),
+            Err(e) => {
+                logging::warn(
+                    "mitm",
+                    format!("请求体 mock 文件读取失败，按原始上传转发: {e}"),
+                );
+                return Ok(None);
+            }
+        },
+        None => None,
+    };
     let original_kind = req.body;
     let mut raw_chunked: Option<Vec<u8>> = None;
     let original = match original_kind {
@@ -1472,21 +1542,12 @@ where
         _ => http1::read_body_limited(cio, original_kind, limit).await?,
     };
     let (body, changed) = if let Some(mock) = &plan.request_mock {
-        // data-path/file 型 mock 的正文在解析阶段是空的：这里按 mock 基准目录
-        // 真正读文件并校验（4 MiB 上限），读不到就保留原始上传并记日志，
-        // 绝不能把空正文发给源站。
-        match read_mock_file(mock, mock_base_dir) {
-            Ok(loaded) => {
+        match loaded_mock {
+            Some(loaded) => {
                 http1::set_header(&mut req.headers, "Content-Type", &mock.content_type);
                 (loaded, true)
             }
-            Err(e) => {
-                logging::warn(
-                    "mitm",
-                    format!("请求体 mock 文件读取失败，保留原始上传: {e}"),
-                );
-                (original.clone(), false)
-            }
+            None => (original.clone(), false),
         }
     } else {
         let refs: Vec<&BodyOp> = plan.request_body_ops.iter().collect();
@@ -2123,6 +2184,17 @@ pub async fn handle<S>(
                 }
                 continue;
             }
+            let script_original_body = req.body;
+            let script_original_framing: Vec<(String, String)> = req
+                .headers
+                .iter()
+                .filter(|(name, _)| {
+                    name.eq_ignore_ascii_case("content-length")
+                        || name.eq_ignore_ascii_case("transfer-encoding")
+                        || name.eq_ignore_ascii_case("content-encoding")
+                })
+                .cloned()
+                .collect();
             let mut req_try = req.clone();
             match apply_request_script(
                 &mut req_try,
@@ -2137,22 +2209,43 @@ pub async fn handle<S>(
                         if body_available {
                             let body_replaced = batch.message.body_bytes() != body_now;
                             let next_body = batch.message.body_bytes().to_vec();
+                            if !body_replaced {
+                                // 脚本只读正文、返回的字节与原上传一致：保留客户端
+                                // 的原始组帧（chunked 尾字段/编码），不能因为脚本
+                                //  touches 正文就改写成定长。
+                                req.body = script_original_body;
+                                for key in [
+                                    "content-length",
+                                    "transfer-encoding",
+                                    "content-encoding",
+                                ] {
+                                    http1::remove_header(&mut req.headers, key);
+                                }
+                                for (name, value) in &script_original_framing {
+                                    req.headers.push((name.clone(), value.clone()));
+                                }
+                            }
                             if body_replaced {
                                 // 上传字节已变：旧摘要失效，清掉再转发。
                                 for name in ["content-digest", "digest", "content-md5"] {
                                     http1::remove_header(&mut req.headers, name);
                                 }
                             }
-                            // 从这里开始上游写的是脚本给的那份正文（组帧已改成定长）。
-                            // 预读时回填进连接缓冲的原始组帧必须先抵掉，否则：
-                            // 定长上传的残留被当成下一条请求行 → 下一条 GET 的方法被污染；
-                            // 分块上传的残留（含 0-chunk/trailer）让下一条请求收不到响应。
-                            if preview_wire_len > 0 {
-                                let drop = preview_wire_len.min(cio.buf.len());
-                                cio.buf.drain(..drop);
-                                preview_wire_len = 0;
+                            // 只有正文真的变了才替换上传组帧。脚本只改头/URL、
+                            // 正文原样返回时，必须继续按客户端的原始分块与尾字段
+                            // 上传，不能改写成定长把 trailer 丢掉。
+                            if body_replaced {
+                                // 从这里开始上游写的是脚本给的那份正文（组帧已改成定长）。
+                                // 预读时回填进连接缓冲的原始组帧必须先抵掉，否则：
+                                // 定长上传的残留被当成下一条请求行 → 下一条 GET 的方法被污染；
+                                // 分块上传的残留（含 0-chunk/trailer）让下一条请求收不到响应。
+                                if preview_wire_len > 0 {
+                                    let drop = preview_wire_len.min(cio.buf.len());
+                                    cio.buf.drain(..drop);
+                                    preview_wire_len = 0;
+                                }
+                                buffered_body = Some(next_body);
                             }
-                            buffered_body = Some(next_body);
                         }
                         ctx.stats.mitm_rewritten.fetch_add(1, Ordering::Relaxed);
                         host_stats::record(&host, host_stats::Metric::Rewritten);
@@ -2181,6 +2274,30 @@ pub async fn handle<S>(
         } else {
             body_rules
         };
+        // 改址后目标 URL 的响应规则可能要读 $request.body：之前按旧 URL
+        // 判定不需要正文，这趟没有预读，必须在写上游前补一次有界预览。
+        let final_needs_body = plan.response_rules.iter().any(|(rule, _)| {
+            rule.cond
+                .as_ref()
+                .map(|c| c.needs_request_body())
+                .unwrap_or(false)
+        }) || state.engine.scripts.needs_request_body_for_response(
+            &script_final_url,
+            &req.method,
+            &req.headers,
+        );
+        if final_needs_body
+            && preview_body.is_none()
+            && buffered_body.is_none()
+            && req.body != http1::BodyKind::None
+        {
+            if let Ok(preview) =
+                preview_h1_request_body(&mut cio, &mut req, state.engine.body_limit).await
+            {
+                preview_body = preview.body;
+                preview_wire_len = preview.wire_len;
+            }
+        }
         let keep = match forward(
             &mut cio,
             &plan.host,
@@ -2365,23 +2482,31 @@ where
     // （例如只在 $status==200 时才改）的 GET 也剥掉缓存校验，304 变 200 全量重传。
     // 先按已知请求条件排除确定不命中的规则，未知仍按需要正文处理。
     let known_body = buffered_body.or(body_preview);
-    let mut has_body_rewrite = !body_rules.is_empty()
-        || plan.has_response_body_rules()
-        || state.engine.scripts.response_body_possible(
-            &match_url(host, target.port, &req.path),
-            &req.method,
-            &req.headers,
-            known_body.unwrap_or(&[]),
-            known_body.is_some() || req.body == http1::BodyKind::None,
-        );
+    let method_takes_body = !req.method.eq_ignore_ascii_case("HEAD");
+    let mut has_body_rewrite = method_takes_body
+        && (!body_rules.is_empty()
+            || plan.response_rules_need_body_for(&req.method)
+            || state.engine.scripts.response_body_possible(
+                &match_url(host, target.port, &req.path),
+                &req.method,
+                &req.headers,
+                known_body.unwrap_or(&[]),
+                known_body.is_some() || req.body == http1::BodyKind::None,
+            ));
     // 与 h2 同口径：客户端只接受 br/zstd 且 `identity;q=0` 时没有可重压的交集，
     // 不能替它改成 identity（源站会按 identity 回明文，客户端直接拒收）。
     // 此时保留原始协商并跳过本次正文改写，让源站按它自己的协商回包。
     let mut body_encoding_skip = false;
     if has_body_rewrite && !websocket {
-        let current = http1::get_header(&headers, "Accept-Encoding")
-            .unwrap_or("")
-            .to_string();
+        // 同名字段按 RFC 视作一个列表：只取第一行会让
+        // `br, gzip` 与 `identity;q=0` 分成两行时协商结果反过来。
+        let current = http1::merged_accept_encoding(
+            headers
+                .iter()
+                .filter(|(name, _)| name.eq_ignore_ascii_case("accept-encoding"))
+                .map(|(_, value)| value.as_str()),
+        )
+        .unwrap_or_default();
         match http1::rewrite_accept_encoding(&current) {
             Some(negotiated) => {
                 http1::set_header(&mut headers, "Accept-Encoding", &negotiated);
@@ -2623,12 +2748,83 @@ where
         return Ok(false);
     }
 
+    // 脚本可能把客户端的 GET 改成 HEAD：源站按 HEAD 只回长度和空正文，
+    // 但下游仍是 GET，必须按「实际发出的空正文」重建组帧，否则客户端会
+    // 一直等一个不会来的 Content-Length 正文。
+    let upstream_head = req.method.eq_ignore_ascii_case("HEAD");
+    if upstream_head && !client_head {
+        for name in [
+            "content-length",
+            "transfer-encoding",
+            "content-encoding",
+            "content-range",
+        ] {
+            http1::remove_header(&mut head.headers, name);
+        }
+        http1::set_header(&mut head.headers, "Content-Length", "0");
+        logging::info(
+            "mitm",
+            format!(
+                "#{} MITM {} {} 上游 HEAD/下游有正文，按空正文重建响应",
+                conn_id,
+                host,
+                http1::redact_path(&req.path)
+            ),
+        );
+    }
     let framing = http1::response_framing(&head, &req.method);
     let upstream_keep = state.pool.enabled()
         && framing != Framing::Eof
         && !http1::get_header(&head.headers, "connection")
             .map(|v| v.to_ascii_lowercase().contains("close"))
             .unwrap_or(false);
+    // 客户端明确拒绝 identity（`identity;q=0` 或 `*;q=0`）时，源站仍回
+    // 明文 200 不能原样下发；重压只发生在正文改写路径，这里按最终响应
+    // 再核一次原始偏好，违规直接 406。
+    let client_accept = http1::merged_accept_encoding(
+        req.headers
+            .iter()
+            .filter(|(name, _)| name.eq_ignore_ascii_case("accept-encoding"))
+            .map(|(_, value)| value.as_str()),
+    );
+    let client_rejects_identity = client_accept
+        .as_deref()
+        .map(|value| !http1::identity_acceptable(value))
+        .unwrap_or(false);
+    let response_plain = http1::get_header(&head.headers, "content-encoding")
+        .map(|value| value.trim().is_empty() || value.eq_ignore_ascii_case("identity"))
+        .unwrap_or(true);
+    if has_body_rewrite
+        && client_rejects_identity
+        && response_plain
+        && !client_head
+        && !h1_bodyless(head.status)
+        && framing != Framing::None
+    {
+        logging::info(
+            "mitm",
+            format!(
+                "#{} MITM {} {} 客户端拒绝 identity，源站回明文 -> 406",
+                conn_id,
+                host,
+                http1::redact_path(&req.path)
+            ),
+        );
+        let headers: Headers = vec![
+            ("Connection".into(), "close".into()),
+            ("Content-Length".into(), "0".into()),
+        ];
+        cio.stream
+            .write_all(&http1::serialize_response(
+                406,
+                "Not Acceptable",
+                &headers,
+                &[],
+            ))
+            .await?;
+        cio.stream.flush().await?;
+        return Ok(false);
+    }
     let (header_ops, mut response_body_ops, deferred_rules) =
         plan.response_ops(req, head.status, &head.headers, known_body, None);
     let mut resp_headers = head.headers.clone();
@@ -2657,12 +2853,13 @@ where
         !plan.request_body_ops.is_empty(),
         false,
     );
-    let scripts_for_url = !body_encoding_skip
-        && state
-            .engine
-            .scripts
-            .has_phase(&script_url, ScriptPhase::Response);
-    let response_scripts = scripts_for_url;
+    // 头脚本不读正文，压缩协商回退（body_encoding_skip）只该关掉正文解码/
+    // 改写/读正文脚本，不能把头脚本一起跳过。
+    let scripts_for_url = state
+        .engine
+        .scripts
+        .has_phase(&script_url, ScriptPhase::Response);
+    let response_scripts = !body_encoding_skip && scripts_for_url;
     let binary_response_scripts = response_scripts
         && state
             .engine
@@ -2715,7 +2912,7 @@ where
         // 正文不进脚本，但「只改头」的响应脚本仍要跑：它不依赖正文，
         // 跳过会让二进制/超限响应整条规则失效。依赖正文的脚本由 body_known=false 过滤。
         if scripts_for_url && !script_disabled_resp {
-            if let Some(status) = state
+            let outcome = state
                 .run_response_header_scripts(
                     &script_url,
                     &req.method,
@@ -2724,8 +2921,11 @@ where
                     req,
                     known_body,
                 )
-                .await
-            {
+                .await;
+            if outcome.aborted() {
+                return Ok(false);
+            }
+            if let Some(status) = outcome.status() {
                 head.status = status;
             }
         }
@@ -2826,7 +3026,7 @@ where
         if exceeded {
             // 超过改写上限：正文不进脚本，但「只改头」的响应脚本仍要跑。
             if scripts_for_url && !script_disabled_resp {
-                if let Some(status) = state
+                let outcome = state
                     .run_response_header_scripts(
                         &script_url,
                         &req.method,
@@ -2835,8 +3035,11 @@ where
                         req,
                         known_body,
                     )
-                    .await
-                {
+                    .await;
+                if outcome.aborted() {
+                    return Ok(false);
+                }
+                if let Some(status) = outcome.status() {
                     head.status = status;
                 }
             }
@@ -2893,7 +3096,7 @@ where
                 None => {
                     // chunked 不完整：正文不进脚本，只改头的脚本照常执行后再透传。
                     if scripts_for_url && !script_disabled_resp {
-                        if let Some(status) = state
+                        let outcome = state
                             .run_response_header_scripts(
                                 &script_url,
                                 &req.method,
@@ -2902,8 +3105,11 @@ where
                                 req,
                                 known_body,
                             )
-                            .await
-                        {
+                            .await;
+                        if outcome.aborted() {
+                            return Ok(false);
+                        }
+                        if let Some(status) = outcome.status() {
                             head.status = status;
                         }
                     }
@@ -2944,7 +3150,7 @@ where
                     // 正文回退不影响「只改头」的响应脚本：它不读正文，跳过会让整条
                     // 规则在大响应上失效（此前脚本加的响应头会整个消失）。
                     if scripts_for_url && !script_disabled_resp {
-                        if let Some(status) = state
+                        let outcome = state
                             .run_response_header_scripts(
                                 &script_url,
                                 &req.method,
@@ -2953,8 +3159,11 @@ where
                                 req,
                                 known_body,
                             )
-                            .await
-                        {
+                            .await;
+                        if outcome.aborted() {
+                            return Ok(false);
+                        }
+                        if let Some(status) = outcome.status() {
                             head.status = status;
                         }
                     }
@@ -3000,7 +3209,7 @@ where
                 let mut body_changed = body_changed;
                 let mut script_changed = false;
                 // 只有本次真的改写了正文才跳过脚本；未命中的正文规则不应连累纯头脚本。
-                if !body_changed && scripts_for_url {
+                if !body_changed && response_scripts {
                     let msg_in = response_script_message(
                         &script_url,
                         &req.method,
@@ -3105,6 +3314,32 @@ where
                         );
                         &[]
                     } else {
+                        // 脚本可能整组替换响应头、把长度字段弄丢。客户端仍按
+                        // 原连接等待时，必须按实际组帧恢复边界：定长写回
+                        // Content-Length，chunked 写回 Transfer-Encoding，
+                        // EOF 组帧则发完关闭连接。
+                        match framing {
+                            Framing::Length(n) => {
+                                http1::remove_header(&mut h, "Transfer-Encoding");
+                                http1::set_header(&mut h, "Content-Length", &n.to_string());
+                            }
+                            Framing::Chunked => {
+                                http1::remove_header(&mut h, "Content-Length");
+                                http1::set_header(&mut h, "Transfer-Encoding", "chunked");
+                            }
+                            Framing::Eof => {
+                                http1::remove_header(&mut h, "Content-Length");
+                                http1::remove_header(&mut h, "Transfer-Encoding");
+                            }
+                            Framing::None => {
+                                http1::remove_header(&mut h, "Transfer-Encoding");
+                                http1::set_header(
+                                    &mut h,
+                                    "Content-Length",
+                                    &body_out.len().to_string(),
+                                );
+                            }
+                        }
                         &raw_body
                     };
                     cio.stream
@@ -3327,7 +3562,7 @@ where
                     ),
                 );
                 if scripts_for_url && !script_disabled_resp {
-                    if let Some(status) = state
+                    let outcome = state
                         .run_response_header_scripts(
                             &script_url,
                             &req.method,
@@ -3336,8 +3571,11 @@ where
                             req,
                             known_body,
                         )
-                        .await
-                    {
+                        .await;
+                    if outcome.aborted() {
+                        return Ok(false);
+                    }
+                    if let Some(status) = outcome.status() {
                         head.status = status;
                     }
                 }
@@ -3372,7 +3610,7 @@ where
     // 透传路径：不碰正文，按原始组帧搬运。
     // 无正文响应（304/204）同样要跑「只改头」脚本，否则刷新时响应头脚本整条失效。
     if scripts_for_url && !script_disabled_resp {
-        if let Some(status) = state
+        let outcome = state
             .run_response_header_scripts(
                 &script_url,
                 &req.method,
@@ -3381,8 +3619,11 @@ where
                 req,
                 known_body,
             )
-            .await
-        {
+            .await;
+        if outcome.aborted() {
+            return Ok(false);
+        }
+        if let Some(status) = outcome.status() {
             head.status = status;
         }
     }

@@ -123,7 +123,7 @@ fn rewrite_compressed_frame(
 fn gunzip_limited(payload: &[u8], limit: usize) -> Option<Vec<u8>> {
     use std::io::Read;
     let mut out = Vec::new();
-    let mut reader = flate2::read::GzDecoder::new(payload).take(limit.saturating_add(1) as u64);
+    let mut reader = flate2::read::MultiGzDecoder::new(payload).take(limit.saturating_add(1) as u64);
     reader.read_to_end(&mut out).ok()?;
     if out.len() > limit {
         None
@@ -519,6 +519,24 @@ mod tests {
         let decoded = gunzip_limited(&out[5..5 + len], 4096).unwrap();
         let fields = parse_message(&decoded).unwrap();
         assert_eq!(fields[0].payload, b"x segment");
+    }
+
+    #[test]
+    fn gzip_multiple_members_are_all_decoded_and_rewritten() {
+        let first = field_str(1, "ad one");
+        let second = field_str(1, "ad two");
+        let mut gz = super::super::http1::gzip_encode(&first).unwrap();
+        gz.extend_from_slice(&super::super::http1::gzip_encode(&second).unwrap());
+        let mut body = vec![1u8];
+        body.extend_from_slice(&(gz.len() as u32).to_be_bytes());
+        body.extend_from_slice(&gz);
+        let rule = body_rule("ad", "x");
+        let (out, changed) = rewrite_grpc_body(&body, &[&rule], 1 << 20, "gzip").unwrap();
+        assert!(changed);
+        let len = u32::from_be_bytes([out[1], out[2], out[3], out[4]]) as usize;
+        let decoded = gunzip_limited(&out[5..5 + len], 4096).unwrap();
+        let text = String::from_utf8_lossy(&decoded);
+        assert!(text.contains("x one") && text.contains("x two"), "两个 gzip 成员都要改写: {text:?}");
     }
 
     #[test]
