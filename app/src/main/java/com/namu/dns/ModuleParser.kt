@@ -447,7 +447,7 @@ object ModuleParser {
             name = name.ifBlank { app },
             app = app,
             blockLines = blocks.toList(),
-            routeRules = routes.distinctBy { "${it.type}|${it.value}|${it.action}" },
+            routeRules = routes.distinctBy { "${it.type}|${it.value}|${it.action}|${it.extendedMatch}|${it.preMatch}|${it.noResolve}" },
             ruleSets = ruleSets.distinctBy { "${it.kind}|${it.url}" },
             dnsPolicies = dnsPolicies.toList(),
             ignored = ignoredReasons.values.sum(),
@@ -546,7 +546,7 @@ object ModuleParser {
             name = name.ifBlank { app },
             app = app,
             blockLines = blocks.toList(),
-            routeRules = routes.distinctBy { "${it.type}|${it.value}|${it.action}" },
+            routeRules = routes.distinctBy { "${it.type}|${it.value}|${it.action}|${it.extendedMatch}|${it.preMatch}|${it.noResolve}" },
             ignored = ignoredReasons.values.sum(),
             allowLines = allows.toList(),
             ignoredReasons = ignoredReasons,
@@ -638,10 +638,15 @@ object ModuleParser {
         // 值可能含逗号（DOMAIN-REGEX 的 {m,n} 量词、URL 查询串、规则集 URL 参数），
         // 由 RuleLineParser 统一按策略位置切分：首段类型、末段（或第三段）动作、中间拼回完整值。
         val line = RuleLineParser.split(raw) ?: return ParsedRule(ignoredReason = "invalid_rule")
-        return makeRule(line.type, line.value, line.action)
+        return makeRule(line.type, line.value, line.action, line.trailing)
     }
 
-    private fun makeRule(type: String, value: String, rawAction: String): ParsedRule {
+    private fun makeRule(
+        type: String,
+        value: String,
+        rawAction: String,
+        trailing: List<String> = emptyList(),
+    ): ParsedRule {
         if (type == "URL-REGEX") {
             // Surge URL-REGEX REJECT 语义 = 对完整 URL 正则匹配后拒绝，
             // 转交内核 MITM 重写引擎执行。
@@ -704,16 +709,21 @@ object ModuleParser {
         }
         if (!validateRuleValue(type, value)) return ParsedRule(ignoredReason = "invalid_rule")
 
-        val block = if (isReject) {
-            when (type) {
-                "DOMAIN-SUFFIX" -> cleanHost(value)?.let { "||$it^" }
-                "DOMAIN" -> cleanHost(value)?.let { "|$it|" }
-                else -> null
-            }
-        } else null
+        // 模块 [Rule] 的域名拒绝只进有序规则表：本地精确 DIRECT 压过后缀拒绝时，
+        // 若这里再复制一份进广告域名表，DNS 仍会因广告表返回 NXDOMAIN。
+        // [Filter]/[Adblock] 等独立广告条目仍走 blocks（parseBlockLine）。
+        val noResolve = trailing.any { it.equals("no-resolve", ignoreCase = true) }
+        val preMatch = isReject && trailing.any { it.equals("pre-matching", ignoreCase = true) }
+        val extendedMatch = trailing.any { it.equals("extended-matching", ignoreCase = true) }
         return ParsedRule(
-            block = block,
-            route = RuleItem(type, value.trim(), routeAction),
+            route = RuleItem(
+                type = type,
+                value = value.trim(),
+                action = routeAction,
+                extendedMatch = extendedMatch,
+                preMatch = preMatch,
+                noResolve = noResolve,
+            ),
         )
     }
 

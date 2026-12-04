@@ -940,18 +940,57 @@ impl DnsEngine {
             let ttl = (e - now) as u32;
             // 关键：把报文内的记录 TTL 也压到剩余有效期。否则重载后 created 重置，
             // get() 按报文里的原始 TTL 递减，下游会拿到膨胀的 TTL（重启后旧地址被久用）。
-            if let Ok(mut msg) = Message::from_vec(&bytes) {
-                for rec in msg.answers_mut() {
-                    rec.set_ttl(rec.ttl().min(ttl));
+            let (qname, qtype) = match Message::from_vec(&bytes) {
+                Ok(mut msg) => {
+                    for rec in msg.answers_mut() {
+                        rec.set_ttl(rec.ttl().min(ttl));
+                    }
+                    for rec in msg.name_servers_mut() {
+                        rec.set_ttl(rec.ttl().min(ttl));
+                    }
+                    for rec in msg.additionals_mut() {
+                        rec.set_ttl(rec.ttl().min(ttl));
+                    }
+                    let q = msg.queries().first().map(|q| {
+                        (
+                            q.name().to_utf8().trim_end_matches('.').to_ascii_lowercase(),
+                            q.query_type(),
+                        )
+                    });
+                    if let Ok(b) = msg.to_vec() {
+                        bytes = b;
+                    }
+                    match q {
+                        Some(v) => v,
+                        None => continue,
+                    }
                 }
-                for rec in msg.name_servers_mut() {
-                    rec.set_ttl(rec.ttl().min(ttl));
-                }
-                for rec in msg.additionals_mut() {
-                    rec.set_ttl(rec.ttl().min(ttl));
-                }
-                if let Ok(b) = msg.to_vec() {
-                    bytes = b;
+                Err(_) => continue,
+            };
+            // 规则可能已在重启前更新：缓存应答必须按当前规则复查，否则旧缓存
+            // 会把已拦截的域名继续放行，并补建错误的 IP→域名映射。
+            let filter = self
+                .filter
+                .read()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone();
+            if filter.is_blocked(&qname)
+                || blocked_cname_target(&bytes, &filter, qtype, &qname).is_some()
+            {
+                continue;
+            }
+            // 真实 IP→域名映射随缓存一起恢复；Fake-IP 关闭时 UDP 只有目的 IP，
+            // 没有这条映射，嗅探不出域名的连接会从拦截退化成直连。
+            if let Ok(mut rev) = self.reverse.lock() {
+                if let Ok(msg) = Message::from_vec(&bytes) {
+                    for ans in msg.answers() {
+                        let ip = match ans.data() {
+                            Some(RData::A(a)) => IpAddr::V4(a.0),
+                            Some(RData::AAAA(a)) => IpAddr::V6(a.0),
+                            _ => continue,
+                        };
+                        rev.insert(ip, &qname, ttl.clamp(60, 600));
+                    }
                 }
             }
             cache.put(k.to_string(), bytes, ttl);
@@ -3577,6 +3616,15 @@ mod tests {
             false,
         );
         dns.set_cache_path(Some(path.to_string_lossy().to_string()));
+        // 缓存恢复必须同时补建真实 IP→域名映射，否则无嗅探 UDP 会从拦截退化成直连。
+        assert_eq!(
+            dns.reverse
+                .lock()
+                .unwrap()
+                .lookup(std::net::IpAddr::V4(std::net::Ipv4Addr::new(1, 2, 3, 4)))
+                .as_deref(),
+            Some("ttl.example.com")
+        );
         let cached = dns
             .cache
             .lock()

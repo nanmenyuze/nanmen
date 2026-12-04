@@ -33,6 +33,70 @@ fn kind_has_uid(kind: &RuleKind) -> bool {
     }
 }
 
+/// GEOIP 可能藏在 AND/OR/NOT 子项里；只看顶层会漏加载库，组合规则永远不命中。
+fn kind_has_geoip(kind: &RuleKind, asn: bool) -> bool {
+    match kind {
+        RuleKind::GeoIp(code) => code.starts_with("AS") == asn,
+        RuleKind::Logic(_, terms) => terms.iter().any(|t| kind_has_geoip(&t.kind, asn)),
+        _ => false,
+    }
+}
+
+/// DNS 侧只接受纯域名条件；端口、UID、IP、脚本都必须整条放弃，
+/// 不能只保留域名子项参与 AND/OR，否则会把「域名 + 端口」误当成整域拦截。
+fn dns_logic_supported(kind: &RuleKind) -> bool {
+    match kind {
+        RuleKind::Domain
+        | RuleKind::DomainSuffix
+        | RuleKind::DomainKeyword
+        | RuleKind::DomainRegex(_)
+        | RuleKind::DomainWildcard(_) => true,
+        RuleKind::Logic(op, terms) => {
+            (*op != LogicOp::Not || terms.len() == 1)
+                && terms.iter().all(|t| dns_logic_supported(&t.kind))
+        }
+        _ => false,
+    }
+}
+
+fn dns_kind_matches(kind: &RuleKind, domain: &str) -> bool {
+    match kind {
+        RuleKind::Logic(op, terms) => match op {
+            LogicOp::And => terms.iter().all(|t| dns_term_matches(t, domain)),
+            LogicOp::Or => terms.iter().any(|t| dns_term_matches(t, domain)),
+            LogicOp::Not => terms
+                .first()
+                .map(|t| !dns_term_matches(t, domain))
+                .unwrap_or(false),
+        },
+        _ => false,
+    }
+}
+
+fn dns_term_matches(term: &LogicTerm, domain: &str) -> bool {
+    match &term.kind {
+        RuleKind::Domain => domain == term.value,
+        RuleKind::DomainSuffix => {
+            !term.value.is_empty()
+                && (domain == term.value
+                    || (domain.len() > term.value.len()
+                        && domain.ends_with(&term.value)
+                        && domain.as_bytes()[domain.len() - term.value.len() - 1] == b'.'))
+        }
+        RuleKind::DomainKeyword => !term.value.is_empty() && domain.contains(&term.value),
+        RuleKind::DomainRegex(re) | RuleKind::DomainWildcard(re) => re.is_match(domain),
+        RuleKind::Logic(op, terms) => match op {
+            LogicOp::And => terms.iter().all(|t| dns_term_matches(t, domain)),
+            LogicOp::Or => terms.iter().any(|t| dns_term_matches(t, domain)),
+            LogicOp::Not => terms
+                .first()
+                .map(|t| !dns_term_matches(t, domain))
+                .unwrap_or(false),
+        },
+        _ => false,
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FilterDecision {
     Important,
@@ -66,6 +130,9 @@ enum DnsMatcher {
     Suffix(String),
     Keyword(String),
     Regex(std::sync::Arc<Regex>),
+    /// 只含域名条件的 AND/OR/NOT 逻辑树；含 IP/PORT/UID 等 DNS 无法判断的
+    /// 条件时整条跳过，绝不只取域名子项造成误杀。
+    Logic(std::sync::Arc<RuleKind>),
 }
 
 /// 一条按顺序求值的分流规则（DNS 侧）。
@@ -100,17 +167,18 @@ impl DomainSet {
         self.lookup(domain).is_some()
     }
 
-    /// 返回实际命中的域名键（精确项或后缀项），供归因表反查身份。
-    pub fn lookup(&self, domain: &str) -> Option<&String> {
+    /// 返回实际命中的域名键与匹配类型（true=精确，false=后缀），供归因表反查身份。
+    /// 精确与后缀必须区分：同名 `DOMAIN` + `DOMAIN-SUFFIX` 否则会互相覆盖来源。
+    pub fn lookup(&self, domain: &str) -> Option<(&String, bool)> {
         // 精确集合只匹配完整域名；只有后缀集合才向父域回溯。
         // 原来把 exact 也放进回溯循环，会让 example.com 误伤 a.example.com。
         if let Some(d) = self.exact.get(domain) {
-            return Some(d);
+            return Some((d, true));
         }
         let mut s = domain;
         loop {
             if let Some(d) = self.suffix.get(s) {
-                return Some(d);
+                return Some((d, false));
             }
             match s.find('.') {
                 Some(i) => s = &s[i + 1..],
@@ -147,6 +215,10 @@ pub struct FilterEngine {
     /// 构造失败时存 None，回退逐条 contains——绝不能用空模式兜底（会匹配一切域名）。
     keywords_ac: once_cell::sync::OnceCell<Option<aho_corasick::AhoCorasick>>,
     regexes: Vec<Regex>,
+    /// 放行侧的关键词/正则：Loon 的 DIRECT 行不只有精确域名，关键词、正则、
+    /// 通配符同样必须能解除广告拦截；否则同一份白名单换种写法就失效。
+    allow_keywords: Vec<String>,
+    allow_regexes: Vec<Regex>,
     /// D0：按实际命中键反查规则身份。
     /// 编译产物用 RuleIdentity：4 个源级常量 Arc<str> 每源 intern 共享，order/rule_id 逐条保留，
     /// key 不存（仅编译期查找用）。匹配面 DomainSet/HashMap key 不动。
@@ -155,6 +227,8 @@ pub struct FilterEngine {
     allow_meta: HashMap<String, crate::hits::RuleIdentity>,
     keyword_meta: Vec<crate::hits::RuleIdentity>,
     regex_meta: Vec<crate::hits::RuleIdentity>,
+    allow_keyword_meta: Vec<crate::hits::RuleIdentity>,
+    allow_regex_meta: Vec<crate::hits::RuleIdentity>,
     /// 分流规则（DNS 可判定的 DOMAIN / DOMAIN-SUFFIX / KEYWORD / REGEX / WILDCARD）
     /// 按配置顺序求值。顺序优先于集合优先级：精确 DIRECT 在前时不能被后面的
     /// 后缀 REJECT 盖掉；关键词在前的 REJECT 也不能被后面的后缀 DIRECT 盖掉。
@@ -176,6 +250,10 @@ pub struct FilterEngine {
     pub skipped_conditional: usize,
     pub skipped_path: usize,
     pub skipped_other: usize,
+}
+
+fn meta_key(host: &str, exact: bool) -> String {
+    format!("{}|{}", if exact { "e" } else { "s" }, normalize_domain(host))
 }
 
 impl FilterEngine {
@@ -223,32 +301,42 @@ impl FilterEngine {
 
     fn block_exact(&mut self, host: &str, meta: crate::hits::RuleIdentity) {
         self.block.insert_exact(host);
-        self.block_meta.insert(normalize_domain(host), meta);
+        self.block_meta.insert(meta_key(host, true), meta);
     }
 
     fn block_suffix(&mut self, host: &str, meta: crate::hits::RuleIdentity) {
         self.block.insert_suffix(host);
-        self.block_meta.insert(normalize_domain(host), meta);
+        self.block_meta.insert(meta_key(host, false), meta);
     }
 
     fn important_exact(&mut self, host: &str, meta: crate::hits::RuleIdentity) {
         self.important.insert_exact(host);
-        self.important_meta.insert(normalize_domain(host), meta);
+        self.important_meta.insert(meta_key(host, true), meta);
     }
 
     fn important_suffix(&mut self, host: &str, meta: crate::hits::RuleIdentity) {
         self.important.insert_suffix(host);
-        self.important_meta.insert(normalize_domain(host), meta);
+        self.important_meta.insert(meta_key(host, false), meta);
     }
 
     fn allow_exact(&mut self, host: &str, meta: crate::hits::RuleIdentity) {
         self.allow.insert_exact(host);
-        self.allow_meta.insert(normalize_domain(host), meta);
+        self.allow_meta.insert(meta_key(host, true), meta);
     }
 
     fn allow_suffix(&mut self, host: &str, meta: crate::hits::RuleIdentity) {
         self.allow.insert_suffix(host);
-        self.allow_meta.insert(normalize_domain(host), meta);
+        self.allow_meta.insert(meta_key(host, false), meta);
+    }
+
+    fn allow_keyword(&mut self, kw: String, meta: crate::hits::RuleIdentity) {
+        self.allow_keywords.push(kw);
+        self.allow_keyword_meta.push(meta);
+    }
+
+    fn allow_regex(&mut self, re: Regex, meta: crate::hits::RuleIdentity) {
+        self.allow_regexes.push(re);
+        self.allow_regex_meta.push(meta);
     }
 
     pub fn load_file(&mut self, path: &str) {
@@ -341,7 +429,7 @@ impl FilterEngine {
                         let host = if key == "domain" {
                             normalize_domain(d)
                         } else {
-                            d.trim().trim_start_matches('.').to_ascii_lowercase()
+                            normalize_domain(d.trim_start_matches('.'))
                         };
                         if !valid_host(&host) {
                             self.skipped += 1;
@@ -461,52 +549,53 @@ impl FilterEngine {
                             } else { self.skip_invalid(&d); }
                         }
                         "DOMAIN-SUFFIX" => {
-                            let d = p.value.trim().trim_start_matches('.').to_ascii_lowercase();
+                            let d = normalize_domain(p.value.trim_start_matches('.'));
                             if valid_host(&d) {
                                 if is_block { self.block_suffix(&d, m) } else { self.allow_suffix(&d, m) }
                                 self.lines += 1;
                             } else { self.skip_invalid(&d); }
                         }
                         "DOMAIN-KEYWORD" => {
-                            if is_block {
-                                let kw = p.value.to_ascii_lowercase();
-                                if !kw.is_empty() {
-                                    self.keywords.push(kw);
-                                    self.keyword_meta.push(m);
-                                    self.keywords_ac = once_cell::sync::OnceCell::new();
-                                    self.lines += 1;
-                                }
-                            } else {
-                                // 白名单 keyword：不进拦截集即等于放行；计为跳过更诚实。
+                            let kw = p.value.to_ascii_lowercase();
+                            if kw.is_empty() {
                                 self.skipped += 1;
                                 self.skipped_other += 1;
+                            } else if is_block {
+                                self.keywords.push(kw);
+                                self.keyword_meta.push(m);
+                                self.keywords_ac = once_cell::sync::OnceCell::new();
+                                self.lines += 1;
+                            } else {
+                                // Loon 白名单也可能是 DOMAIN-KEYWORD,DIRECT；
+                                // 与精确域名白名单同优先级，不能计为跳过。
+                                self.allow_keyword(kw, m);
+                                self.lines += 1;
                             }
                         }
                         "DOMAIN-REGEX" | "DOMAIN-WILDCARD" => {
-                            if !is_block {
-                                self.skipped += 1;
-                                self.skipped_other += 1;
-                            } else {
-                                let compiled = if p.kind == "DOMAIN-REGEX" {
-                                    if p.value.trim().is_empty() {
-                                        // 空正则匹配一切，等同误拦。
-                                        Err(regex::Error::Syntax("empty regex".to_string()))
-                                    } else {
-                                        Regex::new(&p.value)
-                                    }
+                            let compiled = if p.kind == "DOMAIN-REGEX" {
+                                if p.value.trim().is_empty() {
+                                    // 空正则匹配一切，等同误拦。
+                                    Err(regex::Error::Syntax("empty regex".to_string()))
                                 } else {
-                                    wildcard_regex(&p.value)
-                                };
-                                match compiled {
-                                    Ok(re) => {
+                                    Regex::new(&p.value)
+                                }
+                            } else {
+                                wildcard_regex(&p.value)
+                            };
+                            match compiled {
+                                Ok(re) => {
+                                    if is_block {
                                         self.regexes.push(re);
                                         self.regex_meta.push(m);
-                                        self.lines += 1;
+                                    } else {
+                                        self.allow_regex(re, m);
                                     }
-                                    Err(_) => {
-                                        self.skipped += 1;
-                                        self.skipped_other += 1;
-                                    }
+                                    self.lines += 1;
+                                }
+                                Err(_) => {
+                                    self.skipped += 1;
+                                    self.skipped_other += 1;
                                 }
                             }
                         }
@@ -656,7 +745,13 @@ impl FilterEngine {
     }
 
     pub fn is_allowed(&self, domain: &str) -> bool {
-        self.allow.contains(&normalize_domain(domain))
+        let domain = normalize_domain(domain);
+        self.allow.contains(&domain)
+            || self
+                .allow_keywords
+                .iter()
+                .any(|kw| !kw.is_empty() && domain.contains(kw.as_str()))
+            || self.allow_regexes.iter().any(|re| re.is_match(&domain))
     }
 
     /// 把分流规则里的 REJECT 域名规则并入 DNS 过滤。
@@ -687,7 +782,9 @@ impl FilterEngine {
                 DnsMatcher::Exact(d)
             }
             "DOMAIN-SUFFIX" => {
-                let d = v.trim_start_matches('.').to_ascii_lowercase();
+                // 与查询名共用 normalize_domain：末尾根域点 `example.test.` 必须
+                // 和 `example.test` 等价，否则入索引时带点、查询时已去点，两层都漏匹配。
+                let d = normalize_domain(v.trim_start_matches('.'));
                 if !valid_host(&d) {
                     return false;
                 }
@@ -715,6 +812,35 @@ impl FilterEngine {
                 Ok(re) => DnsMatcher::Regex(std::sync::Arc::new(re)),
                 Err(_) => return false,
             },
+            "AND" | "OR" | "NOT" => {
+                let op = match k.as_str() {
+                    "AND" => LogicOp::And,
+                    "OR" => LogicOp::Or,
+                    _ => LogicOp::Not,
+                };
+                let terms = match parse_logic_terms(v, 0) {
+                    Ok(t) if !t.is_empty() && (op != LogicOp::Not || t.len() == 1) => t,
+                    _ => {
+                        logging::warn(
+                            "filter",
+                            format!("DNS 逻辑规则 {} {} 表达式非法，已跳过", kind, v),
+                        );
+                        return false;
+                    }
+                };
+                let tree = RuleKind::Logic(op, terms);
+                if !dns_logic_supported(&tree) {
+                    logging::warn(
+                        "filter",
+                        format!(
+                            "DNS 仅能判定纯域名逻辑树，{} {} 含 IP/PORT/UID 等条件，仅连接层生效",
+                            kind, v
+                        ),
+                    );
+                    return false;
+                }
+                DnsMatcher::Logic(std::sync::Arc::new(tree))
+            }
             _ => return false,
         };
         let meta_id = match meta {
@@ -735,6 +861,9 @@ impl FilterEngine {
             }
             DnsMatcher::Regex(re) => {
                 self.route_regexes.push((idx, re.clone()));
+            }
+            DnsMatcher::Logic(_) => {
+                // 逻辑树条数通常很少，求值时按顺序表线性扫描即可，无需再建索引。
             }
         }
         self.route_rules.push(DnsOrderRule {
@@ -769,12 +898,15 @@ impl FilterEngine {
             let ac = self.route_keywords_ac.get_or_init(|| {
                 aho_corasick::AhoCorasick::builder()
                     .ascii_case_insensitive(true)
+                    .match_kind(aho_corasick::MatchKind::Standard)
                     .build(self.route_keywords.iter().map(|(_, k)| k.as_str()))
                     .ok()
             });
             match ac {
                 Some(ac) => {
-                    for m in ac.find_iter(domain.as_bytes()) {
+                    // 关键词可能互相重叠（ads ⊂ ad），标准 find_iter 会漏掉同一位置
+                    // 的短/长命中，导致序号更早的规则被跳过；这里必须遍历重叠命中。
+                    for m in ac.find_overlapping_iter(domain.as_bytes()) {
                         let idx = self.route_keywords[m.pattern().as_usize()].0;
                         if best.map(|b| idx < b).unwrap_or(true) {
                             best = Some(idx);
@@ -795,6 +927,14 @@ impl FilterEngine {
         for (idx, re) in &self.route_regexes {
             if re.is_match(domain) && best.map(|b| *idx < b).unwrap_or(true) {
                 best = Some(*idx);
+            }
+        }
+        // 纯域名逻辑树：条数少，按顺序表扫描并取最小序号。
+        for (idx, rule) in self.route_rules.iter().enumerate() {
+            if let DnsMatcher::Logic(tree) = &rule.matcher {
+                if dns_kind_matches(tree, domain) && best.map(|b| idx < b).unwrap_or(true) {
+                    best = Some(idx);
+                }
             }
         }
         best.map(|i| (i, &self.route_rules[i]))
@@ -862,12 +1002,19 @@ impl FilterEngine {
             if r.block {
                 return hit;
             }
+            // 本地手写精确 DIRECT 是用户明确的白名单指令，连接层
+            // connection_filter_overlay 已据此跳过 DNS 过滤；DNS 层必须复用同一豁免，
+            // 否则「测试规则显示 DIRECT、实际仍 NXDOMAIN」。普通分流 DIRECT 仍只结束
+            // 分流匹配，后面的广告/important 规则继续参与。
+            if hit.meta.source_id.as_ref() == "__local_rules__" {
+                return hit;
+            }
             route_direct = Some(hit);
         }
-        if let Some(key) = self.important.lookup(&domain) {
+        if let Some((key, exact)) = self.important.lookup(&domain) {
             let meta = self
                 .important_meta
-                .get(key)
+                .get(&meta_key(key, exact))
                 .cloned()
                 .unwrap_or_else(|| crate::hits::RuleIdentity::config_fallback("dns", key, -1));
             return FilterMatch {
@@ -876,10 +1023,10 @@ impl FilterEngine {
                 route: false,
             };
         }
-        if let Some(key) = self.allow.lookup(&domain) {
+        if let Some((key, exact)) = self.allow.lookup(&domain) {
             let meta = self
                 .allow_meta
-                .get(key)
+                .get(&meta_key(key, exact))
                 .cloned()
                 .unwrap_or_else(|| crate::hits::RuleIdentity::config_fallback("dns", key, -1));
             return FilterMatch {
@@ -888,10 +1035,36 @@ impl FilterEngine {
                 route: false,
             };
         }
-        if let Some(key) = self.block.lookup(&domain) {
+        // 关键词/正则/通配 DIRECT 与精确域名白名单同一优先级：Loon 的白名单
+        // 不保证写成精确域名，换成 DOMAIN-KEYWORD/REGEX 仍应解除拦截。
+        if let Some(i) = self
+            .allow_keywords
+            .iter()
+            .position(|kw| !kw.is_empty() && domain.contains(kw.as_str()))
+        {
+            let meta = self.allow_keyword_meta.get(i).cloned().unwrap_or_else(|| {
+                crate::hits::RuleIdentity::config_fallback("dns", &self.allow_keywords[i], i as i64)
+            });
+            return FilterMatch {
+                decision: FilterDecision::Allow,
+                meta,
+                route: false,
+            };
+        }
+        if let Some(i) = self.allow_regexes.iter().position(|re| re.is_match(&domain)) {
+            let meta = self.allow_regex_meta.get(i).cloned().unwrap_or_else(|| {
+                crate::hits::RuleIdentity::config_fallback("dns", self.allow_regexes[i].as_str(), i as i64)
+            });
+            return FilterMatch {
+                decision: FilterDecision::Allow,
+                meta,
+                route: false,
+            };
+        }
+        if let Some((key, exact)) = self.block.lookup(&domain) {
             let meta = self
                 .block_meta
-                .get(key)
+                .get(&meta_key(key, exact))
                 .cloned()
                 .unwrap_or_else(|| crate::hits::RuleIdentity::config_fallback("dns", key, -1));
             return FilterMatch {
@@ -965,6 +1138,8 @@ impl FilterEngine {
             + self.important.len()
             + self.keywords.len()
             + self.regexes.len()
+            + self.allow_keywords.len()
+            + self.allow_regexes.len()
     }
 }
 
@@ -1355,12 +1530,8 @@ impl RuleEngine {
             .unwrap_or_default();
         // 只有配置里真的出现 GEOIP 规则才加载段表：两个库合计约 1.5 万条记录，
         // 无相关规则时白占内存没有意义。
-        let need_country = rules
-            .iter()
-            .any(|r| matches!(&r.kind, RuleKind::GeoIp(c) if !c.starts_with("AS")));
-        let need_asn = rules
-            .iter()
-            .any(|r| matches!(&r.kind, RuleKind::GeoIp(c) if c.starts_with("AS")));
+        let need_country = rules.iter().any(|r| kind_has_geoip(&r.kind, false));
+        let need_asn = rules.iter().any(|r| kind_has_geoip(&r.kind, true));
         let load_geo = |path: &Option<String>, country: bool, need: bool| {
             if !need {
                 return None;
@@ -1510,17 +1681,21 @@ impl RuleEngine {
         terms: &[LogicTerm],
         input: &MatchInput<'_>,
         dom: &Option<String>,
+        domain_target: Option<&str>,
+        no_resolve: bool,
     ) -> bool {
         match op {
-            LogicOp::And => terms
-                .iter()
-                .all(|t| self.kind_matches(&t.kind, &t.value, input, dom)),
-            LogicOp::Or => terms
-                .iter()
-                .any(|t| self.kind_matches(&t.kind, &t.value, input, dom)),
+            LogicOp::And => terms.iter().all(|t| {
+                self.kind_matches(&t.kind, &t.value, input, dom, domain_target, no_resolve)
+            }),
+            LogicOp::Or => terms.iter().any(|t| {
+                self.kind_matches(&t.kind, &t.value, input, dom, domain_target, no_resolve)
+            }),
             LogicOp::Not => terms
                 .first()
-                .map(|t| !self.kind_matches(&t.kind, &t.value, input, dom))
+                .map(|t| {
+                    !self.kind_matches(&t.kind, &t.value, input, dom, domain_target, no_resolve)
+                })
                 .unwrap_or(false),
         }
     }
@@ -1531,6 +1706,8 @@ impl RuleEngine {
         value: &str,
         input: &MatchInput<'_>,
         dom: &Option<String>,
+        domain_target: Option<&str>,
+        no_resolve: bool,
     ) -> bool {
         match kind {
             RuleKind::Domain => dom.as_ref().map(|d| d == value).unwrap_or(false),
@@ -1551,15 +1728,25 @@ impl RuleEngine {
             RuleKind::DomainRegex(re) | RuleKind::DomainWildcard(re) => {
                 dom.as_ref().map(|d| re.is_match(d)).unwrap_or(false)
             }
-            RuleKind::GeoIp(code) => self.geo_matches(code, &input.ip),
-            RuleKind::IpCidr(net) => net.contains(&input.ip),
+            RuleKind::GeoIp(code) => {
+                if no_resolve && domain_target.is_some() {
+                    false
+                } else {
+                    self.geo_matches(code, &input.ip)
+                }
+            }
+            RuleKind::IpCidr(net) => {
+                !(no_resolve && domain_target.is_some()) && net.contains(&input.ip)
+            }
             RuleKind::Port(ports) => ports.contains(&input.port),
             RuleKind::SourcePort(ports) => {
                 input.source_port.is_some_and(|port| ports.contains(&port))
             }
             RuleKind::Protocol(k) => input.kind == *k,
             RuleKind::Uid(u) => input.uid.map(|v| v == *u).unwrap_or(false),
-            RuleKind::Logic(op, terms) => self.logic_matches(*op, terms, input, dom),
+            RuleKind::Logic(op, terms) => {
+                self.logic_matches(*op, terms, input, dom, domain_target, no_resolve)
+            }
             RuleKind::Script(name) => self.script_matches(name, input, dom),
             RuleKind::Final => false,
         }
@@ -1870,7 +2057,9 @@ impl RuleEngine {
             RuleKind::Protocol(k) => input.kind == *k,
             // 归属未知时 UID 规则不命中：不能把 None 当成 0（0 是 root）去比。
             RuleKind::Uid(u) => input.uid.map(|v| v == *u).unwrap_or(false),
-            RuleKind::Logic(op, terms) => self.logic_matches(*op, terms, input, dom),
+            RuleKind::Logic(op, terms) => {
+                self.logic_matches(*op, terms, input, dom, domain_target, r.no_resolve)
+            }
             RuleKind::Script(name) => self.script_matches(name, input, dom),
             RuleKind::Final => false,
         };
@@ -1905,7 +2094,9 @@ impl RuleEngine {
                 RuleKind::DomainRegex(re) | RuleKind::DomainWildcard(re) => {
                     base_dom.as_ref().map(|d| re.is_match(d)).unwrap_or(false)
                 }
-                RuleKind::Logic(op, terms) => self.logic_matches(*op, terms, input, base_dom),
+                RuleKind::Logic(op, terms) => {
+                    self.logic_matches(*op, terms, input, base_dom, domain_target, r.no_resolve)
+                }
                 RuleKind::Script(name) => self.script_matches(name, input, base_dom),
                 _ => false,
             };
@@ -2398,7 +2589,7 @@ fn parse_leaf_kind(kind: &str, value: &str) -> Option<RuleKind> {
 fn normalize_leaf_value(kind: &RuleKind, value: &str) -> String {
     match kind {
         RuleKind::Domain => normalize_domain(value),
-        RuleKind::DomainSuffix => value.trim().trim_start_matches('.').to_ascii_lowercase(),
+        RuleKind::DomainSuffix => normalize_domain(value.trim_start_matches('.')),
         RuleKind::DomainKeyword => value.trim().to_ascii_lowercase(),
         RuleKind::Protocol(_) => value.trim().to_ascii_uppercase(),
         RuleKind::Script(_) => value.trim().to_string(),
@@ -2495,7 +2686,7 @@ fn parse_logic_terms(value: &str, depth: usize) -> Result<Vec<LogicTerm>, ()> {
 }
 
 fn wildcard_regex(value: &str) -> Result<Regex, regex::Error> {
-    let glob = value.trim().trim_start_matches('.');
+    let glob = value.trim().trim_start_matches('.').trim_end_matches('.');
     let mut pattern = String::from("^");
     for ch in glob.chars() {
         match ch {
@@ -2568,6 +2759,17 @@ fn action_is_block(action: &str) -> bool {
     matches!(Action::parse(rule_action_name(action)), Action::Block)
 }
 
+fn action_has_token(action: &str, token: &str) -> bool {
+    action
+        .split(',')
+        .any(|v| v.trim().eq_ignore_ascii_case(token))
+}
+
+/// pre-matching 只对 REJECT 有意义：拦截规则提前到普通规则之前判定。
+fn action_is_pre_match_block(action: &str) -> bool {
+    action_is_block(action) && action_has_token(action, "pre-matching")
+}
+
 pub fn build_filter(cfg: &Config) -> FilterEngine {
     let mut filter = FilterEngine::new();
     filter.set_line_meta(cfg.rule_meta.clone());
@@ -2601,6 +2803,10 @@ pub fn build_filter(cfg: &Config) -> FilterEngine {
         }
         expanded.push(rc.clone());
     }
+    // DNS 顺序表与连接层共用预匹配优先级：pre-matching 的 REJECT 必须先于
+    // 普通 DOMAIN/SUFFIX DIRECT 判定，否则「预匹配拦截写在后面」会被前面的
+    // 普通直连挡住。稳定排序保留同相位内的配置顺序。
+    expanded.sort_by_key(|rc| !action_is_pre_match_block(&rc.action));
     for rc in &expanded {
         let kind_upper = rc.kind.to_ascii_uppercase();
         let is_block = action_is_block(&rc.action);
@@ -2620,9 +2826,10 @@ pub fn build_filter(cfg: &Config) -> FilterEngine {
             continue;
         }
         let key = format!(
-            "{}|{}",
+            "{}|{}|{}",
             kind_upper,
-            rc.value.trim().trim_start_matches('.').to_ascii_lowercase()
+            normalize_domain(rc.value.trim_start_matches('.')),
+            action_is_pre_match_block(&rc.action)
         );
         if decided.contains_key(&key) {
             continue;
@@ -4254,4 +4461,154 @@ mod tests {
         e.load_singbox_source(r#"{"rules":[{"domain":["ads.example"]}]}"#);
         assert_eq!(e.lines, 1);
     }
+
+    fn rc(kind: &str, value: &str, action: &str, meta: Option<crate::hits::RuleMeta>) -> crate::config::RuleConf {
+        crate::config::RuleConf {
+            kind: kind.to_string(),
+            value: value.to_string(),
+            action: action.to_string(),
+            source: meta.as_ref().map(|m| m.source_name.clone()),
+            meta,
+            no_resolve: false,
+        }
+    }
+
+    #[test]
+    fn dns_route_keyword_overlap_keeps_earliest_rule() {
+        // ads -> REJECT 写在 ad -> DIRECT 前；重叠命中必须仍取序号 0。
+        let mut f = FilterEngine::new();
+        assert!(f.add_route_order("DOMAIN-KEYWORD", "ads", true, None));
+        assert!(f.add_route_order("DOMAIN-KEYWORD", "ad", false, None));
+        assert!(f.is_blocked("ads.example.test"), "更早的 REJECT 不能被后置 DIRECT 盖掉");
+    }
+
+    #[test]
+    fn dns_pre_matching_block_sorts_before_normal_direct() {
+        let mut cfg = Config::default();
+        cfg.rules = vec![
+            rc("DOMAIN-SUFFIX", "ads.example.test", "DIRECT", None),
+            rc("DOMAIN-SUFFIX", "ads.example.test", "BLOCK,pre-matching", None),
+        ];
+        let f = build_filter(&cfg);
+        assert!(f.is_blocked("ads.example.test"), "pre-matching 拦截必须先于普通直连");
+        assert_eq!(f.match_detail("ads.example.test").decision, FilterDecision::Important);
+    }
+
+    #[test]
+    fn dns_local_exact_direct_skips_ad_sets() {
+        let mut meta = crate::hits::RuleMeta::config_fallback("route", "local-direct", 1);
+        meta.source_id = "__local_rules__".into();
+        meta.source_name = "本地规则".into();
+        let mut cfg = Config::default();
+        cfg.rules = vec![rc("DOMAIN", "direct.example.test", "DIRECT", Some(meta))];
+        let mut f = build_filter(&cfg);
+        f.load_text("||direct.example.test^");
+        assert!(!f.is_blocked("direct.example.test"), "本地精确 DIRECT 必须豁免 DNS 广告表");
+        assert_eq!(f.match_detail("direct.example.test").decision, FilterDecision::Allow);
+    }
+
+    #[test]
+    fn dns_allow_keyword_and_regex_are_whitelists() {
+        let mut f = FilterEngine::new();
+        f.load_text("DOMAIN-KEYWORD,ads,REJECT");
+        f.load_text("DOMAIN-KEYWORD,ads.example,DIRECT");
+        assert!(!f.is_blocked("ads.example.test"), "关键词 DIRECT 必须能解除拦截");
+        assert!(f.is_blocked("ads.other.test"), "其它命中仍应拦截");
+
+        let mut g = FilterEngine::new();
+        g.load_text("DOMAIN-SUFFIX,ads.example.test,REJECT");
+        g.load_text(r"DOMAIN-REGEX,^ads\.example\.test$,DIRECT");
+        assert!(!g.is_blocked("ads.example.test"), "正则 DIRECT 必须能解除拦截");
+
+        let mut h = FilterEngine::new();
+        h.load_text("DOMAIN-SUFFIX,ads.example.test,REJECT");
+        h.load_text("DOMAIN-WILDCARD,*.example.test,DIRECT");
+        assert!(!h.is_blocked("ads.example.test"), "通配 DIRECT 必须能解除拦截");
+    }
+
+    #[test]
+    fn dns_pure_domain_and_not_logic_is_evaluated() {
+        let mut f = FilterEngine::new();
+        assert!(f.add_route_order(
+            "AND",
+            "((DOMAIN-SUFFIX,blocked.test),(NOT,((DOMAIN,ok.blocked.test))))",
+            true,
+            None,
+        ));
+        assert!(f.is_blocked("x.blocked.test"));
+        assert!(!f.is_blocked("ok.blocked.test"), "NOT 子项必须参与 DNS 求值");
+
+        let mut g = FilterEngine::new();
+        assert!(
+            !g.add_route_order("AND", "((DOMAIN,example.test),(PORT,443))", true, None),
+            "含端口条件的逻辑树 DNS 无法判断，必须整条跳过"
+        );
+        assert!(!g.is_blocked("example.test"));
+    }
+
+    #[test]
+    fn dns_suffix_value_with_trailing_root_dot_matches() {
+        let mut f = FilterEngine::new();
+        assert!(f.add_route_order("DOMAIN-SUFFIX", "ads.example.test.", true, None));
+        assert!(f.is_blocked("ads.example.test"));
+        assert!(f.is_blocked("x.ads.example.test"));
+    }
+
+    #[test]
+    fn dns_meta_keeps_exact_and_suffix_sources_apart() {
+        let mut exact = crate::hits::RuleIdentity::config_fallback("dns", "exact", 1);
+        exact.source_name = Arc::from("精确来源");
+        let mut suffix = crate::hits::RuleIdentity::config_fallback("dns", "suffix", 2);
+        suffix.source_name = Arc::from("后缀来源");
+        let mut f = FilterEngine::new();
+        f.block_exact("example.test", exact);
+        f.block_suffix("example.test", suffix);
+        assert_eq!(f.match_detail("example.test").meta.source_name.as_ref(), "精确来源");
+        assert_eq!(f.match_detail("a.example.test").meta.source_name.as_ref(), "后缀来源");
+    }
+
+    #[test]
+    fn geoip_inside_logic_still_requests_database() {
+        let tree = RuleKind::Logic(
+            LogicOp::And,
+            vec![LogicTerm {
+                kind: RuleKind::GeoIp("CN".into()),
+                value: "CN".into(),
+            }],
+        );
+        assert!(kind_has_geoip(&tree, false));
+        assert!(!kind_has_geoip(&tree, true));
+    }
+
+    #[test]
+    fn nested_ip_condition_honors_no_resolve() {
+        let mut cfg = Config::default();
+        let mut rule = rc(
+            "AND",
+            "((DOMAIN,example.test),(IP-CIDR,10.0.0.0/8))",
+            "BLOCK",
+            None,
+        );
+        rule.no_resolve = true;
+        cfg.rules = vec![rule];
+        let engine = RuleEngine::from_config(&cfg);
+        let input = MatchInput {
+            domain: Some("example.test"),
+            ip: IpAddr::V4(Ipv4Addr::new(10, 1, 1, 1)),
+            port: 443,
+            source_port: None,
+            kind: ConnKind::Tcp,
+            uid: None,
+        };
+        let dom = Some("example.test".to_string());
+        assert!(
+            !engine.rule_matches(0, &input, &dom, &dom, false, Some("example.test")),
+            "AND 内 IP 条件也必须遵守 no-resolve"
+        );
+        assert!(
+            engine.rule_matches(0, &input, &dom, &dom, false, None),
+            "没有域名目标时 IP 条件仍应正常匹配"
+        );
+    }
+
 }

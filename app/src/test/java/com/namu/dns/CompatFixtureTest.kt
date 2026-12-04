@@ -29,7 +29,7 @@ class CompatFixtureTest {
                 "mitm=${parsed.mitmHostnames.size} url=${parsed.urlRewrites.size} header=${parsed.headerRewrites.size} ignored=${parsed.ignored}",
         )
         assertEquals("Compat Surge Demo", parsed.name)
-        assertEquals(1, parsed.blockLines.size)
+        assertEquals("[Rule] REJECT 只进有序规则表，不再复制进广告表", 0, parsed.blockLines.size)
         // M5 补齐 DOMAIN-WILDCARD/GEOIP 后，样本中这两条不再被跳过。
         assertEquals(6, parsed.routeRules.size)
         assertEquals(2, parsed.mitmHostnames.size)
@@ -51,7 +51,7 @@ class CompatFixtureTest {
                 "mitm=${parsed.mitmHostnames.size} ignored=${parsed.ignored}",
         )
         assertEquals("Compat Loon Plugin", parsed.name)
-        assertEquals(1, parsed.blockLines.size)
+        assertEquals("[Rule] REJECT 只进有序规则表，不再复制进广告表", 0, parsed.blockLines.size)
         assertEquals(3, parsed.routeRules.size)
         assertEquals(1, parsed.mitmHostnames.size)
         // General/Argument 已接入；只有无法解析成 script-path 的 Script 行仍计为未执行。
@@ -61,6 +61,39 @@ class CompatFixtureTest {
         assertTrue(parsed.sectionStatus.any { it.section == "Script" && it.status == "unsupported" })
         // fixture 里的 Script 是旧式 `script(...)` 动作，没有 script-path，仍应明确报缺口。
         assertTrue(parsed.dependencies.any { it.contains("脚本") })
+    }
+
+    @Test
+    fun `module rule reject stays in route table and trailing options are dispatched`() {
+        val parsed = ModuleParser.parse(
+            """
+            [Rule]
+            DOMAIN-SUFFIX,ads.example.com,REJECT,pre-matching
+            DOMAIN,cdn.example.net,DIRECT,extended-matching
+            IP-CIDR,203.0.113.0/24,REJECT,no-resolve
+            """.trimIndent(),
+        )
+        assertEquals("模块 [Rule] 不得再复制进广告域名表", 0, parsed.blockLines.size)
+        assertEquals(3, parsed.routeRules.size)
+        val pre = parsed.routeRules.first { it.type == "DOMAIN-SUFFIX" }
+        assertEquals(true, pre.preMatch)
+        val extended = parsed.routeRules.first { it.type == "DOMAIN" }
+        assertEquals(true, extended.extendedMatch)
+        val noResolve = parsed.routeRules.first { it.type == "IP-CIDR" }
+        assertEquals(true, noResolve.noResolve)
+        assertEquals(0, parsed.ignored)
+    }
+
+    @Test
+    fun `duplicate module rules with different trailing options are both kept`() {
+        val parsed = ModuleParser.parse(
+            """
+            [Rule]
+            DOMAIN-SUFFIX,ads.example.com,REJECT
+            DOMAIN-SUFFIX,ads.example.com,REJECT,pre-matching
+            """.trimIndent(),
+        )
+        assertEquals("去重键必须包含 pre-matching，否则后一条被吞", 2, parsed.routeRules.size)
     }
 
     @Test

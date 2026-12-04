@@ -73,7 +73,7 @@ class ModuleFetchPolicyTest {
     fun remoteFixtureIsParsableAndPassesFetchPolicy() {
         val text = fixture()
         val parsed = ModuleParser.parse(text)
-        assertTrue(parsed.blockLines.isNotEmpty())
+        assertTrue("模块 [Rule] 拒绝进有序规则表", parsed.routeRules.isNotEmpty())
         assertTrue(parsed.mitmHostnames.isNotEmpty())
         assertNull(ModuleFetchPolicy.urlError("https://modules.example.com/synthetic-remote.sgmodule"))
         assertNull(ModuleFetchPolicy.contentTypeError("text/plain; charset=utf-8"))

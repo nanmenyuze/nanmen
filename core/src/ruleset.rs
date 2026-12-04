@@ -65,6 +65,8 @@ pub(crate) struct Line {
     pub(crate) value: String,
     pub(crate) action: String,
     pub(crate) no_resolve: bool,
+    pub(crate) pre_match: bool,
+    pub(crate) extended_match: bool,
 }
 
 fn is_policy(token: &str) -> bool {
@@ -105,6 +107,8 @@ pub(crate) fn split_line(raw: &str, require_action: bool) -> Option<Line> {
                 value,
                 action: String::new(),
                 no_resolve: false,
+                pre_match: false,
+                extended_match: false,
             })
         };
     }
@@ -136,6 +140,12 @@ pub(crate) fn split_line(raw: &str, require_action: bool) -> Option<Line> {
                     no_resolve: trailing
                         .iter()
                         .any(|t| t.eq_ignore_ascii_case("no-resolve")),
+                    pre_match: trailing
+                        .iter()
+                        .any(|t| t.eq_ignore_ascii_case("pre-matching")),
+                    extended_match: trailing
+                        .iter()
+                        .any(|t| t.eq_ignore_ascii_case("extended-matching")),
                 })
             };
         }
@@ -161,6 +171,12 @@ pub(crate) fn split_line(raw: &str, require_action: bool) -> Option<Line> {
         no_resolve: trailing
             .iter()
             .any(|t| t.eq_ignore_ascii_case("no-resolve")),
+        pre_match: trailing
+            .iter()
+            .any(|t| t.eq_ignore_ascii_case("pre-matching")),
+        extended_match: trailing
+            .iter()
+            .any(|t| t.eq_ignore_ascii_case("extended-matching")),
     })
 }
 
@@ -256,18 +272,43 @@ impl<'a> Builder<'a> {
     }
 
     fn push(&mut self, kind: &str, value: &str, no_resolve: bool) {
+        self.push_opts(kind, value, no_resolve, false, false)
+    }
+
+    fn push_opts(
+        &mut self,
+        kind: &str,
+        value: &str,
+        no_resolve: bool,
+        pre_match: bool,
+        extended_match: bool,
+    ) {
         if !LIST_TYPES.contains(&kind) || value.is_empty() {
             self.skipped += 1;
             return;
         }
         let order = self.slot.saturating_mul(1_000_000).saturating_add(self.seq);
         self.seq += 1;
+        // 展开规则集时不能丢逐条修饰符：pre-matching 被丢掉后，原本优先的
+        // REJECT 会退化成普通规则，被前面的 DIRECT 挡住。
+        let action = if pre_match || extended_match {
+            let mut action = self.action.clone();
+            if pre_match {
+                action.push_str(",pre-matching");
+            }
+            if extended_match {
+                action.push_str(",extended-matching");
+            }
+            action
+        } else {
+            self.action.clone()
+        };
         self.out.push(RuleConf {
             kind: kind.to_string(),
             value: value.to_string(),
-            action: self.action.clone(),
+            action: action.clone(),
             source: self.source.clone(),
-            meta: Some(meta_for(self.base_meta, kind, value, &self.action, order)),
+            meta: Some(meta_for(self.base_meta, kind, value, &action, order)),
             no_resolve,
         });
     }
@@ -313,7 +354,9 @@ fn parse_text(content: &str, b: &mut Builder) {
         if let Some(rest) = line.strip_prefix("- ") {
             line = rest.trim();
         }
-        if line.starts_with('[') || line.ends_with(']') {
+        // 只剥「整行就是列表」的外层方括号。旧实现只要行尾是 `]` 就剥，
+        // 会把正则值末尾的 `[ab]` 当列表括号截掉，变成无效正则。
+        if line.starts_with('[') && line.ends_with(']') {
             line = line.trim_start_matches('[').trim_end_matches(']').trim();
         }
         for entry in split_inline_list(line) {
@@ -354,7 +397,13 @@ fn parse_text(content: &str, b: &mut Builder) {
                 continue;
             }
             match split_line(&e, false) {
-                Some(l) => b.push(&l.kind, &l.value, l.no_resolve),
+                Some(l) => b.push_opts(
+                    &l.kind,
+                    &l.value,
+                    l.no_resolve,
+                    l.pre_match,
+                    l.extended_match,
+                ),
                 None => b.skipped += 1,
             }
         }
@@ -848,4 +897,31 @@ bad line
             false,
         )
     }
+
+    #[test]
+    fn regex_trailing_bracket_and_per_line_pre_matching_survive_expansion() {
+        let c = "\
+DOMAIN-REGEX,^ads[ab]$,REJECT,pre-matching
+DOMAIN-SUFFIX,ext.example,PROXY,extended-matching
+";
+        let block = load_from_text("DOMAIN-REGEX,^ads[ab]$,REJECT,pre-matching\n", false, "REJECT", 7);
+        assert_eq!(block.rules.len(), 1);
+        assert_eq!(block.rules[0].value, "^ads[ab]$", "正则末尾的 ] 不能被当成列表括号截掉");
+        assert_eq!(block.rules[0].action, "REJECT,pre-matching");
+
+        let extended = load_from_text("DOMAIN-SUFFIX,ext.example,PROXY,extended-matching\n", false, "PROXY", 7);
+        assert_eq!(extended.rules.len(), 1);
+        assert_eq!(extended.rules[0].action, "PROXY,extended-matching");
+        assert_eq!(extended.rules[0].value, "ext.example");
+    }
+
+    #[test]
+    fn payload_list_still_strips_outer_brackets() {
+        let c = "payload: ['DOMAIN,a.example', 'DOMAIN-SUFFIX,b.example']";
+        let r = load_from_text(c, false, "proxy", 8);
+        assert_eq!(r.rules.len(), 2);
+        assert_eq!(r.rules[0].kind, "DOMAIN");
+        assert_eq!(r.rules[1].kind, "DOMAIN-SUFFIX");
+    }
+
 }

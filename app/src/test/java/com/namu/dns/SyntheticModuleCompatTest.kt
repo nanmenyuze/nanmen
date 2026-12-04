@@ -66,7 +66,8 @@ class SyntheticModuleCompatTest {
     @Test
     fun dnsFilterParsesAllDomains() {
         val p = ModuleParser.parse(fixture("dns-filter"))
-        assertEquals(2603, p.blockLines.size)
+        assertEquals(2603, p.routeRules.size)
+        assertEquals("模块 [Rule] 不再复制进广告域名表", 0, p.blockLines.size)
         assertEquals(0, p.ignored)
     }
 
