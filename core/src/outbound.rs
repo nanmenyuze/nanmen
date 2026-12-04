@@ -348,9 +348,29 @@ pub async fn tcp_connect(host: &str, port: u16) -> io::Result<BoxStream> {
     result
 }
 
+static BOOTSTRAP_DNS: std::sync::OnceLock<std::sync::RwLock<String>> = std::sync::OnceLock::new();
+
+pub fn set_bootstrap(bootstrap: String) {
+    let lock = BOOTSTRAP_DNS.get_or_init(|| std::sync::RwLock::new(String::new()));
+    if let Ok(mut g) = lock.write() {
+        *g = bootstrap;
+    }
+}
+
+fn current_bootstrap_ip() -> Option<IpAddr> {
+    let lock = BOOTSTRAP_DNS.get()?;
+    let g = lock.read().ok()?;
+    g.trim().parse::<IpAddr>().ok()
+}
+
 pub async fn resolve(host: &str, port: u16) -> io::Result<SocketAddr> {
     if let Ok(ip) = host.parse::<IpAddr>() {
         return Ok(SocketAddr::new(ip, port));
+    }
+    if let Some(bs) = current_bootstrap_ip() {
+        if let Some(ip) = crate::dns::bootstrap_lookup(bs, host).await {
+            return Ok(SocketAddr::new(ip, port));
+        }
     }
     let addrs = tokio::net::lookup_host(format!("{}:{}", host, port))
         .await
@@ -365,6 +385,11 @@ pub async fn resolve(host: &str, port: u16) -> io::Result<SocketAddr> {
 pub async fn resolve_all(host: &str, port: u16) -> io::Result<Vec<SocketAddr>> {
     if let Ok(ip) = host.parse::<IpAddr>() {
         return Ok(vec![SocketAddr::new(ip, port)]);
+    }
+    if let Some(bs) = current_bootstrap_ip() {
+        if let Some(ip) = crate::dns::bootstrap_lookup(bs, host).await {
+            return Ok(vec![SocketAddr::new(ip, port)]);
+        }
     }
     let addrs = tokio::net::lookup_host(format!("{}:{}", host, port))
         .await
@@ -809,7 +834,10 @@ pub async fn probe_node_shared(
         .get_or_init(|| async { probe_node(node, url, timeout).await })
         .await
         .clone();
-    probe_shared().lock().await.remove(&key);
+    let mut map = probe_shared().lock().await;
+    if map.get(&key).map_or(false, |c| std::sync::Arc::ptr_eq(c, &cell)) {
+        map.remove(&key);
+    }
     result
 }
 

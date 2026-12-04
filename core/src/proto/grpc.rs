@@ -122,7 +122,11 @@ async fn wrap(
     } else {
         format!("/{}/{}", service, method)
     };
-    let authority = node.server.clone();
+    let authority = if node.server.contains(':') && !node.server.starts_with('[') {
+        format!("[{}]", node.server)
+    } else {
+        node.server.clone()
+    };
 
     let (send, conn) = ::h2::client::handshake(tls)
         .await

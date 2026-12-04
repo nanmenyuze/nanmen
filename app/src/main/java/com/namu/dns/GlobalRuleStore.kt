@@ -238,22 +238,43 @@ object GlobalRuleStore {
     const val ID_LOCAL_MITM = "__local_mitm__"
     const val ID_RULESET_PREFIX = "ruleset:"
 
+    internal val storeLock = Any()
+
     var state by mutableStateOf(State())
         internal set
 
     fun file(context: Context): File = File(context.filesDir, "global_rules.json")
 
     fun load(context: Context) {
-        state = runCatching { State.fromJson(JSONObject(file(context).readText())) }.getOrDefault(State())
+        synchronized(storeLock) {
+            val f = file(context)
+            if (!f.exists()) {
+                state = State()
+                return
+            }
+            state = try {
+                State.fromJson(JSONObject(f.readText()))
+            } catch (_: Exception) {
+                runCatching {
+                    val bak = File(f.parentFile, "global_rules.json.corrupt")
+                    if (!bak.exists()) f.copyTo(bak, overwrite = false)
+                }
+                State()
+            }
+        }
     }
 
-    fun persist(context: Context): Boolean =
+    fun persist(context: Context): Boolean = synchronized(storeLock) {
         runCatching { ConfigStore.writeAtomicPublic(file(context), state.toJson().toString()) }
             .getOrDefault(false)
+    }
 
-    fun update(context: Context, transform: (State) -> State): Boolean {
-        state = transform(state)
-        return persist(context)
+    fun update(context: Context, transform: (State) -> State): Boolean = synchronized(storeLock) {
+        val next = transform(state)
+        val encoded = next.toJson().toString()
+        val ok = runCatching { ConfigStore.writeAtomicPublic(file(context), encoded) }.getOrDefault(false)
+        if (ok) state = next
+        ok
     }
 
     fun orderedModules(): List<ModuleSource> =

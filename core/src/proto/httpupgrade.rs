@@ -20,6 +20,9 @@ pub async fn wrap(
     host: &str,
     early_data: &[u8],
 ) -> std::io::Result<BoxStream> {
+    if path.contains(['\r', '\n', '\0']) || host.contains(['\r', '\n', '\0']) {
+        return Err(io_err("HTTPUpgrade 握手参数包含非法换行或空字符"));
+    }
     let path = if path.starts_with('/') {
         path.to_string()
     } else {

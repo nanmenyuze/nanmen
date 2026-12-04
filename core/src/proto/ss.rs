@@ -214,8 +214,8 @@ pub struct SsUdpCipher {
     master: Vec<u8>,
     key_len: usize,
     /// 重放防护：记录近期见过的 salt，重复 salt 直接丢弃。
-    /// 容量有界，满了整体轮换（窗口重置，可接受）。
-    seen_salts: std::sync::Mutex<std::collections::HashSet<Vec<u8>>>,
+    /// 容量有界，满了按 FIFO 淘汰最旧条目。
+    seen_salts: std::sync::Mutex<(std::collections::HashSet<Vec<u8>>, std::collections::VecDeque<Vec<u8>>)>,
 }
 
 impl SsUdpCipher {
@@ -228,7 +228,7 @@ impl SsUdpCipher {
             method,
             master,
             key_len,
-            seen_salts: std::sync::Mutex::new(std::collections::HashSet::new()),
+            seen_salts: std::sync::Mutex::new((std::collections::HashSet::new(), std::collections::VecDeque::new())),
         })
     }
 
@@ -256,12 +256,17 @@ impl SsUdpCipher {
         }
         let salt = &packet[..self.key_len];
         {
-            let mut seen = self.seen_salts.lock().unwrap_or_else(|p| p.into_inner());
-            if seen.len() >= 8192 {
-                seen.clear();
-            }
-            if !seen.insert(salt.to_vec()) {
+            let mut guard = self.seen_salts.lock().unwrap_or_else(|p| p.into_inner());
+            let (seen, order) = &mut *guard;
+            let s = salt.to_vec();
+            if !seen.insert(s.clone()) {
                 return Err(io_err("SS UDP 重放报文"));
+            }
+            order.push_back(s);
+            while order.len() > 8192 {
+                if let Some(old) = order.pop_front() {
+                    seen.remove(&old);
+                }
             }
         }
         let key = hkdf_subkey(&self.master, salt)?;

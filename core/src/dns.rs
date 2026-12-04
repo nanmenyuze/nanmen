@@ -691,6 +691,8 @@ pub struct DnsEngine {
 }
 
 struct DotConn {
+    host: String,
+    port: u16,
     stream: tokio_rustls::client::TlsStream<TcpStream>,
     last_used: Instant,
 }
@@ -1586,8 +1588,28 @@ impl DnsEngine {
         let key3 = key.clone();
         let engine = self.clone();
         let req2 = req.clone();
+        let cell_ref = Arc::clone(&cell);
         let answer = cell
             .get_or_init(|| async move {
+                struct InflightGuard {
+                    engine: Arc<DnsEngine>,
+                    key: String,
+                    cell: Arc<tokio::sync::OnceCell<Option<SharedDnsAnswer>>>,
+                }
+                impl Drop for InflightGuard {
+                    fn drop(&mut self) {
+                        if let Ok(mut map) = self.engine.inflight.lock() {
+                            if map.get(&self.key).map_or(false, |c| Arc::ptr_eq(c, &self.cell)) {
+                                map.remove(&self.key);
+                            }
+                        }
+                    }
+                }
+                let _inflight_guard = InflightGuard {
+                    engine: Arc::clone(&engine),
+                    key: key2.clone(),
+                    cell: cell_ref,
+                };
                 let t0 = Instant::now();
                 let (r, _via) = engine.exchange_with_breaker(&fwd_bytes, &req2).await;
                 engine.stats.record_dns_ms(t0.elapsed().as_millis() as u64);
@@ -1637,9 +1659,7 @@ impl DnsEngine {
                     }
                     None => None,
                 };
-                if let Ok(mut map) = engine.inflight.lock() {
-                    map.remove(&key2);
-                }
+                drop(_inflight_guard);
                 r
             })
             .await
@@ -2167,7 +2187,18 @@ impl DnsEngine {
                 if !resp.status().is_success() {
                     return None;
                 }
-                let bytes = resp.bytes().await.ok()?;
+                const MAX_DOH_BYTES: usize = 65536;
+                if resp.content_length().map_or(false, |len| len > MAX_DOH_BYTES as u64) {
+                    return None;
+                }
+                let mut resp = resp;
+                let mut bytes = Vec::new();
+                while let Some(chunk) = resp.chunk().await.ok()? {
+                    if chunk.len() > MAX_DOH_BYTES.saturating_sub(bytes.len()) {
+                        return None;
+                    }
+                    bytes.extend_from_slice(&chunk);
+                }
                 validate_response(&bytes, req)
             }
             UpstreamKind::Dot(host, port) => {
@@ -2189,19 +2220,16 @@ impl DnsEngine {
             let _permit = self.dot_sem.acquire().await.ok()?;
             let cached = {
                 let mut pool = self.dot_pool.lock().await;
-                let mut conn = None;
-                while let Some(c) = pool.pop() {
-                    if c.last_used.elapsed() <= Duration::from_secs(30) {
-                        conn = Some(c);
-                        break;
-                    }
-                    // 过期连接直接丢弃，继续找下一条
-                }
-                conn
+                pool.retain(|c| c.last_used.elapsed() <= Duration::from_secs(30));
+                pool.iter()
+                    .rposition(|c| c.host == host && c.port == port)
+                    .map(|idx| pool.remove(idx))
             };
             let mut conn = match cached {
                 Some(c) => c,
                 None => DotConn {
+                    host: host.to_string(),
+                    port,
                     stream: self.dot_connect(host, port).await?,
                     last_used: Instant::now(),
                 },
@@ -2214,6 +2242,8 @@ impl DnsEngine {
                 Err(_) => {
                     // 连接可能已被对端关闭：重连后重试一次
                     let mut fresh = DotConn {
+                        host: host.to_string(),
+                        port,
                         stream: self.dot_connect(host, port).await?,
                         last_used: Instant::now(),
                     };
@@ -2961,54 +2991,77 @@ async fn resolve_host(host: &str, port: u16, bootstrap: &str) -> Option<SocketAd
     addrs.next()
 }
 
-/// 向 bootstrap DNS 查一次 A / AAAA，拿到上游域名对应的真实 IP。
-async fn bootstrap_lookup(bs: IpAddr, host: &str) -> Option<IpAddr> {
-    let ok_name = Name::from_ascii(host).ok()?;
-    for qtype in [RecordType::A, RecordType::AAAA] {
-        let mut msg = Message::new();
-        msg.set_id((crate::stats::now_ms() & 0xffff) as u16)
-            .set_message_type(MessageType::Query)
-            .set_op_code(OpCode::Query)
-            .set_recursion_desired(true)
-            .add_query(Query::query(ok_name.clone(), qtype));
-        let Ok(bytes) = msg.to_vec() else { continue };
-        let bind: SocketAddr = if bs.is_ipv4() {
-            "0.0.0.0:0".parse().ok()?
-        } else {
-            "[::]:0".parse().ok()?
-        };
-        let sock = UdpSocket::bind(bind).await.ok()?;
-        sock.connect(SocketAddr::new(bs, 53)).await.ok()?;
-        sock.send(&bytes).await.ok()?;
-        let mut buf = vec![0u8; 2048];
-        let Ok(Ok(n)) = tokio::time::timeout(Duration::from_secs(3), sock.recv(&mut buf)).await
-        else {
-            continue;
-        };
-        buf.truncate(n);
-        if let Ok(resp) = Message::from_vec(&buf) {
-            // 与主查询同样的校验：ID/类型/question 必须匹配，防伪造应答。
-            if resp.id() != msg.id() || resp.message_type() != MessageType::Response {
-                continue;
-            }
-            let question_ok = resp
-                .queries()
-                .first()
-                .map(|q| q.name() == &ok_name && q.query_type() == qtype)
-                .unwrap_or(false);
-            if !question_ok {
-                continue;
-            }
-            for a in resp.answers() {
-                match a.data() {
-                    Some(RData::A(v)) => return Some(IpAddr::V4(v.0)),
-                    Some(RData::AAAA(v)) => return Some(IpAddr::V6(v.0)),
-                    _ => {}
-                }
-            }
+async fn bootstrap_query_one(bs: IpAddr, ok_name: &Name, qtype: RecordType) -> Option<IpAddr> {
+    let mut msg = Message::new();
+    let salt = if qtype == RecordType::AAAA { 0x1337u16 } else { 0u16 };
+    msg.set_id(((crate::stats::now_ms() & 0xffff) as u16) ^ salt)
+        .set_message_type(MessageType::Query)
+        .set_op_code(OpCode::Query)
+        .set_recursion_desired(true)
+        .add_query(Query::query(ok_name.clone(), qtype));
+    let bytes = msg.to_vec().ok()?;
+    let bind: SocketAddr = if bs.is_ipv4() {
+        "0.0.0.0:0".parse().ok()?
+    } else {
+        "[::]:0".parse().ok()?
+    };
+    let sock = UdpSocket::bind(bind).await.ok()?;
+    sock.connect(SocketAddr::new(bs, 53)).await.ok()?;
+    sock.send(&bytes).await.ok()?;
+    let mut buf = vec![0u8; 2048];
+    let n = tokio::time::timeout(Duration::from_secs(3), sock.recv(&mut buf))
+        .await
+        .ok()?
+        .ok()?;
+    buf.truncate(n);
+    let resp = Message::from_vec(&buf).ok()?;
+    if resp.id() != msg.id() || resp.message_type() != MessageType::Response {
+        return None;
+    }
+    let question_ok = resp
+        .queries()
+        .first()
+        .map(|q| q.name() == ok_name && q.query_type() == qtype)
+        .unwrap_or(false);
+    if !question_ok {
+        return None;
+    }
+    for a in resp.answers() {
+        match a.data() {
+            Some(RData::A(v)) => return Some(IpAddr::V4(v.0)),
+            Some(RData::AAAA(v)) => return Some(IpAddr::V6(v.0)),
+            _ => {}
         }
     }
     None
+}
+
+/// 向 bootstrap DNS 并发竞速查 A / AAAA，任一族先返回有效 IP 即返回。
+pub(crate) async fn bootstrap_lookup(bs: IpAddr, host: &str) -> Option<IpAddr> {
+    let ok_name = Name::from_ascii(host).ok()?;
+    let f4 = bootstrap_query_one(bs, &ok_name, RecordType::A);
+    let f6 = bootstrap_query_one(bs, &ok_name, RecordType::AAAA);
+    tokio::pin!(f4);
+    tokio::pin!(f6);
+    let mut done4 = false;
+    let mut done6 = false;
+    loop {
+        tokio::select! {
+            res = &mut f4, if !done4 => {
+                done4 = true;
+                if let Some(ip) = res {
+                    return Some(ip);
+                }
+            }
+            res = &mut f6, if !done6 => {
+                done6 = true;
+                if let Some(ip) = res {
+                    return Some(ip);
+                }
+            }
+            else => return None,
+        }
+    }
 }
 
 async fn dot_exchange(conn: &mut DotConn, req_bytes: &[u8]) -> std::io::Result<Vec<u8>> {

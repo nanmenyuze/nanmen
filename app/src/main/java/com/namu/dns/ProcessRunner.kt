@@ -70,8 +70,8 @@ internal object ProcessRunner {
         }
 
         if (!exited) {
-            // destroy() 在 API 24 即可用；su 的子进程若仍不退场，读线程为 daemon，不阻塞调用方。
-            process.destroy()
+            process.destroyForcibly()
+            runCatching { process.inputStream.close() }
         }
         try {
             reader.join(300)

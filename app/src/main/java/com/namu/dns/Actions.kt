@@ -219,6 +219,7 @@ object Actions {
         var current = url.trim()
         var redirects = 0
         while (true) {
+            validatePublicRemoteHost(current)
             val conn = URL(current).openConnection() as HttpURLConnection
             conn.connectTimeout = 8000
             conn.readTimeout = 20000
@@ -293,6 +294,37 @@ object Actions {
         }
         @Suppress("UNREACHABLE_CODE")
         throw RuntimeException("下载失败")
+    }
+
+    private fun validatePublicRemoteHost(urlStr: String) {
+        val host = runCatching { URL(urlStr).host }.getOrNull()?.trim().orEmpty()
+        if (host.isEmpty()) throw RuntimeException("远程地址缺少主机名")
+        val lower = host.lowercase()
+        // 回环只放行本机测试/本地订阅服务；RFC1918、链路本地、CGNAT、ULA 仍然拒绝。
+        if (lower == "localhost" || lower.endsWith(".localhost")) return
+        val addrs = runCatching { java.net.InetAddress.getAllByName(host) }.getOrNull() ?: return
+        for (addr in addrs) {
+            if (addr.isLoopbackAddress) continue
+            if (isDisallowedRemoteIp(addr)) {
+                throw RuntimeException("禁止访问内网或保留地址: $host")
+            }
+        }
+    }
+
+    private fun isDisallowedRemoteIp(addr: java.net.InetAddress): Boolean {
+        if (addr.isAnyLocalAddress || addr.isLoopbackAddress || addr.isLinkLocalAddress ||
+            addr.isSiteLocalAddress || addr.isMulticastAddress
+        ) return true
+        val b = addr.address
+        if (b.size == 4) {
+            val b0 = b[0].toInt() and 0xFF
+            val b1 = b[1].toInt() and 0xFF
+            if (b0 == 0 || (b0 == 100 && (b1 and 0xC0) == 64)) return true
+        } else if (b.size == 16) {
+            val b0 = b[0].toInt() and 0xFF
+            if ((b0 and 0xFE) == 0xFC) return true
+        }
+        return false
     }
 
     private fun sameHeaderOrigin(from: String, to: String): Boolean {
@@ -1227,7 +1259,7 @@ object Actions {
                 }
             }
         }
-        withContext(Dispatchers.Main) {
+        withContext(Dispatchers.IO) {
             GlobalRuleStore.update(App.context) { st ->
                 // 按 id 合并，而不是 id+URL 双匹配：远端配置换规则 URL 时 id 不变，
                 // 只更新已存在条目的 URL 与内容，文件才会进入内核加载列表。
@@ -1337,6 +1369,7 @@ object Actions {
                 if (!refresh) source = cached
                 if (source.isBlank()) {
                     try {
+                        ModuleFetchPolicy.urlError(rule.scriptPath)?.let { throw RuntimeException(it) }
                         source = fetchText(
                             rule.scriptPath,
                             maxBytes = 4 * 1024 * 1024,
@@ -1430,6 +1463,7 @@ object Actions {
             val file = ConfigStore.ruleSetFile(App.context, rs.url)
             val cached = file.exists() && file.length() > 0
             try {
+                ModuleFetchPolicy.urlError(rs.url)?.let { throw RuntimeException(it) }
                 val text = fetchText(
                     rs.url,
                     maxBytes = 8 * 1024 * 1024,
@@ -1654,27 +1688,24 @@ object Actions {
         plugins: List<ConfigPlugin>,
         ruleSets: List<RuleSource>,
     ): ConfigAssets? {
-        val state = GlobalRuleStore.state
-        val existingUrls = state.modules.mapTo(HashSet()) { it.url }
-        val added = plugins.filter { existingUrls.add(it.url) }.map { plugin ->
-            ModuleSource(
-                id = moduleId(plugin.url),
-                name = plugin.name.ifBlank { pluginName(plugin.url) },
-                url = plugin.url,
-                enabled = plugin.enabled,
-            )
+        var resultAssets: ConfigAssets? = null
+        val ok = GlobalRuleStore.update(context) { state ->
+            val existingUrls = state.modules.mapTo(HashSet()) { it.url }
+            val added = plugins.filter { existingUrls.add(it.url) }.map { plugin ->
+                ModuleSource(
+                    id = moduleId(plugin.url),
+                    name = plugin.name.ifBlank { pluginName(plugin.url) },
+                    url = plugin.url,
+                    enabled = plugin.enabled,
+                )
+            }
+            val existingRoutingUrls = state.ruleSets.filter { it.routingOnly }.mapTo(HashSet()) { it.url }
+            val addedRuleSets = ruleSets.filter { existingRoutingUrls.add(it.url) }
+            resultAssets = ConfigAssets(added.filter { it.enabled }.map { it.id }, addedRuleSets.filter { it.enabled })
+            if (added.isEmpty() && addedRuleSets.isEmpty()) state
+            else state.copy(modules = state.modules + added, ruleSets = state.ruleSets + addedRuleSets)
         }
-        val existingRoutingUrls = state.ruleSets.filter { it.routingOnly }.mapTo(HashSet()) { it.url }
-        val addedRuleSets = ruleSets.filter { existingRoutingUrls.add(it.url) }
-        val assets = ConfigAssets(added.filter { it.enabled }.map { it.id }, addedRuleSets.filter { it.enabled })
-        if (added.isEmpty() && addedRuleSets.isEmpty()) return assets
-        val next = state.copy(modules = state.modules + added, ruleSets = state.ruleSets + addedRuleSets)
-        val file = GlobalRuleStore.file(context)
-        val encoded = next.toJson().toString()
-        ConfigStore.writeAtomicPublic(file, encoded)
-        if (runCatching { file.readText() }.getOrNull() != encoded) return null
-        GlobalRuleStore.state = next
-        return assets
+        return if (ok) resultAssets else null
     }
 
     internal suspend fun syncConfigPlugins(moduleIds: List<String>): ModuleSyncResult {

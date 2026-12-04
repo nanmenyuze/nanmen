@@ -68,8 +68,10 @@ fun BackupRestoreDialog(onDismiss: () -> Unit) {
             loading = true
             status = null
             try {
-                val text = withContext(Dispatchers.IO) { M7Backup.read(ctx, uri) }
-                val info = M7Backup.inspect(text)
+                val (text, info) = withContext(Dispatchers.IO) {
+                    val t = M7Backup.read(ctx, uri)
+                    t to M7Backup.inspect(t)
+                }
                 pendingSummary = "当前配置 ${info.activeConfig} · " +
                     "${info.files.size} 个配置 · ${info.config.nodes.size} 个节点 · " +
                     "应用版本 ${info.appVersion}"
@@ -96,9 +98,11 @@ fun BackupRestoreDialog(onDismiss: () -> Unit) {
                     try {
                         // A1：先记下恢复前的 CA 指纹。备份不带私钥；同一台机器且 CA 文件未丢时，
                         // 下面的 export 会复用原证书，只有文件丢了/指纹变了才需要系统 CA 联动。
-                        val beforeFingerprint = MitmManager.caFingerprint(ctx)
-                        val r = M7Backup.restore(ctx, text)
-                        val caNote = ensureCaAfterRestore(ctx, beforeFingerprint)
+                        val (r, caNote) = withContext(Dispatchers.IO) {
+                            val beforeFingerprint = MitmManager.caFingerprint(ctx)
+                            val restored = M7Backup.restore(ctx, text)
+                            restored to ensureCaAfterRestore(ctx, beforeFingerprint)
+                        }
                         val warn = if (r.warnings.isEmpty()) "" else "；${r.warnings.joinToString("；")}"
                         container.messages.show(
                             "已恢复 ${r.files} 个配置/资源、${r.nodes} 个节点、${r.modules} 个模块，当前配置 ${r.activeConfig}$warn$caNote",

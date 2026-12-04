@@ -877,6 +877,9 @@ object ModuleParser {
         val body = data
         val file = dataFile
         if (body == null && file == null) return null to "unsupported_map_local_no_data"
+        if (file != null && file.contains("..")) {
+            return null to "unsupported_map_local_unsafe_path"
+        }
         if (dataType.isBlank()) {
             val probe = body?.trimStart().orEmpty()
             dataType = if (probe.startsWith("{") || probe.startsWith("[") ||
@@ -1451,6 +1454,10 @@ object ModuleParser {
             }
         }
         if (!s.contains(':')) return false
+        // 纯 JVM 校验：只接受 IPv6 允许的字符，避免把域名交给 InetAddress 触发 DNS；
+        // android.net.InetAddresses 在单元测试里是 not mocked，不能用。
+        if (s.any { it !in "0123456789abcdefABCDEF:.%[]" }) return false
+        if (s.count { it == ':' } < 2) return false
         return runCatching { java.net.InetAddress.getByName(s); true }.getOrDefault(false)
     }
 

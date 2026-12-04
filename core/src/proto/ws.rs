@@ -14,6 +14,9 @@ pub async fn wrap(mut stream: BoxStream, path: &str, host: &str) -> io::Result<B
     let mut key = [0u8; 16];
     rand::thread_rng().fill_bytes(&mut key);
     let ws_key = base64::engine::general_purpose::STANDARD.encode(key);
+    if path.contains(['\r', '\n', '\0']) || host.contains(['\r', '\n', '\0']) {
+        return Err(io_err("WebSocket 握手参数包含非法换行或空字符"));
+    }
     let path = if path.starts_with('/') {
         path.to_string()
     } else {
@@ -166,7 +169,7 @@ async fn read_frame<R: AsyncRead + Unpin>(r: &mut R) -> io::Result<(u8, bool, Ve
     } else if len == 127 {
         let mut l = [0u8; 8];
         r.read_exact(&mut l).await?;
-        len = u64::from_be_bytes(l) as usize;
+        len = usize::try_from(u64::from_be_bytes(l)).map_err(|_| io_err("WebSocket 帧过大"))?;
     }
     if len > 1 << 20 {
         return Err(io_err("WebSocket 帧过大"));

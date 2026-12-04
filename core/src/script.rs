@@ -1015,7 +1015,7 @@ impl NotifyQueueGuard {
             .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
             .is_err()
         {
-            std::thread::yield_now();
+            std::thread::sleep(std::time::Duration::from_millis(1));
         }
         Self
     }
@@ -1074,8 +1074,10 @@ fn append_notification_queue(options: &ScriptOptions, items: &[ScriptNotificatio
             .append(true)
             .open(p)
     }
-    .ok()
-    .unwrap_or_else(|| std::fs::File::create(p).expect("notification queue path"));
+    .or_else(|_| std::fs::File::create(p));
+    let Ok(mut f) = f else {
+        return;
+    };
     for item in items {
         let mut item = item.clone();
         if item.script.is_empty() {
@@ -1406,6 +1408,34 @@ fn apply_done(base: &ScriptMessage, done: &DoneState, phase: ScriptPhase) -> Scr
     m
 }
 
+fn is_private_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            let o = v4.octets();
+            let cgnat = o[0] == 100 && (o[1] & 0xC0) == 64;
+            let bench = o[0] == 198 && (o[1] == 18 || o[1] == 19);
+            v4.is_private()
+                || v4.is_loopback()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_broadcast()
+                || v4.is_multicast()
+                || o[0] == 0
+                || cgnat
+                || bench
+        }
+        std::net::IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_private_ip(std::net::IpAddr::V4(v4));
+            }
+            let seg = v6.segments();
+            let ula = (seg[0] & 0xfe00) == 0xfc00;
+            let link_local = (seg[0] & 0xffc0) == 0xfe80;
+            v6.is_loopback() || v6.is_unspecified() || v6.is_multicast() || ula || link_local
+        }
+    }
+}
+
 fn private_host(host: &str) -> bool {
     let h = host.trim_matches(['[', ']']).to_ascii_lowercase();
     if h == "localhost" || h.ends_with(".localhost") || h == "::1" {
@@ -1414,11 +1444,29 @@ fn private_host(host: &str) -> bool {
     let Ok(ip) = h.parse::<std::net::IpAddr>() else {
         return false;
     };
-    match ip {
-        std::net::IpAddr::V4(v4) => {
-            v4.is_private() || v4.is_loopback() || v4.is_link_local() || v4.is_unspecified()
-        }
-        std::net::IpAddr::V6(v6) => v6.is_loopback() || v6.is_unspecified(),
+    is_private_ip(ip)
+}
+
+struct PublicDnsResolver;
+
+impl reqwest::dns::Resolve for PublicDnsResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        Box::pin(async move {
+            let host = name.as_str().to_string();
+            let addrs = tokio::net::lookup_host((host.as_str(), 0))
+                .await
+                .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?;
+            let filtered: Vec<std::net::SocketAddr> = addrs
+                .filter(|addr| !is_private_ip(addr.ip()))
+                .collect();
+            if filtered.is_empty() {
+                return Err(Box::new(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "默认禁止访问私网/环回地址",
+                )) as Box<dyn std::error::Error + Send + Sync>);
+            }
+            Ok(Box::new(filtered.into_iter()) as reqwest::dns::Addrs)
+        })
     }
 }
 
@@ -1443,7 +1491,7 @@ fn http_client(allow_private: bool) -> &'static reqwest::Client {
     static PUBLIC: OnceLock<reqwest::Client> = OnceLock::new();
     static PRIVATE: OnceLock<reqwest::Client> = OnceLock::new();
     let make = || {
-        reqwest::Client::builder()
+        let mut builder = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::custom(move |attempt| {
                 if attempt.previous().len() >= 3 {
                     attempt.stop()
@@ -1454,9 +1502,11 @@ fn http_client(allow_private: bool) -> &'static reqwest::Client {
                 } else {
                     attempt.follow()
                 }
-            }))
-            .build()
-            .expect("创建脚本 HTTP client 失败")
+            }));
+        if !allow_private {
+            builder = builder.dns_resolver(Arc::new(PublicDnsResolver));
+        }
+        builder.build().expect("创建脚本 HTTP client 失败")
     };
     if allow_private {
         PRIVATE.get_or_init(make)
@@ -1496,9 +1546,13 @@ async fn http_get_async(
         .iter()
         .map(|(k, v)| (k.as_str().to_string(), v.to_str().unwrap_or("").to_string()))
         .collect();
-    let bytes = resp.bytes().await.map_err(|e| e.to_string())?;
-    if bytes.len() > HTTP_LIMIT {
-        return Err("响应超过 1 MiB".into());
+    let mut resp = resp;
+    let mut bytes = Vec::new();
+    while let Some(chunk) = resp.chunk().await.map_err(|e| e.to_string())? {
+        if chunk.len() > HTTP_LIMIT.saturating_sub(bytes.len()) {
+            return Err("响应超过 1 MiB".into());
+        }
+        bytes.extend_from_slice(&chunk);
     }
     Ok((status, hs, String::from_utf8_lossy(&bytes).into_owned()))
 }

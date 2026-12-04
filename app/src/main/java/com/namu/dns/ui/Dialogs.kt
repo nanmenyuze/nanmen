@@ -389,9 +389,19 @@ fun SubscriptionDialog(
         scope.launch {
             try {
                 val body = withContext(Dispatchers.IO) {
-                    val bytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
-                        ?: throw RuntimeException("无法读取该文件")
-                    if (bytes.size > 16 * 1024 * 1024) throw RuntimeException("文件超过 16MB")
+                    val bytes = context.contentResolver.openInputStream(uri)?.use { input ->
+                        val out = java.io.ByteArrayOutputStream()
+                        val buf = ByteArray(8192)
+                        var total = 0
+                        while (true) {
+                            val n = input.read(buf)
+                            if (n < 0) break
+                            total += n
+                            if (total > 16 * 1024 * 1024) throw RuntimeException("文件超过 16MB")
+                            out.write(buf, 0, n)
+                        }
+                        out.toByteArray()
+                    } ?: throw RuntimeException("无法读取该文件")
                     bytes.toString(Charsets.UTF_8).removePrefix("\uFEFF")
                 }
                 if (body.isBlank()) throw RuntimeException("文件是空的")

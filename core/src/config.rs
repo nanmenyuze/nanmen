@@ -734,8 +734,15 @@ pub fn error_context(json: &str, err: &str) -> String {
         .and_then(|s| s.parse::<usize>().ok());
     match col {
         Some(c) if c > 0 => {
-            let start = c.saturating_sub(80);
-            let end = (c + 40).min(json.len());
+            let center = c.min(json.len());
+            let mut start = center.saturating_sub(80);
+            let mut end = center.saturating_add(40).min(json.len());
+            while start > 0 && !json.is_char_boundary(start) {
+                start -= 1;
+            }
+            while end < json.len() && !json.is_char_boundary(end) {
+                end += 1;
+            }
             if start < end {
                 format!("…{}…", &json[start..end])
             } else {

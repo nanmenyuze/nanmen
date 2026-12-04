@@ -174,13 +174,15 @@ fun HomeScreen(
         selectionMode = false
     }
     fun deleteSelected() {
-        val names = selected.keys.toSet()
-        if (names.isEmpty()) return
+        val ids = selected.keys.toSet()
+        if (ids.isEmpty()) return
         settings.update { current ->
-            val rest = current.nodes.filterNot { it.name in names }
+            val deletedNames = current.nodes.filter { it.nodeId in ids }.mapTo(HashSet()) { it.name }
+            val rest = current.nodes.filterNot { it.nodeId in ids }
+            val stillHasSelected = current.selected != null && rest.any { it.name == current.selected }
             current.copy(
                 nodes = rest,
-                selected = if (current.selected in names) rest.firstOrNull()?.name else current.selected,
+                selected = if (current.selected in deletedNames && !stillHasSelected) rest.firstOrNull()?.name else current.selected,
             )
         }
         clearSelection()
@@ -385,19 +387,19 @@ fun HomeScreen(
                                 testFailed = node.testIdentity() in failed,
                                 canTest = testing.isEmpty() && !refreshing,
                                 selectionMode = selectionMode,
-                                checked = selected[node.name] == true,
+                                checked = selected[node.nodeId] == true,
                                 showDivider = index != list.lastIndex,
                                 duplicateKey = if (node.name in duplicateNames) "legacy:${source.id}:$index" else null,
                                 onClick = {
                                     haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                     if (selectionMode) {
-                                        if (selected[node.name] == true) selected.remove(node.name)
-                                        else selected[node.name] = true
+                                        if (selected[node.nodeId] == true) selected.remove(node.nodeId)
+                                        else selected[node.nodeId] = true
                                     } else selectNode(node.name)
                                 },
                                 onLongPress = {
                                     selectionMode = true
-                                    selected[node.name] = true
+                                    selected[node.nodeId] = true
                                 },
                                 onTest = { nodesVm.test(node) },
                                 onInfo = { detailNode = node },
@@ -428,19 +430,19 @@ fun HomeScreen(
                                 testFailed = node.testIdentity() in failed,
                                 canTest = testing.isEmpty() && !refreshing,
                                 selectionMode = selectionMode,
-                                checked = selected[node.name] == true,
+                                checked = selected[node.nodeId] == true,
                                 showDivider = index != localNodes.lastIndex,
                                 duplicateKey = if (node.name in duplicateNames) "legacy:local:$index" else null,
                                 onClick = {
                                     haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                     if (selectionMode) {
-                                        if (selected[node.name] == true) selected.remove(node.name)
-                                        else selected[node.name] = true
+                                        if (selected[node.nodeId] == true) selected.remove(node.nodeId)
+                                        else selected[node.nodeId] = true
                                     } else selectNode(node.name)
                                 },
                                 onLongPress = {
                                     selectionMode = true
-                                    selected[node.name] = true
+                                    selected[node.nodeId] = true
                                 },
                                 onTest = { nodesVm.test(node) },
                                 onInfo = { detailNode = node },

@@ -423,7 +423,7 @@ async fn read_chunked_body<S: AsyncRead + Unpin>(
             }
             return Ok(out);
         }
-        if out.len() + size > limit {
+        if size > limit.saturating_sub(out.len()) {
             return Err(io_err("chunked 正文超过上限"));
         }
         let mut chunk = io.read_n(size).await?;
@@ -451,14 +451,24 @@ async fn read_line<S: AsyncRead + Unpin>(io: &mut Buffered<S>, limit: usize) -> 
     }
 }
 
+fn strip_crlf_nul(s: &str) -> String {
+    s.chars().filter(|&c| c != '\r' && c != '\n' && c != '\0').collect()
+}
+
 pub fn serialize_request(req: &Request) -> Vec<u8> {
     let mut out = Vec::with_capacity(256 + req.body.len());
-    out.extend_from_slice(format!("{} {} HTTP/1.1\r\n", req.method, req.path).as_bytes());
+    let method = strip_crlf_nul(&req.method);
+    let path = strip_crlf_nul(&req.path);
+    out.extend_from_slice(format!("{} {} HTTP/1.1\r\n", method, path).as_bytes());
     // Accept-Encoding 不在这里改：需要改写正文时由 forward 显式协商
     // （无交集则保留原值并跳过改写）；不需要改写时更必须原样透传，
     // 否则只接受 br 的客户端会收到它明确拒绝的 identity。
     for (k, v) in &req.headers {
-        out.extend_from_slice(format!("{}: {}\r\n", k, v).as_bytes());
+        let sk = strip_crlf_nul(k);
+        let sv = strip_crlf_nul(v);
+        if !sk.is_empty() {
+            out.extend_from_slice(format!("{}: {}\r\n", sk, sv).as_bytes());
+        }
     }
     out.extend_from_slice(b"\r\n");
     out.extend_from_slice(&req.body);
@@ -468,12 +478,18 @@ pub fn serialize_request(req: &Request) -> Vec<u8> {
 /// 只序列化请求头；正文由 forward_request_body 流式写到上游。
 pub fn serialize_request_head(req: &RequestHead) -> Vec<u8> {
     let mut out = Vec::with_capacity(256);
-    out.extend_from_slice(format!("{} {} HTTP/1.1\r\n", req.method, req.path).as_bytes());
+    let method = strip_crlf_nul(&req.method);
+    let path = strip_crlf_nul(&req.path);
+    out.extend_from_slice(format!("{} {} HTTP/1.1\r\n", method, path).as_bytes());
     // Accept-Encoding 不在这里改：需要改写正文时由 forward 显式协商
     // （无交集则保留原值并跳过改写）；不需要改写时更必须原样透传，
     // 否则只接受 br 的客户端会收到它明确拒绝的 identity。
     for (k, v) in &req.headers {
-        out.extend_from_slice(format!("{}: {}\r\n", k, v).as_bytes());
+        let sk = strip_crlf_nul(k);
+        let sv = strip_crlf_nul(v);
+        if !sk.is_empty() {
+            out.extend_from_slice(format!("{}: {}\r\n", sk, sv).as_bytes());
+        }
     }
     out.extend_from_slice(b"\r\n");
     out
@@ -676,7 +692,10 @@ pub fn decode_chunked(raw: &[u8]) -> Option<Vec<u8>> {
         if size == 0 {
             return Some(out); // trailer 丢弃
         }
-        if p + size + 2 > raw.len() {
+        let Some(end) = size.checked_add(2).and_then(|n| p.checked_add(n)) else {
+            return None;
+        };
+        if end > raw.len() {
             return None;
         }
         out.extend_from_slice(&raw[p..p + size]);
@@ -1037,16 +1056,22 @@ pub fn serialize_response(status: u16, reason: &str, headers: &Headers, body: &[
     // 这里也不会把正文和长度头写出去（RFC 9110 §8.6 / §15.3.5）。
     let bodyless = crate::mitm::h1_bodyless(status);
     let mut out = Vec::with_capacity(256 + if bodyless { 0 } else { body.len() });
-    out.extend_from_slice(format!("HTTP/1.1 {} {}\r\n", status, reason).as_bytes());
+    let clean_reason = strip_crlf_nul(reason);
+    out.extend_from_slice(format!("HTTP/1.1 {} {}\r\n", status, clean_reason).as_bytes());
     for (k, v) in headers {
+        let sk = strip_crlf_nul(k);
+        if sk.is_empty() {
+            continue;
+        }
         if bodyless
-            && (k.eq_ignore_ascii_case("content-length")
-                || k.eq_ignore_ascii_case("transfer-encoding")
-                || k.eq_ignore_ascii_case("content-encoding"))
+            && (sk.eq_ignore_ascii_case("content-length")
+                || sk.eq_ignore_ascii_case("transfer-encoding")
+                || sk.eq_ignore_ascii_case("content-encoding"))
         {
             continue;
         }
-        out.extend_from_slice(format!("{}: {}\r\n", k, v).as_bytes());
+        let sv = strip_crlf_nul(v);
+        out.extend_from_slice(format!("{}: {}\r\n", sk, sv).as_bytes());
     }
     out.extend_from_slice(b"\r\n");
     if !bodyless {

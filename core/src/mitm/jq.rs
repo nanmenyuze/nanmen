@@ -921,7 +921,7 @@ fn set_path(v: &mut Value, path: &[Step], new: Value) -> bool {
                 }
                 let arr = cur.as_array_mut().unwrap();
                 let idx = if *n < 0 { arr.len() as i64 + *n } else { *n };
-                if idx < 0 {
+                if idx < 0 || idx > 4096 {
                     return false;
                 }
                 while arr.len() <= idx as usize {

@@ -1934,6 +1934,9 @@ fn set_json(
                         return false;
                     }
                 }
+                if *n > 4096 {
+                    return false;
+                }
                 let arr = cur.as_array_mut().unwrap();
                 while arr.len() <= *n {
                     if !add {

@@ -198,18 +198,18 @@ fun ModulesScreen(
     }
 
     // 规则集展开结果：缓存未命中、格式不识别、整集被跳过时都在这里提示，避免静默失效。
-    val ruleSetIssues = remember(g) {
-        runCatching {
-            val o = JSONObject(ConfigStore.moduleMitmFile(ctx).readText())
-            val arr = o.optJSONArray("ruleSetIssues") ?: return@runCatching emptyList<String>()
-            (0 until arr.length()).map { arr.optString(it) }.filter { it.isNotBlank() }
-        }.getOrDefault(emptyList())
+    val moduleMeta by androidx.compose.runtime.produceState(initialValue = emptyList<String>() to 0, g) {
+        value = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+            runCatching {
+                val o = JSONObject(ConfigStore.moduleMitmFile(ctx).readText())
+                val arr = o.optJSONArray("ruleSetIssues")
+                val issues = if (arr == null) emptyList() else (0 until arr.length()).map { arr.optString(it) }.filter { it.isNotBlank() }
+                issues to o.optInt("ignoredRules", 0)
+            }.getOrDefault(emptyList<String>() to 0)
+        }
     }
-    val ignoredRules = remember(g) {
-        runCatching {
-            JSONObject(ConfigStore.moduleMitmFile(ctx).readText()).optInt("ignoredRules", 0)
-        }.getOrDefault(0)
-    }
+    val ruleSetIssues = moduleMeta.first
+    val ignoredRules = moduleMeta.second
 
     MainPageChrome(
         title = "模块",
@@ -1021,6 +1021,12 @@ private const val MaxModuleIconDimension = 4096
 
 /** 小图标下载设置严格上限；重定向、非 HTTPS 与异常图片统一交给圆角实心图标兜底。 */
 private fun downloadModuleIcon(address: String): Bitmap? {
+    val host = runCatching { URL(address).host }.getOrNull()?.trim().orEmpty()
+    if (host.isEmpty() || host.equals("localhost", true)) return null
+    val addrs = runCatching { java.net.InetAddress.getAllByName(host) }.getOrNull() ?: return null
+    if (addrs.any { it.isAnyLocalAddress || it.isLoopbackAddress || it.isLinkLocalAddress || it.isSiteLocalAddress || it.isMulticastAddress }) {
+        return null
+    }
     val connection = (URL(address).openConnection() as? HttpURLConnection) ?: return null
     return try {
         connection.connectTimeout = 5_000
@@ -1195,19 +1201,21 @@ fun ModuleDetailScreen(moduleId: String, onBack: () -> Unit) {
                 )
             }
             // 3.0.18：命中/脚本异常只展示能可靠归属到本模块的数据（按来源名前缀过滤）。
-            val moduleIssues = remember(module.id, module.updatedAt) {
-                runCatching {
-                    val o = JSONObject(ConfigStore.moduleMitmFile(context).readText())
-                    val out = mutableListOf<String>()
-                    listOf("scriptIssues", "ruleSetIssues").forEach { k ->
-                        val a = o.optJSONArray(k) ?: return@forEach
-                        for (i in 0 until a.length()) {
-                            val t = a.optString(i)
-                            if (t.startsWith("${module.name}｜")) out.add(t.removePrefix("${module.name}｜"))
+            val moduleIssues by androidx.compose.runtime.produceState(initialValue = emptyList<String>(), module.id, module.updatedAt) {
+                value = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                    runCatching {
+                        val o = JSONObject(ConfigStore.moduleMitmFile(context).readText())
+                        val out = mutableListOf<String>()
+                        listOf("scriptIssues", "ruleSetIssues").forEach { k ->
+                            val a = o.optJSONArray(k) ?: return@forEach
+                            for (i in 0 until a.length()) {
+                                val t = a.optString(i)
+                                if (t.startsWith("${module.name}｜")) out.add(t.removePrefix("${module.name}｜"))
+                            }
                         }
-                    }
-                    out
-                }.getOrDefault(emptyList())
+                        out
+                    }.getOrDefault(emptyList())
+                }
             }
             if (moduleIssues.isNotEmpty()) {
                 Text(
@@ -1755,8 +1763,19 @@ private fun AddModuleDialog(source: ModuleImportSource, onDismiss: () -> Unit, o
                         val idx = c.getColumnIndex(android.provider.OpenableColumns.DISPLAY_NAME)
                         if (idx >= 0 && c.moveToFirst()) c.getString(idx) else null
                     }
-                    val text = context.contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() }
-                        ?: throw RuntimeException("无法读取该文件")
+                    val text = context.contentResolver.openInputStream(uri)?.use { input ->
+                        val out = java.io.ByteArrayOutputStream()
+                        val buf = ByteArray(8192)
+                        var total = 0
+                        while (true) {
+                            val n = input.read(buf)
+                            if (n < 0) break
+                            total += n
+                            if (total > 16 * 1024 * 1024) throw RuntimeException("模块文件超过 16MB")
+                            out.write(buf, 0, n)
+                        }
+                        out.toString(Charsets.UTF_8.name())
+                    } ?: throw RuntimeException("无法读取该文件")
                     (name ?: "本地模块.plugin") to text
                 }
                 val (fileName, text) = picked

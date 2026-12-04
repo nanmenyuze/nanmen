@@ -82,7 +82,7 @@ fn stop_engine() {
         // 否则 VPN 已断开，旧隧道仍在 rekey/保活发包。
         crate::proto::wg_tunnel::shutdown_all();
         // 调度循环可能正睡到下一个 cron 时刻，先唤醒再等运行时收尾。
-        crate::cron::SCHED_STOP.notify_one();
+        crate::cron::SCHED_STOP.notify_waiters();
         engine.rt.shutdown_timeout(Duration::from_secs(3));
         logging::info("core", "已停止：运行时与 TUN 资源已释放");
     }
@@ -162,11 +162,14 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeStartError<'local>(
     mut env: JNIEnv<'local>,
     _class: JClass<'local>,
 ) -> jstring {
-    let msg = LAST_START_ERROR
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .take()
-        .unwrap_or_default();
+    let msg = catch_unwind(AssertUnwindSafe(|| {
+        LAST_START_ERROR
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+            .unwrap_or_default()
+    }))
+    .unwrap_or_default();
     to_jstring(&mut env, msg)
 }
 
@@ -316,6 +319,7 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeStart<'local>(
             .iter()
             .map(|(k, v)| (k.clone(), *v as u64))
             .collect();
+        outbound::set_bootstrap(cfg.dns.bootstrap.clone());
         let mut dns_cfg = cfg.dns.clone();
         dns_cfg.block_aaaa = cfg.dns.block_aaaa || !cfg.ipv6;
         let mut dns = DnsEngine::new(
@@ -484,7 +488,10 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeStart<'local>(
                     "协议栈 3s 内未就绪，启动失败"
                 },
             );
-            // 不登记 ENGINE：调用方拿到 false 会走启动失败流程，runtime 随栈退出停止。
+            // 必须先通知常驻循环退出并限时停机，避免 Runtime::drop 阻塞当前 JNI 线程。
+            shutdown.store(true, Ordering::Relaxed);
+            crate::cron::SCHED_STOP.notify_waiters();
+            rt.shutdown_timeout(Duration::from_secs(3));
             return false;
         }
         // Fake-IP 映射定期落盘（mihomo/sing-box cache_file 同款）
@@ -611,7 +618,8 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeStats<'local>(
     mut env: JNIEnv<'local>,
     _class: JClass<'local>,
 ) -> jstring {
-    let json = engine_stats_json(true);
+    let json = catch_unwind(AssertUnwindSafe(|| engine_stats_json(true)))
+        .unwrap_or_else(|_| "{}".to_string());
     to_jstring(&mut env, json)
 }
 
@@ -620,7 +628,8 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeStatsLight<'local>(
     mut env: JNIEnv<'local>,
     _class: JClass<'local>,
 ) -> jstring {
-    let json = engine_stats_json(false);
+    let json = catch_unwind(AssertUnwindSafe(|| engine_stats_json(false)))
+        .unwrap_or_else(|_| "{}".to_string());
     to_jstring(&mut env, json)
 }
 
@@ -630,7 +639,7 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeHits<'local>(
     _class: JClass<'local>,
     since: jlong,
 ) -> jstring {
-    let json = {
+    let json = catch_unwind(AssertUnwindSafe(|| {
         let guard = match ENGINE.lock() {
             Ok(g) => g,
             Err(p) => p.into_inner(),
@@ -643,7 +652,8 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeHits<'local>(
                 .clone(),
         };
         stats.hits.snapshot_json(since)
-    };
+    }))
+    .unwrap_or_else(|_| "[]".to_string());
     to_jstring(&mut env, json)
 }
 
@@ -652,15 +662,14 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeHitsRepair<'local>(
     _env: JNIEnv<'local>,
     _class: JClass<'local>,
 ) -> jboolean {
-    let stats = ENGINE_STATS
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .clone();
-    if stats.hits.repair() {
-        1
-    } else {
-        0
-    }
+    catch_unwind(AssertUnwindSafe(|| {
+        let stats = ENGINE_STATS
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        if stats.hits.repair() { 1 } else { 0 }
+    }))
+    .unwrap_or(0)
 }
 
 #[no_mangle]
@@ -669,10 +678,13 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeSetHitHistoryEnabled<'
     _class: JClass<'local>,
     enabled: jboolean,
 ) -> jboolean {
-    let on = enabled != 0;
-    let stats = ENGINE_STATS.lock().unwrap_or_else(|p| p.into_inner());
-    stats.hits.set_persist_enabled(on);
-    on as jboolean
+    catch_unwind(AssertUnwindSafe(|| {
+        let on = enabled != 0;
+        let stats = ENGINE_STATS.lock().unwrap_or_else(|p| p.into_inner());
+        stats.hits.set_persist_enabled(on);
+        on as jboolean
+    }))
+    .unwrap_or(0)
 }
 
 #[no_mangle]
@@ -680,13 +692,15 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeClearHits<'local>(
     _env: JNIEnv<'local>,
     _class: JClass<'local>,
 ) -> jboolean {
-    // 落盘成功才算清空：失败时页面拿到 0，保留旧记录并提示重试。
-    let ok = ENGINE_STATS
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .hits
-        .clear();
-    ok as jboolean
+    catch_unwind(AssertUnwindSafe(|| {
+        let ok = ENGINE_STATS
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .hits
+            .clear();
+        ok as jboolean
+    }))
+    .unwrap_or(0)
 }
 
 #[no_mangle]
@@ -695,7 +709,8 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeLogs<'local>(
     _class: JClass<'local>,
     since: jlong,
 ) -> jstring {
-    let json = logging::json_since(since.max(0) as u64);
+    let json = catch_unwind(AssertUnwindSafe(|| logging::json_since(since.max(0) as u64)))
+        .unwrap_or_else(|_| "[]".to_string());
     to_jstring(&mut env, json)
 }
 
@@ -705,7 +720,8 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeDnsLogs<'local>(
     _class: JClass<'local>,
     since: jlong,
 ) -> jstring {
-    let json = dns_log::json_since(since.max(0) as u64);
+    let json = catch_unwind(AssertUnwindSafe(|| dns_log::json_since(since.max(0) as u64)))
+        .unwrap_or_else(|_| "[]".to_string());
     to_jstring(&mut env, json)
 }
 
@@ -714,7 +730,8 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeDnsLogsSnapshot<'local
     mut env: JNIEnv<'local>,
     _class: JClass<'local>,
 ) -> jstring {
-    let json = dns_log::json_snapshot();
+    let json = catch_unwind(AssertUnwindSafe(dns_log::json_snapshot))
+        .unwrap_or_else(|_| "[]".to_string());
     to_jstring(&mut env, json)
 }
 
@@ -723,7 +740,7 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeClearDnsLogs<'local>(
     _env: JNIEnv<'local>,
     _class: JClass<'local>,
 ) {
-    dns_log::clear();
+    let _ = catch_unwind(AssertUnwindSafe(dns_log::clear));
 }
 
 #[no_mangle]
@@ -731,7 +748,7 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeClearLogs<'local>(
     _env: JNIEnv<'local>,
     _class: JClass<'local>,
 ) {
-    logging::clear();
+    let _ = catch_unwind(AssertUnwindSafe(logging::clear));
 }
 
 #[no_mangle]
@@ -1009,7 +1026,7 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeSetUidDemand<'local>(
     _class: JClass<'local>,
     needed: jboolean,
 ) {
-    UID_DEMAND.store(needed != 0, Ordering::Relaxed);
+    let _ = catch_unwind(AssertUnwindSafe(|| UID_DEMAND.store(needed != 0, Ordering::Relaxed)));
 }
 
 /// 当前 UID 会话号。壳层轮询线程启动时取一次，每次下发都带上；
@@ -1019,7 +1036,7 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeUidSession<'local>(
     _env: JNIEnv<'local>,
     _class: JClass<'local>,
 ) -> jlong {
-    UID_SESSION.load(Ordering::Relaxed) as jlong
+    catch_unwind(AssertUnwindSafe(|| UID_SESSION.load(Ordering::Relaxed) as jlong)).unwrap_or(0)
 }
 
 /// 编译后的规则是否真的需要 UID（含模块规则与 AND/NOT 嵌套条件）。
@@ -1029,19 +1046,22 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeUidRulesNeeded<'local>
     _env: JNIEnv<'local>,
     _class: JClass<'local>,
 ) -> jboolean {
-    let guard = match ENGINE.lock() {
-        Ok(g) => g,
-        Err(p) => p.into_inner(),
-    };
-    match guard.as_ref() {
-        Some(engine) => engine
-            .ctx
-            .rules
-            .read()
-            .unwrap_or_else(|p| p.into_inner())
-            .has_uid_rules() as jboolean,
-        None => 0,
-    }
+    catch_unwind(AssertUnwindSafe(|| {
+        let guard = match ENGINE.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        match guard.as_ref() {
+            Some(engine) => engine
+                .ctx
+                .rules
+                .read()
+                .unwrap_or_else(|p| p.into_inner())
+                .has_uid_rules() as jboolean,
+            None => 0,
+        }
+    }))
+    .unwrap_or(0)
 }
 
 /// 取走「查不到归属」的新连接清单，供无 root 设备逐条调用
@@ -1161,16 +1181,18 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeClearQuicBlackhole(
     _env: JNIEnv<'_>,
     _class: JClass<'_>,
 ) {
-    let guard = match ENGINE.lock() {
-        Ok(g) => g,
-        Err(p) => p.into_inner(),
-    };
-    if let Some(engine) = guard.as_ref() {
-        engine
-            .ctx
-            .quic_clear
-            .store(true, std::sync::atomic::Ordering::Relaxed);
-    }
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        let guard = match ENGINE.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        if let Some(engine) = guard.as_ref() {
+            engine
+                .ctx
+                .quic_clear
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }));
 }
 
 /// 选择槽热切换：只替换指定组的出口快照，规则、DNS、TUN 和既有连接均保持原样。
@@ -1418,6 +1440,7 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeReloadRules<'local>(
             .read()
             .unwrap_or_else(|p| p.into_inner())
             .save_state();
+        outbound::set_bootstrap(cfg.dns.bootstrap.clone());
         let mut new_dns_cfg = cfg.dns.clone();
         new_dns_cfg.block_aaaa = cfg.dns.block_aaaa || !cfg.ipv6;
         let mut new_dns = DnsEngine::new(

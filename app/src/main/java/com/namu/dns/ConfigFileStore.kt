@@ -65,7 +65,7 @@ object ConfigFileStore {
 
     /** 读取配置文件，并把当前的服务器节点/订阅带回去，得到可直接使用的完整配置。 */
     fun loadInto(context: Context, name: String, current: AppConfig): AppConfig? = try {
-        val text = file(context, name).readText()
+        val text = file(context, sanitize(name)).readText()
         val parsed = ConfigFile.fromExternal(text, current) ?: return null
         parsed.toAppConfig(current)
     } catch (_: Exception) {
@@ -138,8 +138,8 @@ object ConfigFileStore {
     }
 
     fun delete(context: Context, name: String): Boolean {
-        if (name == DEFAULT_NAME) return false
         val n = sanitize(name)
+        if (n == DEFAULT_NAME) return false
         return file(context, n).delete()
     }
 

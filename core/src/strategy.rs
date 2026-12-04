@@ -1357,6 +1357,10 @@ pub async fn run_health_loop(
             if !due {
                 continue;
             }
+            let leaves = set.leaf_nodes(&target.group);
+            if leaves.is_empty() {
+                continue;
+            }
             {
                 let mut running = running.lock().unwrap_or_else(|p| p.into_inner());
                 if running.contains(&target.group) {
@@ -1366,16 +1370,27 @@ pub async fn run_health_loop(
                 running.insert(target.group.clone());
             }
             last_run.insert(target.group.clone(), Instant::now());
-            let leaves = set.leaf_nodes(&target.group);
-            if leaves.is_empty() {
-                continue;
-            }
             let nodes_for_group = node_list.clone();
             let nodes_for_write = Arc::clone(&nodes_lock);
             let health_for_group = health.clone();
             let target_for_group = target.clone();
             let running_for_group = Arc::clone(&running);
             tokio::spawn(async move {
+                struct RunningGuard {
+                    set: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
+                    group: String,
+                }
+                impl Drop for RunningGuard {
+                    fn drop(&mut self) {
+                        if let Ok(mut g) = self.set.lock() {
+                            g.remove(&self.group);
+                        }
+                    }
+                }
+                let _running_guard = RunningGuard {
+                    set: Arc::clone(&running_for_group),
+                    group: target_for_group.group.clone(),
+                };
                 for name in leaves {
                     let Some(node) = nodes_for_group.iter().find(|n| n.name == name).cloned()
                     else {

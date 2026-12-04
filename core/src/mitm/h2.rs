@@ -126,7 +126,10 @@ fn authority_within_connection(
 ) -> bool {
     let (host, stream_port) = authority;
     if is_ip_literal(host) {
-        return true;
+        return match stream_port {
+            Some(port) => *port == conn_port || (*port == 443 && conn_port == 443),
+            None => true,
+        };
     }
     if host != &conn_host.trim_end_matches('.').to_ascii_lowercase() {
         return false;

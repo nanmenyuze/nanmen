@@ -2966,6 +2966,11 @@ pub async fn run(fd: RawFd, ctx: Arc<Ctx>) -> io::Result<()> {
                             .fetch_add(pkt.len() as u64, Ordering::Relaxed);
                         // ICMP echo 本地代答：不进 smoltcp（它不路由非本机目的地址，
                         // 转发型 ping 会被静默丢弃），直接合成应答写回 TUN。
+                        if pkt.first().map(|b| b >> 4) == Some(6)
+                            && !ctx.cfg.read().unwrap_or_else(|p| p.into_inner()).ipv6
+                        {
+                            continue;
+                        }
                         if let Some(reply) = icmp_echo_reply(&pkt) {
                             if pending_out.len() < device.pending_cap {
                                 pending_out.push_back(reply);
@@ -3035,6 +3040,10 @@ pub async fn run(fd: RawFd, ctx: Arc<Ctx>) -> io::Result<()> {
                     Err(e) => {
                         if e.kind() != io::ErrorKind::WouldBlock {
                             logging::warn("tun", format!("读取失败: {}", e));
+                            if matches!(e.raw_os_error(), Some(9 | 19 | 6)) {
+                                logging::error("tun", "TUN 描述符已失效，退出协议栈主循环");
+                                ctx.shutdown.store(true, Ordering::Relaxed);
+                            }
                         }
                         break;
                     }
@@ -3894,29 +3903,32 @@ pub async fn run(fd: RawFd, ctx: Arc<Ctx>) -> io::Result<()> {
                 continue;
             }
 
-            while sock.can_recv()
-                && conn
-                    .to_relay
-                    .as_ref()
-                    .map(|t| t.capacity() > 0)
-                    .unwrap_or(false)
-            {
+            while sock.can_recv() {
+                let mut relay_closed = false;
+                // Clone the sender so the permit's borrow is tied to this local handle,
+                // not to `conn.to_relay`; otherwise the closed branch cannot clear it.
+                let sender = conn.to_relay.clone();
+                let permit = match sender.as_ref().map(|t| t.try_reserve()) {
+                    Some(Ok(p)) => Some(p),
+                    Some(Err(mpsc::error::TrySendError::Full(_))) => break,
+                    Some(Err(mpsc::error::TrySendError::Closed(_))) | None => {
+                        relay_closed = true;
+                        None
+                    }
+                };
+                if relay_closed {
+                    conn.to_relay = None;
+                    conn.relay_closed = true;
+                    break;
+                }
+                let Some(permit) = permit else { break; };
                 match sock.recv_slice(&mut tcp_scratch) {
                     Ok(n) if n > 0 => {
                         touched = true;
                         if let Some(m) = conn.meter.as_ref() {
                             m.up.fetch_add(n as u64, Ordering::Relaxed);
                         }
-                        let data = tcp_scratch[..n].to_vec();
-                        match conn.to_relay.as_ref().unwrap().try_send(data) {
-                            Ok(_) => {}
-                            Err(mpsc::error::TrySendError::Full(_)) => break,
-                            Err(mpsc::error::TrySendError::Closed(_)) => {
-                                conn.to_relay = None;
-                                conn.relay_closed = true;
-                                break;
-                            }
-                        }
+                        permit.send(tcp_scratch[..n].to_vec());
                     }
                     _ => break,
                 }
@@ -4758,6 +4770,10 @@ pub async fn run(fd: RawFd, ctx: Arc<Ctx>) -> io::Result<()> {
                     logging::warn("tun", format!("写入失败: {}", e));
                     device.recycle_tx(pkt);
                     write_blocked = false;
+                    if matches!(e.raw_os_error(), Some(9 | 19 | 6)) {
+                        logging::error("tun", "TUN 描述符已失效，退出协议栈主循环");
+                        ctx.shutdown.store(true, Ordering::Relaxed);
+                    }
                     break;
                 }
             }

@@ -18,6 +18,8 @@ class RuleUpdateWorker(
     override suspend fun doWork(): Result = try {
         Actions.autoUpdateRulesIfDue()
         Result.success()
+    } catch (e: kotlinx.coroutines.CancellationException) {
+        throw e
     } catch (_: Exception) {
         Result.retry()
     }
@@ -50,6 +52,8 @@ class ModuleUpdateWorker(
     override suspend fun doWork(): Result = try {
         Actions.syncModules()
         Result.success()
+    } catch (e: kotlinx.coroutines.CancellationException) {
+        throw e
     } catch (_: Exception) {
         Result.retry()
     }

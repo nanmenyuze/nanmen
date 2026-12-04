@@ -261,6 +261,12 @@ impl AsyncWrite for VisionStream {
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
+        if !this.pending_out.is_empty() {
+            match this.poll_flush_out(cx) {
+                Poll::Ready(Ok(())) => {}
+                other => return other,
+            }
+        }
         if this.pending_out.is_empty() && !this.write_uuid_pending {
             this.pending_out = this.build_frame(&[], CMD_END);
             this.pending_out_pos = 0;

@@ -1,8 +1,15 @@
-# 南门 DNS 4.6.6（内核 1.20.6，versionCode 266）
+# 南门 DNS 4.6.7（内核 1.20.6，versionCode 267）
 
-> **最新版下载**：[APK](https://github.com/nanmenyuze/nanmen/releases/download/v4.6.6/NanmenDNS-4.6.6-official.apk) · [完整源码](https://github.com/nanmenyuze/nanmen/releases/download/v4.6.6/NanmenDNS-4.6.6-source.zip) · [mapping](https://github.com/nanmenyuze/nanmen/releases/download/v4.6.6/NanmenDNS-4.6.6-mapping.zip) · [Release 说明](https://github.com/nanmenyuze/nanmen/releases/tag/v4.6.6)
-> **历史版本**：[4.6.5](https://github.com/nanmenyuze/nanmen/releases/tag/v4.6.5) · [4.6.4](https://github.com/nanmenyuze/nanmen/releases/tag/v4.6.4) · [4.6.3](https://github.com/nanmenyuze/nanmen/releases/tag/v4.6.3) · [4.6.2](https://github.com/nanmenyuze/nanmen/releases/tag/v4.6.2) · [4.6.1](https://github.com/nanmenyuze/nanmen/releases/tag/v4.6.1) · [4.6](https://github.com/nanmenyuze/nanmen/releases/tag/v4.6) · [4.5.9](https://github.com/nanmenyuze/nanmen/releases/tag/v4.5.9) · [4.5.8](https://github.com/nanmenyuze/nanmen/releases/tag/v4.5.8) · [4.5.7](https://github.com/nanmenyuze/nanmen/releases/tag/v4.5.7) · [4.5.6](https://github.com/nanmenyuze/nanmen/releases/tag/v4.5.6) · [全部 Release](https://github.com/nanmenyuze/nanmen/releases)
+> **最新版下载**：[APK](https://github.com/nanmenyuze/nanmen/releases/download/v4.6.7/NanmenDNS-4.6.7-official.apk) · [完整源码](https://github.com/nanmenyuze/nanmen/releases/download/v4.6.7/NanmenDNS-4.6.7-source.zip) · [mapping](https://github.com/nanmenyuze/nanmen/releases/download/v4.6.7/NanmenDNS-4.6.7-mapping.zip) · [Release 说明](https://github.com/nanmenyuze/nanmen/releases/tag/v4.6.7)
+> **历史版本**：[4.6.6](https://github.com/nanmenyuze/nanmen/releases/tag/v4.6.6) · [4.6.5](https://github.com/nanmenyuze/nanmen/releases/tag/v4.6.5) · [4.6.4](https://github.com/nanmenyuze/nanmen/releases/tag/v4.6.4) · [4.6.3](https://github.com/nanmenyuze/nanmen/releases/tag/v4.6.3) · [4.6.2](https://github.com/nanmenyuze/nanmen/releases/tag/v4.6.2) · [4.6.1](https://github.com/nanmenyuze/nanmen/releases/tag/v4.6.1) · [4.6](https://github.com/nanmenyuze/nanmen/releases/tag/v4.6) · [4.5.9](https://github.com/nanmenyuze/nanmen/releases/tag/v4.5.9) · [全部 Release](https://github.com/nanmenyuze/nanmen/releases)
 >
+
+> 2026-12-04 4.6.7 正式版。只吸收 4.6.6 增量包里的纯优化，有副作用的行为保持不变：
+> ① **安全/输入边界**：MITM mock 路径穿越校验、HTTP/1 头 CRLF/NUL 清理、H2 authority 端口校验、WS/HTTPUpgrade 握手参数校验、SOCKS5 认证长度、HTTP CONNECT 域名校验与 SNI、Kotlin/Rust 下载侧 SSRF、DoH 64 KiB / 脚本 1 MiB 流式上限；回环地址放行，避免本地订阅/单测被误杀。
+> ② **并发/生命周期**：JNI 入口 `catch_unwind`、启动失败先 `shutdown+notify_waiters+rt.shutdown_timeout`、`stop_engine` 唤醒全部等待者、`GlobalRuleStore` 锁与原子写、DataStore 缓存锁、`ProcessRunner` 强杀、`PeriodicWorkers` 保留取消、测速 RunningGuard、probe/DNS inflight 清理、TUN fd 失效退出、TCP relay `try_reserve`。
+> ③ **协议/DNS/UI**：DoT 池按 `host:port` 复用、bootstrap A/AAAA 并发、SS UDP 重放 FIFO、Vision 关闭先 flush、gRPC IPv6 authority、WS 帧长度检查、jq/Loon 索引上限、配置错误 UTF-8 边界、ConfigFile 补 DNS/IPv6 字段、ConfigFileStore 路径 sanitize、HomeScreen 按 `nodeId` 选删、Compose 读文件移 IO、VPN 前台服务时序与 IPv6 `::/0` 防泄漏。
+> **未吸收**：启动等待 30 秒、MITM 请求体 15 秒超时、脚本队列 256 丢任务、HTTP/1 CL+TE 严格拒绝、重载清空 MITM 池、M7 备份坏 `ruleState` 直接报错、配置导入 16 MB 上限、明文 HTTP 全禁、release 强制 keystore、`AutoConnectReceiver` 不导出、`addDisallowedApplication` 失败即拒绝启动。
+> 内核 1.20.6；Rust 589 项、MITM 114 项、Android 单测 415 项全过。
 
 > 2026-12-04 4.6.6 正式版。UID 等待/会话、UDP 暂存、DNS 熔断与 Fake-IP 双栈、规则顺序与外部库版本 12 项：
 > ① **TCP UID 超时后反复重等**（`netstack.rs`）：UID 查询改为「未开始/等待中/已完成」三态，超时只转一次「已完成」并启动一次 60ms 嗅探窗口，重新入队保留阶段与计时，不再同一连接记 3 次超时。

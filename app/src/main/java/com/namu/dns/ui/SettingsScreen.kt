@@ -148,13 +148,18 @@ fun AdvancedSettingsScreen(onRestart: () -> Unit) {
     val ssidState = remember(cfg.ssidTriggerEnabled, cfg.ssidLocationOptIn, ssidNames, permissionEpoch) {
         SsidTrigger.state(context, cfg, ssidNames)
     }
-    val moduleGeneral = remember(GlobalRuleStore.state) {
-        runCatching {
-            val o = JSONObject(ConfigStore.moduleMitmFile(context).readText())
-            ModuleGeneral.parse(o.optJSONObject("generalOptions")?.let { g ->
-                g.keys().asSequence().associateWith { g.optString(it) }
-            } ?: emptyMap())
-        }.getOrDefault(ModuleGeneral.parse(emptyMap()))
+    val moduleGeneral by androidx.compose.runtime.produceState(
+        initialValue = ModuleGeneral.parse(emptyMap()),
+        GlobalRuleStore.state,
+    ) {
+        value = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+            runCatching {
+                val o = JSONObject(ConfigStore.moduleMitmFile(context).readText())
+                ModuleGeneral.parse(o.optJSONObject("generalOptions")?.let { g ->
+                    g.keys().asSequence().associateWith { g.optString(it) }
+                } ?: emptyMap())
+            }.getOrDefault(ModuleGeneral.parse(emptyMap()))
+        }
     }
     DetailList {
         SectionHeader("模块和自动触发")

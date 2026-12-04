@@ -23,6 +23,9 @@ pub async fn connect_socks5(node: &Node, target: Target) -> io::Result<BoxStream
         return Err(io_err("SOCKS5 版本错误"));
     }
     if rep[1] == 0x02 {
+        if user.len() > 255 || pass.len() > 255 {
+            return Err(io_err("SOCKS5 用户名或密码超过 255 字节"));
+        }
         let mut auth = vec![0x01u8, user.len() as u8];
         auth.extend_from_slice(user.as_bytes());
         auth.push(pass.len() as u8);
@@ -106,6 +109,9 @@ async fn udp_associate_inner(node: &Node) -> io::Result<Socks5Udp> {
         return Err(io_err("SOCKS5 版本错误"));
     }
     if rep[1] == 0x02 {
+        if user.len() > 255 || pass.len() > 255 {
+            return Err(io_err("SOCKS5 用户名或密码超过 255 字节"));
+        }
         let mut auth = vec![0x01u8, user.len() as u8];
         auth.extend_from_slice(user.as_bytes());
         auth.push(pass.len() as u8);
@@ -188,12 +194,13 @@ async fn udp_associate_inner(node: &Node) -> io::Result<Socks5Udp> {
 
 pub async fn connect_http(node: &Node, target: Target) -> io::Result<BoxStream> {
     let use_tls = node.tls.unwrap_or(false);
+    let sni = node.sni.as_deref().filter(|s| !s.is_empty()).unwrap_or(&node.server);
     let mut sock: BoxStream = if use_tls {
         Box::new(
             tls_connect(
                 &node.server,
                 node.port,
-                &node.server,
+                sni,
                 node.insecure.unwrap_or(false),
             )
             .await?,
@@ -202,7 +209,12 @@ pub async fn connect_http(node: &Node, target: Target) -> io::Result<BoxStream> 
         Box::new(tcp_connect(&node.server, node.port).await?)
     };
     let host = match &target.domain {
-        Some(d) => d.clone(),
+        Some(d) => {
+            if d.contains(['\r', '\n', '\0']) {
+                return Err(io_err("HTTP CONNECT 目标域名包含非法字符"));
+            }
+            d.clone()
+        }
         None => target.ip.to_string(),
     };
     let mut req = format!(

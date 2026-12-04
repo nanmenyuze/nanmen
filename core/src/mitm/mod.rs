@@ -1251,16 +1251,32 @@ fn read_mock_file(spec: &loon::MockSpec, base_dir: &str) -> Result<Vec<u8>, Stri
         return Ok(spec.body.clone());
     };
     let p = std::path::Path::new(path);
-    let full = if p.is_absolute() || base_dir.trim().is_empty() {
+    if p.components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(format!("{path}: 拒绝越界路径"));
+    }
+    let target = if base_dir.trim().is_empty() {
         p.to_path_buf()
     } else {
-        std::path::Path::new(base_dir).join(p)
+        if p.is_absolute() {
+            return Err(format!("{path}: 拒绝绝对路径"));
+        }
+        let canon_base = std::fs::canonicalize(base_dir)
+            .map_err(|e| format!("mock 基础目录不可用: {e}"))?;
+        let full = canon_base.join(p);
+        let canon_full = std::fs::canonicalize(&full)
+            .map_err(|e| format!("{}: {e}", full.display()))?;
+        if !canon_full.starts_with(&canon_base) {
+            return Err(format!("{path}: 路径越界，已拒绝读取"));
+        }
+        canon_full
     };
-    let meta = std::fs::metadata(&full).map_err(|e| format!("{}: {e}", full.display()))?;
+    let meta = std::fs::metadata(&target).map_err(|e| format!("{}: {e}", target.display()))?;
     if meta.len() > 4 * 1024 * 1024 {
-        return Err(format!("{}: 文件超过 4 MiB", full.display()));
+        return Err(format!("{}: 文件超过 4 MiB", target.display()));
     }
-    std::fs::read(&full).map_err(|e| format!("{}: {e}", full.display()))
+    std::fs::read(&target).map_err(|e| format!("{}: {e}", target.display()))
 }
 
 const EMPTY_MP4: &[u8] = b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isom\x00\x00\x00\x08mdat";

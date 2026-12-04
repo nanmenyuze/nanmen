@@ -356,16 +356,27 @@ class NamuVpnService : VpnService() {
                 return START_STICKY
             }
         }
+        // Android 12+ 经由 startForegroundService 启动后，无论后续是否提前退出都必须先调用 startForeground。
+        startForegroundNow()
         val autoIssuedAt = intent?.getLongExtra(AutoConnect.EXTRA_AUTO_ISSUED_AT, 0L) ?: 0L
         if (autoIssuedAt > 0L) {
             val cfg = settings.current()
             if (shouldRejectAutoStart(autoIssuedAt, lastStopAt, cfg.autoConnect, cfg.ssidTriggerEnabled)) {
-                // 手动停止之前发出的自动启动请求，不能把服务重新拉起来。
-                stopSelf(startId)
+                if (!running && !starting) {
+                    ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
+                    stopSelf(startId)
+                }
                 return START_NOT_STICKY
             }
         }
-        if (!stopping) startVpn()
+        if (stopping) {
+            if (!running && !starting) {
+                ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
+                stopSelf(startId)
+            }
+            return START_NOT_STICKY
+        }
+        startVpn()
         return START_STICKY
     }
 
@@ -438,10 +449,19 @@ class NamuVpnService : VpnService() {
 
     // 脚本通知投递独立于 VPN 状态通知：状态通知降到 30s 不能拖慢脚本 notify。
     // 4.5 仍按 5s 检查队列（与 4.4.8 持平），避免引入新的高频轮询。
+    private val scriptDraining = java.util.concurrent.atomic.AtomicBoolean(false)
     private val scriptTick = object : Runnable {
         override fun run() {
             if (!running || stopping) return
-            drainScriptNotifications()
+            if (scriptDraining.compareAndSet(false, true)) {
+                Thread({
+                    try {
+                        drainScriptNotifications()
+                    } finally {
+                        scriptDraining.set(false)
+                    }
+                }, "namu-script-notif").start()
+            }
             mainHandler.postDelayed(this, 5000)
         }
     }
@@ -584,6 +604,7 @@ class NamuVpnService : VpnService() {
             if (!NativeCore.available) {
                 messages.show("内核加载失败（native 库缺失）")
                 runtime.markStartFailed()
+                ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
                 stopSelf()
                 return
             }
@@ -909,11 +930,16 @@ class NamuVpnService : VpnService() {
         }
         if (spec.fullRoute) {
             builder.addRoute("0.0.0.0", 0)
-            if (spec.ipv6) builder.addRoute("::", 0)
+            if (!spec.ipv6) {
+                // 全路由且关闭 IPv6 时仍接管 ::/0（内核层丢弃），避免物理网卡双栈旁路泄漏。
+                builder.addAddress("fd00:1::1", 64)
+            }
+            builder.addRoute("::", 0)
         }
         try {
             builder.addDisallowedApplication(packageName)
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            android.util.Log.e("NamuVpn", "addDisallowedApplication failed", e)
         }
         // 绑定调用方固定的网络，而不是再读一次 targetNetwork。
         network?.let { network ->
@@ -975,6 +1001,13 @@ class NamuVpnService : VpnService() {
             }
             override fun onLost(network: Network) = evaluateNetworks()
             override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) = evaluateNetworks()
+            override fun onLinkPropertiesChanged(network: Network, linkProperties: android.net.LinkProperties) {
+                if (running && !stopping && network == currentNetwork &&
+                    SystemDns.isFollow(settings.current().dnsUpstream)
+                ) {
+                    reloadConfig()
+                }
+            }
         }
         networkCallback = callback
         try {
@@ -1300,6 +1333,7 @@ class NamuVpnService : VpnService() {
                     if (owner !== this || vpnGen != stopGen) return@synchronized
                     activeTunnel = null
                     alive = false
+                    stopping = false
                     owner = null
                     ApplyCoordinator.onServiceStopped()
                     runtime.markStopped()

@@ -37,10 +37,9 @@ youku.com
 sohu.com
 mgtv.com
 tencentvideo.com
-netEase.com
+netease.com
 163.com
 126.com
-netease.com
 music.163.com
 xiaomi.com
 mi.com
@@ -70,7 +69,6 @@ bytedance.com
 feishu.cn
 larksuite.com
 dingtalk.com
-alipay.com
 unionpay.com
 cmbchina.com
 icbc.com.cn
@@ -85,7 +83,6 @@ kugou.com
 kuwo.cn
 migu.cn
 xiami.com
-douban.com
 mafengwo.cn
 dxy.cn
 39.net
@@ -93,7 +90,7 @@ guahao.com
 youlai.cn
 kuaidi100.com
 sf-express.com
-yTO.com
+yto.com
 ems.com.cn
 chinaunicom.com
 10086.cn

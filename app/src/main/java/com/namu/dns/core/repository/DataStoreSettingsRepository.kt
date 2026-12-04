@@ -168,29 +168,29 @@ class DataStoreSettingsRepository(private val context: Context) : SettingsReposi
     override fun assetStamp(): Int = assetStampCache
 
     override fun setAssetStamp(stamp: Int) {
-        assetStampCache = stamp
-        scope.launch { dataStore.edit { it[Keys.ASSET_STAMP] = stamp } }
+        synchronized(stateLock) { assetStampCache = stamp }
+        scope.launch { writeLock.withLock { dataStore.edit { it[Keys.ASSET_STAMP] = stamp } } }
     }
 
     override fun defaultRulesMigrated(): Boolean = defaultRulesMigratedCache
 
     override fun markDefaultRulesMigrated() {
-        defaultRulesMigratedCache = true
-        scope.launch { dataStore.edit { it[Keys.DEFAULT_RULES_V2] = true } }
+        synchronized(stateLock) { defaultRulesMigratedCache = true }
+        scope.launch { writeLock.withLock { dataStore.edit { it[Keys.DEFAULT_RULES_V2] = true } } }
     }
 
     override fun legacyAdsMigrated(): Boolean = legacyAdsMigratedCache
 
     override fun markLegacyAdsMigrated() {
-        legacyAdsMigratedCache = true
-        scope.launch { dataStore.edit { it[Keys.LEGACY_ADS_MIGRATED] = true } }
+        synchronized(stateLock) { legacyAdsMigratedCache = true }
+        scope.launch { writeLock.withLock { dataStore.edit { it[Keys.LEGACY_ADS_MIGRATED] = true } } }
     }
 
-    override fun activeConfigName(): String = activeConfigCache
+    override fun activeConfigName(): String = synchronized(stateLock) { activeConfigCache }
 
     override fun setActiveConfigName(name: String) {
-        activeConfigCache = name
-        scope.launch { dataStore.edit { it[Keys.ACTIVE_CONFIG] = name } }
+        synchronized(stateLock) { activeConfigCache = name }
+        scope.launch { writeLock.withLock { dataStore.edit { it[Keys.ACTIVE_CONFIG] = name } } }
     }
 
     override fun privateDnsPending(): Boolean = privateDnsPendingCache
