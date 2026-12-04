@@ -1,10 +1,10 @@
-# 南门 DNS 4.5.10（内核 1.20.6，versionCode 252）
+# 南门 DNS 4.6（内核 1.20.6，versionCode 260）
 
-> **最新版下载**：[APK](https://github.com/nanmenyuze/nanmen/releases/download/v4.5.10/NanmenDNS-4.5.10-official.apk) · [完整源码](https://github.com/nanmenyuze/nanmen/releases/download/v4.5.10/NanmenDNS-4.5.10-source.zip) · [mapping](https://github.com/nanmenyuze/nanmen/releases/download/v4.5.10/NanmenDNS-4.5.10-mapping.zip) · [Release 说明](https://github.com/nanmenyuze/nanmen/releases/tag/v4.5.10)
+> **最新版下载**：[APK](https://github.com/nanmenyuze/nanmen/releases/download/v4.6/NanmenDNS-4.6-official.apk) · [完整源码](https://github.com/nanmenyuze/nanmen/releases/download/v4.6/NanmenDNS-4.6-source.zip) · [mapping](https://github.com/nanmenyuze/nanmen/releases/download/v4.6/NanmenDNS-4.6-mapping.zip) · [Release 说明](https://github.com/nanmenyuze/nanmen/releases/tag/v4.6)
 > **历史版本**：[4.5.9](https://github.com/nanmenyuze/nanmen/releases/tag/v4.5.9) · [4.5.8](https://github.com/nanmenyuze/nanmen/releases/tag/v4.5.8) · [4.5.7](https://github.com/nanmenyuze/nanmen/releases/tag/v4.5.7) · [4.5.6](https://github.com/nanmenyuze/nanmen/releases/tag/v4.5.6) · [全部 Release](https://github.com/nanmenyuze/nanmen/releases)
 >
 
-> 2026-12-04 4.5.10 正式版。备份恢复事务、节点身份与规则缓存 11 项实测问题：
+> 2026-12-04 4.6 正式版。备份恢复事务、节点身份与规则缓存 11 项实测问题：
 > ① **导出能生成自己恢复不了的备份**（`M7Backup.kt`）：导出前检查最终字节数，导入用 64 KiB 缓冲边读边限长；两端口径统一 32 MiB。
 > ② **空 presets 恢复后留下旧方案**（`M7Backup.kt`）：区分旧备份缺字段与新备份 `presets: []`；明确空数组时整体清空并清除失效的活动方案 ID。
 > ③ **重试恢复删掉唯一旧副本**（`M7Backup.kt`）：每次恢复使用独立 `.restore-tx/tx-*` 事务目录，启动/重试先检查未完成事务，旧文件确认还原后才清理；兼容 4.5.9 前的固定 `.restore-backup`。
