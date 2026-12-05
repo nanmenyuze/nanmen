@@ -3878,19 +3878,36 @@ async fn run_inner(fd: RawFd, ctx: Arc<Ctx>) -> io::Result<()> {
                                     ),
                                     Err(_) => (preferred.clone(), false),
                                 };
-                                health.record(
-                                    &health_node,
-                                    Transport::Tcp,
-                                    ok,
-                                    if ok {
-                                        Some(health_started.elapsed().as_millis() as u64)
-                                    } else {
-                                        None
-                                    },
-                                    health_fail_threshold,
-                                    health_recover_threshold,
-                                    crate::stats::now_ms(),
-                                );
+                                // 拨号可能持续数秒，期间热重载可能已改掉同名节点的
+                                // 端口/凭据。旧拨号结果只能记到旧参数上；若当前节点
+                                // 指纹已变化，直接丢弃，避免污染新节点健康状态。
+                                // 与主动测速的 key 校验同源（connection_fingerprint）。
+                                let snapshot_fingerprint = nodes
+                                    .iter()
+                                    .find(|n| n.name == health_node)
+                                    .map(|n| n.connection_fingerprint());
+                                let current_fingerprint = ctx_for_dial
+                                    .nodes_snapshot()
+                                    .iter()
+                                    .find(|n| n.name == health_node)
+                                    .map(|n| n.connection_fingerprint());
+                                if snapshot_fingerprint.is_some()
+                                    && snapshot_fingerprint == current_fingerprint
+                                {
+                                    health.record(
+                                        &health_node,
+                                        Transport::Tcp,
+                                        ok,
+                                        if ok {
+                                            Some(health_started.elapsed().as_millis() as u64)
+                                        } else {
+                                            None
+                                        },
+                                        health_fail_threshold,
+                                        health_recover_threshold,
+                                        crate::stats::now_ms(),
+                                    );
+                                }
                             }
                             match result {
                                 Ok(route) => {

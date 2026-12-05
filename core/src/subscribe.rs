@@ -688,44 +688,58 @@ fn clash_diagnostic(v: &serde_yaml::Value, line: usize) -> NodeDiagnostic {
             ("invalid", "WireGuard 节点字段无效".into())
         }
     } else if kind == "vless" {
-        let reality = v.get("reality-opts").is_some();
-        let flow = yaml_str(v, "flow").map(|f| !f.is_empty()).unwrap_or(false);
-        let net = yaml_str(v, "network").unwrap_or_else(|| "tcp".into());
-        if reality || flow || !net_supported(&net) {
-            (
-                "unsupported_param",
-                format!(
-                    "VLESS 参数不支持（reality={} flow={} network={}）",
-                    reality, flow, net
-                ),
-            )
+        let uuid = yaml_str(v, "uuid").unwrap_or_default();
+        if uuid.is_empty() {
+            ("invalid", "VLESS 缺少 UUID".into())
+        } else if crate::proto::vless::parse_uuid(&uuid).is_err() {
+            ("invalid", "VLESS UUID 格式无效".into())
         } else {
-            ("invalid", "VLESS 节点字段无效".into())
+            let reality = v.get("reality-opts").is_some();
+            let flow = yaml_str(v, "flow").map(|f| !f.is_empty()).unwrap_or(false);
+            let net = yaml_str(v, "network").unwrap_or_else(|| "tcp".into());
+            if reality || flow || !net_supported(&net) {
+                (
+                    "unsupported_param",
+                    format!(
+                        "VLESS 参数不支持（reality={} flow={} network={}）",
+                        reality, flow, net
+                    ),
+                )
+            } else {
+                ("invalid", "VLESS 节点字段无效".into())
+            }
         }
     } else if kind == "vmess" {
-        let aid = v.get("alterId").and_then(|x| x.as_u64()).unwrap_or(0);
-        let net = yaml_str(v, "network").unwrap_or_else(|| "tcp".into());
-        let cipher = yaml_str(v, "cipher").unwrap_or_else(|| "auto".into());
-        if aid > 0 {
-            (
-                "unsupported_param",
-                "VMess 不支持 alterId>0（旧 MD5 认证）".into(),
-            )
-        } else if !net_supported(&net) {
-            (
-                "unsupported_param",
-                format!("VMess 不支持传输类型 {}（仅 tcp/ws）", net),
-            )
-        } else if !matches!(
-            cipher.as_str(),
-            "auto" | "aes-128-gcm" | "chacha20-poly1305"
-        ) {
-            (
-                "unsupported_param",
-                format!("VMess 不支持加密方式 {}", cipher),
-            )
+        let uuid = yaml_str(v, "uuid").unwrap_or_default();
+        if uuid.is_empty() {
+            ("invalid", "VMess 缺少 UUID".into())
+        } else if crate::proto::vless::parse_uuid(&uuid).is_err() {
+            ("invalid", "VMess UUID 格式无效".into())
         } else {
-            ("invalid", "VMess 节点字段无效".into())
+            let aid = v.get("alterId").and_then(|x| x.as_u64()).unwrap_or(0);
+            let net = yaml_str(v, "network").unwrap_or_else(|| "tcp".into());
+            let cipher = yaml_str(v, "cipher").unwrap_or_else(|| "auto".into());
+            if aid > 0 {
+                (
+                    "unsupported_param",
+                    "VMess 不支持 alterId>0（旧 MD5 认证）".into(),
+                )
+            } else if !net_supported(&net) {
+                (
+                    "unsupported_param",
+                    format!("VMess 不支持传输类型 {}（仅 tcp/ws）", net),
+                )
+            } else if !matches!(
+                cipher.as_str(),
+                "auto" | "aes-128-gcm" | "chacha20-poly1305"
+            ) {
+                (
+                    "unsupported_param",
+                    format!("VMess 不支持加密方式 {}", cipher),
+                )
+            } else {
+                ("invalid", "VMess 节点字段无效".into())
+            }
         }
     } else if kind == "tuic" {
         let uuid = yaml_str(v, "uuid").unwrap_or_default();
@@ -1126,6 +1140,10 @@ fn clash_node(v: &serde_yaml::Value) -> Option<Node> {
             if transport.as_deref() == Some("h2") && !yaml_bool(v, "tls").unwrap_or(false) {
                 return None;
             }
+            // Clash YAML 直接落库 UUID 时也必须做与分享链接/拨号层相同的校验。
+            // 否则非法 UUID 会作为“有效节点”计入导入数量，刷新时把可用旧订阅替换掉。
+            let uuid = yaml_str(v, "uuid").filter(|u| !u.is_empty())?;
+            crate::proto::vless::parse_uuid(&uuid).ok()?;
             let (grpc_service_name, grpc_multi_mode) = if transport.as_deref() == Some("grpc") {
                 clash_grpc_opts(v)
             } else {
@@ -1145,7 +1163,7 @@ fn clash_node(v: &serde_yaml::Value) -> Option<Node> {
                 port,
                 method: Some(cipher),
                 password: None,
-                uuid: yaml_str(v, "uuid"),
+                uuid: Some(uuid),
                 sni: yaml_str(v, "servername").or_else(|| yaml_str(v, "sni")),
                 insecure: yaml_bool(v, "skip-cert-verify"),
                 tls: Some(yaml_bool(v, "tls").unwrap_or(false)),
@@ -1348,6 +1366,8 @@ fn clash_node(v: &serde_yaml::Value) -> Option<Node> {
             if transport.as_deref() == Some("h2") && !yaml_bool(v, "tls").unwrap_or(false) {
                 return None;
             }
+            let uuid = yaml_str(v, "uuid").filter(|u| !u.is_empty())?;
+            crate::proto::vless::parse_uuid(&uuid).ok()?;
             let reality = v.get("reality-opts");
             let reality_public_key = reality.and_then(|r| yaml_str(r, "public-key"));
             let reality_short_id = reality.and_then(|r| yaml_str(r, "short-id"));
@@ -1391,7 +1411,7 @@ fn clash_node(v: &serde_yaml::Value) -> Option<Node> {
                 port,
                 method: None,
                 password: None,
-                uuid: yaml_str(v, "uuid"),
+                uuid: Some(uuid),
                 sni: yaml_str(v, "servername").or_else(|| yaml_str(v, "sni")),
                 insecure: yaml_bool(v, "skip-cert-verify"),
                 tls: Some(tls_on),
@@ -2844,6 +2864,25 @@ allowed-ips:
         .unwrap();
         let n2 = super::clash_node(&y2).unwrap();
         assert_eq!(n2.allowed_ips.as_deref(), Some("0.0.0.0/0"));
+    }
+
+    #[test]
+    fn clash_vmess_and_vless_invalid_uuid_are_rejected_at_import() {
+        let vmess = serde_yaml::from_str::<serde_yaml::Value>(
+            "type: vmess\nname: bad-vmess\nserver: h\nport: 443\nuuid: not-a-uuid\n",
+        )
+        .unwrap();
+        assert!(super::clash_node(&vmess).is_none());
+        let vmess_diag = super::clash_diagnostic(&vmess, 1);
+        assert!(vmess_diag.reason.contains("UUID"), "{}", vmess_diag.reason);
+
+        let vless = serde_yaml::from_str::<serde_yaml::Value>(
+            "type: vless\nname: bad-vless\nserver: h\nport: 443\nuuid: 1234\n",
+        )
+        .unwrap();
+        assert!(super::clash_node(&vless).is_none());
+        let vless_diag = super::clash_diagnostic(&vless, 1);
+        assert!(vless_diag.reason.contains("UUID"), "{}", vless_diag.reason);
     }
 
     #[test]

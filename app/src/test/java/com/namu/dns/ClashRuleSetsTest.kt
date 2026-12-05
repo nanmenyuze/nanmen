@@ -18,9 +18,12 @@ class ClashRuleSetsTest {
 
     private class MemoryCache : ClashRuleSets.Cache {
         val entries = HashMap<String, ClashRuleSets.CachedProvider>()
+        var failWrites = false
         override fun read(url: String) = entries[url]
-        override fun write(url: String, text: String, etag: String, lastModified: String) {
+        override fun write(url: String, text: String, etag: String, lastModified: String): Boolean {
+            if (failWrites) return false
             entries[url] = ClashRuleSets.CachedProvider(text, etag, lastModified)
+            return true
         }
     }
 
@@ -62,6 +65,21 @@ class ClashRuleSetsTest {
         assertEquals(listOf("IP-CIDR", "IP-CIDR6", "IP-CIDR"), exp.rules.map { it.type })
         assertEquals("9.9.9.9/32", exp.rules[2].value)
         assertTrue("引用行的 no-resolve 必须覆盖整份 provider", exp.rules.all { it.noResolve })
+    }
+
+    @Test
+    fun cacheWriteFailureIsReportedInsteadOfSilentlyPretendingFresh() = runBlocking {
+        val cache = MemoryCache().apply { failWrites = true }
+        val exp = ClashRuleSets.expand(
+            rules = listOf(ref("ads", "block")),
+            defs = listOf(def("ads", "domain")),
+            cache = cache,
+        ) { _, _ -> Actions.FetchResult("downloaded.example\n", emptyMap()) }
+        assertEquals(listOf("downloaded.example"), exp.rules.map { it.value })
+        assertEquals("fresh", exp.statuses.single().state)
+        assertTrue(exp.statuses.single().message.contains("缓存写入失败"))
+        assertTrue(exp.warnings.any { it.contains("未成对提交") })
+        assertTrue(cache.entries.isEmpty())
     }
 
     @Test

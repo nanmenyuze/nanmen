@@ -30,6 +30,29 @@ class ModuleWriteTxTest {
     }
 
     @Test
+    fun close_after_commit_without_seal_rolls_back_instead_of_leaving_new_body() {
+        val dir = tempDir()
+        try {
+            val target = File(dir, "mod.txt").apply { writeText("old") }
+            Actions.ModuleWriteTx().use { tx ->
+                tx.stage(target, "new")
+                assertTrue(tx.commit())
+                assertEquals("new", target.readText())
+                // 模拟提交后、清单/聚合发布前被取消：use 的 close 必须还原。
+            }
+            assertEquals("old", target.readText())
+            assertTrue(
+                "回滚后不能留下备份/暂存文件",
+                dir.listFiles().orEmpty().none {
+                    it.name.contains(".bak-") || it.name.contains(".pending")
+                },
+            )
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
     fun two_transactions_on_same_target_roll_back_in_reverse_order() {
         val dir = tempDir()
         try {
@@ -90,6 +113,32 @@ class ModuleWriteTxTest {
                 assertEquals("new-script", script.readText())
                 tx.seal()
             }
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun only_new_missing_rule_sets_block_module_update() {
+        val dir = tempDir()
+        try {
+            val module = java.io.File(dir, "mod.sgmodule").apply {
+                writeText(
+                    """
+                    #!name=old
+                    [Rule]
+                    RULE-SET,https://old.example/rules.list,REJECT
+                    """.trimIndent(),
+                )
+            }
+            assertTrue(
+                "旧规则集缺失不能误伤本次更新",
+                Actions.missingNewRuleSets(module, listOf("https://old.example/rules.list")).isEmpty(),
+            )
+            assertEquals(
+                listOf("https://new.example/rules.list"),
+                Actions.missingNewRuleSets(module, listOf("https://new.example/rules.list")),
+            )
         } finally {
             dir.deleteRecursively()
         }

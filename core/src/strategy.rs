@@ -1349,6 +1349,11 @@ pub enum Availability {
 /// 可用，不能否定业务流正在连续失败。更早的失败记录不再覆盖测速结论。
 const RECENT_CONN_FAILURE_MS: u64 = 5 * 60 * 1000;
 
+/// UDP 没有独立主动测速：节点被自动组排除后收不到业务包，旧失败状态会
+/// 永久生效。冷却后先放回候选，让下一次真实 UDP 流量做一次有限复试；
+/// 成功后连续计数到恢复阈值，失败则重新计时，不会每包都重试。
+const UDP_RETRY_COOLDOWN_MS: u64 = 5 * 60 * 1000;
+
 fn effective_availability(
     health: &HealthRegistry,
     node: &str,
@@ -1527,7 +1532,19 @@ impl HealthRegistry {
                 } else {
                     // 已明确判死：只有连续成功达到恢复阈值才恢复。失败次数已在
                     // record 时按所属组阈值计入，这里不能再用旧快照放宽。
-                    Availability::Unhealthy
+                    //
+                    // UDP 例外：后台主动测速只写 TCP，节点被自动组排除后不会再有
+                    // 业务包，恢复阈值永远达不到。冷却满 5 分钟或已收到一次成功回包时
+                    // 返回 Unknown，让自动组把它重新纳入候选，由真实 UDP 流量复试。
+                    let retry_due = transport == Transport::Udp
+                        && (s.consecutive_successes > 0
+                            || crate::stats::now_ms().saturating_sub(s.last_check_ms)
+                                >= UDP_RETRY_COOLDOWN_MS);
+                    if retry_due {
+                        Availability::Unknown
+                    } else {
+                        Availability::Unhealthy
+                    }
                 }
             }
             None => {
@@ -2157,6 +2174,47 @@ mod tests {
             .unwrap_err();
         assert_eq!(err.code, "no_available_member");
         assert!(err.message.contains("不支持 UDP"));
+    }
+
+    #[test]
+    fn udp_failure_gets_a_limited_retry_after_cooldown() {
+        let cfg = config(
+            vec![node("n1", "ss")],
+            vec![group("F", "fallback", &["n1"])],
+            &[],
+        );
+        let set = StrategySet::from_config(&cfg);
+        let h = HealthRegistry::new();
+        let now = crate::stats::now_ms();
+        // 冷却期内仍按故障排除。
+        h.record("n1", Transport::Udp, false, None, 1, 2, now);
+        assert!(set.resolve_group("F", Transport::Udp, &h).is_err());
+        // 超过冷却时间后放回候选，让真实 UDP 流量复试。
+        h.record(
+            "n1",
+            Transport::Udp,
+            false,
+            None,
+            1,
+            2,
+            now.saturating_sub(UDP_RETRY_COOLDOWN_MS + 1),
+        );
+        assert_eq!(
+            set.resolve_group("F", Transport::Udp, &h).unwrap().node,
+            "n1"
+        );
+        // 复试成功一次仍处于恢复阈值之下，但必须继续允许下一次复试。
+        h.record("n1", Transport::Udp, true, Some(9), 1, 2, now);
+        assert_eq!(
+            set.resolve_group("F", Transport::Udp, &h).unwrap().node,
+            "n1"
+        );
+        // 连续成功达到恢复阈值后恢复健康。
+        h.record("n1", Transport::Udp, true, Some(9), 1, 2, now);
+        assert_eq!(
+            set.resolve_group("F", Transport::Udp, &h).unwrap().node,
+            "n1"
+        );
     }
 
     #[test]

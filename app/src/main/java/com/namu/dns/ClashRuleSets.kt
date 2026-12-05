@@ -53,7 +53,8 @@ object ClashRuleSets {
 
     interface Cache {
         fun read(url: String): CachedProvider?
-        fun write(url: String, text: String, etag: String, lastModified: String)
+        /** 正文与校验字段必须成对提交；任一写入失败返回 false。 */
+        fun write(url: String, text: String, etag: String, lastModified: String): Boolean
         fun touch(url: String) {}
     }
 
@@ -66,31 +67,61 @@ object ClashRuleSets {
 
         private fun meta(url: String): File = File(file(url).path + ".json")
 
+        private fun sha256(text: String): String =
+            java.security.MessageDigest.getInstance("SHA-256")
+                .digest(text.toByteArray()).joinToString("") { "%02x".format(it) }
+
         override fun read(url: String): CachedProvider? {
             val f = file(url)
-            if (!f.exists() || f.length() == 0L) return null
-            val o = runCatching { JSONObject(meta(url).readText()) }.getOrNull()
+            val m = meta(url)
+            if (!f.exists() || f.length() == 0L || !m.exists()) return null
+            val o = runCatching { JSONObject(m.readText()) }.getOrNull() ?: return null
+            val text = runCatching { f.readText() }.getOrNull() ?: return null
+            // 元数据必须带正文哈希：旧版两个文件各自写入、返回值都被忽略，
+            // 正文失败而 meta 成功时，304 会把旧正文当新版本。没有哈希的旧缓存
+            // 直接视为不可用，下一次重新下载。
+            val expected = o.optString("bodySha256", "")
+            if (expected.isBlank() || expected != sha256(text)) return null
             return CachedProvider(
-                text = runCatching { f.readText() }.getOrNull() ?: return null,
-                etag = o?.optString("etag", "").orEmpty(),
-                lastModified = o?.optString("lastModified", "").orEmpty(),
-                updatedAt = o?.optLong("updatedAt", 0L) ?: 0L,
+                text = text,
+                etag = o.optString("etag", "").orEmpty(),
+                lastModified = o.optString("lastModified", "").orEmpty(),
+                updatedAt = o.optLong("updatedAt", 0L),
             )
         }
 
-        override fun write(url: String, text: String, etag: String, lastModified: String) {
+        override fun write(url: String, text: String, etag: String, lastModified: String): Boolean {
             val f = file(url)
+            val m = meta(url)
             f.parentFile?.mkdirs()
-            ConfigStore.writeAtomicPublic(f, text)
-            ConfigStore.writeAtomicPublic(
-                meta(url),
-                JSONObject().apply {
-                    put("url", url)
-                    put("etag", etag)
-                    put("lastModified", lastModified)
-                    put("updatedAt", System.currentTimeMillis())
-                }.toString(),
-            )
+            val oldBody = if (f.isFile) runCatching { f.readText() }.getOrNull() else null
+            val oldMeta = if (m.isFile) runCatching { m.readText() }.getOrNull() else null
+            val metaText = JSONObject().apply {
+                put("url", url)
+                put("etag", etag)
+                put("lastModified", lastModified)
+                put("updatedAt", System.currentTimeMillis())
+                // 正文哈希把两个文件绑成一次发布：崩溃在两次 rename 之间时，
+                // read 会因哈希不匹配拒绝这组缓存，不会拿旧正文配新 ETag。
+                put("bodySha256", sha256(text))
+            }.toString()
+            if (!ConfigStore.writeAtomicPublic(f, text)) return false
+            if (!ConfigStore.writeAtomicPublic(m, metaText)) {
+                // meta 失败：把正文/meta 都还原到调用前；还原失败也无妨，
+                // 上面的哈希校验会拒绝不一致的缓存。
+                if (oldBody != null) {
+                    runCatching { ConfigStore.writeAtomicPublic(f, oldBody) }
+                } else {
+                    runCatching { f.delete() }
+                }
+                if (oldMeta != null) {
+                    runCatching { ConfigStore.writeAtomicPublic(m, oldMeta) }
+                } else {
+                    runCatching { m.delete() }
+                }
+                return false
+            }
+            return true
         }
     }
 
@@ -185,17 +216,25 @@ object ClashRuleSets {
                         }
                     } else {
                         text = candidate
-                        runCatching {
+                        val wrote = runCatching {
                             cache.write(
                                 def.url,
                                 candidate,
                                 result.headers["etag"].orEmpty(),
                                 result.headers["last-modified"].orEmpty(),
                             )
-                        }.onFailure {
-                            warnings += "规则集 $name 已下载但缓存写入失败：${it.message}"
+                        }.getOrDefault(false)
+                        if (!wrote) {
+                            warnings += "规则集 $name 已下载但缓存写入失败（正文与 ETag 未成对提交），本次仅临时生效"
+                            status = ProviderStatus(
+                                name,
+                                "fresh",
+                                0,
+                                "已下载 ${candidate.length} 字节；缓存写入失败，重启后回退上一份缓存",
+                            )
+                        } else {
+                            status = ProviderStatus(name, "fresh", 0, "已下载 ${candidate.length} 字节")
                         }
-                        status = ProviderStatus(name, "fresh", 0, "已下载 ${candidate.length} 字节")
                     }
                 }
             } else {

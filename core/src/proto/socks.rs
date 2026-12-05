@@ -1,5 +1,7 @@
 use crate::config::{Node, Target};
-use crate::outbound::{encode_socks_addr, io_err, tcp_connect, tls_connect, BoxStream};
+use crate::outbound::{
+    encode_socks_addr, io_err, tcp_connect, tcp_connect_with_peer, tls_connect, BoxStream,
+};
 use base64::Engine;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
@@ -93,7 +95,9 @@ pub async fn udp_associate(node: &Node) -> io::Result<Socks5Udp> {
 }
 
 async fn udp_associate_inner(node: &Node) -> io::Result<Socks5Udp> {
-    let mut sock = tcp_connect(&node.server, node.port).await?;
+    // 控制连接与后续 UDP relay 必须指向同一台代理服务器。保留实际 TCP 对端，
+    // 代理返回未指定 BND.ADDR 时直接复用，不能重新解析节点域名。
+    let (mut sock, tcp_peer) = tcp_connect_with_peer(&node.server, node.port).await?;
     let user = node.uuid.clone().unwrap_or_default();
     let pass = node.password.clone().unwrap_or_default();
     let need_auth = !user.is_empty();
@@ -162,9 +166,10 @@ async fn udp_associate_inner(node: &Node) -> io::Result<Socks5Udp> {
     let (domain, ip, port, _offset) = crate::outbound::parse_socks_addr_bytes(&raw, 0)?;
     let mut relay_ip = ip;
     if relay_ip.is_unspecified() {
-        if let Ok(a) = crate::outbound::resolve(&node.server, node.port).await {
-            relay_ip = a.ip();
-        }
+        // 代理没有给出中继地址：用控制连接实际连到的对端 IP。
+        // 重新解析 node.server 在多 IP/双栈节点上可能落到另一台服务器，
+        // 表现为 TCP 可用但 UDP relay 无回包。
+        relay_ip = tcp_peer.ip();
     }
     if let Some(d) = domain {
         if let Ok(a) = crate::outbound::resolve(&d, port).await {

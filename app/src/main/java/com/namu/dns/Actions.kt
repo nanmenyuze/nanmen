@@ -878,20 +878,28 @@ object Actions {
             throw RuntimeException("当前配置没有订阅链接")
         }
         val expectedId = meta?.id?.takeIf { id -> current.subscriptionSources.any { it.id == id } }
-        try {
-            val result = importSubscription(url, refresh = true, expectedSourceId = expectedId)
-            if (result.nodes == 0 && settings.activeConfigName() == profile) {
-                recordSourceFailure(meta?.id ?: subscriptionSourceId(url), subscriptionRefreshMessage(result))
+        // 手动刷新和后台 Worker 都走这里：同一来源必须串行，否则先发出的慢请求
+        // 可能在第二笔提交之后才回来，用旧正文覆盖刚刷新的结果。按来源加锁，
+        // 不同来源仍可并发；锁内重新读取设置，后面的请求拿到的是最新配置。
+        val lockKey = expectedId ?: sourceId ?: subscriptionSourceId(url)
+        return@withContext subscriptionRefreshLocks
+            .computeIfAbsent(lockKey) { Mutex() }
+            .withLock {
+                try {
+                    val result = importSubscription(url, refresh = true, expectedSourceId = expectedId)
+                    if (result.nodes == 0 && settings.activeConfigName() == profile) {
+                        recordSourceFailure(meta?.id ?: subscriptionSourceId(url), subscriptionRefreshMessage(result))
+                    }
+                    result
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    if (settings.activeConfigName() == profile) {
+                        recordSourceFailure(meta?.id ?: subscriptionSourceId(url), e.message ?: "刷新失败")
+                    }
+                    throw e
+                }
             }
-            result
-        } catch (e: kotlinx.coroutines.CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            if (settings.activeConfigName() == profile) {
-                recordSourceFailure(meta?.id ?: subscriptionSourceId(url), e.message ?: "刷新失败")
-            }
-            throw e
-        }
     }
 
     private fun recordSourceFailure(sourceId: String, reason: String) {
@@ -1627,6 +1635,22 @@ object Actions {
         return "mod_${digest.take(10)}"
     }
 
+    /** 上一版模块引用的规则集 URL；解析失败时按“没有旧依赖”处理，宁可保守保留旧版。 */
+    internal fun oldModuleRuleSetUrls(file: File): Set<String> =
+        if (file.exists() && file.length() > 0L) {
+            runCatching { ModuleParser.parse(file.readText()).ruleSets.map { it.url }.toSet() }
+                .getOrNull() ?: emptySet()
+        } else {
+            emptySet()
+        }
+
+    /** 只拦截本次新出现、且下载失败又没有缓存的规则集；旧依赖缺失不算新变更。 */
+    internal fun missingNewRuleSets(moduleFile: File, missing: List<String>): List<String> {
+        if (missing.isEmpty()) return emptyList()
+        val old = oldModuleRuleSetUrls(moduleFile)
+        return missing.filterNot { it in old }
+    }
+
     /**
      * 模块发布事务：正文、脚本缓存、规则集缓存全部先写同目录暂存文件，
      * 只有主线程确认模块仍有效后才一起原子换入。下载中途取消/失败只会
@@ -1753,8 +1777,23 @@ object Actions {
         }
 
         override fun close() {
+            // 已提交但调用方还没 seal 就被取消/异常：不能把新文件留在正式路径上，
+            // 否则会出现「正文已换、清单/ETag 没换」的半套版本。此时 close 主动回滚。
+            if (committed && !sealed) {
+                val restored = rollback()
+                if (!restored) {
+                    cleanupStaged()
+                    return
+                }
+            }
             cleanupStaged()
-            if (sealed) backups.values.filterNotNull().forEach { runCatching { it.delete() } }
+            if (sealed) {
+                backups.values.filterNotNull().forEach { runCatching { it.delete() } }
+                backups.clear()
+            } else if (backups.isNotEmpty()) {
+                // 回滚失败：保留原始副本，供人工/下次启动恢复，不能删。
+                return
+            }
             backups.clear()
         }
     }
@@ -1777,7 +1816,12 @@ object Actions {
         return ok
     }
 
-    private data class RuleSetFetchResult(val updated: Int = 0, val errors: List<String> = emptyList())
+    private data class RuleSetFetchResult(
+        val updated: Int = 0,
+        val errors: List<String> = emptyList(),
+        /** 下载失败且本地没有任何可用缓存；模块更新不能带这种依赖发布。 */
+        val missing: List<String> = emptyList(),
+    )
 
     /** 模块依赖文件（规则集 + 脚本缓存）的内容指纹，用于判断 304 后依赖是否真的变化。 */
     private fun dependencyFingerprint(parsed: ParsedModule, tx: ModuleWriteTx? = null): String {
@@ -1813,6 +1857,7 @@ object Actions {
     ): RuleSetFetchResult {
         var updated = 0
         val errors = mutableListOf<String>()
+        val missing = mutableListOf<String>()
         parsed.ruleSets.forEach { rs ->
             val label = rs.url.substringAfterLast('/').ifBlank { rs.url }.take(48)
             val file = ConfigStore.ruleSetFile(App.context, rs.url)
@@ -1853,13 +1898,14 @@ object Actions {
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
+                if (!cached) missing.add(rs.url)
                 errors.add(
                     "${sourceName.ifBlank { "模块" }}｜规则集 $label：${e.message ?: "下载失败"}，" +
                         if (cached) "继续用旧缓存" else "无旧缓存"
                 )
             }
         }
-        return RuleSetFetchResult(updated, errors)
+        return RuleSetFetchResult(updated, errors, missing)
     }
 
     /** 从 URL 导入一个小火箭式模块；同一个 URL 再次导入会更新原模块。 */
@@ -1878,7 +1924,16 @@ object Actions {
                 throw RuntimeException("模块里没有可用的 DNS/分流或 MITM/重写规则")
             }
             val sets = fetchRuleSets(parsed, tx = tx)
-            saveParsedModule(target, displayName, text, parsed, tx = tx, depsFetched = true, dependencyErrors = sets.errors)
+            saveParsedModule(
+                target,
+                displayName,
+                text,
+                parsed,
+                tx = tx,
+                depsFetched = true,
+                dependencyErrors = sets.errors,
+                dependencyMissing = sets.missing,
+            )
         }
     }
 
@@ -1973,6 +2028,7 @@ object Actions {
                 tx = tx,
                 depsFetched = true,
                 dependencyErrors = sets.errors,
+                dependencyMissing = sets.missing,
             )
         }
         return ModuleResult(
@@ -1995,10 +2051,21 @@ object Actions {
         tx: ModuleWriteTx,
         depsFetched: Boolean = false,
         dependencyErrors: List<String> = emptyList(),
+        dependencyMissing: List<String> = emptyList(),
     ): ModuleResult {
         val existing = GlobalRuleStore.state.modules.firstOrNull { it.url == target }
         val id = existing?.id ?: moduleId(target)
         val moduleFile = ConfigStore.moduleFile(App.context, id)
+        if (existing != null) {
+            val missingNew = missingNewRuleSets(moduleFile, dependencyMissing)
+            if (missingNew.isNotEmpty()) {
+                throw RuntimeException(
+                    "新规则集无可用正文，保留上一版模块：" +
+                        missingNew.take(3).joinToString("、") +
+                        if (missingNew.size > 3) " 等 ${missingNew.size} 个" else "",
+                )
+            }
+        }
         val transaction = tx
         transaction.stage(moduleFile, text)
         if (!depsFetched) {
@@ -2035,8 +2102,17 @@ object Actions {
         withContext(Dispatchers.Main) {
             check(transaction.commit()) { "模块正文或依赖提交失败，本次导入未生效" }
             val rulesBefore = GlobalRuleStore.state
-            GlobalRuleStore.update(App.context) { st ->
+            // 正文/依赖已换入，但全局模块清单写失败时不能继续重建聚合：
+            // 否则文件是新版、清单还是旧版，留下两个版本。清单失败必须回滚文件。
+            val manifestWritten = GlobalRuleStore.update(App.context) { st ->
                 st.copy(modules = st.modules.filterNot { it.url == target } + source)
+            }
+            if (!manifestWritten) {
+                val restored = transaction.rollback()
+                throw IllegalStateException(
+                    if (restored) "模块清单写入失败，本次导入未生效"
+                    else "模块清单写入失败，且回滚未完成，已保留备份",
+                )
             }
             if (!rebuildModulesOrRestore(rulesBefore, null, "模块规则写入失败，本次导入未生效")) {
                 GlobalRuleStore.update(App.context) { rulesBefore }
@@ -2071,6 +2147,9 @@ object Actions {
     )
 
     private val moduleSyncLock = Mutex()
+
+    /** 同一订阅来源的刷新串行；不同来源互不阻塞。 */
+    private val subscriptionRefreshLocks = java.util.concurrent.ConcurrentHashMap<String, Mutex>()
 
     private fun pluginName(url: String): String =
         url.substringBefore('?').substringBefore('#').substringAfterLast('/').removeSuffix(".lpx")
@@ -2163,6 +2242,10 @@ object Actions {
         val stagedModules = mutableMapOf<String, StagedModule>()
         // 正文或依赖实际变化的模块；304 且依赖没变时不应重建/热重载。
         val contentChanged = mutableSetOf<String>()
+        var effectiveChanged = emptySet<String>()
+        // 整个下载循环都放进 try：取消发生在下载下一份模块时，也必须清掉
+        // stagedModules 里前面已暂存的模块，不能等进入提交阶段的 finally。
+        try {
         GlobalRuleStore.state.modules.filter(matches).forEach { src ->
             val now = System.currentTimeMillis()
             val file = ConfigStore.moduleFile(App.context, src.id)
@@ -2285,9 +2368,20 @@ object Actions {
                     throw RuntimeException(parsed.scriptIssues.joinToString("；"))
                 }
                 if (!hasUsableRules(parsed)) throw RuntimeException("没有可用的 DNS/分流或 MITM/重写规则")
+                // 新版模块可能把规则集换到一个从未缓存过的新地址。下载失败且无缓存时，
+                // 聚合会静默跳过这条 RULE-SET，旧版已有的拦截/分流随之失效；因此先和
+                // 上一版模块的依赖集合对比，新依赖没有可用正文就整包保留上一版。
                 tx.stage(file, text)
                 val sets = fetchRuleSets(parsed, src.name, tx = tx)
                 errors.addAll(sets.errors)
+                val missingNew = missingNewRuleSets(file, sets.missing)
+                if (missingNew.isNotEmpty()) {
+                    throw RuntimeException(
+                        "新规则集无可用正文，保留上一版模块：" +
+                            missingNew.take(3).joinToString("、") +
+                            if (missingNew.size > 3) " 等 ${missingNew.size} 个" else "",
+                    )
+                }
                 stagedModules[src.id] = StagedModule(
                     src.url,
                     src.etag,
@@ -2334,13 +2428,12 @@ object Actions {
                 if (!keep) tx.close()
             }
         }
-        var effectiveChanged = emptySet<String>()
-        try {
-            withContext(Dispatchers.Main) {
-                // 提交前以主线程当前状态为准：下载期间删除模块或改 URL 的，
-                // 旧请求只能清掉自己的暂存文件。
+        withContext(Dispatchers.Main) {
+            // 提交前以主线程当前状态为准：下载期间删除模块或改 URL 的，
+            // 旧请求只能清掉自己的暂存文件。
                 val currentModules = GlobalRuleStore.state.modules
                 val failedCommit = mutableSetOf<String>()
+                val abortedCommit = mutableSetOf<String>()
                 val committed = mutableSetOf<String>()
                 val pendingIds = stagedModules.filterValues { it.hasBody }.keys.toSet()
                 val committedTxs = mutableListOf<ModuleWriteTx>()
@@ -2351,6 +2444,9 @@ object Actions {
                         current.etag != staged.etag ||
                         current.lastModified != staged.lastModified
                     ) {
+                        // 下载期间模块被删除/换址，或已有更新版本：本笔不能提交，
+                        // 也不能让 results 里的新 ETag 覆盖当前状态。
+                        abortedCommit.add(id)
                         staged.tx.close()
                     } else if (!staged.tx.commit()) {
                         failedCommit.add(id)
@@ -2366,21 +2462,43 @@ object Actions {
                 // 有暂存正文的模块必须提交成功；没有暂存的 304 依赖变更直接算。
                 val changed = contentChanged
                     .filter { it !in pendingIds || it in committed }
-                    .toSet() - failedCommit
+                    .toSet() - failedCommit - abortedCommit
                 effectiveChanged = changed
-                failedCommit.forEach { id ->
-                    results[id]?.let {
-                        results[id] = it.copy(error = "模块提交失败", stale = true)
+                (failedCommit + abortedCommit).forEach { id ->
+                    // 提交失败/被更新的模块状态取代时，结果里还带着本次下载的新
+                    // ETag/lastModified。若同批其他模块成功，合并会把这份新校验字段
+                    // 写回；下次 304 就会用旧正文冒充新版本。恢复当前旧值或移除。
+                    val current = currentModules.firstOrNull { it.id == id }
+                    if (current != null) {
+                        results[id] = current.copy(
+                            lastAttemptAt = System.currentTimeMillis(),
+                            error = if (id in failedCommit) "模块提交失败" else "同步已被更新的模块状态取代",
+                            stale = true,
+                        )
+                    } else {
+                        results.remove(id)
                     }
                     updated = (updated - 1).coerceAtLeast(0)
                 }
                 // 只合并同步字段，不在写回时复活用户刚关闭的模块。
                 if (changed.isNotEmpty()) {
                     val rulesBefore = GlobalRuleStore.state
-                    GlobalRuleStore.update(App.context) { st ->
+                    val manifestWritten = GlobalRuleStore.update(App.context) { st ->
                         st.copy(modules = mergeModuleSyncResults(st.modules, results))
                     }
-                    if (!rebuildModulesOrRestore(rulesBefore, null, "模块规则写入失败，本次同步未生效")) {
+                    if (!manifestWritten) {
+                        // 正文/依赖已提交但全局清单没写进去：按提交逆序回滚文件，
+                        // 不能留下“文件新版、清单旧版”的两套版本。
+                        val restored = committedTxs.asReversed()
+                            .map { tx -> runCatching { tx.rollback() }.getOrDefault(false) }
+                            .all { it }
+                        errors.add(
+                            if (restored) "模块清单写入失败，本次同步未生效"
+                            else "模块清单写入失败，且回滚未完成，已保留备份",
+                        )
+                        updated = 0
+                        effectiveChanged = emptySet()
+                    } else if (!rebuildModulesOrRestore(rulesBefore, null, "模块规则写入失败，本次同步未生效")) {
                         // 正文、脚本、规则集属于同一事务，聚合失败时按提交逆序一起回滚；
                         // 两个事务先后写同一缓存时，正序回滚会把第一个事务的新内容留下。
                         val restored = committedTxs.asReversed()
@@ -2398,8 +2516,11 @@ object Actions {
                     }
                 } else {
                     // 内容没变也要合并同步元数据（etag/时间），但不重建聚合。
-                    GlobalRuleStore.update(App.context) { st ->
+                    val manifestWritten = GlobalRuleStore.update(App.context) { st ->
                         st.copy(modules = mergeModuleSyncResults(st.modules, results))
+                    }
+                    if (!manifestWritten) {
+                        errors.add("模块清单写入失败，本次同步状态未写回")
                     }
                 }
             }

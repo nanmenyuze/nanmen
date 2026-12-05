@@ -383,10 +383,24 @@ async fn direct(target: &Target, dns: Option<&Arc<DnsEngine>>) -> io::Result<Box
 }
 
 pub async fn tcp_connect(host: &str, port: u16) -> io::Result<BoxStream> {
+    tcp_connect_with_peer(host, port)
+        .await
+        .map(|(stream, _)| stream)
+}
+
+/// 与 [`tcp_connect`] 相同，但返回内核实际建立的 TCP 对端地址。
+/// SOCKS5 UDP ASSOCIATE 在代理返回 0.0.0.0/:: 时必须沿用它，
+/// 不能重新解析节点域名：双栈/多 IP 节点可能解析到另一台服务器。
+pub async fn tcp_connect_with_peer(
+    host: &str,
+    port: u16,
+) -> io::Result<(BoxStream, SocketAddr)> {
     let started = std::time::Instant::now();
-    let result: io::Result<BoxStream> = async {
+    let result: io::Result<(BoxStream, SocketAddr)> = async {
         let addrs = resolve_all(host, port).await?;
-        Ok(Box::new(MeteredStream::new(connect_any(&addrs).await?)) as BoxStream)
+        let sock = connect_any(&addrs).await?;
+        let peer = sock.peer_addr()?;
+        Ok((Box::new(MeteredStream::new(sock)) as BoxStream, peer))
     }
     .await;
     if let Some(st) = tune_stats() {
