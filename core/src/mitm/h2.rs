@@ -1649,6 +1649,11 @@ async fn copy_response(
     // 分帧/编码，先排除，避免误把 base64 或 web 帧当 protobuf。
     let grpc_body =
         ctype.starts_with("application/grpc") && !ctype.starts_with("application/grpc-web");
+    // gRPC 的 HTTP 外层压缩（content-encoding）和消息级压缩（grpc-encoding）
+    // 必须分开：逐帧改写只认识帧内压缩，不处理外层 gzip/br。外层压缩存在时
+    // 若仍删 content-encoding 再写原始压缩正文，下游就解不开。
+    let grpc_outer_encoding =
+        grpc_body && !encoding.is_empty() && !encoding.eq_ignore_ascii_case("identity");
     let streaming = !grpc_body && super::is_streaming_content_type(&ctype);
     let text_like = !streaming
         && !grpc_body
@@ -1669,12 +1674,13 @@ async fn copy_response(
     // 但 204/205/304 连正文都没有，二进制脚本同样必须跳过——正文允许在前，
     // 脚本能不能读在后，两级判断不能合并成一条。
     let script_body_known = body_permitted && (allow_loon_body || binary_response_scripts);
-    let body_rules = if body_encoding_skip || super::h1_bodyless(parts.status.as_u16()) {
-        &[]
-    } else {
-        body_rules
-    };
-    if !allow_loon_body || body_encoding_skip {
+    let body_rules =
+        if body_encoding_skip || grpc_outer_encoding || super::h1_bodyless(parts.status.as_u16()) {
+            &[]
+        } else {
+            body_rules
+        };
+    if !allow_loon_body || body_encoding_skip || grpc_outer_encoding {
         response_body_ops.clear();
     }
     let response_body_rewrite = !body_rules.is_empty() || !response_body_ops.is_empty();
@@ -1690,9 +1696,33 @@ async fn copy_response(
     } else {
         allow_loon_body
     };
-    let response_scripts =
-        !body_encoding_skip && !response_body_rewrite && scripts_for_url && script_can_read_body;
-    let defer_until_body = !body_encoding_skip && deferred_rules && allow_loon_body;
+    // 发响应头之前就能用状态码/方法/请求头排除确定不命中的脚本：
+    // 只在 404 命中的脚本遇到源站 200 时，不能因为 URL 上有脚本就
+    // 把响应头压到正文收完才发。只有仍可能命中的脚本才值得等正文。
+    let response_scripts_need_body = state.engine.scripts.response_body_possible_status(
+        script_url,
+        &req.method,
+        &req.headers,
+        request_body_for_rules.unwrap_or(&[]),
+        request_body_known,
+        Some(parts.status.as_u16()),
+    );
+    let response_scripts_possible = state.engine.scripts.response_scripts_possible_status(
+        script_url,
+        &req.method,
+        &req.headers,
+        request_body_for_rules.unwrap_or(&[]),
+        request_body_known,
+        Some(parts.status.as_u16()),
+    );
+    let response_scripts = !body_encoding_skip
+        && !grpc_outer_encoding
+        && !response_body_rewrite
+        && scripts_for_url
+        && script_can_read_body
+        && response_scripts_possible;
+    let defer_until_body =
+        !body_encoding_skip && !grpc_outer_encoding && deferred_rules && allow_loon_body;
     // 206 的正文与 Content-Range 绑定（脚本改字节数会让分段/续传拼错）：
     // 正文一律不进改写，响应头脚本仍照常执行。
     let partial_content = parts.status.as_u16() == 206;
@@ -1726,15 +1756,8 @@ async fn copy_response(
     // 别用「URL 上有规则要正文」一刀切：只匹配 POST、或只在别的状态码下
     // 命中的脚本，不该让 GET 流也退化成整包缓冲。请求方法、头、正文与
     // 已到达的状态码都按实际值先排除确定不命中的脚本。
-    let response_scripts_need_body = state.engine.scripts.response_body_possible_status(
-        script_url,
-        &req.method,
-        &req.headers,
-        request_body_for_rules.unwrap_or(&[]),
-        request_body_known,
-        Some(parts.status.as_u16()),
-    );
     let grpc_streamable = grpc_body
+        && !grpc_outer_encoding
         && content_length.is_none()
         && !body_rules.is_empty()
         && !response_scripts_need_body
@@ -1744,18 +1767,10 @@ async fn copy_response(
     if grpc_streamable {
         let mut headers = parts.headers.clone();
         let mut status = parts.status;
-        // 只改头的响应脚本/Loon 规则必须在发响应头前执行，否则流已经逐帧出去了，
-        // 头再也改不了（此前这类规则会把整条流拖成整包缓冲）。
+        // 头规则在进入本函数时已经对 `parts.headers` 应用过一次；这里只跑
+        // 响应头脚本，不能再次 apply response_ops，否则同一个
+        // response-header-add 会落成两个同名同值字段。
         let mut hs = header_values(&headers);
-        if !plan.response_rules.is_empty() {
-            let (ops, body_ops, _) =
-                plan.response_ops(req, status.as_u16(), &hs, request_body_for_rules, None);
-            debug_assert!(
-                body_ops.is_empty(),
-                "response_rules_allow_streaming 应排除正文规则"
-            );
-            super::loon::apply_header_ops(&mut hs, &ops);
-        }
         if scripts_for_url {
             let outcome = state
                 .run_response_header_scripts(

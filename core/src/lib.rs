@@ -674,7 +674,11 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeHitsRepair<'local>(
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .clone();
-        if stats.hits.repair() { 1 } else { 0 }
+        if stats.hits.repair() {
+            1
+        } else {
+            0
+        }
     }))
     .unwrap_or(0)
 }
@@ -716,8 +720,10 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeLogs<'local>(
     _class: JClass<'local>,
     since: jlong,
 ) -> jstring {
-    let json = catch_unwind(AssertUnwindSafe(|| logging::json_since(since.max(0) as u64)))
-        .unwrap_or_else(|_| "[]".to_string());
+    let json = catch_unwind(AssertUnwindSafe(
+        || logging::json_since(since.max(0) as u64),
+    ))
+    .unwrap_or_else(|_| "[]".to_string());
     to_jstring(&mut env, json)
 }
 
@@ -727,8 +733,10 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeDnsLogs<'local>(
     _class: JClass<'local>,
     since: jlong,
 ) -> jstring {
-    let json = catch_unwind(AssertUnwindSafe(|| dns_log::json_since(since.max(0) as u64)))
-        .unwrap_or_else(|_| "[]".to_string());
+    let json = catch_unwind(AssertUnwindSafe(
+        || dns_log::json_since(since.max(0) as u64),
+    ))
+    .unwrap_or_else(|_| "[]".to_string());
     to_jstring(&mut env, json)
 }
 
@@ -737,8 +745,8 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeDnsLogsSnapshot<'local
     mut env: JNIEnv<'local>,
     _class: JClass<'local>,
 ) -> jstring {
-    let json = catch_unwind(AssertUnwindSafe(dns_log::json_snapshot))
-        .unwrap_or_else(|_| "[]".to_string());
+    let json =
+        catch_unwind(AssertUnwindSafe(dns_log::json_snapshot)).unwrap_or_else(|_| "[]".to_string());
     to_jstring(&mut env, json)
 }
 
@@ -1033,7 +1041,9 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeSetUidDemand<'local>(
     _class: JClass<'local>,
     needed: jboolean,
 ) {
-    let _ = catch_unwind(AssertUnwindSafe(|| UID_DEMAND.store(needed != 0, Ordering::Relaxed)));
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        UID_DEMAND.store(needed != 0, Ordering::Relaxed)
+    }));
 }
 
 /// 当前 UID 会话号。壳层轮询线程启动时取一次，每次下发都带上；
@@ -1043,7 +1053,10 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeUidSession<'local>(
     _env: JNIEnv<'local>,
     _class: JClass<'local>,
 ) -> jlong {
-    catch_unwind(AssertUnwindSafe(|| UID_SESSION.load(Ordering::Relaxed) as jlong)).unwrap_or(0)
+    catch_unwind(AssertUnwindSafe(|| {
+        UID_SESSION.load(Ordering::Relaxed) as jlong
+    }))
+    .unwrap_or(0)
 }
 
 /// 编译后的规则是否真的需要 UID（含模块规则与 AND/NOT 嵌套条件）。
@@ -1175,10 +1188,14 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeConnections<'local>(
                 .write()
                 .unwrap_or_else(|p| p.into_inner())
                 .json_since(since.max(0) as u64),
-            None => "{\"items\":[],\"last\":0,\"total\":0,\"session\":0,\"overflow\":false}".to_string(),
+            None => {
+                "{\"items\":[],\"last\":0,\"total\":0,\"session\":0,\"overflow\":false}".to_string()
+            }
         }
     }))
-    .unwrap_or_else(|_| "{\"items\":[],\"last\":0,\"total\":0,\"session\":0,\"overflow\":false}".to_string());
+    .unwrap_or_else(|_| {
+        "{\"items\":[],\"last\":0,\"total\":0,\"session\":0,\"overflow\":false}".to_string()
+    });
     to_jstring(&mut env, json)
 }
 
@@ -1337,6 +1354,28 @@ fn external_rule_stamp(cfg: &Config) -> u64 {
     h.finish()
 }
 
+/// 热重载能否直接复用旧 DNS 实例：DNS 配置、过滤规则与过滤输入都没变时，
+/// 新建实例只会把旧实例的应答缓存/反查映射复制一遍，并给在途查询制造
+/// 「旧引擎写映射、新引擎决策」的窗口。节点/策略组等无关配置变化应保持实例。
+fn dns_config_reusable(cfg: &Config, previous: &Config) -> bool {
+    fn same_json<T: serde::Serialize>(a: &T, b: &T) -> bool {
+        serde_json::to_value(a).ok() == serde_json::to_value(b).ok()
+    }
+    same_json(&cfg.dns, &previous.dns)
+        && same_json(&cfg.rules, &previous.rules)
+        && same_json(&cfg.rule_meta, &previous.rule_meta)
+        && same_json(&cfg.ads_files, &previous.ads_files)
+        && cfg.ads_file_labels == previous.ads_file_labels
+        && cfg.block_enabled == previous.block_enabled
+        && cfg.block_mode == previous.block_mode
+        && cfg.ipv6 == previous.ipv6
+        && cfg.prefer_ipv6 == previous.prefer_ipv6
+        && cfg.fake_ip == previous.fake_ip
+        && cfg.fake_ip_file == previous.fake_ip_file
+        && cfg.mode == previous.mode
+        && external_rule_stamp(cfg) == external_rule_stamp(previous)
+}
+
 /// 规则热重载（sing-box serviceReload 同款）：只换过滤/分流引擎，TUN 与连接不中断。
 /// 同一份配置在短时间内的重复应用（保存动作触发的两次热重载）只解析一次。
 /// 规则集内容未变时还会命中 `ruleset::load_shared` 的进程内缓存。
@@ -1429,11 +1468,17 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeReloadRules<'local>(
             }
         }
         let old_mitm = engine.ctx.mitm();
-        let reuse_mitm = {
+        let (reuse_mitm, reuse_dns) = {
             let previous = engine.ctx.cfg.read().unwrap_or_else(|p| p.into_inner());
-            old_mitm.can_reuse(&cfg.mitm, &previous.mitm)
+            (
+                old_mitm.can_reuse(&cfg.mitm, &previous.mitm),
+                dns_config_reusable(&cfg, &previous),
+            )
         };
         let new_mitm = if reuse_mitm {
+            // 复用实例保留 CA/连接池/脚本编译结果，但参数覆盖必须回到本次
+            // 提交的配置，否则刚才热改的参数会继续冒充新配置。
+            old_mitm.sync_script_arguments(&cfg.mitm);
             old_mitm
         } else {
             let candidate =
@@ -1444,7 +1489,6 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeReloadRules<'local>(
             }
             Arc::new(candidate)
         };
-        let filter = Arc::new(build_filter(&cfg));
         let rules = Arc::new(RuleEngine::from_config(&cfg));
         let old_strategy = engine
             .ctx
@@ -1473,34 +1517,47 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeReloadRules<'local>(
             .read()
             .unwrap_or_else(|p| p.into_inner())
             .clone();
-        old_dns.save_state();
         outbound::set_bootstrap(cfg.dns.bootstrap.clone());
-        let mut new_dns_cfg = cfg.dns.clone();
-        new_dns_cfg.block_aaaa = cfg.dns.block_aaaa || !cfg.ipv6;
-        let mut new_dns = DnsEngine::new(
-            &new_dns_cfg,
-            filter.clone(),
-            engine.stats.clone(),
-            &cfg.block_mode,
-            cfg.block_enabled,
-            cfg.fake_ip && cfg.mode != "dns_only" && cfg.mode != "filter_only",
-            cfg.dns.query_log,
-        );
-        new_dns.set_prefer_ipv6(cfg.prefer_ipv6);
-        new_dns.set_fake_path(if cfg.fake_ip && cfg.mode != "dns_only" {
-            cfg.fake_ip_file.clone()
+        let filter = if reuse_dns {
+            // DNS 配置与过滤输入完全没变：继续用同一颗 DNS 引擎，反查映射、
+            // 应答缓存与在途查询都在同一实例里，不会出现旧查询写旧映射。
+            old_dns.filter_snapshot()
         } else {
-            None
-        });
-        // 反查映射独立于应答缓存：新引擎直接接续旧引擎的同一张表，
-        // 旧查询晚到的写入也不会落进已换下的孤立引擎。
-        new_dns.adopt_reverse_from(&old_dns);
-        new_dns.set_cache_path(if cfg.dns.cache_file.trim().is_empty() {
-            None
+            Arc::new(build_filter(&cfg))
+        };
+        let new_dns: Arc<DnsEngine> = if reuse_dns {
+            old_dns.clone()
         } else {
-            Some(cfg.dns.cache_file.clone())
-        });
-        new_dns.set_cn_ips(cn_ips_for(&cfg));
+            // 旧引擎状态先落盘，新引擎从盘加载，Fake-IP 与缓存都不丢
+            old_dns.save_state();
+            let mut new_dns_cfg = cfg.dns.clone();
+            new_dns_cfg.block_aaaa = cfg.dns.block_aaaa || !cfg.ipv6;
+            let mut new_dns = DnsEngine::new(
+                &new_dns_cfg,
+                filter.clone(),
+                engine.stats.clone(),
+                &cfg.block_mode,
+                cfg.block_enabled,
+                cfg.fake_ip && cfg.mode != "dns_only" && cfg.mode != "filter_only",
+                cfg.dns.query_log,
+            );
+            new_dns.set_prefer_ipv6(cfg.prefer_ipv6);
+            new_dns.set_fake_path(if cfg.fake_ip && cfg.mode != "dns_only" {
+                cfg.fake_ip_file.clone()
+            } else {
+                None
+            });
+            // 反查映射独立于应答缓存：新引擎直接接续旧引擎的同一张表，
+            // 旧查询晚到的写入也不会落进已换下的孤立引擎。
+            new_dns.adopt_reverse_from(&old_dns);
+            new_dns.set_cache_path(if cfg.dns.cache_file.trim().is_empty() {
+                None
+            } else {
+                Some(cfg.dns.cache_file.clone())
+            });
+            new_dns.set_cn_ips(cn_ips_for(&cfg));
+            Arc::new(new_dns)
+        };
         // 与 netstack 的新连接决策读锁配对：新连接要么看到旧快照，要么看到新快照。
         // 已有连接不参与该锁，热更新不会中断它们。
         let _decision_guard = engine
@@ -1536,7 +1593,7 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeReloadRules<'local>(
             .map(|(k, v)| (k.clone(), *v as u64))
             .collect();
         if let Ok(mut d) = engine.ctx.dns.write() {
-            *d = Arc::new(new_dns);
+            *d = new_dns;
         }
         if let Ok(mut r) = engine.ctx.rules.write() {
             *r = rules;
@@ -1974,13 +2031,13 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeVersion<'local>(
     mut env: JNIEnv<'local>,
     _class: JClass<'local>,
 ) -> jstring {
-    to_jstring(&mut env, "1.20.8".into())
+    to_jstring(&mut env, "1.20.9".into())
 }
 
 /// 给发布产物做独立校验用：即使 JNI 入口被裁剪，`llvm-strings` 仍能在
 /// libnanmen_core.so 里读到 `nanmen_core-1.18.2`，不必只信清单文件。
 #[no_mangle]
-pub static NAMU_CORE_VERSION: [u8; 18] = *b"nanmen_core-1.20.8";
+pub static NAMU_CORE_VERSION: [u8; 18] = *b"nanmen_core-1.20.9";
 
 #[cfg(test)]
 mod rule_test_transport_tests {

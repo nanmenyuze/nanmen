@@ -277,6 +277,35 @@ impl MitmState {
                 == serde_json::to_value(previous).expect("MITM configuration is serializable")
     }
 
+    /// 复用 MITM 实例时，把本次配置里的脚本参数同步进旧实例。
+    /// `can_reuse` 只证明静态配置相同；运行期覆盖可能被 `nativeSetScriptArguments`
+    /// 单独热改过，不能让它盖过本次完整配置提交的参数。
+    pub fn sync_script_arguments(&self, cfg: &MitmConfig) {
+        let mut overrides = std::collections::HashMap::new();
+        for s in &cfg.scripts {
+            if s.argument_values.is_empty() {
+                continue;
+            }
+            let name = if s.name.trim().is_empty() {
+                s.pattern.trim()
+            } else {
+                s.name.trim()
+            };
+            let key = if s.id.trim().is_empty() {
+                format!(
+                    "{}|{}|{}",
+                    s.phase.trim().to_ascii_lowercase(),
+                    s.pattern.trim(),
+                    name
+                )
+            } else {
+                s.id.trim().to_string()
+            };
+            overrides.insert(key, s.argument_values.clone());
+        }
+        self.engine.scripts.replace_argument_overrides(overrides);
+    }
+
     pub fn build(cfg: &MitmConfig) -> Self {
         Self::build_with_stats(cfg, None)
     }
@@ -533,10 +562,18 @@ impl MitmState {
         let pool = self.script_pool.clone();
         // 缓存预判、正文预读和正式执行必须看到同一份参数：这里取一次快照，
         // 而不是在闭包里重新按规则读，避免热更新把两处值拆开。
-        let effective_arguments: std::collections::HashMap<String, std::collections::HashMap<String, String>> =
-            hits.iter()
-                .map(|r| (r.key.clone(), self.engine.scripts.effective_argument_values(r)))
-                .collect();
+        let effective_arguments: std::collections::HashMap<
+            String,
+            std::collections::HashMap<String, String>,
+        > = hits
+            .iter()
+            .map(|r| {
+                (
+                    r.key.clone(),
+                    self.engine.scripts.effective_argument_values(r),
+                )
+            })
+            .collect();
         let result = tokio::task::spawn_blocking(move || {
             let mut out = ScriptBatchResult {
                 message: base.clone(),
@@ -795,9 +832,7 @@ pub(crate) fn split_host_port(host: &str) -> (&str, Option<u16>) {
     if host.starts_with('[') {
         if let Some(end) = host.find(']') {
             let rest = &host[end + 1..];
-            let port = rest
-                .strip_prefix(':')
-                .and_then(|p| p.parse::<u16>().ok());
+            let port = rest.strip_prefix(':').and_then(|p| p.parse::<u16>().ok());
             return (&host[..end + 1], port);
         }
         return (host, None);
@@ -1012,10 +1047,7 @@ fn refresh_response_rules<'a>(
 /// Loon 改址或请求脚本改址后，旧路径的替换规则不能落到新路径返回的正文上；
 /// 响应正文阶段与缓存预判必须共用这一份结果，避免「预判按旧规则摘校验头、
 /// 正文按新规则改写」的口径分裂。
-fn surge_body_rules<'a>(
-    engine: &'a rewrite::MitmEngine,
-    url: &str,
-) -> Vec<&'a RewriteRule> {
+fn surge_body_rules<'a>(engine: &'a rewrite::MitmEngine, url: &str) -> Vec<&'a RewriteRule> {
     engine
         .rules_for(url)
         .into_iter()
@@ -1262,11 +1294,11 @@ fn read_mock_file(spec: &loon::MockSpec, base_dir: &str) -> Result<Vec<u8>, Stri
         if p.is_absolute() {
             return Err(format!("{path}: 拒绝绝对路径"));
         }
-        let canon_base = std::fs::canonicalize(base_dir)
-            .map_err(|e| format!("mock 基础目录不可用: {e}"))?;
+        let canon_base =
+            std::fs::canonicalize(base_dir).map_err(|e| format!("mock 基础目录不可用: {e}"))?;
         let full = canon_base.join(p);
-        let canon_full = std::fs::canonicalize(&full)
-            .map_err(|e| format!("{}: {e}", full.display()))?;
+        let canon_full =
+            std::fs::canonicalize(&full).map_err(|e| format!("{}: {e}", full.display()))?;
         if !canon_full.starts_with(&canon_base) {
             return Err(format!("{path}: 路径越界，已拒绝读取"));
         }
@@ -1479,10 +1511,7 @@ where
     // 按原文查找替换必须先解压，编码请求直接跳过。
     // 固定长度与 chunked 用同一条判断，不能一边跳过、一边把压缩字节当明文改写。
     if encoded && !has_mock {
-        logging::info(
-            "mitm",
-            "请求体带压缩编码，跳过 Loon 请求体改写".to_string(),
-        );
+        logging::info("mitm", "请求体带压缩编码，跳过 Loon 请求体改写".to_string());
         return Ok(None);
     }
     // 替换文件必须在消费原始上传之前确认可读：文件缺失时直接放行原始
@@ -1549,7 +1578,10 @@ where
                     cio.buf = wire;
                     logging::info(
                         "mitm",
-                        format!("请求体超过改写上限 {} 字节（chunked），按原始上传转发", limit),
+                        format!(
+                            "请求体超过改写上限 {} 字节（chunked），按原始上传转发",
+                            limit
+                        ),
                     );
                     return Ok(None);
                 }
@@ -1918,13 +1950,7 @@ pub async fn handle<S>(
                 }
             };
             req = original.clone();
-            plan = plan_loon_request(
-                &loon_all,
-                &host,
-                &target,
-                &mut req,
-                preview.body.as_deref(),
-            );
+            plan = plan_loon_request(&loon_all, &host, &target, &mut req, preview.body.as_deref());
         }
         // Surge [Header Rewrite] 默认语义是响应头；请求侧 set_header 已执行，
         // 这里再把同一条规则追加到响应侧，保持现有模块靠它改请求头的兼容行为。
@@ -2058,20 +2084,15 @@ pub async fn handle<S>(
         }
         // 响应阶段的条件若要读请求正文，必须在转发这趟就把正文留下：
         // 否则响应条件只能看空串，Loon 与 Script 条件都会走兜底。
-        let response_needs_request_body = plan
-            .response_rules
-            .iter()
-            .any(|(rule, _)| {
-                rule.cond
-                    .as_ref()
-                    .map(|c| c.needs_request_body())
-                    .unwrap_or(false)
-            })
-            || state.engine.scripts.needs_request_body_for_response(
-                &script_url,
-                &req.method,
-                &req.headers,
-            );
+        let response_needs_request_body = plan.response_rules.iter().any(|(rule, _)| {
+            rule.cond
+                .as_ref()
+                .map(|c| c.needs_request_body())
+                .unwrap_or(false)
+        }) || state
+            .engine
+            .scripts
+            .needs_request_body_for_response(&script_url, &req.method, &req.headers);
         // 只有真正的改写（mock / Loon 正文改写）才必须拿到完整正文。
         // 请求脚本或响应条件「想读」正文时只做有界预览：长度已知且不超限才整体读，
         // chunked/超限一律不读、按原始上传流式转发——绝不因为读不完就回 413。
@@ -2105,26 +2126,26 @@ pub async fn handle<S>(
             )
             .await
             {
-            Ok(v) => v,
-            Err(e) => {
-                logging::warn("mitm", format!("#{} 请求体改写失败: {}", conn_id, e));
-                let headers: Headers = vec![
-                    ("Connection".into(), "close".into()),
-                    ("Content-Type".into(), "text/plain; charset=utf-8".into()),
-                    ("Content-Length".into(), "22".into()),
-                ];
-                let _ = cio
-                    .stream
-                    .write_all(&http1::serialize_response(
-                        413,
-                        "Payload Too Large",
-                        &headers,
-                        b"request body too large",
-                    ))
-                    .await;
-                let _ = cio.stream.flush().await;
-                break;
-            }
+                Ok(v) => v,
+                Err(e) => {
+                    logging::warn("mitm", format!("#{} 请求体改写失败: {}", conn_id, e));
+                    let headers: Headers = vec![
+                        ("Connection".into(), "close".into()),
+                        ("Content-Type".into(), "text/plain; charset=utf-8".into()),
+                        ("Content-Length".into(), "22".into()),
+                    ];
+                    let _ = cio
+                        .stream
+                        .write_all(&http1::serialize_response(
+                            413,
+                            "Payload Too Large",
+                            &headers,
+                            b"request body too large",
+                        ))
+                        .await;
+                    let _ = cio.stream.flush().await;
+                    break;
+                }
             }
         };
         if request_scripts {
@@ -2230,11 +2251,9 @@ pub async fn handle<S>(
                                 // 的原始组帧（chunked 尾字段/编码），不能因为脚本
                                 //  touches 正文就改写成定长。
                                 req.body = script_original_body;
-                                for key in [
-                                    "content-length",
-                                    "transfer-encoding",
-                                    "content-encoding",
-                                ] {
+                                for key in
+                                    ["content-length", "transfer-encoding", "content-encoding"]
+                                {
                                     http1::remove_header(&mut req.headers, key);
                                 }
                                 for (name, value) in &script_original_framing {
@@ -2765,12 +2784,7 @@ where
             &mut up.stream,
             ws::WsPlan::default(),
             || ctx.wait_for_mitm_reload(state),
-            || {
-                ctx.mitm()
-                    .engine
-                    .ws_rules
-                    .plan(&ws_host, ws_port, &ws_path)
-            },
+            || ctx.mitm().engine.ws_rules.plan(&ws_host, ws_port, &ws_path),
             ws_confirmed,
         )
         .await?;
@@ -2888,13 +2902,24 @@ where
         .engine
         .scripts
         .has_phase(&script_url, ScriptPhase::Response);
-    let response_scripts = !body_encoding_skip && scripts_for_url;
+    // 状态码/方法/请求头已能排除的脚本不触发正文缓冲；否则「只匹配 404」
+    // 的脚本会让 200 响应的头也等到正文收完才发。
+    let response_scripts_possible = state.engine.scripts.response_scripts_possible_status(
+        &script_url,
+        &req.method,
+        &req.headers,
+        known_body.unwrap_or(&[]),
+        known_body.is_some() || req.body == http1::BodyKind::None,
+        Some(head.status),
+    );
+    let response_scripts = !body_encoding_skip && scripts_for_url && response_scripts_possible;
     let binary_response_scripts = response_scripts
         && state
             .engine
             .scripts
             .has_binary_phase(&script_url, ScriptPhase::Response);
-    let has_body_work = !body_encoding_skip && (response_body_rewrite || response_scripts || deferred_rules);
+    let has_body_work =
+        !body_encoding_skip && (response_body_rewrite || response_scripts || deferred_rules);
     let content_length = match framing {
         Framing::Length(n) => Some(n as usize),
         _ => None,
@@ -2966,7 +2991,11 @@ where
             http1::set_header(
                 &mut h,
                 "Connection",
-                if req.keep_alive { "keep-alive" } else { "close" },
+                if req.keep_alive {
+                    "keep-alive"
+                } else {
+                    "close"
+                },
             );
             cio.stream
                 .write_all(&http1::serialize_response(
@@ -3165,8 +3194,13 @@ where
             Some(plain) => {
                 let original_len = plain.len();
                 if deferred_rules {
-                    let (ops, body_ops, _) =
-                        plan.response_ops(req, head.status, &head.headers, known_body, Some(&plain));
+                    let (ops, body_ops, _) = plan.response_ops(
+                        req,
+                        head.status,
+                        &head.headers,
+                        known_body,
+                        Some(&plain),
+                    );
                     resp_headers = head.headers.clone();
                     loon::apply_header_ops(&mut resp_headers, &ops);
                     response_body_ops = body_ops;
@@ -3327,7 +3361,11 @@ where
                     http1::set_header(
                         &mut h,
                         "Connection",
-                        if keep && req.keep_alive { "keep-alive" } else { "close" },
+                        if keep && req.keep_alive {
+                            "keep-alive"
+                        } else {
+                            "close"
+                        },
                     );
                     let reason = if status_out == head.status {
                         head.reason.clone()
@@ -3336,11 +3374,7 @@ where
                     };
                     let body: &[u8] = if client_head {
                         http1::remove_header(&mut h, "Transfer-Encoding");
-                        http1::set_header(
-                            &mut h,
-                            "Content-Length",
-                            &body_out.len().to_string(),
-                        );
+                        http1::set_header(&mut h, "Content-Length", &body_out.len().to_string());
                         &[]
                     } else {
                         // 脚本可能整组替换响应头、把长度字段弄丢。客户端仍按
@@ -3533,9 +3567,7 @@ where
                     http1::remove_header(&mut h, "Transfer-Encoding");
                     http1::set_header(&mut h, "Content-Length", &body_out.len().to_string());
                     cio.stream
-                        .write_all(&http1::serialize_response(
-                            status_out, &reason, &h, &[],
-                        ))
+                        .write_all(&http1::serialize_response(status_out, &reason, &h, &[]))
                         .await?;
                     cio.stream.flush().await?;
                     if upstream_keep {
@@ -3662,7 +3694,11 @@ where
         http1::set_header(
             &mut h,
             "Connection",
-            if req.keep_alive { "keep-alive" } else { "close" },
+            if req.keep_alive {
+                "keep-alive"
+            } else {
+                "close"
+            },
         );
         cio.stream
             .write_all(&http1::serialize_response(
@@ -3816,32 +3852,32 @@ mod tls_abort_tests {
     }
 }
 
-    /// 连续失败才封域名：单次失败跳过当前连接即可。
-    #[test]
-    fn bypass_needs_three_consecutive_failures() {
-        let host = "streak-consecutive.test";
-        clear_host_streak(host);
-        assert!(!should_bypass_host(host), "第 1 次失败不应封域名");
-        assert!(!should_bypass_host(host), "第 2 次失败不应封域名");
-        assert!(should_bypass_host(host), "第 3 次连续失败应封域名");
-        clear_host_streak(host);
-    }
+/// 连续失败才封域名：单次失败跳过当前连接即可。
+#[test]
+fn bypass_needs_three_consecutive_failures() {
+    let host = "streak-consecutive.test";
+    clear_host_streak(host);
+    assert!(!should_bypass_host(host), "第 1 次失败不应封域名");
+    assert!(!should_bypass_host(host), "第 2 次失败不应封域名");
+    assert!(should_bypass_host(host), "第 3 次连续失败应封域名");
+    clear_host_streak(host);
+}
 
-    /// 中间成功过一次就说明该域名本来能解密，累计计数必须作废；
-    /// 否则零散失败会在窗口内攒到阈值，反而比单次封禁更容易误封。
-    #[test]
-    fn success_resets_failure_streak() {
-        let host = "streak-reset.test";
-        clear_host_streak(host);
-        assert!(!should_bypass_host(host));
-        assert!(!should_bypass_host(host));
-        // 握手成功
-        clear_host_streak(host);
-        assert!(!should_bypass_host(host), "成功清零后重新计数");
-        assert!(!should_bypass_host(host));
-        assert!(should_bypass_host(host), "清零后要重新攒满 3 次");
-        clear_host_streak(host);
-    }
+/// 中间成功过一次就说明该域名本来能解密，累计计数必须作废；
+/// 否则零散失败会在窗口内攒到阈值，反而比单次封禁更容易误封。
+#[test]
+fn success_resets_failure_streak() {
+    let host = "streak-reset.test";
+    clear_host_streak(host);
+    assert!(!should_bypass_host(host));
+    assert!(!should_bypass_host(host));
+    // 握手成功
+    clear_host_streak(host);
+    assert!(!should_bypass_host(host), "成功清零后重新计数");
+    assert!(!should_bypass_host(host));
+    assert!(should_bypass_host(host), "清零后要重新攒满 3 次");
+    clear_host_streak(host);
+}
 
 #[cfg(test)]
 mod body_bypass_tests {
@@ -3946,10 +3982,7 @@ mod match_url_tests {
         );
         // 80 口历史上一直是 https://host/...，这次只剥端口、不改 scheme 语义，
         // 避免把「修端口」混进一次 scheme 变更。
-        assert_eq!(
-            match_url("example.com", 80, "/a"),
-            "https://example.com/a"
-        );
+        assert_eq!(match_url("example.com", 80, "/a"), "https://example.com/a");
         assert_eq!(
             match_url("example.com:80", 80, "/a"),
             "https://example.com/a"
@@ -3960,7 +3993,10 @@ mod match_url_tests {
     /// 所有按「host 不带端口」写的存量模块失效。
     #[test]
     fn any_port_is_stripped() {
-        assert_eq!(match_url("example.com", 8443, "/a"), "https://example.com/a");
+        assert_eq!(
+            match_url("example.com", 8443, "/a"),
+            "https://example.com/a"
+        );
         assert_eq!(
             match_url("example.com:8080", 443, "/a"),
             "https://example.com/a"
@@ -4057,11 +4093,10 @@ mod header_merge_tests {
     }
 }
 
-
 #[cfg(test)]
 mod local_response_tests {
     use super::*;
-    use tokio::io::{AsyncReadExt, duplex};
+    use tokio::io::{duplex, AsyncReadExt};
 
     fn msg(status: u16, body: &[u8]) -> ScriptMessage {
         let mut m = ScriptMessage {
@@ -4101,7 +4136,10 @@ mod local_response_tests {
         let out = send_and_read(&msg(204, b"hello"), true, false).await;
         let text = String::from_utf8_lossy(&out);
         assert!(text.starts_with("HTTP/1.1 204 No Content"), "{text}");
-        assert!(!text.to_ascii_lowercase().contains("content-length"), "{text}");
+        assert!(
+            !text.to_ascii_lowercase().contains("content-length"),
+            "{text}"
+        );
         assert!(!text.contains("hello"), "204 不应带正文: {text}");
     }
 
@@ -4117,8 +4155,8 @@ mod local_response_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::mitm::http1::{BodyKind, RequestHead};
     use crate::config::Target;
+    use crate::mitm::http1::{BodyKind, RequestHead};
     use regex::Regex;
 
     fn compact_rule(url: &str, action: LoonAction, raw: &str) -> LoonRule {
@@ -4142,11 +4180,16 @@ mod tests {
         // 普通请求等满 100ms 还拿不到就原样放行（改写失效）。
         let budget = RewriteBudget::new(30);
         for _ in 0..200 {
-            let permit = budget.try_acquire(30).expect("上一帧释放后必须还能申请整帧");
+            let permit = budget
+                .try_acquire(30)
+                .expect("上一帧释放后必须还能申请整帧");
             assert!(budget.try_acquire(1).is_none(), "满额时第二次申请必须失败");
             drop(permit);
         }
-        assert!(budget.try_acquire(31).is_none(), "超过总量的申请必须直接失败");
+        assert!(
+            budget.try_acquire(31).is_none(),
+            "超过总量的申请必须直接失败"
+        );
     }
 
     #[test]
@@ -4188,5 +4231,57 @@ mod tests {
         );
         assert_eq!(plan.response_rules[0].0.raw, "resp-new");
         assert_eq!(plan.response_rules[0].1, "https://api.x.com/new");
+    }
+
+    #[test]
+    fn reuse_syncs_script_arguments_from_submitted_config() {
+        use std::collections::HashMap;
+        let cfg = MitmConfig {
+            enabled: false,
+            scripts: vec![crate::script::ScriptRuleConf {
+                id: "mod|response|/x|".into(),
+                name: "x".into(),
+                phase: "response".into(),
+                pattern: "/x".into(),
+                source: "$done({});".into(),
+                arguments: HashMap::from([("mode".to_string(), "default".to_string())]),
+                argument_values: HashMap::from([("mode".to_string(), "A".to_string())]),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let state = MitmState::build(&cfg);
+        let key = "mod|response|/x|";
+        state
+            .engine
+            .scripts
+            .set_argument_values(key, HashMap::from([("mode".to_string(), "B".to_string())]));
+        let rule = state
+            .engine
+            .scripts
+            .rules
+            .iter()
+            .find(|r| r.key == key)
+            .unwrap();
+        assert_eq!(
+            state
+                .engine
+                .scripts
+                .effective_argument_values(rule)
+                .get("mode")
+                .map(String::as_str),
+            Some("B")
+        );
+        // 完整配置复用 MITM 实例时，必须把本次提交的 A 同步回来，不能让热改的 B 留下。
+        state.sync_script_arguments(&cfg);
+        assert_eq!(
+            state
+                .engine
+                .scripts
+                .effective_argument_values(rule)
+                .get("mode")
+                .map(String::as_str),
+            Some("A")
+        );
     }
 }

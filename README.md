@@ -1,9 +1,24 @@
-# 南门 DNS 4.6.9（内核 1.20.8，versionCode 269）
+# 南门 DNS 4.7.0（内核 1.20.9，versionCode 270）
 
-> **最新版下载**：[APK](https://github.com/nanmenyuze/nanmen/releases/download/v4.6.9/NanmenDNS-4.6.9-official.apk) · [完整源码](https://github.com/nanmenyuze/nanmen/releases/download/v4.6.9/NanmenDNS-4.6.9-source.zip) · [mapping](https://github.com/nanmenyuze/nanmen/releases/download/v4.6.9/NanmenDNS-4.6.9-mapping.zip) · [Release 说明](https://github.com/nanmenyuze/nanmen/releases/tag/v4.6.9)
-> **历史版本**：[4.6.8](https://github.com/nanmenyuze/nanmen/releases/tag/v4.6.8) · [4.6.7](https://github.com/nanmenyuze/nanmen/releases/tag/v4.6.7) · [4.6.5](https://github.com/nanmenyuze/nanmen/releases/tag/v4.6.5) · [4.6.4](https://github.com/nanmenyuze/nanmen/releases/tag/v4.6.4) · [4.6.3](https://github.com/nanmenyuze/nanmen/releases/tag/v4.6.3) · [4.6.2](https://github.com/nanmenyuze/nanmen/releases/tag/v4.6.2) · [4.6.1](https://github.com/nanmenyuze/nanmen/releases/tag/v4.6.1) · [4.6](https://github.com/nanmenyuze/nanmen/releases/tag/v4.6) · [4.5.9](https://github.com/nanmenyuze/nanmen/releases/tag/v4.5.9) · [4.5.8](https://github.com/nanmenyuze/nanmen/releases/tag/v4.5.8) · [4.5.7](https://github.com/nanmenyuze/nanmen/releases/tag/v4.5.7) · [4.5.6](https://github.com/nanmenyuze/nanmen/releases/tag/v4.5.6) · [全部 Release](https://github.com/nanmenyuze/nanmen/releases)
+> **最新版下载**：[APK](https://github.com/nanmenyuze/nanmen/releases/download/v4.7.0/NanmenDNS-4.7.0-official.apk) · [完整源码](https://github.com/nanmenyuze/nanmen/releases/download/v4.7.0/NanmenDNS-4.7.0-source.zip) · [mapping](https://github.com/nanmenyuze/nanmen/releases/download/v4.7.0/NanmenDNS-4.7.0-mapping.zip) · [Release 说明](https://github.com/nanmenyuze/nanmen/releases/tag/v4.7.0)
+> **历史版本**：[4.6.9](https://github.com/nanmenyuze/nanmen/releases/tag/v4.6.9) · [4.6.8](https://github.com/nanmenyuze/nanmen/releases/tag/v4.6.8) · [4.6.7](https://github.com/nanmenyuze/nanmen/releases/tag/v4.6.7) · [4.6.5](https://github.com/nanmenyuze/nanmen/releases/tag/v4.6.5) · [4.6.4](https://github.com/nanmenyuze/nanmen/releases/tag/v4.6.4) · [4.6.3](https://github.com/nanmenyuze/nanmen/releases/tag/v4.6.3) · [4.6.2](https://github.com/nanmenyuze/nanmen/releases/tag/v4.6.2) · [4.6.1](https://github.com/nanmenyuze/nanmen/releases/tag/v4.6.1) · [4.6](https://github.com/nanmenyuze/nanmen/releases/tag/v4.6) · [全部 Release](https://github.com/nanmenyuze/nanmen/releases)
 >
 
+> 2026-12-05 4.7.0 正式版。配置详情页统一入口、MITM 编码/gRPC 流、热重载 DNS 与脚本参数复用 13 项：
+> ① **详情页改写/脚本参数保存后不生效**（`ProfileEditor.kt`、`Actions.kt`）：配置详情页原来把 URL/头部/正文重写和脚本参数写进 `AppConfig.mitm` 副本，内核组装只读全局本地重写；现统一走 `Actions.updateLocalMitm` / `setMitmScriptArguments`，与全局入口共用同一份保存、应用与热更新链路。
+> ② **旧位置编辑一次性迁移**（`GlobalRuleStore.kt`、`ConfigStore.kt`）：启动时把方案 `mitm` 里已保存的改写、脚本与参数合并进 `localMitm` / `scriptArguments`，按字段与脚本键去重，成功后写 `profile_mitm_migrated_470` 标记；失败不写标记，下次启动重试。
+> ③ **开启正文改写后正常响应变 406**（`http1.rs`）：`Accept-Encoding: br, *;q=0` 时 `*` 的 q=0 明确拒绝 identity，显式 identity 优先于通配；无可解码交集时保留客户端原协商并跳过本次正文改写，不再错误回 identity 让客户端 406。
+> ④ **gRPC 外层 gzip 头被删、正文仍压缩**（`h2.rs`）：区分 HTTP `content-encoding` 外层压缩与 `grpc-encoding` 消息压缩；外层压缩存在时清空正文规则/脚本、关闭逐帧改写，原始编码头与压缩正文一起透传。
+> ⑤ **HTTP/2 响应脚本不匹配仍等正文收完才发头**（`h2.rs`、`mod.rs`、`script.rs`）：收到源站响应头后先用状态码/方法/请求头排除确定不命中的脚本，只在脚本仍可能命中时才缓冲正文；只匹配 404 的脚本遇到 200 时响应头立即返回。
+> ⑥ **gRPC 流式改写同一条响应头规则执行两次**（`h2.rs`）：流式分支不再重复 `plan.response_ops` / `apply_header_ops`，复用入口已处理的响应头，`response-header-add` 只落一个字段。
+> ⑦ **回放旧配置后脚本仍用热改后的参数**（`mitm/mod.rs`、`script.rs`、`lib.rs`）：完整配置提交复用 MITM 实例时同步本次提交的脚本参数覆盖，热改值不能冒充新配置；新增 `replace_argument_overrides` 与 `sync_script_arguments`。
+> ⑧ **升级后参数弹窗显示默认值、保存覆盖旧设置**（`Dialogs.kt`、`ConfigStore.kt`）：弹窗与内核下发共用 `migrateScriptArguments`，旧稳定键与新键都按唯一归属迁移，未改字段不会被默认值覆盖。
+> ⑨ **热重载旧 DNS 引擎写反查映射**（`lib.rs`）：DNS 配置与过滤输入未变时复用同一颗 `DnsEngine`，反查映射、缓存与在途查询不换实例；确需换实例时先落盘、接续反查表，再按代次交付。
+> ⑩ **损坏规则集仍显示应用成功**（`Actions.kt`、`Dialogs.kt`、`ConfigScreen.kt`）：本地规则文件、订阅与配置导入统一严格 UTF-8，坏字节不再替换成 U+FFFD 后骗过预检；内核启动/热重载前仍逐个校验可读、非空、有效 UTF-8、非二进制、JSON 可解析且至少 1 条可用规则，失败保留上一版并报告来源。
+> ⑪ **切网脚本 no reactor / 返回值被吞**（`lib.rs`、`NamuVpnService.kt`）：JNI 从 Android 网络回调线程进入时显式进入内核 Tokio Handle，壳层检查 `-1` 并写日志。
+> ⑫ **热切节点后 2 秒内重载同配置假成功**（`lib.rs`）：运行状态检查、去重判断与提交共用引擎锁；热切成功清空去重记录，随后同配置重载一定真正提交。
+> ⑬ **休眠后定时脚本不唤醒 / 冷启动回滚诊断错配置**（`lib.rs`、`NamuVpnService.kt`）：脚本参数热更新与热重载后主动 `wake_scheduler()`；冷启动成功分支只提交实际生效的 `commitJson`，诊断不再显示候选失败配置。
+> 构建验证：Rust 606、MITM 116、Android 420 全过；内核 1.20.9，JNI 35 符号 × 2 ABI。注意：`validate_referenced_rule_sets` 仍会拒绝空或不可解析的本地 RULE-SET，这是 4.6.9 起的行为。
 > 2026-12-05 4.6.9 正式版。DNS 应答/缓存/热重载、UID 覆盖层、规则集预检、脚本与热切、诊断回滚 11 项：
 > ① **SERVFAIL 被当成成功应答**（`dns.rs`）：响应校验拒绝 SERVFAIL/REFUSED/FORMERR/NOTIMP，同组竞速不再由失败应答抢先，串行主备会转备用，熔断计数正常累计；NXDOMAIN 与空 NOERROR 仍是正常结果。
 > ② **DNS 缓存写盘失败不再重试**（`dns.rs`）：缓存增加变更序号，临时文件与 rename 都成功且期间无新变更才清 dirty；目录恢复后下一次保存会重试，保存期间的新增记录不会被误清。

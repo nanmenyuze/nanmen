@@ -19,7 +19,6 @@ import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.namu.dns.Actions
-import com.namu.dns.ConfigStore
 import com.namu.dns.GlobalRuleStore
 import com.namu.dns.App
 import com.namu.dns.AppConfig
@@ -100,20 +99,23 @@ internal fun ConfigHostsScreen(editor: ProfileEditor) {
 
 @Composable
 internal fun ConfigRewriteScreen(editor: ProfileEditor, kind: String) {
-    val config = editor.current()
+    // 配置详情页只做入口：内核组装读的是全局本地重写，直接改 AppConfig.mitm
+    // 会写进一份没人消费的副本。这里统一走 Actions.updateLocalMitm。
+    val content = GlobalRuleStore.state.localMitm
     var editing by remember { mutableStateOf(false) }
     var text by remember { mutableStateOf("") }
+    val scope = rememberCoroutineScope()
     val values = when (kind) {
-        "URL 重写" -> config.mitm.urlRewrites
-        "头部重写" -> config.mitm.headerRewrites
-        else -> config.mitm.bodyRewrites
+        "URL 重写" -> content.urlRewrites
+        "头部重写" -> content.headerRewrites
+        else -> content.bodyRewrites
     }
     DetailList {
         SectionHeader(kind)
         GroupCard {
             SettingsRow(
                 title = "编辑重写规则",
-                subtitle = if (kind == "URL 重写") "每行一条；支持 reject 族 / 302 / 307 / mock / header / body" else "每行一条，保存后立即写入当前配置",
+                subtitle = if (kind == "URL 重写") "每行一条；支持 reject 族 / 302 / 307 / mock / header / body" else "每行一条，保存后立即应用到全局重写",
                 value = "${values.size} 条",
                 chevron = true,
                 showDivider = false,
@@ -129,13 +131,16 @@ internal fun ConfigRewriteScreen(editor: ProfileEditor, kind: String) {
             onDismiss = { editing = false },
             onConfirm = {
                 val entries = text.lines().map(String::trim).filter(String::isNotEmpty).distinct()
-                if (editor.update { current ->
-                    current.copy(mitm = when (kind) {
-                        "URL 重写" -> current.mitm.copy(urlRewrites = entries)
-                        "头部重写" -> current.mitm.copy(headerRewrites = entries)
-                        else -> current.mitm.copy(bodyRewrites = entries)
-                    })
-                }) editing = false
+                scope.launch {
+                    Actions.updateLocalMitm { current ->
+                        when (kind) {
+                            "URL 重写" -> current.copy(urlRewrites = entries)
+                            "头部重写" -> current.copy(headerRewrites = entries)
+                            else -> current.copy(bodyRewrites = entries)
+                        }
+                    }
+                    editing = false
+                }
             },
         ) {
             NamuTextField(
@@ -150,12 +155,16 @@ internal fun ConfigRewriteScreen(editor: ProfileEditor, kind: String) {
 
 @Composable
 internal fun ConfigScriptsScreen(editor: ProfileEditor) {
-    val scripts = editor.current().mitm.scripts
+    // 脚本与参数同样以全局入口为准；editor 仅保留签名兼容，不再参与读写。
+    val content = GlobalRuleStore.state.localMitm
+    val scripts = content.scripts
+    val savedArguments = GlobalRuleStore.state.scriptArguments
     var showArgs by remember { mutableStateOf(false) }
     val context = LocalAppContainer.current.context
     var moduleScripts by remember {
         mutableStateOf<List<Pair<String, com.namu.dns.core.config.ScriptConfig>>>(emptyList())
     }
+    val scope = rememberCoroutineScope()
     LaunchedEffect(context) {
         moduleScripts = withContext(Dispatchers.IO) { collectModuleScripts(context) }
     }
@@ -178,14 +187,14 @@ internal fun ConfigScriptsScreen(editor: ProfileEditor) {
                     showDivider = index != scripts.lastIndex,
                     rightContent = {
                         IosSwitch(checked = script.enabled, onCheckedChange = { on ->
-                            editor.update { current ->
-                                current.copy(
-                                    mitm = current.mitm.copy(
-                                        scripts = current.mitm.scripts.mapIndexed { i, old ->
+                            scope.launch {
+                                Actions.updateLocalMitm { current ->
+                                    current.copy(
+                                        scripts = current.scripts.mapIndexed { i, old ->
                                             if (i == index) old.copy(enabled = on) else old
                                         },
-                                    ),
-                                )
+                                    )
+                                }
                             }
                         })
                     },
@@ -209,18 +218,13 @@ internal fun ConfigScriptsScreen(editor: ProfileEditor) {
         Spacer(Modifier.height(24.dp))
     }
     if (showArgs) {
-        val cfg = editor.current()
         ScriptArgumentsDialog(
             scripts = scripts,
-            saved = cfg.mitm.scriptArguments,
+            saved = savedArguments,
             onSave = { script, values ->
-                editor.update { current ->
-                    current.copy(
-                        mitm = current.mitm.copy(
-                            scriptArguments = current.mitm.scriptArguments +
-                                (ConfigStore.scriptArgumentKey(script) to values),
-                        ),
-                    )
+                scope.launch {
+                    // 与全局参数入口同一条路：写 global_rules.scriptArguments 并热更新内核。
+                    Actions.setMitmScriptArguments(script, values)
                 }
             },
             onDismiss = { showArgs = false },

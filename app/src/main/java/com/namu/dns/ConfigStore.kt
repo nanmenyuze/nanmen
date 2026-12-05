@@ -226,6 +226,8 @@ object ConfigStore {
         File(dir, "modules").mkdirs()
         // 3.0.18：规则/模块全局化迁移（幂等），必须先于聚合重建。
         GlobalRuleStore.migrateIfNeeded(context, config)
+        // 4.7：详情页旧版写进方案 mitm 的改写/脚本参数，一次性并入全局入口。
+        GlobalRuleStore.migrateProfileMitm(context, config.current())
         // 多规则源同样在下载中断时保留上一份可用文件
         val cfg = settings.current()
         // 模块文件变化后重建合并规则；启动时也保证聚合文件存在。

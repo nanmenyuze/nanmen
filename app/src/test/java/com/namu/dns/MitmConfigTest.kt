@@ -40,6 +40,25 @@ class MitmConfigTest {
     }
 
     @Test
+    fun `script argument migration uses the same legacy key as native config`() {
+        val script = com.namu.dns.core.config.ScriptConfig(
+            id = "mod|response|/ad|cond|/path|脚本",
+            name = "脚本",
+            phase = "response",
+            pattern = "/ad",
+            source = "${'$'}done({});",
+            arguments = mapOf("mode" to "default", "level" to "1"),
+        )
+        val oldKey = "response|/ad|脚本"
+        val migrated = ConfigStore.migrateScriptArguments(
+            mapOf(oldKey to mapOf("mode" to "on", "level" to "3")),
+            listOf(script),
+            script,
+        )
+        assertEquals(mapOf("mode" to "on", "level" to "3"), migrated)
+    }
+
+    @Test
     fun `legacy flat json without mitm gets defaults`() {
         val legacy = AppConfig().toJson().toString()
         val cfg = ConfigFile.fromJson(legacy)

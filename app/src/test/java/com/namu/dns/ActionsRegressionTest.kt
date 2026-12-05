@@ -213,6 +213,16 @@ class ActionsRegressionTest {
     }
 
     @Test
+    fun strict_utf8_decode_rejects_damaged_rule_files() {
+        // 本地规则文件替换走 SAF 时必须和 URL 下载一样严格：坏字节不能被
+        // 替换成 U+FFFD 后混过预检，最后内核只装入 0 条。
+        val bad = byteArrayOf(0xC3.toByte(), 0x28)
+        val failed = runCatching { Actions.decodeUtf8(bad, strict = true) }.isFailure
+        assertTrue(failed)
+        assertEquals("正常", Actions.decodeUtf8("正常".toByteArray(), strict = true))
+    }
+
+    @Test
     fun refreshed_nodes_replace_same_sid_instead_of_stacking() {
         val old = NodeInfo(
             name = "香港-优化",

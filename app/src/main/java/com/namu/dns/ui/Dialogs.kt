@@ -402,7 +402,7 @@ fun SubscriptionDialog(
                         }
                         out.toByteArray()
                     } ?: throw RuntimeException("无法读取该文件")
-                    bytes.toString(Charsets.UTF_8).removePrefix("\uFEFF")
+                    Actions.decodeUtf8(bytes, strict = true).removePrefix("\uFEFF")
                 }
                 if (body.isBlank()) throw RuntimeException("文件是空的")
                 val result = Actions.importSubscription(body, append = append)
@@ -718,10 +718,15 @@ fun ScriptArgumentsDialog(
     ) {
         Column(Modifier.fillMaxWidth()) {
             scripts.forEach { script ->
-                val key = ConfigStore.scriptArgumentKey(script)
-                var values by remember(script, saved) {
+                // 与内核下发共用同一套旧键迁移：否则旧版参数仍生效，弹窗却显示
+                // 默认值；用户只改一个字段保存时，其余字段会被默认值覆盖。
+                val baseline = script.arguments + script.argumentValues
+                val migrated = remember(script, saved, scripts) {
+                    ConfigStore.migrateScriptArguments(saved, scripts, script)
+                }
+                var values by remember(script, saved, scripts) {
                     mutableStateOf(
-                        script.arguments.mapValues { (k, v) -> saved[key]?.get(k) ?: v },
+                        baseline.mapValues { (k, v) -> migrated[k] ?: v },
                     )
                 }
                 Text(
@@ -1340,7 +1345,7 @@ fun ConfigImportDialog(
                     val bytes = composeContext.contentResolver.openInputStream(uri)?.use { it.readBytes() }
                         ?: throw RuntimeException("无法读取该文件")
                     if (bytes.size > 2 * 1024 * 1024) throw RuntimeException("配置文件超过 2MB")
-                    bytes.toString(Charsets.UTF_8)
+                    Actions.decodeUtf8(bytes, strict = true)
                 }
                 text = content.removePrefix("\uFEFF")
             } catch (e: Exception) {

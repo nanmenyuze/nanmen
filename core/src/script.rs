@@ -392,6 +392,15 @@ impl ScriptEngine {
             .insert(key.to_string(), values);
     }
 
+    /// 整表替换运行期参数覆盖。完整配置提交并复用 MITM 实例时，旧实例里可能
+    /// 还留着上一次热更新的参数；必须让本次提交的配置成为唯一事实源。
+    pub fn replace_argument_overrides(&self, values: HashMap<String, HashMap<String, String>>) {
+        *self
+            .argument_overrides
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = values;
+    }
+
     pub fn effective_argument_values(&self, rule: &CompiledScriptRule) -> HashMap<String, String> {
         // 默认值 + 配置值先合并成一份基线，再叠加运行期覆盖。
         // 覆盖表只保存用户改过的键，不能整份替换基线——否则 `enabled=false`
@@ -664,6 +673,43 @@ impl ScriptEngine {
             if !needs {
                 return false;
             }
+            let Some(cond) = rule.cond.as_ref() else {
+                return true;
+            };
+            let args = self.effective_argument_values(rule);
+            let ctx = crate::mitm::loon::LoonMatch {
+                url,
+                method,
+                status: status.unwrap_or(0),
+                request_headers,
+                request_body,
+                arguments: &args,
+                ..Default::default()
+            };
+            // 三值求值：请求侧条件按实际值；响应状态已知时按实际值，
+            // 其余响应侧条件（响应头/响应正文）未知。
+            // 只有「确定不命中」才算排除——`method == POST && $status == 200`
+            // 在 GET 上应直接排除，而不是因为引用了状态码就被当成可能命中。
+            !matches!(
+                cond.matches_before_response_status(&ctx, request_body_known, status.is_some()),
+                Some(false)
+            )
+        })
+    }
+
+    /// 只判断「响应脚本是否还可能执行」，不要求脚本读取正文。
+    /// 用于响应头阶段决定要不要为脚本缓冲正文：`$status == 404` 的脚本
+    /// 在 200 上已确定不命中，不能因为 URL 上有脚本就把头压到正文收完。
+    pub fn response_scripts_possible_status(
+        &self,
+        url: &str,
+        method: &str,
+        request_headers: &[(String, String)],
+        request_body: &[u8],
+        request_body_known: bool,
+        status: Option<u16>,
+    ) -> bool {
+        self.hits(url, ScriptPhase::Response).iter().any(|rule| {
             let Some(cond) = rule.cond.as_ref() else {
                 return true;
             };
@@ -1456,14 +1502,14 @@ impl reqwest::dns::Resolve for PublicDnsResolver {
             let addrs = tokio::net::lookup_host((host.as_str(), 0))
                 .await
                 .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?;
-            let filtered: Vec<std::net::SocketAddr> = addrs
-                .filter(|addr| !is_private_ip(addr.ip()))
-                .collect();
+            let filtered: Vec<std::net::SocketAddr> =
+                addrs.filter(|addr| !is_private_ip(addr.ip())).collect();
             if filtered.is_empty() {
                 return Err(Box::new(std::io::Error::new(
                     std::io::ErrorKind::PermissionDenied,
                     "默认禁止访问私网/环回地址",
-                )) as Box<dyn std::error::Error + Send + Sync>);
+                ))
+                    as Box<dyn std::error::Error + Send + Sync>);
             }
             Ok(Box::new(filtered.into_iter()) as reqwest::dns::Addrs)
         })
@@ -1491,8 +1537,8 @@ fn http_client(allow_private: bool) -> &'static reqwest::Client {
     static PUBLIC: OnceLock<reqwest::Client> = OnceLock::new();
     static PRIVATE: OnceLock<reqwest::Client> = OnceLock::new();
     let make = || {
-        let mut builder = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::custom(move |attempt| {
+        let mut builder = reqwest::Client::builder().redirect(reqwest::redirect::Policy::custom(
+            move |attempt| {
                 if attempt.previous().len() >= 3 {
                     attempt.stop()
                 } else if !allow_private
@@ -1502,7 +1548,8 @@ fn http_client(allow_private: bool) -> &'static reqwest::Client {
                 } else {
                     attempt.follow()
                 }
-            }));
+            },
+        ));
         if !allow_private {
             builder = builder.dns_resolver(Arc::new(PublicDnsResolver));
         }

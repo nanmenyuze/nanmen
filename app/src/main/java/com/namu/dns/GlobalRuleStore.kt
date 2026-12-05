@@ -367,6 +367,41 @@ object GlobalRuleStore {
         runCatching { migrationFlag(context).writeText("1") }
     }
 
+    /**
+     * 4.7 一次性迁移：配置详情页旧版把 URL/头部/正文重写和脚本直接写进
+     * `AppConfig.mitm`，而内核组装只读全局本地重写。升级后先把旧位置合并进
+     * 全局入口，再打标记，避免用户已保存的详情页编辑看似“消失”。
+     */
+    fun migrateProfileMitm(context: Context, cfg: AppConfig) {
+        val marker = File(context.filesDir, "profile_mitm_migrated_470")
+        if (marker.exists()) return
+        val incoming = MitmContent.fromMitm(cfg.mitm)
+        val incomingArgs = cfg.mitm.scriptArguments
+        if (incoming.isEmpty && incomingArgs.isEmpty()) {
+            runCatching { marker.writeText("1") }
+            return
+        }
+        val ok = update(context) { st ->
+            st.copy(
+                localMitm = mergeMitm(st.localMitm, incoming),
+                // 同一键两边都有时，以已经存在的全局值为准，避免迁移覆盖用户
+                // 在全局入口里刚改过的参数。
+                scriptArguments = incomingArgs + st.scriptArguments,
+            )
+        }
+        if (ok) runCatching { marker.writeText("1") }
+    }
+
+    private fun mergeMitm(base: MitmContent, incoming: MitmContent): MitmContent = MitmContent(
+        urlRewrites = (base.urlRewrites + incoming.urlRewrites).distinct(),
+        headerRewrites = (base.headerRewrites + incoming.headerRewrites).distinct(),
+        loonRewrites = (base.loonRewrites + incoming.loonRewrites).distinct(),
+        bodyRewrites = (base.bodyRewrites + incoming.bodyRewrites).distinct(),
+        wsRewrites = (base.wsRewrites + incoming.wsRewrites).distinct(),
+        scripts = (base.scripts + incoming.scripts)
+            .distinctBy { ConfigStore.scriptKey(it) },
+    )
+
     /** 纯函数迁移映射：便于单测验证幂等与来源标注。 */
     fun buildMigratedState(active: AppConfig, others: List<Pair<String, AppConfig>>): State {
         val modules = active.moduleSources.map { it.copy(dnsApproved = true, origin = "") }.toMutableList()

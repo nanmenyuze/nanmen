@@ -300,7 +300,7 @@ object Actions {
 
     /** 规则内容必须严格 UTF-8：Java 默认解码会把坏字节替换成 U+FFFD，
      *  坏文件于是能通过「非空/行数」预检，写进缓存后内核只装入 0 条。 */
-    private fun decodeUtf8(bytes: ByteArray, strict: Boolean): String {
+    internal fun decodeUtf8(bytes: ByteArray, strict: Boolean): String {
         if (!strict) return String(bytes, Charsets.UTF_8)
         return try {
             Charsets.UTF_8.newDecoder()

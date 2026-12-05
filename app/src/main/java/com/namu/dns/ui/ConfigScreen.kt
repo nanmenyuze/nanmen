@@ -775,7 +775,7 @@ private fun RuleImportDialog(
                     val bytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
                         ?: throw RuntimeException("无法读取该文件")
                     if (bytes.size > 2 * 1024 * 1024) throw RuntimeException("规则文件超过 2MB")
-                    bytes.toString(Charsets.UTF_8).removePrefix("\uFEFF")
+                    Actions.decodeUtf8(bytes, strict = true).removePrefix("\uFEFF")
                 }
             } catch (e: Exception) {
                 error = e.message ?: "读取规则文件失败"

@@ -452,7 +452,9 @@ async fn read_line<S: AsyncRead + Unpin>(io: &mut Buffered<S>, limit: usize) -> 
 }
 
 fn strip_crlf_nul(s: &str) -> String {
-    s.chars().filter(|&c| c != '\r' && c != '\n' && c != '\0').collect()
+    s.chars()
+        .filter(|&c| c != '\r' && c != '\n' && c != '\0')
+        .collect()
 }
 
 pub fn serialize_request(req: &Request) -> Vec<u8> {
@@ -864,7 +866,11 @@ pub fn strip_unsupported_accept_encoding(value: &str) -> String {
 /// 此时不能替换协商，必须保留原始头并跳过正文改写，让源站按原协商回包。
 pub fn rewrite_accept_encoding(value: &str) -> Option<String> {
     let mut kept: Vec<String> = Vec::new();
-    let mut identity_ok = true;
+    // RFC 9110 §12.5.3：`*` 是「未单独列出的编码」的默认 q，identity 只有在
+    // 显式列出时才不再受 `*` 影响。`br, *;q=0` 不能回 identity——那会让源站
+    // 回明文，而客户端已经明确拒收 identity。
+    let mut explicit_identity: Option<bool> = None;
+    let mut wildcard_identity = true;
     for part in value.split(',') {
         let part = part.trim();
         if part.is_empty() {
@@ -884,9 +890,10 @@ pub fn rewrite_accept_encoding(value: &str) -> Option<String> {
                 }
             }
             "identity" => {
-                if q <= 0.0 {
-                    identity_ok = false;
-                }
+                explicit_identity = Some(explicit_identity.unwrap_or(true) && q > 0.0);
+            }
+            "*" => {
+                wildcard_identity = wildcard_identity && q > 0.0;
             }
             // br/zstd 等内核解不了的编码：改写路径上不向上游协商。
             _ => {}
@@ -895,7 +902,7 @@ pub fn rewrite_accept_encoding(value: &str) -> Option<String> {
     if !kept.is_empty() {
         return Some(kept.join(", "));
     }
-    if identity_ok {
+    if explicit_identity.unwrap_or(wildcard_identity) {
         Some("identity".to_string())
     } else {
         None
@@ -1285,6 +1292,34 @@ mod tests {
     }
 
     #[test]
+    fn rewrite_accept_encoding_honors_wildcard_identity() {
+        // `br, *;q=0`：客户端没有可解码编码，且通配 q=0 明确拒绝 identity。
+        // 不能回 identity，否则源站回明文，客户端按自己的偏好判 406。
+        assert_eq!(rewrite_accept_encoding("br, *;q=0"), None);
+        // 显式 identity 优先于通配：`*;q=0` 不能再把 identity 拒掉。
+        assert_eq!(
+            rewrite_accept_encoding("br, *;q=0, identity;q=1"),
+            Some("identity".into())
+        );
+        // 通配接受 identity，但显式 gzip;q=0 仍不能协商 gzip。
+        assert_eq!(
+            rewrite_accept_encoding("gzip;q=0, *;q=1"),
+            Some("identity".into())
+        );
+        // 显式 identity;q=0 优先于通配接受。
+        assert_eq!(rewrite_accept_encoding("identity;q=0, *;q=1"), None);
+        // 有可解码编码时仍保留客户端原始 q 值。
+        assert_eq!(
+            rewrite_accept_encoding("br, gzip;q=0.8, *;q=0"),
+            Some("gzip;q=0.8".into())
+        );
+        assert_eq!(
+            rewrite_accept_encoding("br, *;q=0.5"),
+            Some("identity".into())
+        );
+    }
+
+    #[test]
     fn reencode_follows_client_accept_encoding() {
         // 客户端只接受 deflate、明确拒绝 identity：源站 gzip 也要改压成 deflate。
         assert_eq!(
@@ -1336,7 +1371,6 @@ mod tests {
     }
 
     #[test]
-    #[test]
     fn multi_member_gzip_decodes_every_member() {
         // CDN 分段预压缩 / gzip -c 追加会产生多成员流：只解第一成员会静默丢掉后续内容。
         use std::io::Write;
@@ -1346,7 +1380,10 @@ mod tests {
             enc.write_all(part).unwrap();
             stream.extend_from_slice(&enc.finish().unwrap());
         }
-        assert_eq!(decode_content_limited(&stream, "gzip", 1024).unwrap(), b"AAAABBBBCCCC");
+        assert_eq!(
+            decode_content_limited(&stream, "gzip", 1024).unwrap(),
+            b"AAAABBBBCCCC"
+        );
         // 累计上限同样要覆盖全部成员：解出 12 字节、限 8 必须返回 None（调用方原样透传）。
         assert!(decode_content_limited(&stream, "gzip", 8).is_none());
         // capped 版本超限时给截断前缀，且必须是所有成员的前缀而不是第一成员。
@@ -1365,6 +1402,7 @@ mod tests {
         assert!(!accepts_gzip_headers(["br"].into_iter()));
     }
 
+    #[test]
     fn accepts_gzip_value_respects_explicit_q0_over_wildcard() {
         // 评审：`gzip;q=0, *;q=1` 被旧逻辑当成接受 gzip，改写后回 gzip 会被客户端拒收。
         // RFC 9110：显式列出的编码优先于通配符。
@@ -1379,6 +1417,6 @@ mod tests {
         assert!(!accepts_gzip_value("*;q=0"));
         // 多次出现 gzip 取交集：任一 q=0 即拒绝。
         assert!(!accepts_gzip_value("gzip, gzip;q=0"));
-        assert!(!accepts_gzip_value("", ));
+        assert!(!accepts_gzip_value("",));
     }
 }

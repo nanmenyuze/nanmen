@@ -511,6 +511,23 @@ async fn spawn_h2_origin_with_body(
                         });
                         continue;
                     }
+                    // /slow-headers：响应头立即发，正文拖 1.2s；用于验证「状态码
+                    // 已确定不匹配的响应脚本」不能把响应头压到正文收完。
+                    if path == "/slow-headers" {
+                        tokio::spawn(async move {
+                            let response = http::Response::builder()
+                                .status(200)
+                                .header("content-type", "text/plain")
+                                .body(())
+                                .unwrap();
+                            let Ok(mut send) = respond.send_response(response, false) else {
+                                return;
+                            };
+                            tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+                            let _ = send.send_data(bytes::Bytes::from_static(b"needle"), true);
+                        });
+                        continue;
+                    }
                     // /grpc-bidi：请求体仍在上传时先回一条消息，用于验证双向流逐帧改写。
                     if path == "/grpc-bidi" {
                         tokio::spawn(async move {
@@ -571,6 +588,25 @@ async fn spawn_h2_origin_with_body(
                             let tail = grpc_frame(&proto_string_field(1, "tail ad"));
                             let _ = send.send_data(bytes::Bytes::from(tail), false);
                             let _ = send.send_data(bytes::Bytes::new(), true);
+                        });
+                        continue;
+                    }
+                    // /grpc-stream-gzip：gRPC 外层 content-encoding=gzip。
+                    // 逐帧改写只处理 grpc-encoding，外层压缩必须整段透传。
+                    if path == "/grpc-stream-gzip" {
+                        tokio::spawn(async move {
+                            let payload = proto_string_field(1, "top ad");
+                            let wire = http1::gzip_encode(&grpc_frame(&payload)).unwrap();
+                            let response = http::Response::builder()
+                                .status(200)
+                                .header("content-type", "application/grpc")
+                                .header("content-encoding", "gzip")
+                                .body(())
+                                .unwrap();
+                            let Ok(mut send) = respond.send_response(response, false) else {
+                                return;
+                            };
+                            let _ = send.send_data(bytes::Bytes::from(wire), true);
                         });
                         continue;
                     }
@@ -5691,6 +5727,11 @@ async fn h2_grpc_streaming_survives_header_only_loon_rule() {
         .unwrap();
     assert_eq!(resp.status(), 200);
     assert_eq!(resp.headers().get("x-loon-stream").unwrap(), "yes");
+    assert_eq!(
+        resp.headers().get_all("x-loon-stream").iter().count(),
+        1,
+        "gRPC 流式分支不能把同一条响应头规则执行两次"
+    );
     let mut body = resp.into_body();
     let first = tokio::time::timeout(std::time::Duration::from_millis(400), body.data())
         .await
@@ -5707,6 +5748,116 @@ async fn h2_grpc_streaming_survives_header_only_loon_rule() {
         let _ = body.flow_control().release_capacity(len);
     }
     assert!(rest.windows(6).any(|w| w == b"tail x"));
+    let _ = std::fs::remove_file(&ca_path);
+}
+
+#[tokio::test]
+async fn h2_grpc_outer_gzip_is_passed_through_with_encoding_header() {
+    let ca_path = tmp_ca("e2e_h2_grpc_outer_gzip.pem");
+    let (origin_port, _origin_key, _origin_accepts) = spawn_h2_origin().await;
+    let cfg = MitmConfig {
+        enabled: true,
+        ca_file: ca_path.clone(),
+        hostnames: vec!["grpc.test.local".into()],
+        rules: vec![rule(
+            r"^https://grpc\.test\.local/grpc-stream-gzip",
+            "body",
+            "ad",
+            "x",
+        )],
+        upstream_insecure: true,
+        body_limit: 4096,
+        ..Default::default()
+    };
+    let (_, _, tls) = start_h2_mitm(&ca_path, origin_port, cfg).await;
+    let (mut send, conn) = h2::client::handshake(tls).await.unwrap();
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    let req = http::Request::builder()
+        .method("GET")
+        .uri("https://grpc.test.local/grpc-stream-gzip")
+        .body(())
+        .unwrap();
+    let (resp_fut, _req_body) = send.send_request(req, true).unwrap();
+    let resp = tokio::time::timeout(std::time::Duration::from_secs(5), resp_fut)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(
+        resp.headers().get("content-encoding").unwrap(),
+        "gzip",
+        "外层 gzip 时不能删 content-encoding"
+    );
+    let mut body = resp.into_body();
+    let mut wire = Vec::new();
+    while let Some(chunk) = body.data().await {
+        let chunk = chunk.unwrap();
+        let len = chunk.len();
+        wire.extend_from_slice(&chunk);
+        let _ = body.flow_control().release_capacity(len);
+    }
+    let mut decoded = Vec::new();
+    use std::io::Read;
+    flate2::read::GzDecoder::new(&wire[..])
+        .read_to_end(&mut decoded)
+        .unwrap();
+    assert!(
+        decoded.windows(6).any(|w| w == b"top ad"),
+        "外层压缩暂不处理时正文必须原样透传"
+    );
+    assert!(!decoded.windows(5).any(|w| w == b"top x"));
+    let _ = std::fs::remove_file(&ca_path);
+}
+
+#[tokio::test]
+async fn h2_response_script_status_mismatch_does_not_wait_for_body() {
+    let ca_path = tmp_ca("e2e_h2_script_status_mismatch.pem");
+    let (origin_port, _origin_key, _origin_accepts) = spawn_h2_origin().await;
+    let cfg = MitmConfig {
+        enabled: true,
+        ca_file: ca_path.clone(),
+        hostnames: vec!["grpc.test.local".into()],
+        scripts: vec![ScriptRuleConf {
+            name: "only 404".into(),
+            phase: "response".into(),
+            pattern: r"/slow-headers$".into(),
+            condition: r#"${url} ~= /slow-headers$/ && ${response.status} == 404 && ${response.body} ~= /needle/"#.into(),
+            source: "const b = $response.body; $done({body: b});".into(),
+            ..Default::default()
+        }],
+        upstream_insecure: true,
+        ..Default::default()
+    };
+    let (_, _, tls) = start_h2_mitm(&ca_path, origin_port, cfg).await;
+    let (mut send, conn) = h2::client::handshake(tls).await.unwrap();
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    let req = http::Request::get("https://grpc.test.local/slow-headers")
+        .body(())
+        .unwrap();
+    let started = std::time::Instant::now();
+    let (resp_fut, _req_body) = send.send_request(req, true).unwrap();
+    let resp = tokio::time::timeout(std::time::Duration::from_secs(2), resp_fut)
+        .await
+        .expect("状态码 200 已排除 404 脚本，响应头不应等正文")
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert!(
+        started.elapsed() < std::time::Duration::from_millis(700),
+        "响应头被正文缓冲拖慢：{:?}",
+        started.elapsed()
+    );
+    let mut body = resp.into_body();
+    let first = tokio::time::timeout(std::time::Duration::from_secs(2), body.data())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(&first[..], b"needle");
+    let _ = body.flow_control().release_capacity(first.len());
     let _ = std::fs::remove_file(&ca_path);
 }
 
