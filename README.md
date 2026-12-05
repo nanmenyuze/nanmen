@@ -1,20 +1,20 @@
-# 南门 DNS 4.7.8（内核 1.20.17，versionCode 278）
+# 南门 DNS 4.7.9（内核 1.20.18，versionCode 279）
 
-> **最新版下载**：[APK](https://github.com/nanmenyuze/nanmen/releases/download/v4.7.8/NanmenDNS-4.7.8-official.apk) · [完整源码](https://github.com/nanmenyuze/nanmen/releases/download/v4.7.8/NanmenDNS-4.7.8-source.zip) · [mapping](https://github.com/nanmenyuze/nanmen/releases/download/v4.7.8/NanmenDNS-4.7.8-mapping.zip) · [Release 说明](https://github.com/nanmenyuze/nanmen/releases/tag/v4.7.8)
-> **历史版本**：[4.7.7](https://github.com/nanmenyuze/nanmen/releases/tag/v4.7.7) · [4.7.6](https://github.com/nanmenyuze/nanmen/releases/tag/v4.7.6) · [4.7.5](https://github.com/nanmenyuze/nanmen/releases/tag/v4.7.5) · [全部 Release](https://github.com/nanmenyuze/nanmen/releases)
+> **最新版下载**：[APK](https://github.com/nanmenyuze/nanmen/releases/download/v4.7.9/NanmenDNS-4.7.9-official.apk) · [完整源码](https://github.com/nanmenyuze/nanmen/releases/download/v4.7.9/NanmenDNS-4.7.9-source.zip) · [mapping](https://github.com/nanmenyuze/nanmen/releases/download/v4.7.9/NanmenDNS-4.7.9-mapping.zip) · [Release 说明](https://github.com/nanmenyuze/nanmen/releases/tag/v4.7.9)
+> **历史版本**：[4.7.8](https://github.com/nanmenyuze/nanmen/releases/tag/v4.7.8) · [4.7.7](https://github.com/nanmenyuze/nanmen/releases/tag/v4.7.7) · [4.7.6](https://github.com/nanmenyuze/nanmen/releases/tag/v4.7.6) · [全部 Release](https://github.com/nanmenyuze/nanmen/releases)
 >
-> 2026-12-05 4.7.8 正式版。冷启动回退 TUN 规格、离线连续保存、DNS 下发签名、备份正文、地理库更新、Fake-IP 直连解析器、QUIC 域名重判、双栈晚到拨号、VLESS 响应头超时共 10 项：
-> ① **冷启动回退后系统隧道仍沿用失败配置**（`ConfigStore.kt`、`NamuVpnService.kt`）：成功提交时把实际 `TunnelSpec` 写入回滚快照 `_tunnel_spec`；冷启动回退按旧规格重建 TUN（模式、MTU、IPv6、接管范围），不再只校正 MTU。
-> ② **离线连续保存两次，第二次可能漏应用**（`ApplyCoordinator.kt`、`NamuVpnService.kt`）：等待网络状态核对请求版本；离线收尾用最新 revision 接续，旧版本不覆盖新请求；恢复后按是否需要重建 TUN 走重建或热重载。
-> ③ **系统 DNS 在配置下发期间变化被误记已生效**（`NamuVpnService.kt`）：提交成功只认候选配置携带的 `_dns_signature`；缺失时置空，不再在提交瞬间重读系统 DNS 把 B 记成已应用。
-> ④ **备份缺配置正文，恢复后重启读回旧设置**（`M7Backup.kt`）：`sourceText` 为空时，在同一 `runProfileFileIo` 事务内用备份配置重写 `.conf` 并检查结果，不再因旧 `.conf` 已存在而跳过。
-> ⑤ **备份恢复被排队旧 `.conf` 覆盖**（`ConfigStore.kt`、`M7Backup.kt`）：恢复与普通保存共用文件队列和事务边界，先排完已入队写入，再提交恢复文件；4.7.7 的屏障继续保留。
-> ⑥ **地理库同路径更新后存量 UDP 流仍走旧出口**（`core/src/lib.rs`）：路由指纹对 `geoip_db_file`、`asn_db_file` 追加实际内容哈希，覆盖 mtime/size/inode 都不变的原地覆写。
-> ⑦ **修改 DNS 上游或 Host 后存量 Fake-IP 直连 UDP 仍用旧解析器**（`core/src/udp.rs`、`core/src/netstack.rs`）：直连会话每包读取当前 `Arc<RwLock<Arc<DnsEngine>>>`；按 `Arc` 指针识别实例更换，换实例时清空旧候选地址。
-> ⑧ **QUIC 后续才读到 SNI 时分流沿用首包出口**（`core/src/netstack.rs`）：`UdpClient` 记录 `route_domain`；复用条件加入域名比较，域名补齐时关闭旧会话重新选路，并保留 QUIC 流标记。
-> ⑨ **双栈直连仍等首族拨号失败才试另一族**（`core/src/outbound.rs`）：首族拨号与另一族晚到地址并行，晚到结果一到就错峰开拨，与首族竞速，不再等首族静默超时。
-> ⑩ **VLESS UDP 响应头 8 秒超时只覆盖前两个字节**（`core/src/proto/vless.rs`）：完整响应头共用一个 `Instant` 截止时间，扩展字段读取也受同一预算约束，超时走现有失败记录。
-> 构建验证：Rust 637、MITM 116、Android 436 全过；内核 1.20.17，JNI 36 符号 × 2 ABI；lintVitalRelease/assembleRelease/M0 通过。
+> 2026-12-05 4.7.9 正式版。模块更新原子性、自动组 UDP 复试、订阅并发、Clash UUID、规则缓存、SOCKS5 UDP 共 10 项：
+> ① **模块更新缺新规则集仍替换旧版**（`Actions.kt`）：`RuleSetFetchResult.missing` 记录“下载失败且无缓存”的规则集；`missingNewRuleSets()` 只拦截本次新出现、上一版没有的依赖，旧依赖缺失不误伤；发布前缺新依赖整包保留上一版。
+> ② **自动组把 UDP 节点判死后一直不回收**（`core/src/strategy.rs`）：`availability_scoped()` 对 UDP 的 `Some(false)` 增加 5 分钟冷却复试；已收到成功回包也返回 `Unknown` 让自动组重新纳入候选，成功累计到恢复阈值才转健康，失败重新计时。
+> ③ **模块正文、清单与 ETag 各自提交**（`Actions.kt`）：清单写失败立即回滚正文；同步提交被删除/换址/新版本取代的模块恢复旧 ETag；清单写失败按提交逆序回滚全部文件；`ModuleWriteTx.close()` 对“已提交未 seal”主动回滚。
+> ④ **批量同步回滚顺序错误**（`Actions.kt`）：复核确认 `ModuleWriteTx.rollback()` 与 `syncSelectedModules()` 均按提交逆序，两个模块共用同一依赖时后提交先还原；保留 `two_transactions_on_same_target_roll_back_in_reverse_order` 回归测试。
+> ⑤ **取消批量同步遗留前面模块的暂存文件**（`Actions.kt`）：清理 `stagedModules` 的外层 `try/finally` 前移到下载循环之前；取消发生在下载下一份期间也会关闭前面已暂存事务，`close()` 覆盖提交后取消路径。
+> ⑥ **修改节点参数后旧 TCP 拨号污染新节点健康**（`core/src/netstack.rs`）：真实拨号写回前比较决策快照与当前配置的 `connection_fingerprint()`；参数已变化直接丢弃旧结果，失败仍记首选节点、成功仍记实际节点。
+> ⑦ **同一订阅并发刷新慢结果覆盖新结果**（`Actions.kt`）：新增按来源的 `subscriptionRefreshLocks`；手动刷新与后台任务在 `Mutex` 内串行下载、导入和失败记录，不同来源仍可并发。
+> ⑧ **Clash YAML 中无效 VMess/VLESS UUID 被当成有效节点**（`core/src/subscribe.rs`）：导入期复用 `parse_uuid()` 校验，空值/非法值直接拒绝；`clash_diagnostic()` 增加“缺少 UUID / UUID 格式无效”诊断，无效项计入导入诊断。
+> ⑨ **Clash 规则提供方用新版 ETag 命中旧缓存**（`ClashRuleSets.kt`、`ConfigStore.kt`）：缓存正文与元数据成对写，meta 增加 `bodySha256`；任一写入失败回退旧文件并返回 false，`expand()` 明确提示“缓存写入失败，重启后回退上一份缓存”。
+> ⑩ **SOCKS5 UDP 中继地址可能选错服务器**（`core/src/outbound.rs`、`core/src/proto/socks.rs`）：新增 `tcp_connect_with_peer()` 保留实际 TCP 对端；代理返回 `0.0.0.0/::` 时直接复用该 IP，不再重新解析节点域名，代理明确返回域名时仍按域名解析。
+> 构建验证：Rust 639、MITM 116、Android 439 全过；内核 1.20.18，JNI 36 符号 × 2 ABI；lintVitalRelease/assembleRelease/M0 通过。
 
 # 南门 DNS 4.7.7（内核 1.20.16，versionCode 277）
 
