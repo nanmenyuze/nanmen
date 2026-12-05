@@ -45,6 +45,9 @@ pub struct Ctx {
     pub mitm: Arc<std::sync::RwLock<Arc<crate::mitm::MitmState>>>,
     pub mitm_changed: watch::Sender<()>,
     pub mitm_route_generation: AtomicU64,
+    /// 规则/策略组/节点选择成功提交后的 UDP 路由代次。与 MITM 代次分开：
+    /// 改 FINAL 或换组不能复用旧五元组的出口，但也不该扰动 MITM 长连接。
+    pub udp_route_generation: AtomicU64,
     /// 五元组 → 归属 UID。由壳层用 root 读 socket 表后整表下发；
     /// 没有 root 时由壳层按连接调用 getConnectionOwnerUid 补精确条目。
     pub uid_map: Arc<std::sync::RwLock<crate::uidmap::UidMap>>,
@@ -3131,14 +3134,19 @@ async fn run_inner(fd: RawFd, ctx: Arc<Ctx>) -> io::Result<()> {
                     }
                     Ok(None) => break,
                     Err(e) => {
-                        if e.kind() != io::ErrorKind::WouldBlock {
-                            logging::warn("tun", format!("读取失败: {}", e));
-                            if matches!(e.raw_os_error(), Some(9 | 19 | 6)) {
-                                logging::error("tun", "TUN 描述符已失效，退出协议栈主循环");
-                                ctx.shutdown.store(true, Ordering::Relaxed);
-                            }
+                        if e.kind() == io::ErrorKind::WouldBlock {
+                            break;
                         }
-                        break;
+                        if e.kind() == io::ErrorKind::Interrupted {
+                            continue;
+                        }
+                        // 读错误不是主动停机：绝不能写 shutdown，否则 run() 会把
+                        // 这次致命错误当成正常退出，服务端永远收不到需要重建。
+                        logging::error("tun", format!("读取失败，协议栈退出: {}", e));
+                        return Err(io::Error::new(
+                            io::ErrorKind::BrokenPipe,
+                            format!("TUN 读取失败: {e}"),
+                        ));
                     }
                 }
             }
@@ -4531,7 +4539,7 @@ async fn run_inner(fd: RawFd, ctx: Arc<Ctx>) -> io::Result<()> {
                 if sniffed.is_some() {
                     ctx.stats.udp_sniff_routed.fetch_add(1, Ordering::Relaxed);
                 }
-                let route_generation = ctx.mitm_route_generation.load(Ordering::Relaxed);
+                let route_generation = ctx.udp_route_generation.load(Ordering::Relaxed);
                 // 轮询只给新流分配出口：同一五元组已有存活会话时不再逐包
                 // 重新解析策略组，否则 round-robin 会让 A→B→A→B 反复拆会话。
                 let reusable = udp_clients.get(&key).filter(|sess| {
@@ -4579,7 +4587,7 @@ async fn run_inner(fd: RawFd, ctx: Arc<Ctx>) -> io::Result<()> {
                     let path = QuicPath::new(
                         &target,
                         &mode,
-                        ctx.mitm_route_generation.load(Ordering::Relaxed),
+                        ctx.udp_route_generation.load(Ordering::Relaxed),
                     );
                     if let Some(at) = quic_blackhole.get(&path) {
                         if at.elapsed() < Duration::from_secs(QUIC_BLACKHOLE_TTL_SECS) {
@@ -4956,8 +4964,13 @@ async fn run_inner(fd: RawFd, ctx: Arc<Ctx>) -> io::Result<()> {
                     device.recycle_tx(pkt);
                     write_blocked = false;
                     if matches!(e.raw_os_error(), Some(9 | 19 | 6)) {
+                        // 描述符失效是致命故障，不是用户主动停止。走 Err 让
+                        // netstack::run 发布 STACK_FAILED/needsRebuild。
                         logging::error("tun", "TUN 描述符已失效，退出协议栈主循环");
-                        ctx.shutdown.store(true, Ordering::Relaxed);
+                        return Err(io::Error::new(
+                            io::ErrorKind::BrokenPipe,
+                            format!("TUN 写入失败: {e}"),
+                        ));
                     }
                     break;
                 }

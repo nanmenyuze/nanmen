@@ -4,6 +4,7 @@ use crate::engine::Action;
 use crate::logging;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -363,7 +364,7 @@ async fn direct(target: &Target, dns: Option<&Arc<DnsEngine>>) -> io::Result<Box
                     return Err(first_err);
                 };
                 let late = d
-                    .resolve_real_all(domain, target.port)
+                    .resolve_real_late(domain, target.port, &addrs)
                     .await
                     .unwrap_or_default()
                     .into_iter()
@@ -854,22 +855,40 @@ fn probe_host(parsed: &url::Url) -> Option<(String, String, Option<IpAddr>)> {
 /// 后台健康检查按策略组各自调度，一个节点同时属于多个组时（980 个成员里很常见）
 /// 会并发对同一节点发起多次拨号；加上组内上一轮还没跑完就被下一次定时触发，
 /// 实测会看到 5 秒内对同一节点重复拨号。这里让后来者共享先到者的结果。
+struct ProbeSlot {
+    /// None = 尚未完成；Some = 真实拨号结果。用 watch 而不是 OnceCell：
+    /// OnceCell 的初始化 future 绑定在第一个调用者上，调用者超时会把整次拨号取消。
+    tx: tokio::sync::watch::Sender<Option<Result<u16, ProbeError>>>,
+    waiters: AtomicUsize,
+    abort: std::sync::Mutex<Option<tokio::task::AbortHandle>>,
+}
+
 static PROBE_SHARED: std::sync::OnceLock<
-    tokio::sync::Mutex<
-        std::collections::HashMap<
-            String,
-            std::sync::Arc<tokio::sync::OnceCell<Result<u16, ProbeError>>>,
-        >,
-    >,
+    tokio::sync::Mutex<std::collections::HashMap<String, std::sync::Arc<ProbeSlot>>>,
 > = std::sync::OnceLock::new();
 
 fn probe_shared() -> &'static tokio::sync::Mutex<
-    std::collections::HashMap<
-        String,
-        std::sync::Arc<tokio::sync::OnceCell<Result<u16, ProbeError>>>,
-    >,
+    std::collections::HashMap<String, std::sync::Arc<ProbeSlot>>,
 > {
     PROBE_SHARED.get_or_init(|| tokio::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+async fn remove_probe_slot(key: &str, slot: &std::sync::Arc<ProbeSlot>) -> bool {
+    let mut map = probe_shared().lock().await;
+    if map
+        .get(key)
+        .map_or(false, |c| std::sync::Arc::ptr_eq(c, slot))
+        && slot.waiters.load(Ordering::Acquire) == 0
+    {
+        map.remove(key);
+        true
+    } else {
+        false
+    }
+}
+
+fn probe_timeout() -> ProbeError {
+    ProbeError::new(ProbeFail::Timeout, "健康检查超时")
 }
 
 pub async fn probe_node_shared(
@@ -890,36 +909,62 @@ pub async fn probe_node_shared(
         node.connection_fingerprint(),
         url
     );
-    let cell = {
-        let mut map = probe_shared().lock().await;
-        map.entry(key.clone())
-            .or_insert_with(|| std::sync::Arc::new(tokio::sync::OnceCell::new()))
-            .clone()
-    };
-    // 共享的是「实际拨号」，不是「第一个等待者的超时」。领跑者用宽上限
-    // 让拨号可以继续；每个等待者各自套 timeout，50ms 的调用方不会被迫
-    // 等另一个 3s 调用方，也不会拿到超过自己预算的成功结果。
     const SHARED_PROBE_MAX: Duration = Duration::from_secs(30);
-    let result = match tokio::time::timeout(
-        timeout,
-        cell.get_or_init(|| async { probe_node(node, url, SHARED_PROBE_MAX).await }),
-    )
-    .await
-    {
-        Ok(result) => result.clone(),
-        Err(_) => {
-            return Err(ProbeError::new(ProbeFail::Timeout, "健康检查超时"));
+    let (slot, leader) = {
+        let mut map = probe_shared().lock().await;
+        if let Some(existing) = map.get(&key) {
+            existing.waiters.fetch_add(1, Ordering::AcqRel);
+            (existing.clone(), false)
+        } else {
+            let (tx, _rx) = tokio::sync::watch::channel(None);
+            let slot = std::sync::Arc::new(ProbeSlot {
+                tx,
+                waiters: AtomicUsize::new(1),
+                abort: std::sync::Mutex::new(None),
+            });
+            map.insert(key.clone(), slot.clone());
+            (slot, true)
         }
     };
-    // 只在结果已落地时移除；仍在初始化说明还有别的等待者，不能把
-    // 共享 cell 从表里摘掉，否则它们会各自重新拨号。
-    if cell.get().is_some() {
-        let mut map = probe_shared().lock().await;
-        if map
-            .get(&key)
-            .map_or(false, |c| std::sync::Arc::ptr_eq(c, &cell))
-        {
-            map.remove(&key);
+    // 真正拨号由独立任务领跑，拥有自己的 30s 截止时间；调用者只限制自己的
+    // 等待时间，谁先超时都不会取消共享拨号。最后一个等待者离开时才清理。
+    if leader {
+        let node = node.clone();
+        let url = url.to_string();
+        let key2 = key.clone();
+        let slot2 = slot.clone();
+        let handle = tokio::spawn(async move {
+            let result = probe_node(&node, &url, SHARED_PROBE_MAX).await;
+            let _ = slot2.tx.send(Some(result));
+            remove_probe_slot(&key2, &slot2).await;
+        });
+        if let Ok(mut abort) = slot.abort.lock() {
+            *abort = Some(handle.abort_handle());
+        }
+    }
+    let mut rx = slot.tx.subscribe();
+    let initial = {
+        let current = rx.borrow();
+        current.clone()
+    };
+    let result = if let Some(result) = initial {
+        result
+    } else {
+        match tokio::time::timeout(timeout, rx.changed()).await {
+            Ok(Ok(())) => {
+                let ready = rx.borrow().clone();
+                ready.unwrap_or_else(|| Err(probe_timeout()))
+            }
+            _ => Err(probe_timeout()),
+        }
+    };
+    if slot.waiters.fetch_sub(1, Ordering::AcqRel) == 1
+        && remove_probe_slot(&key, &slot).await
+    {
+        if let Ok(mut abort) = slot.abort.lock() {
+            if let Some(handle) = abort.take() {
+                handle.abort();
+            }
         }
     }
     result

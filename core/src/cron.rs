@@ -61,11 +61,27 @@ const UNSOLVABLE_RECHECK_SECS: u64 = 6 * 60 * 60;
 
 /// 由 nativeStart 启动、nativeStop 取消的定时/事件调度循环。
 /// 不注册系统服务、不持 WakeLock/AlarmManager：VPN 关闭即随 tokio runtime 退出。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CronNext {
+    /// 有效表达式算出的实际触发时刻。
+    At(u64),
+    /// 无解日期的复查时刻：到期只重算，绝不能直接触发。
+    Recheck(u64),
+}
+
+impl CronNext {
+    fn at(self) -> u64 {
+        match self {
+            Self::At(v) | Self::Recheck(v) => v,
+        }
+    }
+}
+
 pub async fn run_cron_loop(
     shutdown: Arc<AtomicBool>,
     mitm: Arc<RwLock<Arc<crate::mitm::MitmState>>>,
 ) {
-    let mut next: HashMap<String, u64> = HashMap::new();
+    let mut next: HashMap<String, CronNext> = HashMap::new();
     let mut wake = SCHED_WAKE.subscribe();
     loop {
         if shutdown.load(Ordering::Relaxed) {
@@ -89,16 +105,38 @@ pub async fn run_cron_loop(
                 continue;
             };
             let schedule_key = rule.schedule_key();
-            let due_at = match next.get(&schedule_key) {
-                Some(v) => *v,
+            let due_at = match next.get(&schedule_key).copied() {
+                Some(CronNext::At(v)) => v,
+                Some(CronNext::Recheck(v)) => {
+                    if v > now {
+                        continue;
+                    }
+                    // 复查到期只重算有效日期：算出真实时刻就排入 At，
+                    // 仍无解（2 月 30 日）就继续等下一次复查，不能触发。
+                    match spec.next_after(now) {
+                        Some(v) => {
+                            next.insert(schedule_key, CronNext::At(v));
+                        }
+                        None => {
+                            next.insert(
+                                schedule_key,
+                                CronNext::Recheck(now + UNSOLVABLE_RECHECK_SECS),
+                            );
+                        }
+                    }
+                    continue;
+                }
                 None => match spec.next_after(now) {
                     Some(v) => {
-                        next.insert(schedule_key, v);
+                        next.insert(schedule_key, CronNext::At(v));
                         continue;
                     }
                     None => {
                         // 2 月 30 日这类无解表达式：记下复查时间，别每秒重扫 527040 分钟。
-                        next.insert(schedule_key, now + UNSOLVABLE_RECHECK_SECS);
+                        next.insert(
+                            schedule_key,
+                            CronNext::Recheck(now + UNSOLVABLE_RECHECK_SECS),
+                        );
                         continue;
                     }
                 },
@@ -106,12 +144,19 @@ pub async fn run_cron_loop(
             if due_at > now {
                 continue;
             }
-            // 同一脚本串行：上一轮还没跑完就跳过本次。
-            let mut following = spec.next_after(now).unwrap_or(now + 60);
+            // 只有实际触发前才重算下一次有效时刻；算不出来说明当前日期无解，
+            // 回到 Recheck，不执行本脚本。
+            let Some(mut following) = spec.next_after(now) else {
+                next.insert(
+                    schedule_key,
+                    CronNext::Recheck(now + UNSOLVABLE_RECHECK_SECS),
+                );
+                continue;
+            };
             if following < now + 30 {
                 following = now + 30;
             }
-            next.insert(schedule_key, following);
+            next.insert(schedule_key, CronNext::At(following));
             let jitter = 5 + (now % 26);
             spawn_trigger(rule, shutdown.clone(), jitter as u64, mitm.clone());
         }
@@ -120,7 +165,7 @@ pub async fn run_cron_loop(
         // 新增/改写的 cron 规则由热重载路径直接唤醒，不受这 30s 影响。
         // 空表不轮询：挂起等配置变化或停机；有任务时睡到最近到期（上限 30s，
         // cron 精度是分钟级，30s 只影响「新加规则」的发现速度，热重载会主动唤醒）。
-        match next.values().min() {
+        match next.values().map(|v| v.at()).min() {
             Some(nearest) => {
                 let secs = nearest.saturating_sub(now_secs()).clamp(1, 30);
                 tokio::select! {

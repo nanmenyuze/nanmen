@@ -1172,7 +1172,9 @@ object Actions {
         // 已存在但同步期间被删除的 ID 不能再从 results 里复活。
         val startedById = GlobalRuleStore.state.ruleSets.associateBy { it.id }
         val selectedIds = selected.mapTo(HashSet()) { it.id }
-        val baseUpdatedAt = selected.associate { it.id to it.updatedAt }
+        // 版本基线取同步开始时的全局记录，不能取传入的新清单（其 updatedAt=0），
+        // 否则远端配置里的同 ID 源会被误判成「同步期间被改过」而全部丢弃。
+        val baseUpdatedAt = startedById.mapValues { it.value.updatedAt }
         var updated = 0
         var totalLines = 0
         val errors = mutableListOf<String>()
@@ -1181,6 +1183,10 @@ object Actions {
         // 慢请求即使晚到，也不能先覆盖同 URL 的新缓存、再被元数据拒绝。
         val staged = mutableMapOf<String, File>()
         val targets = mutableMapOf<String, File>()
+        // 只有真正写进 GlobalRuleStore 的来源才算同步成功；下载完成但被
+        // 版本/URL 校验拒绝的不能进计数和页面元数据。
+        val committedIds = mutableSetOf<String>()
+        try {
         selected.mapNotNull { source ->
             if (source.routingOnly) currentRoutingSources[source.id]?.takeIf { it.url == source.url } else source
         }.filter { it.enabled }.forEach { src ->
@@ -1219,8 +1225,6 @@ object Actions {
                         lastModified = fetched.headers["last-modified"] ?: src.lastModified,
                         cacheBytes = if (file.exists()) file.length() else 0,
                     )
-                    updated += 1
-                    totalLines += cachedLines
                     return@forEach
                 }
                 val text = fetched.text
@@ -1281,8 +1285,6 @@ object Actions {
                     cacheBytes = stagedFile.length(),
                     format = fmt,
                 )
-                updated += 1
-                totalLines += lines
             } catch (e: CancellationException) {
                 stagedFile?.delete()
                 throw e
@@ -1298,9 +1300,6 @@ object Actions {
                     cacheBytes = if (cached) file.length() else 0,
                     lines = if (cached) cachedEffectiveLines(file, src) else src.lines,
                 )
-                if (cached) {
-                    totalLines += results[src.id]?.lines ?: 0
-                }
             }
         }
         withContext(Dispatchers.IO) {
@@ -1336,18 +1335,34 @@ object Actions {
                 committed.add(target to backup)
                 return true
             }
-            val updateOk = GlobalRuleStore.update(App.context) { st ->
+            val updateOk = runCatching {
+            GlobalRuleStore.update(App.context) { st ->
                 val currentById = st.ruleSets.associateBy { it.id }
                 // 只更新提交时仍存在、且 ID/URL/版本都没变的来源：
                 // 同步期间被删除的源不复活，换过地址的源不吃旧请求结果。
                 val merged = st.ruleSets.mapNotNull { source ->
                     val r = results[source.id] ?: return@mapNotNull source
                     val base = baseUpdatedAt[source.id] ?: source.updatedAt
-                    if (r.url != source.url || source.updatedAt > base) {
+                    val urlChanged = r.url != source.url
+                    val startedUrl = startedById[source.id]?.url
+                    // 同步期间源被删/改版本，旧结果不能提交。
+                    if (source.updatedAt > base) {
+                        staged.remove(source.id)?.delete()
+                        return@mapNotNull source
+                    }
+                    // 同 ID 换址只允许在同步开始时记录的旧 URL 上提交；若同步
+                    // 期间又被用户改过（startedUrl != 当前 URL），本次结果作废。
+                    if (urlChanged && startedUrl != source.url) {
+                        staged.remove(source.id)?.delete()
+                        return@mapNotNull source
+                    }
+                    // 新地址下载/校验失败：保留旧 URL 和旧缓存，不能先切地址。
+                    if (urlChanged && r.error.isNotBlank()) {
                         staged.remove(source.id)?.delete()
                         return@mapNotNull source
                     }
                     if (!applyCache(r)) return@mapNotNull source
+                    committedIds.add(source.id)
                     r.copy(
                         enabled = source.enabled,
                         origin = source.origin,
@@ -1364,33 +1379,65 @@ object Actions {
                         (it.error.isBlank() || it.cacheBytes > 0L)
                 }.mapNotNull { r ->
                     if (!applyCache(r)) return@mapNotNull null
+                    committedIds.add(r.id)
                     r
                 }
                 st.copy(ruleSets = merged + additions)
             }
+            }.getOrElse { e ->
+                errors.add("规则源元数据提交异常：${e.message ?: "未知错误"}")
+                false
+            }
             if (!updateOk) {
                 // 元数据落盘失败：把本次已换入的缓存恢复成旧版，保持「缓存+元数据」同一代。
+                var rollbackFailures = 0
                 for ((target, backup) in committed.asReversed()) {
                     try {
                         if (backup != null && backup.exists()) {
-                            ConfigStore.commitTempPublic(backup, target)
+                            if (!ConfigStore.commitTempPublic(backup, target)) {
+                                rollbackFailures++
+                                continue
+                            }
+                            if (backup.exists()) backup.delete()
                         } else if (backup == null) {
                             target.delete()
                         }
                     } catch (_: Exception) {
+                        rollbackFailures++
                     }
                 }
-                errors.add("规则源元数据提交失败，已回滚本次缓存")
+                if (rollbackFailures > 0) {
+                    errors.add("规则源元数据提交失败，$rollbackFailures 个缓存回滚失败，备份已保留")
+                } else {
+                    errors.add("规则源元数据提交失败，已回滚本次缓存")
+                }
+            } else {
+                // 成功提交后删除本次及历史遗留的 .bak；失败回滚路径才保留 backup。
+                fun pruneBackups(target: File) {
+                    target.parentFile
+                        ?.listFiles { f ->
+                            f.isFile && f.name.startsWith(".${target.name}-") && f.name.endsWith(".bak")
+                        }
+                        ?.forEach { it.delete() }
+                }
+                committed.forEach { (target, _) -> pruneBackups(target) }
             }
-            // 未提交的临时文件（被删除/换址/失败的结果）全部清掉。
-            staged.values.forEach { it.delete() }
-            staged.clear()
+            // 未提交的临时文件在 finally 统一清掉；成功条目已从 staged 移除
+            // （applyCache 的 staged.remove），不会误删正式缓存。
             if (!updateOk) return@withContext
+            // 只统计真正写入 GlobalRuleStore 的源；下载成功但被 URL/版本校验
+            // 拒绝的结果不能出现在同步成功数和页面元数据里。
+            val committedResults = results.values.filter {
+                it.id in committedIds && it.error.isBlank()
+            }
+            updated = committedResults.size
+            totalLines = committedResults.sumOf { it.lines }
             // 分流页（P2）读 cfg.ruleSources：同步结果元数据一并回写，避免页面停留在导入期旧值。
             settings.update { cur ->
                 var cfgChanged = false
                 val rs = cur.ruleSources.map { s ->
-                    val r = results[s.id]?.takeIf { it.url == s.url } ?: return@map s
+                    val r = results[s.id]?.takeIf { it.id in committedIds && it.url == s.url }
+                        ?: return@map s
                     val n = s.copy(
                         lines = r.lines,
                         error = r.error,
@@ -1410,7 +1457,9 @@ object Actions {
             }
             // 规则内容真的变了（200 且校验通过）就要热重载：分流规则集影响路由，
             // DNS 过滤源影响拦截，只认分流会让「同步成功但内核还用旧规则」。
-            val contentUpdates = results.values.filter { it.error.isBlank() && !it.notModified }
+            val contentUpdates = results.values.filter {
+                it.id in committedIds && it.error.isBlank() && !it.notModified
+            }
             if (contentUpdates.isEmpty()) return@withContext
             val routingUpdates = contentUpdates.filter { it.routingOnly }.flatMap { listOf(it.url, it.id) }
             val adsUpdates = contentUpdates.filterNot { it.routingOnly }.map { it.url }
@@ -1425,6 +1474,12 @@ object Actions {
             if (runtime.current().connected && (referencedRouting || (adsUpdates.isNotEmpty() && liveAds))) {
                 ApplyCoordinator.requestApply(App.context, "规则集已更新")
             }
+        }
+        } finally {
+            // 取消/异常/早退都要清掉本次尚未提交的临时文件；成功提交的条目
+            // 已从 staged 移除，不会误删正式缓存。
+            staged.values.forEach { it.delete() }
+            staged.clear()
         }
         return RuleSyncResult(updated, totalLines, errors)
     }
@@ -1475,27 +1530,35 @@ object Actions {
                 if (source.isBlank()) {
                     try {
                         ModuleFetchPolicy.urlError(rule.scriptPath)?.let { throw RuntimeException(it) }
-                        source = fetchText(
+                        val fetched = fetchTextResult(
                             rule.scriptPath,
                             maxBytes = 4 * 1024 * 1024,
                             headers = headerMapFor(settings.current(), rule.scriptPath),
+                            strictUtf8 = true,
                         )
-                        if (source.any { it.code < 0x09 || (it.code in 0x0E..0x1F) }) {
-                            throw RuntimeException("脚本包含异常控制字符")
-                        }
-                        // 落盘前先做语法编译：半截下载或语法错误的新正文一旦覆盖缓存，
-                        // 下次离线加载会直接拿坏脚本，去广告整段失效。
-                        NativeCore.nativeValidateScript(source)?.let { error ->
-                            throw RuntimeException("脚本语法校验失败: $error")
-                        }
-                        cache.parentFile?.mkdirs()
-                        ConfigStore.withModuleBuildLock {
-                            val tmp = File(cache.parentFile, cache.name + ".tmp")
-                            tmp.writeText(source)
-                            if (!tmp.renameTo(cache)) {
-                                cache.writeText(source)
-                                tmp.delete()
+                        if (fetched.status == 304) {
+                            // 304 没有正文：沿用原缓存，绝不能把空串写进缓存。
+                            if (cached.isBlank()) throw RuntimeException("304 但没有本地脚本缓存")
+                            source = cached
+                        } else {
+                            val text = fetched.text
+                            if (text.isBlank()) throw RuntimeException("脚本正文为空")
+                            if (text.any { it.code < 0x09 || (it.code in 0x0E..0x1F) }) {
+                                throw RuntimeException("脚本包含异常控制字符")
                             }
+                            // 落盘前先做语法编译：半截下载或语法错误的新正文一旦覆盖缓存，
+                            // 下次离线加载会直接拿坏脚本，去广告整段失效。
+                            NativeCore.nativeValidateScript(text)?.let { error ->
+                                throw RuntimeException("脚本语法校验失败: $error")
+                            }
+                            cache.parentFile?.mkdirs()
+                            ConfigStore.withModuleBuildLock {
+                                ConfigStore.writeAtomicPublic(cache, text)
+                                check(cache.exists() && cache.readText() == text) {
+                                    "脚本缓存写入失败"
+                                }
+                            }
+                            source = text
                         }
                     } catch (e: Exception) {
                         if (cached.isNotBlank()) {
@@ -2202,29 +2265,8 @@ object Actions {
             throw RuntimeException("远端配置地址已改变")
         }
         val (cfg, sources) = applyRemoteConfig(o, url.trim(), profileName)
-        // 4.7.1：清单合法修改同 ID 的 URL 属于显式换源，先在全局状态里改地址，
-        // 再让同步按新 URL 走。否则提交阶段会拿旧 source.url 把新结果挡掉。
-        val authorizedById = sources.associateBy { it.id }
-        GlobalRuleStore.update(App.context) { st ->
-            var changed = false
-            val next = st.ruleSets.map { old ->
-                val incoming = authorizedById[old.id] ?: return@map old
-                if (incoming.url == old.url) old else {
-                    changed = true
-                    old.copy(
-                        url = incoming.url,
-                        etag = "",
-                        lastModified = "",
-                        cacheBytes = 0L,
-                        lines = 0,
-                        error = "",
-                        stale = false,
-                        notModified = false,
-                    )
-                }
-            }
-            if (changed) st.copy(ruleSets = next) else st
-        }
+        // 先同步再提交 URL：同 ID 换址时，新地址下载/校验失败必须继续用旧
+        // URL 和旧缓存，不能提前把全局来源切到新地址后让旧规则失去引用。
         val sync = if (sources.any { it.enabled }) syncRuleSources(sources, profileName)
             else RuleSyncResult(0, 0, emptyList())
         RemoteConfigResult(

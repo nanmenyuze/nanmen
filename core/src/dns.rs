@@ -1038,6 +1038,12 @@ impl DnsEngine {
         }
     }
 
+    /// 把外部依赖版本并入持久缓存作用域：CNIP 库换版本后旧答案不能再命中。
+    /// 必须在 `set_cache_path` 之前调用；反查映射独立于答案缓存，不受影响。
+    pub fn set_cache_scope_tag(&mut self, tag: u64) {
+        self.cache_scope = format!("{}|cnip:{}", self.cache_scope, tag);
+    }
+
     pub fn set_cache_path(&mut self, path: Option<String>) {
         if let Some(p) = &path {
             self.load_cache(p);
@@ -1227,13 +1233,50 @@ impl DnsEngine {
         self.resolve_real_inner(domain, port, false).await
     }
 
-    /// 首路拨号失败后的补探：忽略已有单族缓存，A/AAAA 都重新查，
-    /// 最多等 900ms，专门接「A 先到但连不上、AAAA 晚到」的场景。
-    pub async fn resolve_real_all(
+    /// 首路拨号失败后的补探：先等首轮已发出的另一族查询落进 real_cache
+    /// （最多 450ms），拿到没试过的地址就立刻返回；一直没有才重新并发查询。
+    /// 旧实现直接 `force_all` 重查，第一轮晚到的 AAAA 已经写进缓存却被忽略，
+    /// 首连因此白等到 900ms 后仍失败。
+    pub async fn resolve_real_late(
         self: &Arc<Self>,
         domain: &str,
         port: u16,
+        first: &[SocketAddr],
     ) -> Option<Vec<SocketAddr>> {
+        let key = domain.trim().trim_end_matches('.').to_ascii_lowercase();
+        if key.is_empty() {
+            return None;
+        }
+        let qtypes: Vec<RecordType> = if self.block_aaaa {
+            vec![RecordType::A]
+        } else {
+            vec![RecordType::A, RecordType::AAAA]
+        };
+        let deadline = Instant::now() + Duration::from_millis(450);
+        loop {
+            let mut extra: Vec<SocketAddr> = Vec::new();
+            if let Ok(cache) = self.real_cache.lock() {
+                for qt in &qtypes {
+                    if let Some((ips, exp)) = cache.get(&real_cache_key(&key, *qt)) {
+                        if *exp > Instant::now() {
+                            for ip in ips {
+                                let addr = SocketAddr::new(*ip, port);
+                                if !first.contains(&addr) && !extra.contains(&addr) {
+                                    extra.push(addr);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if !extra.is_empty() {
+                return Some(extra);
+            }
+            if Instant::now() >= deadline {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
         self.resolve_real_inner(domain, port, true).await
     }
 

@@ -877,6 +877,12 @@ class NamuVpnService : VpnService() {
                     )
                 } else if (result == NativeCore.RELOAD_CA_UNAVAILABLE) {
                     reportApplyFailure(gen, attempt.revision, "MITM 证书加载失败，仍在使用上一版配置")
+                } else if (result == NativeCore.RELOAD_NEEDS_REBUILD) {
+                    // 配置本身有效，但旧 TUN 已死：不回滚配置，直接让内核按
+                    // 新配置重建隧道；buildNative/重建成功后才提交版本。
+                    runtime.markStartFailed()
+                    messages.show("TUN 协议栈已失效，正在按新配置重建…")
+                    synchronized(lifecycleLock) { rebuildAfterReload = true }
                 } else if (result == NativeCore.RELOAD_OK) {
                     publishIfLive(gen) {
                         ConfigStore.commitRollback(this, rollbackJson, attempt.profileName)
@@ -1213,6 +1219,12 @@ class NamuVpnService : VpnService() {
                 synchronized(nativeLock) {
                     if (!isCurrent(gen) || !running) return@synchronized
                     val cfg = attempt.config
+                    // 现有 TUN 是否真的健康：只有健康隧道才允许被迟到的切网
+                    // 请求撤销；故障恢复中的隧道必须保留重建/重试资格。
+                    val currentTunHealthy = tun != null &&
+                        activeTunnel != null &&
+                        (!NativeCore.available ||
+                            !runCatching { NativeCore.nativeStackFailed() }.getOrDefault(false))
                     // 配置里的「跟随系统 DNS」必须来自本次确定的目标底层网络；
                     // 先构建再复核网络会把旧网络的 DNS 写进新隧道。
                     // 目标网络复核见下，候选配置在 target 确定后再生成。
@@ -1221,9 +1233,11 @@ class NamuVpnService : VpnService() {
                     // B 重建请求，直接撤销，不能把 A 的正常隧道拆去连 B。
                     if (prepared == null) {
                         val livePick = pickUnderlyingNetwork()
-                        // 只有「曾经排队过别的目标网络」才是可撤销的迟到切网；
-                        // tun==null 的恢复重建没有目标，必须允许按当前网络重建。
-                        if (requestedNetwork != null && livePick != null &&
+                        // 只有「现有 TUN 确认健康 + 确实排队过别的目标网络」才是
+                        // 可撤销的迟到切网。第一次 establish 失败后 tun 已是 null，
+                        // 这时同一 Wi-Fi 的重试不能被「目标==当前」误撤销，否则
+                        // 恢复任务会自己吃掉唯一的重试预算。
+                        if (requestedNetwork != null && currentTunHealthy && livePick != null &&
                             livePick == currentNetwork && isNetworkUsable(currentNetwork)
                         ) {
                             noNetworkAbort = true
@@ -1250,7 +1264,7 @@ class NamuVpnService : VpnService() {
                     // 纯切网任务：重新选中的就是当前仍在用的网络（例如 Wi-Fi 消失后
                     // 回到蜂窝），说明没有切换必要，直接取消，别白拆一次正常隧道。
                     // MTU/路由范围变化（prepared != null）仍按需重建。
-                    if (prepared == null && requestedNetwork != null && tun != null &&
+                    if (prepared == null && requestedNetwork != null && currentTunHealthy &&
                         target == currentNetwork && isNetworkUsable(currentNetwork)
                     ) {
                         noNetworkAbort = true

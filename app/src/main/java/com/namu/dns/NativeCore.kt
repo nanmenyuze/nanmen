@@ -12,6 +12,8 @@ object NativeCore {
     const val RELOAD_OK = 1
     const val RELOAD_CA_UNAVAILABLE = -1
     const val RELOAD_INVALID_CONFIG = -2
+    /** TUN 协议栈已因致命读写错误退出：不是配置问题，必须重建隧道。 */
+    const val RELOAD_NEEDS_REBUILD = -3
     @JvmStatic external fun nativeProbeNodes(payloadJson: String): String
     /**
      * 按内核 DNS 过滤器同一套解析口径，返回这份文本真正能装进拦截表的条数。

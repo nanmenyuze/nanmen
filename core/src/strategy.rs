@@ -1029,23 +1029,23 @@ impl StrategySet {
             if let Some(latency) = health.latency_scoped(&scope, &resolved.node, transport) {
                 resolved.latency_ms = Some(latency);
             }
-            let availability = health.availability_scoped(
+            let probe_availability = health.availability_scoped(
                 &scope,
                 &resolved.node,
                 transport,
                 failure_threshold,
                 recovery_threshold,
             );
-            let availability = if availability == Availability::Unknown {
-                health.availability(
-                    &resolved.node,
-                    transport,
-                    failure_threshold,
-                    recovery_threshold,
-                )
-            } else {
-                availability
-            };
+            // 父组主动测速有结论时以父组为准，但近期真实失败可一票否决；
+            // 完全没测过时沿用真实连接/子组可用性。
+            let availability = effective_availability(
+                health,
+                &resolved.node,
+                transport,
+                failure_threshold,
+                recovery_threshold,
+                probe_availability,
+            );
             // 父组已有明确结果时以父组为准；完全没测过则沿用子组可用性。
             if availability != Availability::Unknown {
                 resolved.leaf_available = availability != Availability::Unhealthy;
@@ -1074,7 +1074,7 @@ impl StrategySet {
         // 阈值来自当前组配置；健康结果优先取「组 + 测速地址」隔离结果，
         // 该组还没跑过主动探测时回退到真实连接结果（conn scope）。
         let health_scope = self.group_health_scope(group);
-        let mut availability = health.availability_scoped(
+        let probe_availability = health.availability_scoped(
             &health_scope,
             member,
             transport,
@@ -1082,17 +1082,16 @@ impl StrategySet {
             recovery_threshold,
         );
         let mut latency_ms = health.latency_scoped(&health_scope, member, transport);
-        if availability == Availability::Unknown {
-            // 主动测速可能只留下延迟值、没有最终健康判定；这时不能因为
-            // latency_ms.is_some() 就跳过真实连接结果，否则真实失败永远不参与切换。
-            let connected =
-                health.availability(member, transport, failure_threshold, recovery_threshold);
-            if connected != Availability::Unknown {
-                availability = connected;
-            }
-            if latency_ms.is_none() {
-                latency_ms = health.latency(member, transport);
-            }
+        let availability = effective_availability(
+            health,
+            member,
+            transport,
+            failure_threshold,
+            recovery_threshold,
+            probe_availability,
+        );
+        if latency_ms.is_none() {
+            latency_ms = health.latency(member, transport);
         }
         chain.push(member.to_string());
         Ok(Resolved {
@@ -1127,23 +1126,41 @@ impl StrategySet {
                 let current_udp = state
                     .and_then(|s| s.current(Transport::Udp))
                     .or_else(|| self.selections.get(&g.name).cloned());
-                let mut snapshot = health.snapshot_scoped(&g.health_scope());
-                if snapshot.is_empty() {
-                    // 该组还没跑过主动探测：回退到真实连接结果，避免诊断页全空。
-                    snapshot = health.snapshot();
-                }
+                let probe_snapshot = health.snapshot_scoped(&g.health_scope());
+                let conn_snapshot = health.snapshot();
                 let members: Vec<serde_json::Value> = g
                     .members
                     .iter()
                     .map(|m| {
                         let node = self.node_types.contains_key(m);
-                        let health_json = if node {
-                            snapshot.get(m).map(|h| {
-                                serde_json::json!({
-                                    "tcp": transport_health_json(&h.tcp),
-                                    "udp": transport_health_json(&h.udp),
+                        let has_health = node
+                            && (probe_snapshot
+                                .get(m)
+                                .map(|h| {
+                                    transport_health_known(&h.tcp)
+                                        || transport_health_known(&h.udp)
                                 })
-                            })
+                                .unwrap_or(false)
+                                || conn_snapshot
+                                    .get(m)
+                                    .map(|h| {
+                                        transport_health_known(&h.tcp)
+                                            || transport_health_known(&h.udp)
+                                    })
+                                    .unwrap_or(false));
+                        let health_json = if has_health {
+                            let probe = probe_snapshot.get(m);
+                            let conn = conn_snapshot.get(m);
+                            Some(serde_json::json!({
+                                "tcp": transport_health_json(&diag_transport(
+                                    probe.map(|h| &h.tcp),
+                                    conn.map(|h| &h.tcp),
+                                )),
+                                "udp": transport_health_json(&diag_transport(
+                                    probe.map(|h| &h.udp),
+                                    conn.map(|h| &h.udp),
+                                )),
+                            }))
                         } else {
                             None
                         };
@@ -1328,6 +1345,32 @@ pub enum Availability {
     Unhealthy,
 }
 
+/// 真实连接失败在 5 分钟内足以压过一轮刚成功的测速：测速只证明「节点到 URL」
+/// 可用，不能否定业务流正在连续失败。更早的失败记录不再覆盖测速结论。
+const RECENT_CONN_FAILURE_MS: u64 = 5 * 60 * 1000;
+
+fn effective_availability(
+    health: &HealthRegistry,
+    node: &str,
+    transport: Transport,
+    failure_threshold: u32,
+    recovery_threshold: u32,
+    probe: Availability,
+) -> Availability {
+    let conn = health.availability(node, transport, failure_threshold, recovery_threshold);
+    if conn == Availability::Unhealthy {
+        let last = health.last_check(node, transport);
+        if last > 0 && crate::stats::now_ms().saturating_sub(last) <= RECENT_CONN_FAILURE_MS {
+            return Availability::Unhealthy;
+        }
+    }
+    if probe == Availability::Unknown {
+        conn
+    } else {
+        probe
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct NodeHealth {
     pub tcp: TransportHealth,
@@ -1499,6 +1542,21 @@ impl HealthRegistry {
         }
     }
 
+    pub fn last_check(&self, node: &str, transport: Transport) -> u64 {
+        self.last_check_scoped(CONN_SCOPE, node, transport)
+    }
+
+    pub fn last_check_scoped(&self, scope: &str, node: &str, transport: Transport) -> u64 {
+        let guard = self.inner.read().unwrap_or_else(|p| p.into_inner());
+        let Some(h) = guard.get(scope).and_then(|nodes| nodes.get(node)) else {
+            return 0;
+        };
+        match transport {
+            Transport::Tcp => h.tcp.last_check_ms,
+            Transport::Udp => h.udp.last_check_ms,
+        }
+    }
+
     pub fn latency(&self, node: &str, transport: Transport) -> Option<u64> {
         self.latency_scoped(CONN_SCOPE, node, transport)
     }
@@ -1523,6 +1581,22 @@ impl HealthRegistry {
             .get(scope)
             .cloned()
             .unwrap_or_default()
+    }
+}
+
+/// 诊断页按「节点 + 协议」分别合并：主动测速通常只有 TCP 记录，
+/// UDP 握手结果写在 conn scope；不能因为 TCP 测速快照存在就把 UDP 显示成 unknown。
+fn transport_health_known(h: &TransportHealth) -> bool {
+    h.healthy.is_some() || h.last_check_ms > 0 || h.latency_ms.is_some()
+}
+
+fn diag_transport(
+    primary: Option<&TransportHealth>,
+    fallback: Option<&TransportHealth>,
+) -> TransportHealth {
+    match primary {
+        Some(h) if transport_health_known(h) => h.clone(),
+        _ => fallback.cloned().unwrap_or_default(),
     }
 }
 
@@ -1588,14 +1662,20 @@ pub async fn run_health_loop(
             if leaves.is_empty() {
                 continue;
             }
-            // 调度身份必须包含测速 URL 与参与测速的成员：只按组名记 last_run
-            // 时，改了 URL/成员后仍会等完旧周期，新配置迟迟不测。
-            let schedule_key = format!(
-                "{}|{}|{}",
-                target.group,
-                target.test_url,
-                leaves.join("\u{1f}")
-            );
+            // 调度身份必须包含测速 URL、参与测速的成员及其连接指纹：只按组名
+            // 记 last_run 时，改 URL/成员或同名节点换端口后仍会等完旧周期。
+            let member_key = leaves
+                .iter()
+                .map(|name| {
+                    node_list
+                        .iter()
+                        .find(|n| &n.name == name)
+                        .map(|n| format!("{}#{}", name, n.connection_fingerprint()))
+                        .unwrap_or_else(|| name.clone())
+                })
+                .collect::<Vec<_>>()
+                .join("\u{1f}");
+            let schedule_key = format!("{}|{}|{}", target.group, target.test_url, member_key);
             let due = last_run
                 .get(&schedule_key)
                 .map(|t| t.elapsed() >= target.interval)
@@ -1628,6 +1708,9 @@ pub async fn run_health_loop(
                         if let Ok(mut g) = self.set.lock() {
                             g.remove(&self.group);
                         }
+                        // 本轮结束主动唤醒调度器：等待循环跳过 running 组后
+                        // 不能干睡到 30s，否则下一轮要等下一次定时才启动。
+                        crate::cron::wake_scheduler();
                     }
                 }
                 let _running_guard = RunningGuard {
@@ -1737,7 +1820,26 @@ pub async fn run_health_loop(
         let mut wait = Duration::from_secs(30);
         for t in &targets {
             let leaves = set.leaf_nodes(&t.group);
-            let key = format!("{}|{}|{}", t.group, t.test_url, leaves.join("\u{1f}"));
+            let member_key = leaves
+                .iter()
+                .map(|name| {
+                    node_list
+                        .iter()
+                        .find(|n| &n.name == name)
+                        .map(|n| format!("{}#{}", name, n.connection_fingerprint()))
+                        .unwrap_or_else(|| name.clone())
+                })
+                .collect::<Vec<_>>()
+                .join("\u{1f}");
+            let key = format!("{}|{}|{}", t.group, t.test_url, member_key);
+            // 正在跑的组不参与下次唤醒计算；它结束时会主动 wake。
+            if running
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .contains(&key)
+            {
+                continue;
+            }
             let due_in = match last_run.get(&key) {
                 Some(at) => t.interval.saturating_sub(at.elapsed()),
                 None => Duration::from_millis(0),
@@ -1867,6 +1969,35 @@ mod tests {
     }
 
     #[test]
+    fn recent_real_failure_overrides_probe_success() {
+        let mut g = group("F", "fallback", &["n1", "n2"]);
+        g.failure_threshold = 1;
+        g.recovery_threshold = 1;
+        let cfg = config(
+            vec![node("n1", "ss"), node("n2", "ss")],
+            vec![g],
+            &[("F", "n1")],
+        );
+        let set = StrategySet::from_config(&cfg);
+        let scope = set.group_health_scope("F");
+        let h = HealthRegistry::new();
+        let now = crate::stats::now_ms();
+        // 组内主动测速刚成功，但业务连接真实失败达到阈值：不能继续选 n1。
+        h.record_scoped(&scope, "n1", Transport::Tcp, true, Some(5), 1, 1, now);
+        h.record("n1", Transport::Tcp, false, None, 1, 1, now);
+        assert_eq!(
+            set.resolve_group("F", Transport::Tcp, &h).unwrap().node,
+            "n2"
+        );
+        // 真实连接恢复达到阈值后，测速结论重新生效。
+        h.record("n1", Transport::Tcp, true, Some(5), 1, 1, now);
+        assert_eq!(
+            set.resolve_group("F", Transport::Tcp, &h).unwrap().node,
+            "n1"
+        );
+    }
+
+    #[test]
     fn url_test_picks_lowest_latency_and_respects_tolerance() {
         let mut g = group("U", "url-test", &["n1", "n2"]);
         g.tolerance = 50;
@@ -1972,6 +2103,9 @@ mod tests {
         let set = StrategySet::from_config(&cfg);
         let h = HealthRegistry::new();
         health_ok(&h, "n1", 42, 1, 1);
+        // UDP 只有真实连接结果（没有主动测速快照）：诊断页不能因为 TCP
+        // 测速记录存在就把 UDP 显示成 unknown。
+        h.record("n1", Transport::Udp, true, Some(9), 1, 1, crate::stats::now_ms());
         let v = set.health_json(&h);
         let groups = v.as_array().unwrap();
         assert_eq!(groups.len(), 1);
@@ -1979,6 +2113,10 @@ mod tests {
         assert_eq!(groups[0]["type"], "load-balance");
         assert_eq!(groups[0]["lbMode"], "consistent-hash");
         assert_eq!(groups[0]["members"][0]["health"]["tcp"]["latencyMs"], 42);
+        assert_eq!(
+            groups[0]["members"][0]["health"]["udp"]["status"],
+            "healthy"
+        );
         assert_eq!(groups[0]["members"][1]["health"], serde_json::Value::Null);
     }
 

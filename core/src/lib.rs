@@ -351,6 +351,7 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeStart<'local>(
         } else {
             None
         });
+        dns.set_cache_scope_tag(cn_ip_stamp(&cfg));
         dns.set_cache_path(if cfg.dns.cache_file.trim().is_empty() {
             None
         } else {
@@ -426,6 +427,7 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeStart<'local>(
             mitm: mitm_state,
             mitm_changed: tokio::sync::watch::channel(()).0,
             mitm_route_generation: std::sync::atomic::AtomicU64::new(1),
+            udp_route_generation: std::sync::atomic::AtomicU64::new(1),
             uid_map: uid_map.clone(),
             uid_pending: Arc::new(Mutex::new(std::collections::VecDeque::new())),
             uid_waits: Arc::new(Mutex::new(std::collections::HashMap::new())),
@@ -1283,6 +1285,10 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeSelectNode<'local>(
                     .ctx
                     .mitm_route_generation
                     .fetch_add(1, Ordering::Relaxed);
+                engine
+                    .ctx
+                    .udp_route_generation
+                    .fetch_add(1, Ordering::Relaxed);
             }
             drop(selected);
             engine
@@ -1316,6 +1322,10 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeSelectNode<'local>(
             .unwrap_or_else(|p| p.into_inner())
             .group_selections
             .insert(group, node_id);
+        engine
+            .ctx
+            .udp_route_generation
+            .fetch_add(1, Ordering::Relaxed);
         invalidate_reload_dedupe();
         true
     }));
@@ -1353,6 +1363,35 @@ fn external_rule_stamp(cfg: &Config) -> u64 {
     paths.dedup();
     for p in paths {
         p.hash(&mut h);
+        match std::fs::metadata(p) {
+            Ok(m) => {
+                m.len().hash(&mut h);
+                m.modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0)
+                    .hash(&mut h);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::MetadataExt;
+                    m.dev().hash(&mut h);
+                    m.ino().hash(&mut h);
+                }
+            }
+            Err(_) => 0u8.hash(&mut h),
+        }
+    }
+    h.finish()
+}
+
+/// CNIP 库版本：只跟这一个文件的身份，用于 DNS 答案缓存作用域。
+/// 内容原地替换时 mtime/size/inode 任一变化都能识别；反查映射不参与。
+fn cn_ip_stamp(cfg: &Config) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    cfg.cn_ip_file.as_deref().unwrap_or("").hash(&mut h);
+    if let Some(p) = cfg.cn_ip_file.as_deref() {
         match std::fs::metadata(p) {
             Ok(m) => {
                 m.len().hash(&mut h);
@@ -1477,6 +1516,15 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeReloadRules<'local>(
         let Some(engine) = guard.as_ref() else {
             return 0;
         };
+        // TUN 协议栈已因致命读写错误退出：热重载不能返回成功，否则壳层会
+        // 以为规则已生效，而实际 DNS/转发全部无人处理。返回 -3 让服务重建。
+        if crate::netstack::STACK_FAILED.load(Ordering::Acquire)
+            && !engine.ctx.shutdown.load(Ordering::Relaxed)
+        {
+            logging::error("core", "热重载拒绝：TUN 协议栈已失效，需要重建");
+            set_start_error("TUN 协议栈已失效，需要重建");
+            return -3;
+        }
         if let Ok(last) = LAST_RELOAD.lock() {
             if let Some((d, at, s)) = last.as_ref() {
                 if *d == digest
@@ -1574,6 +1622,7 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeReloadRules<'local>(
             // 反查映射独立于应答缓存：新引擎直接接续旧引擎的同一张表，
             // 旧查询晚到的写入也不会落进已换下的孤立引擎。
             new_dns.adopt_reverse_from(&old_dns);
+            new_dns.set_cache_scope_tag(cn_ip_stamp(&cfg));
             new_dns.set_cache_path(if cfg.dns.cache_file.trim().is_empty() {
                 None
             } else {
@@ -1626,8 +1675,6 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeReloadRules<'local>(
         if let Ok(mut st) = engine.ctx.strategy.write() {
             *st = strategy;
         }
-        // 新增/改写的 cron 与测速组可能刚生效，广播一次唤醒两个调度循环重算时间表。
-        crate::cron::wake_scheduler();
         // 运行配置/节点/选中线路一并热更：sniff、无节点策略、节点参数修改
         // 都走热重载路径，只换 DNS/规则引擎会让这些改动静默失效。
         let mut mitm_route_changed = false;
@@ -1663,6 +1710,14 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeReloadRules<'local>(
         if let Ok(mut c) = engine.ctx.cfg.write() {
             *c = cfg;
         }
+        // 配置、节点和脚本表全部发布完才唤醒调度器：先 wake 会让 cron 在
+        // 旧空表上重新挂起，空表热加载后的第一条定时脚本要等下一轮才发现。
+        crate::cron::wake_scheduler();
+        // 规则/策略/节点选择已整体提交：现有 UDP 五元组下一包必须按新规则重判。
+        engine
+            .ctx
+            .udp_route_generation
+            .fetch_add(1, Ordering::Relaxed);
         if let Ok(mut last) = LAST_RELOAD.lock() {
             *last = Some((digest, std::time::Instant::now(), session));
         }
@@ -2077,13 +2132,13 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeVersion<'local>(
     mut env: JNIEnv<'local>,
     _class: JClass<'local>,
 ) -> jstring {
-    to_jstring(&mut env, "1.20.11".into())
+    to_jstring(&mut env, "1.20.12".into())
 }
 
 /// 给发布产物做独立校验用：即使 JNI 入口被裁剪，`llvm-strings` 仍能在
 /// libnanmen_core.so 里读到 `nanmen_core-1.18.2`，不必只信清单文件。
 #[no_mangle]
-pub static NAMU_CORE_VERSION: [u8; 19] = *b"nanmen_core-1.20.11";
+pub static NAMU_CORE_VERSION: [u8; 19] = *b"nanmen_core-1.20.12";
 
 #[cfg(test)]
 mod rule_test_transport_tests {

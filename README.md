@@ -22,6 +22,30 @@
 > ⑮ **开机延迟自连越过手动停止**（`AutoConnect.kt`）：广播到达即固定 `issuedAt` 与意图代次；停止时取消延迟任务，服务端继续按停止时刻拒绝旧请求。
 > ⑯ **无节点直连分流被拦截**（`Models.kt`、`AutoConnect.kt`）：`FINAL=DIRECT` 的零节点配置与手动启动共用 `canRunWithoutNodes()`，允许自动连接。
 > 构建验证：Rust 612、MITM 116、Android 420 全过；内核 1.20.11，JNI 36 符号 × 2 ABI；lintVital/assembleRelease/M0 通过。
+# 南门 DNS 4.7.3（内核 1.20.12，versionCode 273）
+
+> **最新版下载**：[APK](https://github.com/nanmenyuze/nanmen/releases/download/v4.7.3/NanmenDNS-4.7.3-official.apk) · [完整源码](https://github.com/nanmenyuze/nanmen/releases/download/v4.7.3/NanmenDNS-4.7.3-source.zip) · [mapping](https://github.com/nanmenyuze/nanmen/releases/download/v4.7.3/NanmenDNS-4.7.3-mapping.zip) · [Release 说明](https://github.com/nanmenyuze/nanmen/releases/tag/v4.7.3)
+> **历史版本**：[4.7.2](https://github.com/nanmenyuze/nanmen/releases/tag/v4.7.2) · [4.6.9](https://github.com/nanmenyuze/nanmen/releases/tag/v4.6.9) · [4.6.8](https://github.com/nanmenyuze/nanmen/releases/tag/v4.6.8) · [4.6.7](https://github.com/nanmenyuze/nanmen/releases/tag/v4.6.7) · [4.6.5](https://github.com/nanmenyuze/nanmen/releases/tag/v4.6.5) · [4.6.4](https://github.com/nanmenyuze/nanmen/releases/tag/v4.6.4) · [全部 Release](https://github.com/nanmenyuze/nanmen/releases)
+
+> 2026-12-05 4.7.3 正式版。TUN 生命周期、规则/测速代次、DNS 缓存、脚本与 cron 调度共 16 项：
+> ① **TUN 致命错误被当正常停机**（`netstack.rs`、`lib.rs`、`NamuVpnService.kt`）：读写致命错误直接返回，协议栈发布 `STACK_FAILED`；热重载返回 `-3`，服务标记重建而不是回滚配置。
+> ② **同 Wi-Fi 重建重试被撤销**（`NamuVpnService.kt`）：撤销守卫要求 `requestedNetwork != null && currentTunHealthy`；TUN 为空时保留重试资格，同一目标两次失败后停止并清理。
+> ③ **改规则后 UDP 流仍走旧出口**（`netstack.rs`、`lib.rs`）：新增 `udp_route_generation`，规则提交/切节点成功即递增；五元组复用与 QUIC path 都按该代次失效重判。
+> ④ **CNIP 热更新后缓存域名仍返回旧地址**（`dns.rs`、`lib.rs`）：缓存作用域并入 `cn_ip_stamp`（路径 + 大小/时间/设备/inode）；启动与热重载都在加载缓存前打标，反查映射不参与失效。
+> ⑤ **共享测速被首个调用者超时取消**（`outbound.rs`）：`ProbeSlot` 独立任务拨号，调用者只限制自己的等待；最后等待者离开才移除并 abort，任务结束自行清理。
+> ⑥ **Fake-IP 首连错过晚到 IPv6**（`dns.rs`、`outbound.rs`）：首连失败先 450ms 轮询 `real_cache`，发现未试过地址立即回退；没有才强制重查，不再忽略已写回的 AAAA。
+> ⑦ **规则源换址失败退出旧规则**（`Actions.kt`）：去掉同步前预提交 URL；`syncSelectedRuleSources` 只在下载/校验成功且 URL 未被再次改动时原子提交新地址与缓存，失败保留旧源。
+> ⑧ **空脚本覆盖旧缓存**（`Actions.kt`）：脚本刷新改用带状态码下载；304 沿用缓存，200 空正文/校验失败直接拒绝，通过后才原子替换。
+> ⑨ **测速成功掩盖真实 TCP 失败**（`strategy.rs`）：近 5 分钟达到当前组阈值的真实失败一票否决 probe Healthy；真实成功达到恢复阈值后恢复，诊断仍保留各组 probe 记录。
+> ⑩ **脚本表热加载漏首个 cron**（`lib.rs`）：`wake_scheduler()` 移到策略、节点、选中、MITM、配置全部发布之后，调度器不会在旧空表上重新挂起。
+> ⑪ **无效日期 cron 反而执行**（`cron.rs`）：`CronNext` 区分 `At` 与 `Recheck`；复查到期只重算，算出有效日期才进入触发队列，2 月 30 日不会执行。
+> ⑫ **测速运行中调度循环毫秒空转**（`strategy.rs`）：计算等待时跳过 running 的 schedule_key；`RunningGuard::drop` 主动 `wake_scheduler()`，本轮结束立即接下一轮。
+> ⑬ **同名节点改端口仍等旧周期**（`strategy.rs`）：schedule_key 纳入每个叶子的 `connection_fingerprint()`，端口/密码/传输变化即视为新任务立即测速。
+> ⑭ **规则源同步累积 .bak/.tmp**（`Actions.kt`）：`finally` 统一清理未提交 staged；成功删除本次及历史备份，失败回滚成功再删，回滚失败保留可恢复备份并报错。
+> ⑮ **未提交规则源报同步成功**（`Actions.kt`）：`GlobalRuleStore.update` 记录真正提交的 ID；成功数、页面元数据、热重载都只用这份结果，被删除/换址/拒绝的源不计成功。
+> ⑯ **UDP 诊断被 TCP 测速盖成 unknown**（`strategy.rs`）：`diag_transport` 按节点+协议分别取 probe/conn，`health_json` 的 TCP/UDP 独立合并；无任何记录仍返回 null。
+> 构建验证：Rust 613、MITM 116、Android 420 全过；内核 1.20.12，JNI 36 符号 × 2 ABI；lintVital/assembleRelease/M0 通过。
+
 > 2026-12-05 4.7.0 正式版。配置详情页统一入口、MITM 编码/gRPC 流、热重载 DNS 与脚本参数复用 13 项：
 > ① **详情页改写/脚本参数保存后不生效**（`ProfileEditor.kt`、`Actions.kt`）：配置详情页原来把 URL/头部/正文重写和脚本参数写进 `AppConfig.mitm` 副本，内核组装只读全局本地重写；现统一走 `Actions.updateLocalMitm` / `setMitmScriptArguments`，与全局入口共用同一份保存、应用与热更新链路。
 > ② **旧位置编辑一次性迁移**（`GlobalRuleStore.kt`、`ConfigStore.kt`）：启动时把方案 `mitm` 里已保存的改写、脚本与参数合并进 `localMitm` / `scriptArguments`，按字段与脚本键去重，成功后写 `profile_mitm_migrated_470` 标记；失败不写标记，下次启动重试。
