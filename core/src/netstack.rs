@@ -2652,13 +2652,14 @@ fn dispatch_udp_dns(
             let query = payload.to_vec();
             let endpoint = meta.endpoint;
             let dns = dns.clone();
+            let fit_dns = dns.clone();
             let dns_slot = dns_slot.clone();
             let tx = tx.clone();
             tokio::spawn(async move {
                 let _slot = slot;
                 let started = Instant::now();
                 if let Some(response) = resolve_with_current(dns, dns_slot, &query, started, false).await {
-                    let response = crate::dns::fit_udp_response(&query, response);
+                    let response = fit_dns.fit_udp_response(&query, response);
                     let _ = tx.send((binding, endpoint, response)).await;
                 }
             });

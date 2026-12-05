@@ -27,6 +27,8 @@ class M7BackupTest {
         scriptFiles: Map<String, String> = emptyMap(),
         ruleSetFiles: Map<String, String> = emptyMap(),
         presets: String? = null,
+        activePresetId: String? = null,
+        includeActivePreset: Boolean = false,
     ): String = JSONObject().apply {
         put("schema", schema)
         put("appVersion", "2.3.7")
@@ -38,6 +40,7 @@ class M7BackupTest {
         put("scriptFiles", JSONObject().apply { scriptFiles.forEach { (k, v) -> put(k, v) } })
         put("ruleSetFiles", JSONObject().apply { ruleSetFiles.forEach { (k, v) -> put(k, v) } })
         presets?.let { put("presets", JSONArray(it)) }
+        if (includeActivePreset) put("activePresetId", activePresetId ?: JSONObject.NULL)
     }.toString()
 
     @Test
@@ -112,6 +115,27 @@ class M7BackupTest {
         val info = M7Backup.inspect(backup(presets = "[]"))
         assertTrue(info.presetsPresent)
         assertTrue(info.presets.isEmpty())
+    }
+
+    @Test
+    fun `active preset id round trips and old backups stay compatible`() {
+        val preset = PresetStore.Preset("p2", "换机方案", 1L, emptyList())
+        val presets = JSONArray().put(preset.toJson()).toString()
+        val info = M7Backup.inspect(
+            backup(presets = presets, activePresetId = "p2", includeActivePreset = true),
+        )
+        assertTrue(info.activePresetIdPresent)
+        assertEquals("p2", info.activePresetId)
+        assertEquals("p2", info.presets.single().id)
+
+        val nullActive = M7Backup.inspect(
+            backup(presets = presets, activePresetId = null, includeActivePreset = true),
+        )
+        assertTrue(nullActive.activePresetIdPresent)
+        assertEquals(null, nullActive.activePresetId)
+
+        val old = M7Backup.inspect(backup(presets = presets))
+        assertFalse(old.activePresetIdPresent)
     }
 
     @Test

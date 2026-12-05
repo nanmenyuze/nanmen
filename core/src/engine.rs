@@ -1930,8 +1930,13 @@ impl RuleEngine {
             "uid": input.uid,
         })
         .to_string();
+        // 只接受同步 match() 的布尔返回值：
+        // - 缺函数返回 no_match 哨兵，不能被 NOT(SCRIPT) 反转成命中；
+        // - async 返回 Promise / 返回 1 等非布尔值一律不可判定；
+        // - 抛错仍走 eval Err。旧实现 `!!match(ctx)` 把 Promise 和缺函数
+        //   都变成确定值，NOT(SCRIPT) 会误拦整网。
         let program = format!(
-            "(function(){{var ctx={};{}\n;return typeof match==='function'?!!match(ctx):false;}})()",
+            "(function(){{var ctx={};{}\n;if(typeof match!=='function')return 'no_match';var r=match(ctx);return r===true?'true':(r===false?'false':'non_bool');}})()",
             ctx_json, source
         );
         RULE_JS_RT.with(|cell| {
@@ -1951,9 +1956,14 @@ impl RuleEngine {
             let Ok(context) = rquickjs::Context::full(rt) else {
                 return None;
             };
-            let result = context.with(|ctx| ctx.eval::<bool, _>(program.as_str()));
+            let result = context.with(|ctx| ctx.eval::<String, _>(program.as_str()));
             rt.set_interrupt_handler(None);
-            result.ok()
+            match result.ok().as_deref() {
+                Some("true") => Some(true),
+                Some("false") => Some(false),
+                // no_match / non_bool / 任何异常类型都不可判定。
+                _ => None,
+            }
         })
     }
 
@@ -2720,17 +2730,43 @@ fn compile_rule(
 /// 叶子规则类型解析（不含逻辑/脚本）。未知类型告警并跳过，保持旧行为。
 fn parse_leaf_kind(kind: &str, value: &str) -> Option<RuleKind> {
     Some(match kind {
-        "DOMAIN" => RuleKind::Domain,
-        "DOMAIN-SUFFIX" => RuleKind::DomainSuffix,
+        "DOMAIN" => {
+            if !crate::ruleset::valid_domain_value(kind, value) {
+                logging::warn("rule", format!("拒绝 DOMAIN 值 {}：域名格式非法", value));
+                return None;
+            }
+            RuleKind::Domain
+        }
+        "DOMAIN-SUFFIX" => {
+            if !crate::ruleset::valid_domain_value(kind, value) {
+                logging::warn("rule", format!("拒绝 DOMAIN-SUFFIX 值 {}：域名格式非法", value));
+                return None;
+            }
+            RuleKind::DomainSuffix
+        }
         "DOMAIN-KEYWORD" => RuleKind::DomainKeyword,
-        "DOMAIN-REGEX" => match Regex::new(value) {
-            Ok(re) => RuleKind::DomainRegex(re),
-            Err(_) => return None,
-        },
-        "DOMAIN-WILDCARD" => match wildcard_regex(value) {
-            Ok(re) => RuleKind::DomainWildcard(re),
-            Err(_) => return None,
-        },
+        "DOMAIN-REGEX" => {
+            // 空正则 `Regex::new("")` 会匹配所有域名；DNS 层已有空正则检查，
+            // 连接层/逻辑子规则也必须共用同一拒绝逻辑。
+            if value.trim().is_empty() {
+                logging::warn("rule", "拒绝空 DOMAIN-REGEX");
+                return None;
+            }
+            match Regex::new(value) {
+                Ok(re) => RuleKind::DomainRegex(re),
+                Err(_) => return None,
+            }
+        }
+        "DOMAIN-WILDCARD" => {
+            if !crate::ruleset::valid_domain_value(kind, value) {
+                logging::warn("rule", format!("拒绝 DOMAIN-WILDCARD 值 {}：域名格式非法", value));
+                return None;
+            }
+            match wildcard_regex(value) {
+                Ok(re) => RuleKind::DomainWildcard(re),
+                Err(_) => return None,
+            }
+        }
         "GEOIP" => {
             let code = value.trim().to_ascii_uppercase();
             // 支持两位国家码与 AS 号；CN 永远可用（无数据库时走内置 cnip）。
@@ -3039,6 +3075,33 @@ pub fn validate_referenced_rule_sets(cfg: &Config) -> Result<(), String> {
                 "规则集 {} 解析出的规则均无法被内核装载（如 PROTOCOL,QUIC 等未实现类型）",
                 path
             ));
+        }
+    }
+    // DNS 广告源也必须纳入预检：过去 build_filter 对坏 JSON/坏 UTF-8 只打
+    // warn 并装入 0 条，nativeStart/nativeReload 仍返回成功，原来被 NXDOMAIN
+    // 的域名静默恢复真实解析。这里用与 build_filter 完全相同的过滤器加载路径
+    // 数一遍；只有用户明确关闭广告过滤时跳过（按配置清除，不保留旧源）。
+    if cfg.block_enabled {
+        for path in &cfg.ads_files {
+            let bytes = std::fs::read(path)
+                .map_err(|e| format!("DNS 广告源 {} 读取失败：{}", path, e))?;
+            if bytes.is_empty() {
+                return Err(format!("DNS 广告源 {} 为空", path));
+            }
+            if std::str::from_utf8(&bytes).is_err() {
+                return Err(format!(
+                    "DNS 广告源 {} 不是有效 UTF-8（文件可能已损坏）",
+                    path
+                ));
+            }
+            let mut probe = FilterEngine::new();
+            probe.load_file_labeled(path, None);
+            if probe.rule_count() == 0 {
+                return Err(format!(
+                    "DNS 广告源 {} 解析不出可用规则（JSON 格式错误或内容已损坏）",
+                    path
+                ));
+            }
         }
     }
     Ok(())
@@ -4955,6 +5018,57 @@ mod tests {
             ConnKind::Tcp,
         );
         assert_ne!(a, Action::Block, "脚本缺失时 NOT 不能翻成命中");
+    }
+
+    #[test]
+    fn html_error_page_and_bom_counts_match_compiler() {
+        // 7：HTML 错误页的 <html>/</html> 不能算域名规则；整份 0 条时上层拒绝替换。
+        assert_eq!(super::count_route_rules("<html>\n</html>", false), 0);
+        // 6：BOM 处理必须与正式加载共用，否则预检 0 条、运行时却能命中。
+        assert_eq!(
+            super::count_route_rules("\u{feff}DOMAIN,a.example,DIRECT", false),
+            1
+        );
+        let mut f = FilterEngine::new();
+        f.load_text("<html>\n</html>\n");
+        assert!(!f.is_blocked("example.com"));
+    }
+
+    #[test]
+    fn not_async_or_non_bool_script_is_undecidable() {
+        let mut cfg = Config::default();
+        cfg.rules = vec![rc("NOT", "((SCRIPT,async_false))", "REJECT", None)];
+        let script: crate::script::ScriptRuleConf = serde_json::from_value(serde_json::json!({
+            "name": "async_false",
+            "source": "async function match(ctx) { return false; }"
+        }))
+        .expect("script conf");
+        cfg.mitm.scripts.push(script);
+        let e = RuleEngine::from_config(&cfg);
+        let a = e.decide(
+            Some("example.test"),
+            "1.2.3.4".parse().unwrap(),
+            443,
+            ConnKind::Tcp,
+        );
+        assert_ne!(a, Action::Block, "异步脚本返回 false 不能被 NOT 翻成命中");
+
+        cfg.rules = vec![rc("NOT", "((SCRIPT,number))", "REJECT", None)];
+        cfg.mitm.scripts.clear();
+        let script: crate::script::ScriptRuleConf = serde_json::from_value(serde_json::json!({
+            "name": "number",
+            "source": "function match(ctx) { return 0; }"
+        }))
+        .expect("script conf");
+        cfg.mitm.scripts.push(script);
+        let e = RuleEngine::from_config(&cfg);
+        let a = e.decide(
+            Some("example.test"),
+            "1.2.3.4".parse().unwrap(),
+            443,
+            ConnKind::Tcp,
+        );
+        assert_ne!(a, Action::Block, "非布尔返回值不能被当成确定结果");
     }
 
     #[test]

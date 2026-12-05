@@ -253,6 +253,37 @@ fn meta_for(
     m
 }
 
+/// 规则集/编译入口共用的域名格式校验。
+/// 允许下划线（`_dnslink` 等实际存在的 DNS 名），但拒绝 `/`、`<`、`>`、
+/// 空格等 HTML/错误页字符；通配符只允许出现在标签位置。
+pub(crate) fn valid_domain_value(kind: &str, value: &str) -> bool {
+    let mut v = value.trim().trim_matches('.').trim_end_matches('.');
+    if v.is_empty() || v.len() > 253 {
+        return false;
+    }
+    if kind == "DOMAIN-WILDCARD" {
+        v = v.strip_prefix("*.").unwrap_or(v);
+        if v.is_empty() {
+            return false;
+        }
+    }
+    for label in v.split('.') {
+        if label.is_empty() || label.len() > 63 {
+            return false;
+        }
+        for b in label.bytes() {
+            let wildcard = kind == "DOMAIN-WILDCARD" && b == b'*';
+            if !(b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || wildcard) {
+                return false;
+            }
+        }
+        if label.starts_with('-') || label.ends_with('-') {
+            return false;
+        }
+    }
+    true
+}
+
 struct Builder<'a> {
     action: String,
     source: Option<String>,
@@ -296,6 +327,15 @@ impl<'a> Builder<'a> {
         extended_match: bool,
     ) {
         if !LIST_TYPES.contains(&kind) || value.is_empty() {
+            self.skipped += 1;
+            return;
+        }
+        // 裸域名分支（HTML 错误页 `<html>`/`</html>`、订阅 404 页面）会
+        // 被当成 DOMAIN 规则混进来。这里与内核编译入口共用域名格式校验，
+        // 不合法直接跳过；整份文件只剩这类行时，外层可用条数为 0 拒绝替换。
+        if matches!(kind, "DOMAIN" | "DOMAIN-SUFFIX" | "DOMAIN-WILDCARD")
+            && !valid_domain_value(kind, value)
+        {
             self.skipped += 1;
             return;
         }
@@ -352,6 +392,10 @@ fn parse_domain_list(content: &str, b: &mut Builder) {
 
 /// 把一份规则文本按内核同一口径展开（不落盘、不带来源），供 JNI 预检条数。
 pub fn parse_text_rules(content: &str, domain_set: bool) -> Vec<RuleConf> {
+    // 预检、计数和正式加载共用同一份 BOM 处理：旧实现 load() 会剥 BOM，
+    // 但 count_route_rules/parse_text_rules 不剥，带 BOM 的合法规则会被
+    // 预检算成 0 条并拒绝。
+    let content = content.strip_prefix('\u{feff}').unwrap_or(content);
     let mut b = Builder::new("PROXY", None, None, 0);
     if content.trim_start().starts_with('{') {
         if parse_singbox(content, &mut b).is_none() {

@@ -1763,6 +1763,9 @@ async fn copy_response(
         && !response_scripts_need_body
         && plan.response_rules_allow_streaming()
         && !is_head
+        // 206 正文与 Content-Range 绑定，gRPC 逐帧改写也会改变字节数；
+        // 这类响应只能原样透传，头脚本仍可单独执行。
+        && !partial_content
         && !super::h1_bodyless(parts.status.as_u16());
     if grpc_streamable {
         let mut headers = parts.headers.clone();
@@ -1798,6 +1801,9 @@ async fn copy_response(
         if is_head || super::h1_bodyless(status.as_u16()) {
             headers.remove("content-length");
             headers.remove("content-encoding");
+            for name in ["content-digest", "digest", "content-md5"] {
+                headers.remove(name);
+            }
             responder.send(response_head(status, &headers)?, true)?;
             // 已经按最终状态码结束本流；上游可能还在长流上传，不能在这里
             // 等它自然结束（双向流会互等）。后台限时排空，释放流控即可。
@@ -2189,8 +2195,8 @@ async fn copy_response(
                 body_changed = true;
             }
             let mut status_same = true;
-            if batch.message.status >= 100 && batch.message.status <= 599 {
-                if let Ok(st) = http::StatusCode::from_u16(batch.message.status) {
+            if let Some(code) = super::script_final_status(batch.message.status) {
+                if let Ok(st) = http::StatusCode::from_u16(code) {
                     if st != status_out {
                         status_out = st;
                         changed = true;
@@ -2291,13 +2297,13 @@ async fn copy_response(
         for name in ["content-length", "transfer-encoding", "content-encoding"] {
             headers.remove(name);
         }
-        if body_changed {
-            headers.remove("etag");
-            headers.remove("last-modified");
-            headers.remove("content-digest");
-            headers.remove("digest");
-            headers.remove("content-md5");
+        // 即使脚本只改状态、没改正文，无正文响应也不能再带旧正文摘要。
+        // ETag/Last-Modified 必须保留：304 需要它们做缓存校验。
+        for name in ["content-digest", "digest", "content-md5"] {
+            headers.remove(name);
         }
+        // trailers 属于原正文，204/304 已结束流，不能再发送。
+        trailers = None;
         (new_body, None)
     } else {
         let (body, recoded) = encode_rewritten_response(
@@ -2519,7 +2525,10 @@ fn response_head(status: http::StatusCode, headers: &HeaderMap) -> Result<Respon
         if bodyless
             && (name.as_str().eq_ignore_ascii_case("content-length")
                 || name.as_str().eq_ignore_ascii_case("transfer-encoding")
-                || name.as_str().eq_ignore_ascii_case("content-encoding"))
+                || name.as_str().eq_ignore_ascii_case("content-encoding")
+                || name.as_str().eq_ignore_ascii_case("content-digest")
+                || name.as_str().eq_ignore_ascii_case("digest")
+                || name.as_str().eq_ignore_ascii_case("content-md5"))
         {
             continue;
         }
@@ -2981,13 +2990,9 @@ async fn send_script_h2(
     msg: &ScriptMessage,
     is_head: bool,
 ) -> Result<(), String> {
-    let status = if (200..=599).contains(&msg.status) {
-        msg.status
-    } else {
-        200
-    };
+    let status = super::script_final_status(msg.status).unwrap_or(200);
     let body = script_local_body(msg, status, is_head);
-    let mut builder = Response::builder().status(status).version(Version::HTTP_2);
+    let mut headers = HeaderMap::new();
     for (name, value) in &msg.headers {
         let Ok(n) = HeaderName::from_bytes(name.as_bytes()) else {
             continue;
@@ -2998,11 +3003,24 @@ async fn send_script_h2(
         let Ok(v) = HeaderValue::from_str(value) else {
             continue;
         };
-        builder = builder.header(n, v);
+        headers.append(n, v);
     }
-    builder = builder.header("cache-control", "no-store");
-    if !matches!(status, 204 | 205 | 304) {
-        builder = builder.header("content-length", body.len().to_string());
+    headers.insert("cache-control", HeaderValue::from_static("no-store"));
+    let bodyless = is_head || matches!(status, 204 | 205 | 304);
+    if bodyless {
+        // 本地 204/304 也不允许脚本夹带旧正文摘要。
+        for name in ["content-length", "content-digest", "digest", "content-md5"] {
+            headers.remove(name);
+        }
+    } else {
+        headers.insert(
+            "content-length",
+            HeaderValue::from_str(&body.len().to_string()).map_err(|e| e.to_string())?,
+        );
+    }
+    let mut builder = Response::builder().status(status).version(Version::HTTP_2);
+    for (name, value) in headers.iter() {
+        builder = builder.header(name, value);
     }
     let response = builder
         .body(())

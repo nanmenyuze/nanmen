@@ -25,6 +25,9 @@ object ConfigFileStore {
 
     private fun file(context: Context, name: String): File = File(dir(context), name)
 
+    /** 备份事务用：拿到与 writeRaw 完全相同的目标文件。 */
+    fun fileFor(context: Context, name: String): File = file(context, sanitize(name))
+
     fun activeName(context: Context): String = App.container.settings.activeConfigName()
 
     fun setActive(context: Context, name: String) {

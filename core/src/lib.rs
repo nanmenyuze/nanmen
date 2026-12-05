@@ -346,6 +346,7 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeStart<'local>(
             cfg.dns.query_log,
         );
         dns.set_prefer_ipv6(cfg.prefer_ipv6);
+        dns.set_udp_payload_limit(cfg.mtu);
         dns.set_fake_path(if cfg.fake_ip && cfg.mode != "dns_only" {
             cfg.fake_ip_file.clone()
         } else {
@@ -1614,14 +1615,16 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeReloadRules<'local>(
                 cfg.dns.query_log,
             );
             new_dns.set_prefer_ipv6(cfg.prefer_ipv6);
+            new_dns.set_udp_payload_limit(cfg.mtu);
+            // 先接续旧引擎的反查表，再恢复 Fake-IP 持久分配：
+            // 反过来 set_fake_path 写入的持久映射会被 adopt_reverse_from
+            // 整表替换掉，热重载后客户端缓存的旧地址仍然查不到域名。
+            new_dns.adopt_reverse_from(&old_dns);
             new_dns.set_fake_path(if cfg.fake_ip && cfg.mode != "dns_only" {
                 cfg.fake_ip_file.clone()
             } else {
                 None
             });
-            // 反查映射独立于应答缓存：新引擎直接接续旧引擎的同一张表，
-            // 旧查询晚到的写入也不会落进已换下的孤立引擎。
-            new_dns.adopt_reverse_from(&old_dns);
             new_dns.set_cache_scope_tag(cn_ip_stamp(&cfg));
             new_dns.set_cache_path(if cfg.dns.cache_file.trim().is_empty() {
                 None
@@ -1632,6 +1635,8 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeReloadRules<'local>(
             new_dns.set_loaded_rule_stamp(external_rule_stamp(&cfg));
             Arc::new(new_dns)
         };
+        // 复用旧 DNS 实例时 MTU 也可能改过，统一按本次配置刷新上限。
+        new_dns.set_udp_payload_limit(cfg.mtu);
         // 与 netstack 的新连接决策读锁配对：新连接要么看到旧快照，要么看到新快照。
         // 已有连接不参与该锁，热更新不会中断它们。
         let _decision_guard = engine
@@ -2132,13 +2137,13 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeVersion<'local>(
     mut env: JNIEnv<'local>,
     _class: JClass<'local>,
 ) -> jstring {
-    to_jstring(&mut env, "1.20.12".into())
+    to_jstring(&mut env, "1.20.13".into())
 }
 
 /// 给发布产物做独立校验用：即使 JNI 入口被裁剪，`llvm-strings` 仍能在
 /// libnanmen_core.so 里读到 `nanmen_core-1.18.2`，不必只信清单文件。
 #[no_mangle]
-pub static NAMU_CORE_VERSION: [u8; 19] = *b"nanmen_core-1.20.12";
+pub static NAMU_CORE_VERSION: [u8; 19] = *b"nanmen_core-1.20.13";
 
 #[cfg(test)]
 mod rule_test_transport_tests {

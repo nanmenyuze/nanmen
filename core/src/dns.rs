@@ -12,7 +12,7 @@ use once_cell::sync::Lazy;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -378,6 +378,11 @@ impl ReverseMap {
         let now = Instant::now();
         e.domains.iter().filter(|d| d.expires > now).collect()
     }
+    /// Fake-IP 淘汰时同步删除反查：地址已经可能被重新分配给别的域名，
+    /// 旧映射留着会把新连接套到旧域名的规则上。
+    pub fn remove_ip(&mut self, ip: IpAddr) {
+        self.map.remove(&ip);
+    }
     pub fn lookup(&self, ip: IpAddr) -> Option<String> {
         // 多域名共享时返回最近仍有效的一条，供非破坏性归因使用。
         self.valid_domains(ip).last().map(|d| d.domain.clone())
@@ -413,17 +418,22 @@ impl FakeIpPool {
         }
     }
 
-    fn allocate(&mut self, domain: &str, qtype: RecordType) -> IpAddr {
+    /// 返回 `(分配的地址, 被淘汰的旧地址)`。淘汰必须让调用方同步删掉
+    /// IP→域名反查，否则池里已经换给新域名，连接层却仍按旧域名选路。
+    fn allocate(&mut self, domain: &str, qtype: RecordType) -> (IpAddr, Option<IpAddr>) {
         let v4 = qtype == RecordType::A;
         let key = format!("{}|{}", if v4 { "4" } else { "6" }, domain);
         if let Some(ip) = self.by_domain.get(&key) {
-            return *ip;
+            return (*ip, None);
         }
         // 池满后按分配顺序淘汰最老一条，保留其余映射（整表清空会误路由）。
+        let mut evicted = None;
         while self.by_domain.len() >= 65536 {
             match self.order.pop_front() {
                 Some(old) => {
-                    self.by_domain.remove(&old);
+                    if let Some(ip) = self.by_domain.remove(&old) {
+                        evicted = Some(ip);
+                    }
                 }
                 None => break,
             }
@@ -449,7 +459,19 @@ impl FakeIpPool {
             ip
         };
         self.by_domain.insert(key, ip);
-        ip
+        (ip, evicted)
+    }
+
+    /// 已落盘的 Fake-IP 映射。重启恢复时反查表要和池一起恢复，否则客户端
+    /// 缓存里的 198.18.x.x 在首次 UDP 连接时找不到域名，会一直无响应。
+    fn entries(&self) -> Vec<(IpAddr, String)> {
+        self.by_domain
+            .iter()
+            .filter_map(|(key, ip)| {
+                let (_, domain) = key.split_once('|')?;
+                Some((*ip, domain.to_string()))
+            })
+            .collect()
     }
 
     /// mihomo/sing-box cache_file 同款：Fake-IP 映射落盘，重启后连接层仍能反查域名。
@@ -756,6 +778,10 @@ pub struct DnsEngine {
     real_cache: Mutex<HashMap<String, (Vec<IpAddr>, Instant)>>,
     /// `[Host]` 配置态；热重载换整颗 DNS 引擎，配置改动不会沿用旧结论。
     hosts: std::sync::RwLock<Arc<HostMap>>,
+    /// UDP DNS 单包上限：取 min(客户端 EDNS 声明, TUN MTU-IP/UDP 头)。
+    /// 只按客户端 4096 发 1797 字节时，TUN MTU 1500 会把包直接丢掉，
+    /// 客户端永远收不到截断标志，也不会改走 TCP。
+    udp_payload_limit: AtomicUsize,
 }
 
 struct DotConn {
@@ -890,6 +916,7 @@ impl DnsEngine {
             dot_sem: tokio::sync::Semaphore::new(4),
             real_cache: Mutex::new(HashMap::new()),
             hosts: std::sync::RwLock::new(Arc::new(hosts)),
+            udp_payload_limit: AtomicUsize::new(4096),
         };
         if let Ok(mut rev) = engine.reverse.lock() {
             rev.set_active_generation(engine.generation);
@@ -1022,10 +1049,34 @@ impl DnsEngine {
         }
     }
 
+    /// TUN MTU 换算成 UDP DNS 载荷上限（IPv4 20 + UDP 8）。
+    /// 调用方在启动/热重载时按当前 cfg.mtu 设置。
+    pub fn set_udp_payload_limit(&self, mtu: usize) {
+        self.udp_payload_limit
+            .store(mtu.saturating_sub(28).clamp(512, 4096), Ordering::Relaxed);
+    }
+
+    /// 按客户端声明与 TUN MTU 双约束裁剪 UDP 应答。
+    pub fn fit_udp_response(&self, req: &[u8], resp: Vec<u8>) -> Vec<u8> {
+        let limit = self.udp_payload_limit.load(Ordering::Relaxed);
+        fit_udp_response_limited(req, resp, limit)
+    }
+
     pub fn set_fake_path(&mut self, path: Option<String>) {
+        let mut restored = Vec::new();
         if let Some(p) = &path {
             if let Ok(mut pool) = self.fake_pool.lock() {
                 pool.load(p);
+                restored = pool.entries();
+            }
+        }
+        // 池子和反查表必须一起恢复：只恢复池会出现「地址能重新分配，
+        // 但客户端拿旧地址直接发 UDP 时连接层查不到域名」。
+        if let Ok(mut rev) = self.reverse.lock() {
+            if rev.write_allowed(self.generation) {
+                for (ip, domain) in restored {
+                    rev.insert(ip, &domain, 3600);
+                }
             }
         }
         self.fake_path = path;
@@ -2053,7 +2104,8 @@ impl DnsEngine {
             .as_ref()
             .map(|e| e.max_payload() as usize)
             .unwrap_or(512)
-            .max(512);
+            .max(512)
+            .min(self.udp_payload_limit.load(Ordering::Relaxed));
         if !tcp && bytes.len() > limit {
             // UDP 口径：超限截断置 TC，客户端走 TCP 重试（DNS TCP 路径已有）。
             while bytes.len() > limit && out.answers().len() > 1 {
@@ -2704,6 +2756,46 @@ impl DnsEngine {
             }
         }
 
+        // 别名不能成为绕过过滤的另一条路径：本地 IP 分支和走上游分支
+        // 必须在同一个位置做完整条别名链的检查，不能只在最后查上游时做。
+        // 原查询名明确放行时整条链豁免；否则链上任一名字命中拦截都拒绝。
+        let filter = self.filter_snapshot();
+        if !filter.is_explicit_allow(qname) {
+            let mut blocked: Option<crate::hits::RuleIdentity> = None;
+            for (_, target) in &chain {
+                let hit = filter.match_detail(target);
+                if hit.is_block() && (self.block_enabled || hit.route) {
+                    blocked = Some(hit.meta);
+                    break;
+                }
+            }
+            if blocked.is_none() {
+                let hit = filter.match_detail(&current);
+                if hit.is_block() && (self.block_enabled || hit.route) {
+                    blocked = Some(hit.meta);
+                }
+            }
+            if let Some(meta) = blocked {
+                self.stats.dns_blocked.fetch_add(1, Ordering::Relaxed);
+                self.stats.hits.record_blocked();
+                self.stats.hits.record_hit(&meta, qname, "block");
+                logging::info(
+                    "dns",
+                    format!("Host 别名拦截 {} -> {}（别名链命中规则）", qname, current),
+                );
+                if self.query_log {
+                    dns_log::add(
+                        qname,
+                        "A/AAAA",
+                        "拦截",
+                        &format!("Host·别名 · {}", block_source_label(&meta)),
+                        0,
+                    );
+                }
+                return self.blocked_response(req, qtype);
+            }
+        }
+
         if let Some(ips) = target_ips {
             let mut resp = Message::new();
             resp.set_id(req.id())
@@ -2771,45 +2863,8 @@ impl DnsEngine {
         let Ok(msg) = Message::from_vec(&upstream) else {
             return self.servfail_response(req);
         };
-        // 别名不能成为绕过过滤的另一条路径：原查询名没有明确放行时，
-        // 整条别名链上的每一个名字都要过规则，最后再查上游 CNAME 目标。
-        let filter = self.filter_snapshot();
+        // 上游应答里的 CNAME 目标仍要查（别名链本身已在进入本地/上游分支前查过）。
         if !filter.is_explicit_allow(qname) {
-            let mut blocked: Option<crate::hits::RuleIdentity> = None;
-            for (_, target) in &chain {
-                let hit = filter.match_detail(target);
-                if hit.is_block() && (self.block_enabled || hit.route) {
-                    blocked = Some(hit.meta);
-                    break;
-                }
-            }
-            if blocked.is_none() {
-                let hit = filter.match_detail(&current);
-                if hit.is_block() && (self.block_enabled || hit.route) {
-                    blocked = Some(hit.meta);
-                }
-            }
-            if let Some(meta) = blocked {
-                self.stats.dns_blocked.fetch_add(1, Ordering::Relaxed);
-                self.stats.hits.record_blocked();
-                self.stats
-                    .hits
-                    .record_hit(&meta, qname, "block");
-                logging::info(
-                    "dns",
-                    format!("Host 别名拦截 {} -> {}（别名链命中规则）", qname, current),
-                );
-                if self.query_log {
-                    dns_log::add(
-                        qname,
-                        "A/AAAA",
-                        "拦截",
-                        &format!("Host·别名 · {}", block_source_label(&meta)),
-                        0,
-                    );
-                }
-                return self.blocked_response(req, qtype);
-            }
             if let Some((target, meta)) = blocked_cname_target(&upstream, &filter, qtype, qname) {
                 self.stats.dns_cname_blocked.fetch_add(1, Ordering::Relaxed);
                 self.stats.dns_blocked.fetch_add(1, Ordering::Relaxed);
@@ -2860,12 +2915,15 @@ impl DnsEngine {
     }
 
     fn fake_response(&self, req: &Message, qtype: RecordType, qname: &str) -> Vec<u8> {
-        let ip = match self.fake_pool.lock() {
+        let (ip, evicted) = match self.fake_pool.lock() {
             Ok(mut pool) => pool.allocate(qname, qtype),
             Err(p) => p.into_inner().allocate(qname, qtype),
         };
         if let Ok(mut rev) = self.reverse.lock() {
             if rev.write_allowed(self.generation) {
+                if let Some(old) = evicted {
+                    rev.remove_ip(old);
+                }
                 rev.insert(ip, qname, 3600);
             }
         }
@@ -3012,6 +3070,13 @@ fn validate_response(bytes: &[u8], req: &Message) -> Option<Vec<u8>> {
 /// 按客户端声明的 UDP 载荷裁剪应答：超长时置 TC 位并只留问题段，
 /// 让客户端按标准改走 TCP（我们已内置 TCP DNS 服务端），避免被 stub 直接丢弃。
 pub fn fit_udp_response(req: &[u8], resp: Vec<u8>) -> Vec<u8> {
+    fit_udp_response_limited(req, resp, 4096)
+}
+
+/// `path_limit` 是 TUN MTU 允许的 UDP 载荷上限；最终取客户端 EDNS 声明
+/// 与该值的较小者。客户端声明 4096 但路径只有 1500 时，超过 1472 的应答
+/// 必须置 TC，让客户端走 DNS TCP，而不是被 TUN 静默丢弃。
+pub fn fit_udp_response_limited(req: &[u8], resp: Vec<u8>, path_limit: usize) -> Vec<u8> {
     let Ok(req_msg) = Message::from_vec(req) else {
         return resp;
     };
@@ -3020,7 +3085,8 @@ pub fn fit_udp_response(req: &[u8], resp: Vec<u8>) -> Vec<u8> {
         .as_ref()
         .map(|e| e.max_payload() as usize)
         .unwrap_or(512)
-        .clamp(512, 4096);
+        .clamp(512, 4096)
+        .min(path_limit.clamp(512, 4096));
     if resp.len() <= max {
         return resp;
     }
@@ -4056,6 +4122,32 @@ mod tests {
         assert!(msg.truncated());
         assert!(msg.answers().is_empty());
         assert_eq!(msg.id(), 3);
+    }
+
+    #[test]
+    fn client_edns_4096_is_still_capped_by_tun_path() {
+        let mut req = query(9, "big.example.com");
+        let mut edns = Edns::new();
+        edns.set_max_payload(4096);
+        req.set_edns(edns);
+        let mut resp = response_of(&req);
+        for i in 0..120u8 {
+            resp.add_answer(Record::from_rdata(
+                Name::from_str("big.example.com").unwrap(),
+                300,
+                RData::A(A(Ipv4Addr::new(1, 2, 3, i))),
+            ));
+        }
+        let bytes = resp.to_vec().unwrap();
+        assert!(bytes.len() > 1472);
+        // 客户端声明 4096，但 TUN MTU 1500 只允许 1472 的 UDP 载荷：
+        // 仍须置 TC，让客户端改走 TCP，而不是把超限包直接丢进 TUN。
+        let out = fit_udp_response_limited(&req.to_vec().unwrap(), bytes, 1472);
+        assert!(out.len() <= 1472);
+        let msg = Message::from_vec(&out).unwrap();
+        assert!(msg.truncated());
+        assert!(msg.answers().is_empty());
+        assert_eq!(msg.id(), 9);
     }
 
     #[test]

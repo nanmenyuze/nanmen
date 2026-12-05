@@ -1047,6 +1047,9 @@ object ConfigStore {
         return dir.takeIf { it.isDirectory }
     }
 
+    /** 备份事务用：模块聚合版本指针。 */
+    fun modulePointerFile(context: Context): File = File(context.filesDir, MODULE_VERSION_POINTER)
+
     fun moduleBlockFile(context: Context): File = moduleBlockFile(context, moduleVersionDir(context))
 
     private fun moduleBlockFile(context: Context, version: File?): File =
@@ -1151,6 +1154,9 @@ object ConfigStore {
      * 模块被关闭/删除时，旧聚合文件会被清空，不会继续生效。
      */
     fun rebuildModules(context: Context, cfg: AppConfig): Boolean = synchronized(moduleBuildLock) {
+        // 失败时把根目录的模块正文/脚本/规则集缓存恢复到上一版，
+        // 否则会留下「旧模块正文配新依赖」，下一次聚合才暴露。
+        val previousVersion = moduleVersionDir(context)
         val versionDir = createModuleVersionDir(context) ?: return false
         if (!snapshotModuleAssets(context, versionDir)) {
             versionDir.deleteRecursively()
@@ -1401,18 +1407,38 @@ object ConfigStore {
             }.toString()
         // 三份聚合写进本次版本目录；正文/依赖早在版本目录里，最后只切换指针。
         if (!writeModuleAggregates(context, versionDir, blockText, rulesText, mitmText)) {
+            restoreRootAssets(context, previousVersion)
             versionDir.deleteRecursively()
             return false
         }
         if (!publishModuleVersion(context, versionDir)) {
+            restoreRootAssets(context, previousVersion)
             versionDir.deleteRecursively()
             return false
         }
         cleanupModuleVersions(context, versionDir)
         true
         } catch (_: Throwable) {
+            restoreRootAssets(context, previousVersion)
             versionDir.deleteRecursively()
             false
+        }
+    }
+
+    /**
+     * 聚合失败时把根目录资产回退到上一版：模块正文、脚本缓存、规则集依赖
+     * 必须与旧聚合指针指向的版本一起回滚，不能只回滚其中一部分。
+     */
+    private fun restoreRootAssets(context: Context, previous: File?) {
+        if (previous == null || !previous.isDirectory) return
+        runCatching {
+            copyFiles(File(previous, "modules"), File(context.filesDir, "modules"))
+            copyFiles(File(previous, "scripts"), File(context.filesDir, "scripts"))
+            previous.listFiles()?.forEach { f ->
+                if (f.isFile && f.name.matches(Regex("ruleset_[0-9a-f]{16}\\.txt"))) {
+                    f.copyTo(File(context.filesDir, f.name), overwrite = true)
+                }
+            }
         }
     }
 

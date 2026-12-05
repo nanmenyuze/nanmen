@@ -1684,6 +1684,23 @@ object Actions {
         }
     }
 
+    /** 同步专用：先写暂存，等主线程确认模块仍存在且 URL 未变后再提交。 */
+    private fun stageModuleFile(id: String, text: String): File {
+        val file = ConfigStore.moduleFile(App.context, id)
+        val staged = File(file.parentFile, file.name + ".pending")
+        staged.parentFile?.mkdirs()
+        staged.writeText(text)
+        check(staged.isFile && staged.readText() == text) { "模块暂存写入校验失败" }
+        return staged
+    }
+
+    private fun commitStagedModule(staged: File, id: String): Boolean {
+        val target = ConfigStore.moduleFile(App.context, id)
+        val expected = staged.length()
+        if (!ConfigStore.commitTempPublic(staged, target)) return false
+        return target.isFile && target.length() == expected
+    }
+
     /** 从 URL 导入一个小火箭式模块；同一个 URL 再次导入会更新原模块。 */
     suspend fun importModule(url: String, displayName: String = ""): ModuleResult = withContext(Dispatchers.IO) {
         val target = url.trim()
@@ -1844,6 +1861,13 @@ object Actions {
 
     data class ModuleSyncResult(val updated: Int, val errors: List<String>)
 
+    private data class StagedModule(
+        val url: String,
+        val etag: String,
+        val lastModified: String,
+        val file: File,
+    )
+
     private val moduleSyncLock = Mutex()
 
     private fun pluginName(url: String): String =
@@ -1931,6 +1955,9 @@ object Actions {
         var updated = 0
         val errors = mutableListOf<String>()
         val results = mutableMapOf<String, ModuleSource>()
+        // 下载结果先写 <module>.pending，主线程核对模块 ID/URL 仍有效后才原子提交。
+        // 取消/删除/换址只清理暂存，不会把旧请求的正文写回磁盘。
+        val stagedModules = mutableMapOf<String, StagedModule>()
         // 正文或依赖实际变化的模块；304 且依赖没变时不应重建/热重载。
         val contentChanged = mutableSetOf<String>()
         // 200 正文已替换的模块：聚合失败时连同模块文件一起回滚，避免状态是旧的、
@@ -1948,7 +1975,11 @@ object Actions {
                     // 与远程路径同口径：模块正文不变，脚本仍按各自 script-path 刷新，
                     // 否则本地模块里「只改了脚本」永远拉不到新版正文。
                     val parsed = hydrateScripts(ModuleParser.parse(text), refresh = true)
-                    errors.addAll(parsed.scriptIssues)
+                    // 脚本地址失效时不能拿「其他规则还有效」当整包可用：
+                    // 保留上一版聚合，避免原改写规则被新模块悄悄顶掉。
+                    if (parsed.scriptIssues.isNotEmpty()) {
+                        throw RuntimeException(parsed.scriptIssues.joinToString("；"))
+                    }
                     if (!hasUsableRules(parsed)) throw RuntimeException("没有可用的 DNS/分流或 MITM/重写规则")
                     val sets = fetchRuleSets(parsed, src.name)
                     errors.addAll(sets.errors)
@@ -2007,7 +2038,9 @@ object Actions {
                     val before = dependencyFingerprint(parsedBase)
                     val parsed = hydrateScripts(parsedBase, refresh = true)
                     val sets = fetchRuleSets(parsed, src.name)
-                    val changed = dependencyFingerprint(parsed) != before
+                    // 依赖确实变了才重建；脚本刷新失败时不能把「缺口」当成
+                    // 新版本发布，否则会拿旧正文配不完整脚本重建聚合。
+                    val changed = parsed.scriptIssues.isEmpty() && dependencyFingerprint(parsed) != before
                     errors.addAll(sets.errors)
                     errors.addAll(parsed.scriptIssues)
                     if (changed) {
@@ -2016,8 +2049,8 @@ object Actions {
                     }
                     results[src.id] = src.copy(
                         lastAttemptAt = now,
-                        error = sets.errors.firstOrNull().orEmpty(),
-                        stale = sets.errors.isNotEmpty(),
+                        error = (sets.errors + parsed.scriptIssues).firstOrNull().orEmpty(),
+                        stale = sets.errors.isNotEmpty() || parsed.scriptIssues.isNotEmpty(),
                         notModified = true,
                         cacheBytes = file.length(),
                         etag = fetched.headers["etag"] ?: src.etag,
@@ -2031,6 +2064,10 @@ object Actions {
                 ModuleFetchPolicy.sizeError(text.toByteArray().size.toLong())?.let { throw RuntimeException(it) }
                 ModuleFetchPolicy.controlCharError(text)?.let { throw RuntimeException(it) }
                 val parsed = hydrateScripts(ModuleParser.parse(text), refresh = true)
+                if (parsed.scriptIssues.isNotEmpty()) {
+                    // 新脚本地址下载/校验失败：整包保留上一版，不发布半套模块。
+                    throw RuntimeException(parsed.scriptIssues.joinToString("；"))
+                }
                 if (!hasUsableRules(parsed)) throw RuntimeException("没有可用的 DNS/分流或 MITM/重写规则")
                 if (file.exists()) {
                     val bak = File(file.parentFile, file.name + ".bak")
@@ -2039,7 +2076,12 @@ object Actions {
                 } else {
                     replacedFiles[src.id] = null
                 }
-                saveModuleFile(src.id, text)
+                stagedModules[src.id] = StagedModule(
+                    src.url,
+                    src.etag,
+                    src.lastModified,
+                    stageModuleFile(src.id, text),
+                )
                 contentChanged.add(src.id)
                 val sets = fetchRuleSets(parsed, src.name)
                 errors.addAll(sets.errors)
@@ -2059,7 +2101,7 @@ object Actions {
                     error = sets.errors.firstOrNull().orEmpty(),
                     stale = sets.errors.isNotEmpty(),
                     notModified = false,
-                    cacheBytes = file.length(),
+                    cacheBytes = text.toByteArray().size.toLong(),
                     etag = fetched.headers["etag"] ?: "",
                     lastModified = fetched.headers["last-modified"] ?: "",
                 )
@@ -2078,32 +2120,79 @@ object Actions {
                 )
             }
         }
-        withContext(Dispatchers.Main) {
-            // 只合并同步字段，不在写回时复活用户刚关闭的模块。
-            if (contentChanged.isNotEmpty()) {
-                val rulesBefore = GlobalRuleStore.state
-                GlobalRuleStore.update(App.context) { st ->
-                    st.copy(modules = mergeModuleSyncResults(st.modules, results))
-                }
-                if (!rebuildModulesOrRestore(rulesBefore, null, "模块规则写入失败，本次同步未生效")) {
-                replacedFiles.forEach { (id, bak) ->
-                    val target = ConfigStore.moduleFile(App.context, id)
-                    runCatching {
-                        if (bak != null && bak.exists()) bak.copyTo(target, overwrite = true)
-                        else target.delete()
+        var effectiveChanged = emptySet<String>()
+        try {
+            withContext(Dispatchers.Main) {
+                // 提交前以主线程当前状态为准：下载期间删除模块或改 URL 的，
+                // 旧请求只能清掉自己的暂存文件。
+                val currentModules = GlobalRuleStore.state.modules
+                val failedCommit = mutableSetOf<String>()
+                val committed = mutableSetOf<String>()
+                val pendingIds = stagedModules.keys.toSet()
+                stagedModules.forEach { (id, staged) ->
+                    val current = currentModules.firstOrNull { it.id == id }
+                    if (current == null ||
+                        current.url != staged.url ||
+                        current.etag != staged.etag ||
+                        current.lastModified != staged.lastModified
+                    ) {
+                        staged.file.delete()
+                    } else if (!commitStagedModule(staged.file, id)) {
+                        failedCommit.add(id)
+                        errors.add("${current.name.ifBlank { id }}: 模块正文提交失败，本次未生效")
+                    } else {
+                        // 304 等没有新正文的依赖变更保留在 contentChanged；
+                        // 重新下载的模块提交成功后才算本次实际变更。
+                        committed.add(id)
                     }
                 }
-                    errors.add("模块规则写入失败，本次同步未生效")
-                    updated = 0
+                stagedModules.clear()
+                // 有暂存正文的模块必须提交成功；没有暂存的 304 依赖变更直接算。
+                val changed = contentChanged
+                    .filter { it !in pendingIds || it in committed }
+                    .toSet() - failedCommit
+                effectiveChanged = changed
+                failedCommit.forEach { id ->
+                    results[id]?.let {
+                        results[id] = it.copy(error = "模块正文提交失败", stale = true)
+                    }
+                    updated = (updated - 1).coerceAtLeast(0)
                 }
-            } else {
-                // 内容没变也要合并同步元数据（etag/时间），但不重建聚合。
-                GlobalRuleStore.update(App.context) { st ->
-                    st.copy(modules = mergeModuleSyncResults(st.modules, results))
+                // 只合并同步字段，不在写回时复活用户刚关闭的模块。
+                if (changed.isNotEmpty()) {
+                    val rulesBefore = GlobalRuleStore.state
+                    GlobalRuleStore.update(App.context) { st ->
+                        st.copy(modules = mergeModuleSyncResults(st.modules, results))
+                    }
+                    if (!rebuildModulesOrRestore(rulesBefore, null, "模块规则写入失败，本次同步未生效")) {
+                        replacedFiles.forEach { (id, bak) ->
+                            val target = ConfigStore.moduleFile(App.context, id)
+                            runCatching {
+                                if (bak != null && bak.exists()) bak.copyTo(target, overwrite = true)
+                                else target.delete()
+                                bak?.delete()
+                            }
+                        }
+                        errors.add("模块规则写入失败，本次同步未生效")
+                        updated = 0
+                        effectiveChanged = emptySet()
+                    } else {
+                        // 聚合成功后才删旧副本；失败时它还要用于回滚。
+                        replacedFiles.values.filterNotNull().forEach { runCatching { it.delete() } }
+                    }
+                } else {
+                    // 内容没变也要合并同步元数据（etag/时间），但不重建聚合。
+                    GlobalRuleStore.update(App.context) { st ->
+                        st.copy(modules = mergeModuleSyncResults(st.modules, results))
+                    }
                 }
             }
+        } finally {
+            // 取消/异常：未提交的暂存文件全部清理，正式模块文件不动。
+            stagedModules.values.forEach { runCatching { it.file.delete() } }
+            stagedModules.clear()
         }
-        if (contentChanged.isNotEmpty() && runtime.current().connected) {
+        if (effectiveChanged.isNotEmpty() && runtime.current().connected) {
             withContext(Dispatchers.Main) { ApplyCoordinator.requestApply(App.context, "配置变更") }
         }
         return ModuleSyncResult(updated, errors)

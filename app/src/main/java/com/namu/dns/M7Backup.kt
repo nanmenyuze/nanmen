@@ -41,6 +41,9 @@ object M7Backup {
         val presets: List<PresetStore.Preset> = emptyList(),
         /** 新备份即使 presets 为空数组也明确带字段；旧备份缺字段才保留本机方案。 */
         val presetsPresent: Boolean = false,
+        /** 备份时的活动方案 ID；旧备份没有该字段。 */
+        val activePresetId: String? = null,
+        val activePresetIdPresent: Boolean = false,
         /**
          * 全局规则状态（模块/规则集源/本地规则/本地拦截/本地重写/额外 MITM/作用域/脚本参数）。
          * 旧备份没有该段时为 null，恢复走兼容路径只合并 modules，避免清空本机资产。
@@ -86,6 +89,7 @@ object M7Backup {
             // 换机恢复后从规则页导入的规则集与手写规则全部消失。
             put("ruleState", GlobalRuleStore.state.toJson())
             put("presets", JSONArray().apply { PresetStore.state.forEach { put(it.toJson()) } })
+            put("activePresetId", PresetStore.activeId ?: JSONObject.NULL)
         }.toString(2)
         // 导出与恢复共用同一个上限：不能生成一份自己恢复不了的备份。
         require(raw.toByteArray(Charsets.UTF_8).size <= MAX_BYTES) {
@@ -207,6 +211,12 @@ object M7Backup {
                     .filterNotNull()
             } ?: emptyList(),
             presetsPresent = root.has("presets"),
+            activePresetId = if (root.isNull("activePresetId")) {
+                null
+            } else {
+                root.optString("activePresetId", "").takeIf { it.isNotBlank() }
+            },
+            activePresetIdPresent = root.has("activePresetId"),
         )
     }
 
@@ -258,8 +268,19 @@ object M7Backup {
         // 资产已经切换到位。从这里到最后一步（模块重建）都算同一次事务：
         // 旧资产备份必须等全部状态（.conf / 节点库 / 全局规则 / 方案 / 模块重建）
         // 都写入成功才能删。
-        val journal = readJournal(tx)
-        val entries = journal?.entries.orEmpty()
+        val assetEntries = readJournal(tx)?.entries.orEmpty()
+        val entries = try {
+            // 把随后要写的持久状态也纳入同一份 journal：进程在 .conf/节点库/
+            // 全局规则/方案/模块指针写了一半时退出，启动恢复能按同一清单回滚，
+            // 不会留下「新配置配旧资源」。
+            (assetEntries + captureStateBackups(context, tx, active)).also {
+                writeJournal(tx, PHASE_ASSETS, it)
+            }
+        } catch (t: Throwable) {
+            val safe = rollbackAssets(context, tx, assetEntries)
+            if (safe) tx.deleteRecursively()
+            throw t
+        }
         val backupDir = File(tx, BACKUP_SUBDIR)
         val hadConf = ConfigFileStore.exists(context, active)
         val oldConf = if (hadConf) ConfigFileStore.exportText(context, active) else null
@@ -291,32 +312,49 @@ object M7Backup {
             // 新备份明确带 presets（哪怕 []）就整体替换；旧备份缺字段才保留本机方案。
             if (info.presetsPresent) {
                 check(PresetStore.update(context) { info.presets }) { "方案写入失败" }
-                val stillValid = PresetStore.activeId?.takeIf { id -> info.presets.any { it.id == id } }
+                // 活动标记以备份为准：换机后目标机原 activeId 通常指向不存在的方案。
+                // 旧备份没有该字段时才回退到目标机当前值；显式空值表示备份时无活动方案。
+                val sourceActive = if (info.activePresetIdPresent) {
+                    info.activePresetId
+                } else {
+                    PresetStore.activeId
+                }
+                val stillValid = sourceActive?.takeIf { id -> info.presets.any { it.id == id } }
                 check(PresetStore.setActive(context, stillValid)) { "活动方案状态写入失败" }
             }
             check(ConfigStore.rebuildModules(context, restored)) { "模块聚合写入失败" }
         } catch (t: Throwable) {
             // 回滚顺序：资产 → .conf → 持久状态。每一步都看结果，不做「失败也照删」。
-            val assetsOk = rollbackAssets(context, tx, entries)
+            val assetFailures = mutableListOf<String>()
+            val assetsOk = rollbackAssets(context, tx, entries, assetFailures)
             val confOk = rollbackConf(context, active, hadConf, oldConf)
             val stateFailures = mutableListOf<String>()
+            // GlobalRuleStore.update / PresetStore.update 返回 Boolean；普通写盘
+            // 失败不会抛异常，旧代码只包 runCatching 会把它当成回滚成功。
+            if (!runCatching { GlobalRuleStore.update(context) { oldRuleState } }.getOrDefault(false)) {
+                stateFailures += "全局规则"
+            }
+            if (!runCatching { PresetStore.update(context) { oldPresets } }.getOrDefault(false)) {
+                stateFailures += "方案"
+            }
+            if (!runCatching { PresetStore.setActive(context, oldActivePresetId) }.getOrDefault(false)) {
+                stateFailures += "活动方案"
+            }
+            // 配置状态接口没有返回值：内存写回后由节点库/文件落盘校验兜底。
             runCatching {
                 App.container.settings.set(oldSettings)
                 App.container.settings.setActiveConfigName(oldActive)
             }.onFailure { stateFailures += "配置状态" }
-            runCatching { GlobalRuleStore.update(context) { oldRuleState } }
-                .onFailure { stateFailures += "全局规则" }
-            runCatching { PresetStore.update(context) { oldPresets } }
-                .onFailure { stateFailures += "方案" }
-            if (!runCatching { PresetStore.setActive(context, oldActivePresetId) }.getOrDefault(false)) {
-                stateFailures += "活动方案"
-            }
             val clean = assetsOk && confOk && stateFailures.isEmpty()
             // 回滚不干净时绝不能删备份：那里是唯一的旧资产副本。
             if (clean) tx.deleteRecursively() else writeJournal(tx, PHASE_ROLLBACK_FAILED, entries)
             val note = buildString {
                 append("恢复失败，已回滚：${t.message ?: "未知错误"}")
-                if (!assetsOk) append("；部分模块/脚本/规则集回滚失败，旧文件保留在 ${backupDir.absolutePath}")
+                if (!assetsOk) {
+                    append("；部分持久文件回滚失败")
+                    if (assetFailures.isNotEmpty()) append("（${assetFailures.joinToString("、")}）")
+                    append("，旧文件保留在 ${backupDir.absolutePath}")
+                }
                 if (!confOk) append("；旧配置回写失败，旧文件保留在 ${backupDir.absolutePath}")
                 if (stateFailures.isNotEmpty()) append("；${stateFailures.joinToString("、")}回滚失败")
             }
@@ -417,10 +455,44 @@ object M7Backup {
     }
 
     /**
+     * 把恢复过程中随后会写的持久文件复制进事务备份，并返回 journal 条目。
+     * 只复制不移动：这一阶段目标文件还没有被修改，崩溃时按备份还原即可。
+     */
+    private fun captureStateBackups(context: Context, tx: File, active: String): List<TxEntry> {
+        val root = context.filesDir
+        val backup = File(tx, BACKUP_SUBDIR)
+        val rels = listOf(
+            ConfigFileStore.fileFor(context, active),
+            File(root, "nodes/nodes.json"),
+            File(root, "nodes/selection.json"),
+            GlobalRuleStore.file(context),
+            PresetStore.file(context),
+            File(root, "preset-active.txt"),
+            ConfigStore.modulePointerFile(context),
+        ).map { it.relativeTo(root).path }.distinct()
+        return rels.map { rel ->
+            require(!rel.contains("..")) { "非法恢复路径 $rel" }
+            val src = File(root, rel)
+            val existed = src.isFile
+            if (existed) {
+                val dst = File(backup, rel)
+                dst.parentFile?.mkdirs()
+                check(src.copyTo(dst, overwrite = true).isFile) { "备份持久文件 $rel 失败" }
+            }
+            TxEntry(rel, existed, if (existed) sha256(src) else "")
+        }
+    }
+
+    /**
      * 资产回滚：按事务 journal 的 rels 把每个目标还原。
      * backup 里有旧文件的换回去；原本不存在就删掉；已经还原过的用旧哈希确认。
      */
-    private fun rollbackAssets(context: Context, tx: File, entries: List<TxEntry>): Boolean {
+    private fun rollbackAssets(
+        context: Context,
+        tx: File,
+        entries: List<TxEntry>,
+        failures: MutableList<String>? = null,
+    ): Boolean {
         val root = context.filesDir
         val backup = File(tx, BACKUP_SUBDIR)
         var ok = true
@@ -439,7 +511,10 @@ object M7Backup {
                     !dst.exists() || dst.delete()
                 }
             }.getOrDefault(false)
-            if (!step) ok = false
+            if (!step) {
+                ok = false
+                failures?.add(entry.rel)
+            }
         }
         return ok
     }

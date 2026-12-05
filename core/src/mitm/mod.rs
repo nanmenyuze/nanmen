@@ -70,6 +70,19 @@ pub(crate) fn h1_bodyless(status: u16) -> bool {
     matches!(status, 204 | 205 | 304)
 }
 
+/// 脚本覆盖的最终响应状态只接受 200..=599。1xx 是中间响应，不能当作
+/// 最终响应带正文发送（H1 会发出带正文的 103，H2 直接 PROTOCOL_ERROR）。
+pub(crate) fn script_final_status(status: u16) -> Option<u16> {
+    (200..=599).contains(&status).then_some(status)
+}
+
+/// 无正文响应不能继续携带描述旧正文的摘要/校验头。
+pub(crate) fn strip_body_digest_headers(headers: &mut Headers) {
+    for name in ["content-digest", "digest", "content-md5"] {
+        http1::remove_header(headers, name);
+    }
+}
+
 pub fn is_streaming_content_type(ctype: &str) -> bool {
     let ctype = ctype.trim().to_ascii_lowercase();
     ctype.contains("text/event-stream")
@@ -716,8 +729,8 @@ impl MitmState {
         }
         *headers = merge_script_headers(headers, &batch.message.headers);
         // 1xx 不进最终响应（h1/h2 组帧都不接受），其余合法码交给调用方应用。
-        if (200..=599).contains(&batch.message.status) {
-            HeaderScriptOutcome::Status(batch.message.status)
+        if let Some(status) = script_final_status(batch.message.status) {
+            HeaderScriptOutcome::Status(status)
         } else {
             HeaderScriptOutcome::Unchanged
         }
@@ -1227,7 +1240,9 @@ async fn send_script_response<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let status = if msg.status == 0 { 200 } else { msg.status };
+    // 本地响应同样只能给最终状态；脚本返回 103 等 1xx 时按 200 处理，
+    // 不能把中间响应当成最终响应发给客户端。
+    let status = script_final_status(if msg.status == 0 { 200 } else { msg.status }).unwrap_or(200);
     let reason = match status {
         200 => "OK",
         201 => "Created",
@@ -1258,6 +1273,9 @@ where
     // HEAD 只发头；204/304 按 RFC 不得带正文与长度头。旧实现无条件写入
     // Content-Length 并发送 body，HEAD/204 都会把 hello 发出去。
     let bodyless = is_head || h1_bodyless(status);
+    if h1_bodyless(status) {
+        strip_body_digest_headers(&mut headers);
+    }
     if !bodyless {
         headers.push(("Content-Length".into(), msg.body_len().to_string()));
     } else if status != 204 && status != 304 {
@@ -2988,6 +3006,7 @@ where
             // 源站剩余字节不读、上游连接不复用（不 mark_reusable），
             // 避免旧正文串进同一上游连接的下一条响应。
             let mut h = resp_headers.clone();
+            strip_body_digest_headers(&mut h);
             http1::set_header(
                 &mut h,
                 "Connection",
@@ -3104,6 +3123,7 @@ where
             if h1_bodyless(head.status) {
                 // 状态被改成 204/205/304：raw_body 与剩余分块全部丢弃。
                 let mut h = resp_headers.clone();
+                strip_body_digest_headers(&mut h);
                 http1::set_header(&mut h, "Connection", "close");
                 cio.stream
                     .write_all(&http1::serialize_response(
@@ -3174,14 +3194,28 @@ where
                     ctx.stats.mitm_body_bypassed.fetch_add(1, Ordering::Relaxed);
                     let mut h = resp_headers.clone();
                     http1::set_header(&mut h, "Connection", "close");
-                    cio.stream
-                        .write_all(&http1::serialize_response(
-                            head.status,
-                            &head.reason,
-                            &h,
-                            &raw_body,
-                        ))
-                        .await?;
+                    if h1_bodyless(head.status) {
+                        // 头脚本把状态改成 204/304 时，即使 chunked 解码失败
+                        // 也只能发空正文，旧原始分块和摘要头一律丢弃。
+                        strip_body_digest_headers(&mut h);
+                        cio.stream
+                            .write_all(&http1::serialize_response(
+                                head.status,
+                                &head.reason,
+                                &h,
+                                &[],
+                            ))
+                            .await?;
+                    } else {
+                        cio.stream
+                            .write_all(&http1::serialize_response(
+                                head.status,
+                                &head.reason,
+                                &h,
+                                &raw_body,
+                            ))
+                            .await?;
+                    }
                     cio.stream.flush().await?;
                     return Ok(false);
                 }
@@ -3243,6 +3277,7 @@ where
                     );
                     if h1_bodyless(head.status) {
                         // 脚本把状态改成 204/205/304：按 RFC 不发正文，连接不复用。
+                        strip_body_digest_headers(&mut h);
                         http1::set_header(&mut h, "Connection", "close");
                         cio.stream
                             .write_all(&http1::serialize_response(
@@ -3344,8 +3379,8 @@ where
                                 || batch.message.status != status_out
                                 || merged != headers_out;
                             body_out = body_bytes;
-                            if batch.message.status >= 100 && batch.message.status <= 599 {
-                                status_out = batch.message.status;
+                            if let Some(status) = script_final_status(batch.message.status) {
+                                status_out = status;
                             }
                             headers_out = merged;
                         }
@@ -3441,6 +3476,9 @@ where
                         for k in ["content-length", "transfer-encoding", "content-encoding"] {
                             http1::remove_header(&mut h, k);
                         }
+                        // 即使脚本只改了状态、没改正文，204/304 也不再发送
+                        // 源站 Content-Digest/Digest，否则客户端会校验失败。
+                        strip_body_digest_headers(&mut h);
                     } else if !body_out.is_empty() {
                         // 改写后必须按客户端实际接受的编码重压（gzip 或 deflate），
                         // 不能退回到它明确拒绝的明文。多行 Accept-Encoding 合并后判定。
@@ -4283,5 +4321,33 @@ mod tests {
                 .map(String::as_str),
             Some("A")
         );
+    }
+}
+
+#[cfg(test)]
+mod script_status_tests {
+    use super::{script_final_status, strip_body_digest_headers};
+
+    #[test]
+    fn informational_status_is_not_a_final_response() {
+        assert_eq!(script_final_status(103), None);
+        assert_eq!(script_final_status(100), None);
+        assert_eq!(script_final_status(199), None);
+        assert_eq!(script_final_status(200), Some(200));
+        assert_eq!(script_final_status(204), Some(204));
+        assert_eq!(script_final_status(599), Some(599));
+        assert_eq!(script_final_status(600), None);
+    }
+
+    #[test]
+    fn bodyless_response_drops_old_digest_headers() {
+        let mut h = vec![
+            ("Content-Digest".to_string(), "sha-256=:AAAA:".to_string()),
+            ("digest".to_string(), "sha-256=:BBBB:".to_string()),
+            ("Content-MD5".to_string(), "CCCC".to_string()),
+            ("X-Keep".to_string(), "1".to_string()),
+        ];
+        strip_body_digest_headers(&mut h);
+        assert_eq!(h, vec![("X-Keep".to_string(), "1".to_string())]);
     }
 }
