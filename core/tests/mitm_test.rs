@@ -340,6 +340,9 @@ async fn spawn_h2_cancel_watch_origin() -> (
                                 let Ok(mut send) = respond.send_response(response, false) else {
                                     return;
                                 };
+                                // 先让响应头到达 MITM，确保下游取消发生在正文预读阶段，
+                                // 而不是又落回“等响应头”分支。
+                                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
                                 if send
                                     .send_data(bytes::Bytes::from_static(b"first"), false)
                                     .is_err()
