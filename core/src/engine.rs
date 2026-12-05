@@ -33,6 +33,14 @@ fn kind_has_uid(kind: &RuleKind) -> bool {
     }
 }
 
+fn kind_has_port(kind: &RuleKind) -> bool {
+    match kind {
+        RuleKind::Port(_) | RuleKind::SourcePort(_) => true,
+        RuleKind::Logic(_, terms) => terms.iter().any(|t| kind_has_port(&t.kind)),
+        _ => false,
+    }
+}
+
 /// GEOIP 可能藏在 AND/OR/NOT 子项里；只看顶层会漏加载库，组合规则永远不命中。
 fn kind_has_geoip(kind: &RuleKind, asn: bool) -> bool {
     match kind {
@@ -135,10 +143,59 @@ enum DnsMatcher {
     Logic(std::sync::Arc<RuleKind>),
 }
 
+/// DNS 匹配器是否命中（不可判定规则只存域名必要条件）。
+fn dns_matcher_matches(matcher: &DnsMatcher, domain: &str) -> bool {
+    match matcher {
+        DnsMatcher::Exact(d) => domain == d,
+        DnsMatcher::Suffix(d) => {
+            !d.is_empty()
+                && (domain == d
+                    || (domain.len() > d.len()
+                        && domain.ends_with(d.as_str())
+                        && domain.as_bytes()[domain.len() - d.len() - 1] == b'.'))
+        }
+        DnsMatcher::Keyword(k) => !k.is_empty() && domain.contains(k.as_str()),
+        DnsMatcher::Regex(re) => re.is_match(domain),
+        DnsMatcher::Logic(tree) => dns_kind_matches(tree, domain),
+    }
+}
+
+/// 从 DNS 无法完整判定的规则里提取「命中它必须先满足」的域名条件。
+/// 只对 AND 提取：AND 的任一域名子项都是必要条件；OR/NOT 可能被
+/// 非域名条件满足，不能用来限制匹配范围。
+fn required_domain_matcher(kind: &RuleKind) -> Option<DnsMatcher> {
+    match kind {
+        RuleKind::Logic(LogicOp::And, terms) => terms.iter().find_map(|t| {
+            if dns_logic_supported(&t.kind) {
+                required_domain_matcher(&t.kind).or_else(|| match &t.kind {
+                    RuleKind::Domain => Some(DnsMatcher::Exact(normalize_domain(&t.value))),
+                    RuleKind::DomainSuffix => Some(DnsMatcher::Suffix(normalize_domain(
+                        t.value.trim_start_matches('.'),
+                    ))),
+                    RuleKind::DomainKeyword => {
+                        let kw = t.value.trim().to_ascii_lowercase();
+                        (!kw.is_empty()).then_some(DnsMatcher::Keyword(kw))
+                    }
+                    RuleKind::DomainRegex(re) | RuleKind::DomainWildcard(re) => {
+                        Some(DnsMatcher::Regex(std::sync::Arc::new(re.clone())))
+                    }
+                    RuleKind::Logic(..) => required_domain_matcher(&t.kind),
+                    _ => None,
+                })
+            } else {
+                required_domain_matcher(&t.kind)
+            }
+        }),
+        _ => None,
+    }
+}
+
 /// 一条按顺序求值的分流规则（DNS 侧）。
 #[derive(Clone)]
 struct DnsOrderRule {
     matcher: DnsMatcher,
+    /// 配置中的求值序号；DNS 无法判定的前置规则用它判断“是否可能先命中”。
+    seq: usize,
     block: bool,
     /// 只有 DIRECT 才豁免广告/CNAME 过滤；PROXY/策略组只结束分流匹配。
     direct: bool,
@@ -235,6 +292,11 @@ pub struct FilterEngine {
     /// 按配置顺序求值。顺序优先于集合优先级：精确 DIRECT 在前时不能被后面的
     /// 后缀 REJECT 盖掉；关键词在前的 REJECT 也不能被后面的后缀 DIRECT 盖掉。
     route_rules: Vec<DnsOrderRule>,
+    /// DNS 无法判定的前置分流规则（端口/UID/IP/进程/脚本等）。
+    /// matcher 为域名必要条件；None 表示可能匹配任意域名。
+    route_unknown: Vec<(usize, Option<DnsMatcher>)>,
+    /// 分流规则的配置序号：可判定与不可判定规则共用，保持相对先后。
+    route_seq: usize,
     /// 顺序表索引：查询时取「最小序号」的命中，保证顺序语义又不线性扫十万条。
     route_exact: std::collections::HashMap<String, usize>,
     route_suffix: std::collections::HashMap<String, usize>,
@@ -883,6 +945,8 @@ impl FilterEngine {
             None => crate::hits::RuleIdentity::config_fallback("route", kind, self.lines as i64),
         };
         let idx = self.route_rules.len();
+        let seq = self.route_seq;
+        self.route_seq += 1;
         match &matcher {
             DnsMatcher::Exact(d) => {
                 self.route_exact.entry(d.clone()).or_insert(idx);
@@ -903,12 +967,46 @@ impl FilterEngine {
         }
         self.route_rules.push(DnsOrderRule {
             matcher,
+            seq,
             block,
             direct,
             meta: meta_id,
         });
         self.lines += 1;
         true
+    }
+
+    /// 登记一条 DNS 无法判定的分流规则，占住配置顺序。
+    /// 端口/UID/IP/进程/脚本规则本身没有域名条件时 matcher=None（可能命中任意域名）。
+    fn add_route_unknown(&mut self, kind: &str, value: &str) {
+        let k = kind.trim().to_ascii_uppercase();
+        let matcher = if k == "AND" || k == "OR" || k == "NOT" {
+            parse_logic_terms(value, 0)
+                .ok()
+                .and_then(|terms| {
+                    let tree = match k.as_str() {
+                        "AND" => RuleKind::Logic(LogicOp::And, terms),
+                        "OR" => RuleKind::Logic(LogicOp::Or, terms),
+                        _ => RuleKind::Logic(LogicOp::Not, terms),
+                    };
+                    required_domain_matcher(&tree)
+                })
+        } else {
+            None
+        };
+        let seq = self.route_seq;
+        self.route_seq += 1;
+        self.route_unknown.push((seq, matcher));
+    }
+
+    /// 在某个可判定规则之前，是否存在可能命中当前域名的不可判定规则。
+    fn route_uncertain_before(&self, seq: usize, domain: &str) -> bool {
+        self.route_unknown.iter().any(|(s, m)| {
+            *s < seq
+                && m.as_ref()
+                    .map(|m| dns_matcher_matches(m, domain))
+                    .unwrap_or(true)
+        })
     }
 
     /// 返回顺序最靠前的分流命中（序号，规则）。
@@ -1023,6 +1121,7 @@ impl FilterEngine {
         // DIRECT 只结束「分流规则匹配」，不结束广告匹配——否则配置里一条
         // 后缀 DIRECT 会把同订阅内的普通规则与 $important 广告全部放行。
         let mut route_direct: Option<FilterMatch> = None;
+        let mut route_uncertain = false;
         if let Some((_, r)) = self.first_route_hit(&domain) {
             let hit = FilterMatch {
                 decision: if r.block {
@@ -1033,17 +1132,22 @@ impl FilterEngine {
                 meta: r.meta.clone(),
                 route: true,
             };
-            if r.block {
+            // 前面有端口/UID/IP 等 DNS 判不了的分流规则：它可能先命中并改变
+            // 结果，DNS 不能拿后面的域名规则直接下结论，交给连接层按真实
+            // 端口/UID 复判；广告过滤仍在本函数后面独立叠加。
+            if self.route_uncertain_before(r.seq, &domain) {
+                route_uncertain = true;
+            } else if r.block {
                 return hit;
-            }
-            // 本地手写精确 DIRECT 是用户明确的白名单指令，连接层
-            // connection_filter_overlay 已据此跳过 DNS 过滤；DNS 层必须复用同一豁免，
-            // 否则「测试规则显示 DIRECT、实际仍 NXDOMAIN」。普通分流 DIRECT 仍只结束
-            // 分流匹配，后面的广告/important 规则继续参与。
-            if r.direct && hit.meta.source_id.as_ref() == "__local_rules__" {
+            } else if r.direct && hit.meta.source_id.as_ref() == "__local_rules__" {
+                // 本地手写精确 DIRECT 是用户明确的白名单指令，连接层
+                // connection_filter_overlay 已据此跳过 DNS 过滤；DNS 层必须复用同一豁免，
+                // 否则「测试规则显示 DIRECT、实际仍 NXDOMAIN」。普通分流 DIRECT 仍只结束
+                // 分流匹配，后面的广告/important 规则继续参与。
                 return hit;
+            } else {
+                route_direct = Some(hit);
             }
-            route_direct = Some(hit);
         }
         if let Some((key, exact)) = self.important.lookup(&domain) {
             let meta = self
@@ -1168,7 +1272,10 @@ impl FilterEngine {
                 route: false,
             };
         }
-        // 广告源没有命中：分流表的 DIRECT 生效（归因仍是那条分流规则）。
+        // 广告源没有命中：分流结论只有在没有不可判定前置规则时才可交付。
+        if route_uncertain {
+            return none;
+        }
         if let Some(hit) = route_direct {
             return hit;
         }
@@ -1449,6 +1556,8 @@ pub struct RuleEngine {
     pub loaded_by_source: HashMap<String, usize>,
     /// 配置里是否存在 UID 规则。用于「没 root 时提醒规则不生效」的统计与界面提示。
     has_uid: bool,
+    /// 配置里是否存在端口规则；测试规则输入不带端口时要在结果里明确提示。
+    has_port: bool,
     /// SCRIPT 规则引用的脚本正文（name → source），来自 mitm.scripts。
     rule_scripts: HashMap<String, String>,
 }
@@ -1605,6 +1714,7 @@ impl RuleEngine {
 
         let rule_count = rules.len() + cn_domains.len();
         let has_uid = rules.iter().any(|r| kind_has_uid(&r.kind));
+        let has_port = rules.iter().any(|r| kind_has_port(&r.kind));
         let rule_scripts = cfg
             .mitm
             .scripts
@@ -1726,6 +1836,7 @@ impl RuleEngine {
             rule_count,
             loaded_by_source,
             has_uid,
+            has_port,
             rule_scripts,
         }
     }
@@ -1970,6 +2081,10 @@ impl RuleEngine {
     /// 配置是否引用了 UID 规则（决定是否需要 UID 表、以及无 root 时是否提示）。
     pub fn has_uid_rules(&self) -> bool {
         self.has_uid
+    }
+
+    pub fn has_port_rules(&self) -> bool {
+        self.has_port
     }
 
     pub fn decide(&self, domain: Option<&str>, ip: IpAddr, port: u16, kind: ConnKind) -> Action {
@@ -3107,6 +3222,31 @@ pub fn validate_referenced_rule_sets(cfg: &Config) -> Result<(), String> {
     Ok(())
 }
 
+fn route_kind_dns_opaque(kind: &str) -> bool {
+    matches!(
+        kind,
+        "PORT"
+            | "DST-PORT"
+            | "DEST-PORT"
+            | "SRC-PORT"
+            | "UID"
+            | "IP-CIDR"
+            | "IP-CIDR6"
+            | "GEOIP"
+            | "ASN"
+            | "PROCESS-NAME"
+            | "PROCESS-PATH"
+            | "PROCESS-NAME-WILDCARD"
+            | "SCRIPT"
+            | "AND"
+            | "OR"
+            | "NOT"
+            | "FINAL"
+            | "RULE-SET"
+            | "DOMAIN-SET"
+    )
+}
+
 pub fn build_filter(cfg: &Config) -> FilterEngine {
     let mut filter = FilterEngine::new();
     filter.set_line_meta(cfg.rule_meta.clone());
@@ -3167,6 +3307,10 @@ pub fn build_filter(cfg: &Config) -> FilterEngine {
         if kind_upper != "DOMAIN" && kind_upper != "DOMAIN-SUFFIX" {
             if filter.add_route_order(&rc.kind, &rc.value, is_block, is_direct, rc.meta.as_ref()) {
                 route_blocked += 1;
+            } else if route_kind_dns_opaque(&kind_upper) {
+                // 端口/UID/IP/进程/脚本或含这些条件的逻辑树：DNS 无法判定，
+                // 但必须占住配置顺序，挡住后面仅凭域名得出的 REJECT/DIRECT 结论。
+                filter.add_route_unknown(&rc.kind, &rc.value);
             }
             continue;
         }
@@ -4237,6 +4381,53 @@ mod tests {
             "精确 DIRECT 在前时不能被后缀 REJECT 盖掉"
         );
         assert!(f.is_blocked("other.example.com"), "同后缀其他域名仍拦截");
+    }
+
+    #[test]
+    fn port_condition_before_domain_reject_defers_dns_but_keeps_ads() {
+        let mut cfg = Config::default();
+        let rc = |kind: &str, value: &str, action: &str| crate::config::RuleConf {
+            kind: kind.into(),
+            value: value.into(),
+            action: action.into(),
+            source: None,
+            meta: None,
+            no_resolve: false,
+        };
+        cfg.rules = vec![
+            // 443 端口直连在前：DNS 没有端口，不能假装它不命中。
+            rc("AND", "((DOMAIN,target.test),(PORT,443))", "DIRECT"),
+            rc("DOMAIN", "target.test", "REJECT"),
+        ];
+        let f = build_filter(&cfg);
+        assert!(
+            !f.is_blocked("target.test"),
+            "端口前置规则可能改变结果，DNS 必须把分流结论留给连接层"
+        );
+
+        // 连接层拿到真实端口后仍按顺序判定：443 直连、80 命中后面的 REJECT。
+        let engine = RuleEngine::from_config(&cfg);
+        let input = |port| MatchInput {
+            domain: Some("target.test"),
+            ip: "203.0.113.9".parse().unwrap(),
+            port,
+            source_port: None,
+            kind: ConnKind::Tcp,
+            uid: None,
+        };
+        let direct = engine.decide_connection(&cfg.mode, &input(443), false, None);
+        assert!(matches!(direct.0, Action::Direct));
+        assert!(matches!(
+            connection_filter_overlay(direct, Some("target.test"), &f).0,
+            Action::Direct
+        ));
+        let blocked = engine.decide_connection(&cfg.mode, &input(80), false, None);
+        assert!(matches!(blocked.0, Action::Block));
+
+        // 广告过滤是独立叠加层：分流结论没定，域名仍可被广告源拦截。
+        let mut with_ad = f;
+        with_ad.load_text("||target.test^\n");
+        assert!(with_ad.is_blocked("target.test"));
     }
 
     #[test]

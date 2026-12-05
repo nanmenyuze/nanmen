@@ -509,8 +509,18 @@ object ConfigStore {
                             ?.let { com.namu.dns.core.config.parseHijackDns(it.optString("hijack-dns")) }
                         ?: true,
                 )
-                // 缓存落盘（sing-box cache_file 同款）：重启后热域直接命中
+                // 缓存落盘（sing-box cache_file 同款）：重启后热域直接命中。
+                // 跟随系统 DNS 时把实际承接网络纳入作用域：不同网络可能下发
+                // 完全相同的 192.168.1.1，却给出不同答案。
                 put("cache_file", File(context.filesDir, "namu_cache.json").absolutePath)
+                put(
+                    "cache_network",
+                    if (SystemDns.isFollow(cfg.dnsUpstream) || SystemDns.isFollow(cfg.dnsFallback)) {
+                        sysDns.networkKey
+                    } else {
+                        ""
+                    },
+                )
             },
         )
         // 回滚/冷启动重放时要按新网络重新解析「跟随系统」的 DNS。内核配置里
@@ -521,10 +531,7 @@ object ConfigStore {
             root.put("_raw_allow_dns_fallback", cfg.allowDnsFallback)
             // 保存生成这份候选配置时实际读到的系统 DNS 签名；提交时不能再读一次
             // 系统 DNS 来当“已应用”，否则提交瞬间系统切到 B 会把内核实际使用的 A 记成 B。
-            root.put(
-                "_dns_signature",
-                listOf(sysDns.primary, sysDns.secondary).joinToString(",") { it.orEmpty() },
-            )
+            root.put("_dns_signature", SystemDns.signature(sysDns))
         }
         root.put("nodes", JSONArray().apply {
             if (!nodelessMode) cfg.nodes.forEach { put(it.toJson(includeSource = false)) }
@@ -1081,12 +1088,10 @@ object ConfigStore {
                 root.optJSONObject("dns")?.apply {
                     put("upstream", upstream)
                     put("fallback", if (allowFallback) fallback else "")
+                    put("cache_network", sys.networkKey)
                 }
                 // 同一份返回值里更新签名，内核实际用的地址与提交记录必须同源。
-                root.put(
-                    "_dns_signature",
-                    listOf(sys.primary, sys.secondary).joinToString(",") { it.orEmpty() },
-                )
+                root.put("_dns_signature", SystemDns.signature(sys))
             }
             val unresolved = refreshUidRules(root) { pkg -> AppUidResolver.uidOf(context, pkg) }
             if (unresolved > 0) {

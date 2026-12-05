@@ -1159,8 +1159,9 @@ class NamuVpnService : VpnService() {
                 // 重新组装，只有实际 DNS 地址变化才重载；不能只看 primary 且
                 // 不能按回调网络过滤，否则备用跟随变化永远不触发。
                 val selection = SystemDns.selection(this@NamuVpnService, currentNetwork)
-                val signature = listOf(selection.primary, selection.secondary)
-                    .joinToString(",") { it.orEmpty() }
+                // 两台路由器的 DNS 可能同为 192.168.1.1，只比地址会漏掉切网；
+                // 签名必须包含实际承接网络，才能触发重载并换掉旧网络缓存作用域。
+                val signature = SystemDns.signature(selection)
                 lastObservedDnsSignature = signature
                 // 比较对象必须是「内核已应用」而不是「上次观察到」：上次重载
                 // 失败时系统再次上报同一个地址，仍要重试，不能被去重吞掉。

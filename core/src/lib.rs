@@ -2152,16 +2152,29 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeTestRule<'local>(
         if !udp.note.is_empty() {
             detail.push_str(&format!("\nUDP：{}", udp.note));
         }
-        let issues: Vec<String> = strategy
-            .issues()
-            .iter()
-            .filter(|i| {
-                i.group.is_empty()
-                    || tcp.chain.iter().any(|c| c == &i.group)
-                    || udp.chain.iter().any(|c| c == &i.group)
-            })
-            .map(|i| format!("{}：{}", if i.group.is_empty() { "全局" } else { i.group.as_str() }, i.message))
-            .collect();
+        let mut issues: Vec<String> = Vec::new();
+        // 测试入口只拿域名/IP，没有真实端口、UID、进程和运行中的健康表。
+        // 不能把这些条件当成「已判定」，否则会把模拟结果误显示成实际使用。
+        if rules.has_port_rules() {
+            issues.push("测试未提供目的端口（按 0 判定），PORT/DST-PORT 规则未参与判定".into());
+        }
+        if rules.has_uid_rules() {
+            issues.push("测试未提供 UID，按应用（UID）规则未参与判定".into());
+        }
+        if !cfg.nodes.is_empty() {
+            issues.push("测试使用空节点健康表，运行中的节点回退/熔断结果未参与判定".into());
+        }
+        issues.extend(
+            strategy
+                .issues()
+                .iter()
+                .filter(|i| {
+                    i.group.is_empty()
+                        || tcp.chain.iter().any(|c| c == &i.group)
+                        || udp.chain.iter().any(|c| c == &i.group)
+                })
+                .map(|i| format!("{}：{}", if i.group.is_empty() { "全局" } else { i.group.as_str() }, i.message)),
+        );
         serde_json::json!({
             "source": "kernel",
             "order": "预匹配拦截 → 普通规则 → 国内／局域网直连 → FINAL；连接过滤使用同一份 DNS 规则",
@@ -2169,6 +2182,8 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeTestRule<'local>(
             "ruleAction": rule_action,
             "detail": detail,
             "node": tcp.node,
+            "simulated": true,
+            "nodeLabel": "模拟出口",
             "chain": tcp.chain,
             "tcpAction": tcp.label,
             "tcpNote": tcp.note,
@@ -2262,13 +2277,13 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeVersion<'local>(
     mut env: JNIEnv<'local>,
     _class: JClass<'local>,
 ) -> jstring {
-    to_jstring(&mut env, "1.20.20".into())
+    to_jstring(&mut env, "1.20.21".into())
 }
 
 /// 给发布产物做独立校验用：即使 JNI 入口被裁剪，`llvm-strings` 仍能在
 /// libnanmen_core.so 里读到 `nanmen_core-1.18.2`，不必只信清单文件。
 #[no_mangle]
-pub static NAMU_CORE_VERSION: [u8; 19] = *b"nanmen_core-1.20.20";
+pub static NAMU_CORE_VERSION: [u8; 19] = *b"nanmen_core-1.20.21";
 
 #[cfg(test)]
 mod rule_test_transport_tests {

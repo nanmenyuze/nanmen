@@ -49,6 +49,9 @@ pub struct ConnInfo {
     last_emit_down: u64,
     last_emit_up_bps: u64,
     last_emit_down_bps: u64,
+    /// 出口/动作/回退说明的修改序号。字节和速率不变时也必须让增量快照重发。
+    route_rev: u64,
+    last_emit_route_rev: u64,
 }
 
 /// 输出给 JNI 的扁平结构，`age_ms` 在取快照时计算，避免壳层处理 Instant。
@@ -175,6 +178,8 @@ impl ConnTable {
                 last_emit_down: 0,
                 last_emit_up_bps: 0,
                 last_emit_down_bps: 0,
+                route_rev: 0,
+                last_emit_route_rev: 0,
             },
         );
         (id, meter)
@@ -190,9 +195,14 @@ impl ConnTable {
         note: Option<String>,
     ) {
         if let Some(c) = self.items.get_mut(&id) {
-            if c.node != node {
+            let mut changed = false;
+            if c.action != action {
                 c.action = action;
+                changed = true;
+            }
+            if c.node != node {
                 c.node = node;
+                changed = true;
             }
             if let Some(note) = note.filter(|n| !n.is_empty()) {
                 if c.note.is_empty() {
@@ -201,6 +211,10 @@ impl ConnTable {
                     c.note.push_str("；");
                     c.note.push_str(&note);
                 }
+                changed = true;
+            }
+            if changed {
+                c.route_rev = c.route_rev.wrapping_add(1);
             }
         }
     }
@@ -274,7 +288,8 @@ impl ConnTable {
                 || up != c.last_emit_up
                 || down != c.last_emit_down
                 || c.up_bps != c.last_emit_up_bps
-                || c.down_bps != c.last_emit_down_bps;
+                || c.down_bps != c.last_emit_down_bps
+                || c.route_rev != c.last_emit_route_rev;
             if !changed {
                 continue;
             }
@@ -282,6 +297,7 @@ impl ConnTable {
             c.last_emit_down = down;
             c.last_emit_up_bps = c.up_bps;
             c.last_emit_down_bps = c.down_bps;
+            c.last_emit_route_rev = c.route_rev;
             rows.push(ConnOut {
                 id: c.id,
                 uid: c.uid,
@@ -511,6 +527,19 @@ mod tests {
         assert!(second.contains("\"up\":4096"));
         assert!(!second.contains("short.example.com"));
         assert!(second.contains("\"closed\":[]"));
+
+        // 出口回退但流量不变：增量快照仍必须重发这一行。
+        t.update_route(
+            a,
+            "代理".into(),
+            "HK-02".into(),
+            Some("首选节点失败，已回退".into()),
+        );
+        let route_delta = t.json_since(b);
+        assert!(route_delta.contains("\"id\":1"));
+        assert!(route_delta.contains("HK-02"));
+        assert!(route_delta.contains("已回退"));
+        assert!(!route_delta.contains("short.example.com"));
 
         // B 先关闭：必须按 id 删除，不能用 total 猜最旧。
         t.remove(Some(b));

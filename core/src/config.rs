@@ -293,6 +293,10 @@ pub struct DnsConfig {
     /// DNS 缓存落盘路径（空 = 不落盘），重启后热域直接命中。
     #[serde(default)]
     pub cache_file: String,
+    /// 跟随系统 DNS 时绑定的实际 Android 网络标识。两台网络的 DNS 地址可能
+    /// 同为 192.168.1.1，但答案不同；必须把网络身份纳入缓存作用域。
+    #[serde(default)]
+    pub cache_network: String,
     /// 关闭 AAAA（节点只有 v4 出口时避免 App 拿到 v6 地址连不通），默认开。
     #[serde(default)]
     pub block_aaaa: bool,
@@ -356,6 +360,7 @@ impl Default for DnsConfig {
             race: false,
             rebind_protection: true,
             cache_file: String::new(),
+            cache_network: String::new(),
             block_aaaa: false,
             fake_ip_filter: Vec::new(),
             fallback_filter: true,

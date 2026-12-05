@@ -1771,7 +1771,7 @@ fun RuleTestDialog(
     val scope = rememberCoroutineScope()
     NamuDialog(
         title = "测试规则",
-        message = if (useRuntimeAssets) "输入域名或 IPv4，查看会命中哪条规则" else "测试此方案的自定义规则",
+        message = if (useRuntimeAssets) "输入域名或 IPv4，查看会命中哪条规则（端口/UID 未参与判定）" else "测试此方案的自定义规则",
         confirmText = "测试",
         confirmEnabled = input.isNotBlank(),
         onConfirm = {
@@ -1805,12 +1805,12 @@ fun RuleTestDialog(
                                 append("　规则动作：").append(ruleAction)
                             }
                             val node = o.optString("node")
-                            if (node.isNotBlank()) append("　实际使用：").append(node)
+                            if (node.isNotBlank()) append("　模拟出口：").append(node)
                             val udpAction = o.optString("udpAction")
                             if (udpAction.isNotBlank()) {
                                 append("\nUDP 判定：").append(udpAction)
                                 val udpNode = o.optString("udpNode")
-                                if (udpNode.isNotBlank()) append("　目标：").append(udpNode)
+                                if (udpNode.isNotBlank()) append("　模拟目标：").append(udpNode)
                                 val udpChain = o.optJSONArray("udpChain")
                                 if (udpChain != null && udpChain.length() > 0) {
                                     append("　解析链：")

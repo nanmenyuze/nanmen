@@ -21,11 +21,20 @@ object SystemDns {
         val primary: String?,
         val secondary: String?,
         val networkLabel: String,
+        /**
+         * 实际承接这组系统 DNS 的 Android 网络身份。两台网络的 DNS 地址可能
+         * 同为 192.168.1.1，只按地址做缓存作用域会把旧网络答案带到新网络。
+         */
+        val networkKey: String = "",
     ) {
         val available: Boolean get() = primary != null
         val primaryUpstream: String? get() = primary?.let(::udp)
         val secondaryUpstream: String? get() = secondary?.let(::udp)
     }
+
+    /** 内核缓存作用域与「已应用」判定共用的签名：网络身份 + DNS 地址。 */
+    fun signature(selection: Selection): String =
+        "${selection.networkKey}|${selection.primary.orEmpty()},${selection.secondary.orEmpty()}"
 
     fun isFollow(value: String?): Boolean = value?.trim()?.equals(FOLLOW, true) == true
 
@@ -88,7 +97,12 @@ object SystemDns {
             caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> "以太网"
             else -> "底层网络"
         }
-        return Selection(primary, secondary, "$label 系统 DNS")
+        val selectedNetwork = candidates.first
+        val lp = cm?.getLinkProperties(selectedNetwork)
+        // networkHandle 在同一网络存活期内稳定、切网后变化；interfaceName
+        // 用来降低重启后 handle 复用的碰撞概率。
+        val netKey = "${selectedNetwork.networkHandle}/${lp?.interfaceName.orEmpty()}"
+        return Selection(primary, secondary, "$label 系统 DNS", netKey)
     }
 
     fun display(value: String?, context: Context? = null): String {

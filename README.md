@@ -1,6 +1,27 @@
+# 南门 DNS 4.8.2（内核 1.20.21，versionCode 282）
+
+> **最新版下载**：[APK](https://github.com/nanmenyuze/nanmen/releases/download/v4.8.2/NanmenDNS-4.8.2-official.apk) · [完整源码](https://github.com/nanmenyuze/nanmen/releases/download/v4.8.2/NanmenDNS-4.8.2-source.zip) · [mapping](https://github.com/nanmenyuze/nanmen/releases/download/v4.8.2/NanmenDNS-4.8.2-mapping.zip) · [Release 说明](https://github.com/nanmenyuze/nanmen/releases/tag/v4.8.2)
+> **历史版本**：[4.8.1](https://github.com/nanmenyuze/nanmen/releases/tag/v4.8.1) · [4.8.0](https://github.com/nanmenyuze/nanmen/releases/tag/v4.8.0) · [4.7.9](https://github.com/nanmenyuze/nanmen/releases/tag/v4.7.9) · [全部 Release](https://github.com/nanmenyuze/nanmen/releases)
+
+>
+> 2026-12-06 4.8.2 正式版。4.8.1 实机审计后续 9 项：
+>
+> **DNS**
+> ① **DoH 把 Bootstrap DNS 当成连接目标**（`dns.rs`）：旧实现用 `reqwest.resolve(doh_host, bootstrap_ip)`，实际连接的是 Bootstrap 服务器本身；Bootstrap 与 DoH 服务不在同一地址时查询必失败。改为自定义 `BootstrapResolver`，只用 Bootstrap DNS 解析 DoH 域名，再连接解析结果；URL 主机名原样保留，TLS SNI/证书校验仍针对 DoH 域名。
+> ② **删掉最后一条缓存后重启读回旧地址**（`dns.rs`）：`save_cache()` 遇到空热表直接返回，短 TTL/超窗条目在 `get_for` 和 `clear_query_caches` 里被删时也没有标脏。现在清空也标脏并写空快照，重启不会再从旧文件恢复；写盘期间新增变更继续用 `dirty_seq` 保护。
+> ③ **普通 DNS 能解析多级 `[Host]` 别名、拨号前解析却失败**（`dns.rs`）：拨号入口原来只把 qname 改写到第一层别名。新增 `walk_host_aliases()`，查询与拨号共用同一套多级遍历、循环检测、深度限制、末端本地 IP 和域名级上游选择。
+> ④ **主备竞速跳过异常应答复核**（`dns.rs`）：`race=true` 时主上游先回即采纳，绕过 `fallback_filter`。现在主上游命中复核条件时保留结果，继续等待已发出的备用查询；备用可用按“备用·污染复核”采纳，不可用才回主结果。
+> ⑤ **两张网络系统 DNS 地址相同会沿用旧网络答案**（`SystemDns.kt`、`ConfigStore.kt`、`NamuVpnService.kt`、`dns.rs`）：缓存作用域新增 `cache_network`，绑定实际承接系统 DNS 的 `Network.networkHandle/interfaceName`；切换网络即使 DNS 都是 192.168.1.1 也会换作用域并跳过旧缓存。`_dns_signature` 同步包含网络身份，切网能触发重载。
+>
+> **规则与连接**
+> ⑥ **端口放行规则被后面的域名拦截盖掉**（`engine.rs`）：DNS 没有端口，原来直接跳过 PORT/UID/IP/进程/脚本规则，后面的域名 REJECT 就会提前生效，连接层再套用这份 DNS 判定把直连改成拦截。现在这些 DNS 判不了的前置规则按配置顺序登记为 `route_unknown`，只提取 AND 中的域名必要条件；命中后面域名规则时若前面存在不可判定规则，DNS 不交付分流结论，交给连接层按真实端口/UID 复判，广告过滤仍独立叠加。
+> ⑦ **代理已切备用节点、实时连接仍显示首选节点**（`conns.rs`）：增量快照原来只比较字节和速率，出口/动作/回退说明变化不会重发。新增 `route_rev`，`update_route` 修改动作、节点或 note 时推进序号，`json_since` 将其纳入变化条件。
+> ⑧ **命中历史写盘期间新记录被旧快照清掉待写标记**（`hits.rs`）：新增 `history_seq` 变更序号；`persist_inner` 先取序号再读快照，写盘成功只有序号未变才清 dirty，否则保留到下一轮重写。
+> ⑨ **「测试规则」把模拟节点标成实际使用**（`lib.rs`、`Dialogs.kt`）：测试入口改为“模拟出口/模拟目标”，并在结果里明确列出未参与判定的条件：目的端口按 0、UID 未提供、空节点健康表（运行中回退/熔断未参与）。
+> 构建验证：Rust 659、MITM 120、Android 442 全过；内核 1.20.21，JNI 36 符号 × 2 ABI；lintVitalRelease/assembleRelease/M0 通过。
+
 # 南门 DNS 4.8.1（内核 1.20.20，versionCode 281）
 
-> **最新版下载**：[APK](https://github.com/nanmenyuze/nanmen/releases/download/v4.8.1/NanmenDNS-4.8.1-official.apk) · [完整源码](https://github.com/nanmenyuze/nanmen/releases/download/v4.8.1/NanmenDNS-4.8.1-source.zip) · [mapping](https://github.com/nanmenyuze/nanmen/releases/download/v4.8.1/NanmenDNS-4.8.1-mapping.zip) · [Release 说明](https://github.com/nanmenyuze/nanmen/releases/tag/v4.8.1)
 > **历史版本**：[4.8.0](https://github.com/nanmenyuze/nanmen/releases/tag/v4.8.0) · [4.7.9](https://github.com/nanmenyuze/nanmen/releases/tag/v4.7.9) · [全部 Release](https://github.com/nanmenyuze/nanmen/releases)
 
 >

@@ -98,6 +98,9 @@ fn dns_cache_scope(cfg: &DnsConfig) -> String {
         cfg.rebind_protection,
         cfg.fallback_filter,
         cfg.fallback_geo_check,
+        // 跟随系统 DNS 时，上游地址可能在不同网络下完全相同（都是路由器
+        // 192.168.1.1），但答案不同；只哈希地址会让新网络读回旧网络缓存。
+        &cfg.cache_network,
     );
     let bytes = serde_json::to_vec(&settings).expect("DNS resolver settings are serializable");
     format!("{:x}", Sha256::digest(bytes))
@@ -150,7 +153,11 @@ impl Cache {
         let stale = entry.expire <= now;
         // 0/1/2 秒级短 TTL 不允许走 serve-stale，否则等于把 2 秒延长到一小时。
         if stale && (entry.orig_ttl <= 2 || now.duration_since(entry.expire) > self.stale_window) {
+            // 短 TTL/超窗条目在这里被清掉，必须标脏：如果它是最后一条，
+            // save_cache 仍要写空快照，否则重启会把旧地址读回来。
             self.map.remove(key);
+            self.dirty = true;
+            self.dirty_seq = self.dirty_seq.wrapping_add(1);
             return None;
         }
         let elapsed = now.duration_since(entry.created).as_secs() as u32;
@@ -994,6 +1001,9 @@ impl DnsEngine {
     fn clear_query_caches(&self) {
         if let Ok(mut c) = self.cache.lock() {
             c.map.clear();
+            // 清空也必须落盘：否则重启后 load_cache 会把旧文件里的地址读回来。
+            c.dirty = true;
+            c.dirty_seq = c.dirty_seq.wrapping_add(1);
         }
         if let Ok(mut c) = self.blocked_cache.lock() {
             c.clear();
@@ -1303,15 +1313,6 @@ impl DnsEngine {
                 .collect();
             (c.dirty_seq, entries)
         };
-        if entries.is_empty() {
-            // 没有可落盘的热条目：本次快照已处理完，但没有新变更才清 dirty。
-            if let Ok(mut c) = self.cache.lock() {
-                if c.dirty_seq == seq {
-                    c.dirty = false;
-                }
-            }
-            return;
-        }
         let body =
             serde_json::json!({"v": 2, "scope": self.cache_scope, "entries": entries}).to_string();
         let tmp = format!("{}.tmp", p);
@@ -1489,7 +1490,34 @@ impl DnsEngine {
                     );
                 }
                 HostEntry::Alias(alias) => {
-                    name = Name::from_ascii(alias).ok()?;
+                    // 拨号入口必须和查询入口共用多级别名遍历：A -> B -> C -> IP
+                    // 时不能只把 qname 改成 B 就去问上游，C 的本地 Host 映射
+                    // 和后续别名链会全部丢失。
+                    let original = Name::from_ascii(&key).ok()?;
+                    match self.walk_host_aliases(original, &key, &alias) {
+                        Ok((_, _, Some(ips))) => {
+                            let usable: Vec<IpAddr> = ips
+                                .into_iter()
+                                .filter(|ip| match ip {
+                                    IpAddr::V4(_) => true,
+                                    IpAddr::V6(_) => !self.block_aaaa,
+                                })
+                                .collect();
+                            if usable.is_empty() {
+                                return None;
+                            }
+                            return Some(
+                                usable
+                                    .into_iter()
+                                    .map(|ip| SocketAddr::new(ip, port))
+                                    .collect(),
+                            );
+                        }
+                        Ok((current, _, None)) => {
+                            name = Name::from_ascii(&current).ok()?;
+                        }
+                        Err(_) => return None,
+                    }
                 }
                 HostEntry::Server(_) => {}
             }
@@ -2493,6 +2521,9 @@ impl DnsEngine {
         tokio::pin!(fallback);
         let mut p_done = false;
         let mut f_done = false;
+        // 主上游先回但命中污染复核条件时，不能像普通竞速那样直接采纳；
+        // 继续等待已经发出的备用查询，再按普通模式的复核规则二选一。
+        let mut p_review: Option<Vec<u8>> = None;
         // 先回先用；输家保持存活——一方失败时继续等另一方在途的请求，
         // 而不是取消后重新发起一次全新查询（失败场景延迟翻倍）。
         loop {
@@ -2501,18 +2532,41 @@ impl DnsEngine {
                     p_done = true;
                     // 全局熔断只看主上游：备用赢下竞速不代表主上游恢复。
                     self.record_breaker(r.is_some());
-                    if r.is_some() { return (r, "上游"); }
+                    match r {
+                        Some(resp)
+                            if self.fallback_filter
+                                && !self.fallback.is_empty()
+                                && self.should_use_fallback(&resp) =>
+                        {
+                            p_review = Some(resp);
+                            // 不 return，继续等备用。
+                        }
+                        Some(resp) => return (Some(resp), "上游"),
+                        None => {}
+                    }
                 }
                 r = &mut fallback, if !f_done => {
                     f_done = true;
-                    if r.is_some() {
+                    if let Some(fb) = r {
+                        if let Some(primary_resp) = p_review.take() {
+                            if has_usable_answer(&fb) {
+                                self.stats.record_fallback(FallbackReason::Review);
+                                return (Some(fb), "备用·污染复核");
+                            }
+                            return (Some(primary_resp), "上游");
+                        }
                         self.stats.record_fallback(FallbackReason::Race);
-                        return (r, "备用");
+                        return (Some(fb), "备用");
+                    }
+                    // 备用失败/无应答：主上游即使可疑也只能交付它，
+                    // 与普通模式「复核备用不可用则保留主结果」一致。
+                    if let Some(primary_resp) = p_review.take() {
+                        return (Some(primary_resp), "上游");
                     }
                 }
             }
             if p_done && f_done {
-                return (None, "无");
+                return (p_review.map(|r| (Some(r), "上游")).unwrap_or((None, "无")));
             }
         }
     }
@@ -2794,6 +2848,46 @@ impl DnsEngine {
         resp.to_vec().unwrap_or_default()
     }
 
+    /// 遍历 `[Host]` 别名链，查询与拨号两个入口共用。
+    /// 返回 (最终 qname, CNAME 链, 末端静态 IP)。末端是上游域名或 server
+    /// 条目时 IP 为 None，由调用方按最终 qname 走域名级上游策略。
+    fn walk_host_aliases(
+        &self,
+        original: Name,
+        qname: &str,
+        alias: &str,
+    ) -> Result<(String, Vec<(Name, String)>, Option<Vec<IpAddr>>), ()> {
+        let mut current = alias.trim_end_matches('.').to_ascii_lowercase();
+        let mut chain: Vec<(Name, String)> = vec![(original, current.clone())];
+        let mut visited = HashSet::new();
+        visited.insert(qname.trim_end_matches('.').to_ascii_lowercase());
+        let mut depth = 0usize;
+        loop {
+            if depth > 8 {
+                logging::warn("dns", format!("Host 别名链超过 8 层，拒绝解析：{}", qname));
+                return Err(());
+            }
+            if !visited.insert(current.clone()) {
+                logging::warn("dns", format!("Host 别名循环：{} -> {}", qname, current));
+                return Err(());
+            }
+            let Some(owner) = Name::from_ascii(&current).ok() else {
+                return Err(());
+            };
+            match self.host_entry(&current) {
+                Some((HostEntry::Ip(ips), _)) => return Ok((current, chain, Some(ips))),
+                Some((HostEntry::Alias(next), _)) => {
+                    let next = next.trim_end_matches('.').to_ascii_lowercase();
+                    chain.push((owner, next.clone()));
+                    current = next;
+                    depth += 1;
+                }
+                // server 由 query_upstream 按最终域名选择；无 Host 条目直接查上游。
+                _ => return Ok((current, chain, None)),
+            }
+        }
+    }
+
     /// Host 别名模式：先递归应用目标名自己的 `[Host]` 配置，最后才查上游。
     /// 多级别名检测循环并限制深度；应答补完整 CNAME 链，客户端能拿到原始名到最终地址。
     async fn host_alias_response(
@@ -2806,42 +2900,10 @@ impl DnsEngine {
         let Some(original) = req.queries().first().map(|q| q.name().clone()) else {
             return self.servfail_response(req);
         };
-        let mut current = alias.trim_end_matches('.').to_ascii_lowercase();
-        let mut chain: Vec<(Name, String)> = vec![(original.clone(), current.clone())];
-        let mut visited = HashSet::new();
-        visited.insert(qname.trim_end_matches('.').to_ascii_lowercase());
-        let mut target_ips: Option<Vec<IpAddr>> = None;
-        let mut depth = 0usize;
-        loop {
-            if depth > 8 {
-                logging::warn("dns", format!("Host 别名链超过 8 层，拒绝解析：{}", qname));
-                return self.servfail_response(req);
-            }
-            if !visited.insert(current.clone()) {
-                logging::warn(
-                    "dns",
-                    format!("Host 别名循环：{} -> {}", qname, current),
-                );
-                return self.servfail_response(req);
-            }
-            let Some(owner) = Name::from_ascii(&current).ok() else {
-                return self.servfail_response(req);
-            };
-            match self.host_entry(&current) {
-                Some((HostEntry::Ip(ips), _)) => {
-                    target_ips = Some(ips);
-                    break;
-                }
-                Some((HostEntry::Alias(next), _)) => {
-                    let next = next.trim_end_matches('.').to_ascii_lowercase();
-                    chain.push((owner, next.clone()));
-                    current = next;
-                    depth += 1;
-                }
-                // server 由 query_upstream 按最终域名选择；无 Host 条目直接查上游。
-                _ => break,
-            }
-        }
+        let Ok((current, chain, target_ips)) = self.walk_host_aliases(original, qname, alias)
+        else {
+            return self.servfail_response(req);
+        };
 
         // 别名不能成为绕过过滤的另一条路径：本地 IP 分支和走上游分支
         // 必须在同一个位置做完整条别名链的检查，不能只在最后查上游时做。
@@ -3476,12 +3538,13 @@ fn build_upstream(cfg: &DnsConfig, raw: &str) -> Option<UpstreamKind> {
             .use_rustls_tls();
         let bootstrap = cfg.bootstrap.trim();
         if !bootstrap.is_empty() {
-            if let (Ok(url), Ok(ip)) = (url::Url::parse(u), bootstrap.parse::<IpAddr>()) {
-                if let Some(host) = url.host_str() {
-                    let port = url.port_or_known_default().unwrap_or(443);
-                    builder = builder.resolve(host, SocketAddr::new(ip, port));
-                }
-            }
+            // 旧实现把 Bootstrap IP 直接塞进 reqwest 的 resolve(host, ip)，
+            // 实际连接目标变成了 Bootstrap 服务器本身；Bootstrap 与 DoH
+            // 不在同一地址时必然失败。这里只替换「域名→地址」解析，
+            // URL 主机名原样保留，TLS SNI/证书校验仍针对 DoH 域名。
+            builder = builder.dns_resolver(Arc::new(BootstrapResolver {
+                bootstrap: bootstrap.to_string(),
+            }));
         }
         let mut headers = HeaderMap::new();
         for (k, v) in cfg.headers.iter() {
@@ -3537,6 +3600,47 @@ fn parse_host_port(s: &str, default_port: u16) -> Option<(String, u16)> {
         }
     }
     Some((s.to_string(), default_port))
+}
+
+/// reqwest 的域名解析器：DoH 域名只用 Bootstrap DNS 解析，绝不把
+/// Bootstrap 服务器地址当成 DoH 服务器地址。TLS 仍按 URL 域名校验。
+struct BootstrapResolver {
+    bootstrap: String,
+}
+
+impl reqwest::dns::Resolve for BootstrapResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let host = name.as_str().to_string();
+        let bootstrap = self.bootstrap.clone();
+        Box::pin(async move {
+            let ip = if let Ok(ip) = host.parse::<IpAddr>() {
+                ip
+            } else {
+                let from_bootstrap = if let Ok(bs) = bootstrap.trim().parse::<IpAddr>() {
+                    bootstrap_lookup(bs, &host).await
+                } else {
+                    None
+                };
+                match from_bootstrap {
+                    Some(ip) => ip,
+                    None => tokio::net::lookup_host((host.as_str(), 0))
+                        .await
+                        .ok()
+                        .and_then(|mut it| it.next())
+                        .map(|a| a.ip())
+                        .ok_or_else(|| {
+                            std::io::Error::new(
+                                std::io::ErrorKind::NotFound,
+                                format!("Bootstrap 无法解析 DoH 域名 {host}"),
+                            )
+                        })?,
+                }
+            };
+            let addrs: reqwest::dns::Addrs =
+                Box::new(std::iter::once(SocketAddr::new(ip, 0)));
+            Ok(addrs)
+        })
+    }
 }
 
 async fn resolve_host(host: &str, port: u16, bootstrap: &str) -> Option<SocketAddr> {
@@ -3705,6 +3809,26 @@ fn root_store() -> rustls::RootCertStore {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn dns_cache_scope_binds_system_network_identity() {
+        use super::dns_cache_scope;
+        use crate::config::DnsConfig;
+        let base = DnsConfig {
+            upstream: "udp://192.168.1.1:53".into(),
+            cache_network: "100/wlan0".into(),
+            ..DnsConfig::default()
+        };
+        let other = DnsConfig {
+            cache_network: "101/wlan0".into(),
+            ..base.clone()
+        };
+        assert_ne!(
+            dns_cache_scope(&base),
+            dns_cache_scope(&other),
+            "同一 DNS 地址在不同网络下必须使用不同缓存作用域"
+        );
+    }
+
     #[test]
     fn dns_does_not_add_a_public_fallback() {
         use super::{parse_fallback, parse_upstream, HostEntry, HostMap, UpstreamKind};
@@ -5072,6 +5196,124 @@ mod tests {
             .await;
         let msg = Message::from_vec(&bytes).unwrap();
         assert_eq!(msg.response_code(), ResponseCode::ServFail);
+    }
+
+    #[tokio::test]
+    async fn dial_path_follows_multi_level_host_alias_to_local_ip() {
+        use super::*;
+        use crate::config::DnsConfig;
+        use crate::engine::FilterEngine;
+        use crate::stats::Stats;
+        let mut cfg = DnsConfig::default();
+        cfg.hosts
+            .insert("dial-alias.example".into(), "dial-mid.example".into());
+        cfg.hosts
+            .insert("dial-mid.example".into(), "dial-target.example".into());
+        cfg.hosts
+            .insert("dial-target.example".into(), "5.6.7.8".into());
+        let engine = Arc::new(DnsEngine::new(
+            &cfg,
+            Arc::new(FilterEngine::new()),
+            Arc::new(Stats::new()),
+            "nxdomain",
+            true,
+            false,
+            false,
+        ));
+        let addrs = engine
+            .resolve_real("dial-alias.example", 443)
+            .await
+            .expect("多级别名必须解析到最终本地 IP");
+        assert_eq!(addrs, vec!["5.6.7.8:443".parse().unwrap()]);
+    }
+
+    #[test]
+    fn expired_short_ttl_cache_removal_marks_dirty() {
+        use super::*;
+        let mut c = Cache::new(8, 60);
+        c.put("k".into(), vec![0u8, 0], 0);
+        assert!(c.dirty, "put 必须先标脏");
+        c.dirty = false;
+        assert!(c.get("k", 1).is_none());
+        assert!(c.map.is_empty());
+        assert!(c.dirty, "最后一条短 TTL 记录被删后必须标脏，保证空快照落盘");
+    }
+
+    #[tokio::test]
+    async fn race_mode_waits_for_fallback_when_primary_is_bogus() {
+        use super::*;
+        use crate::config::DnsConfig;
+        use crate::engine::FilterEngine;
+        use crate::stats::Stats;
+
+        async fn spawn_dns(ip: Ipv4Addr, delay: Duration) -> SocketAddr {
+            let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let addr = sock.local_addr().unwrap();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 1024];
+                loop {
+                    let Ok((n, peer)) = sock.recv_from(&mut buf).await else {
+                        break;
+                    };
+                    let Ok(req) = Message::from_vec(&buf[..n]) else {
+                        continue;
+                    };
+                    tokio::time::sleep(delay).await;
+                    let mut resp = Message::new();
+                    resp.set_id(req.id())
+                        .set_message_type(MessageType::Response)
+                        .set_op_code(req.op_code())
+                        .set_recursion_desired(req.recursion_desired())
+                        .set_recursion_available(true)
+                        .set_response_code(ResponseCode::NoError);
+                    for q in req.queries() {
+                        resp.add_query(q.clone());
+                        resp.add_answer(Record::from_rdata(
+                            q.name().clone(),
+                            60,
+                            RData::A(A(ip)),
+                        ));
+                    }
+                    let _ = sock.send_to(&resp.to_vec().unwrap(), peer).await;
+                }
+            });
+            addr
+        }
+
+        // 主上游先回私网地址（必须复核），备用晚 60ms 才回可用地址。
+        let primary = spawn_dns(Ipv4Addr::new(10, 1, 2, 3), Duration::ZERO).await;
+        let fallback = spawn_dns(Ipv4Addr::new(93, 184, 216, 34), Duration::from_millis(60)).await;
+        let cfg = DnsConfig {
+            upstream: format!("udp://{}", primary),
+            fallback: format!("udp://{}", fallback),
+            race: true,
+            fallback_filter: true,
+            cache_file: String::new(),
+            ..DnsConfig::default()
+        };
+        let engine = DnsEngine::new(
+            &cfg,
+            Arc::new(FilterEngine::new()),
+            Arc::new(Stats::new()),
+            "nxdomain",
+            true,
+            false,
+            false,
+        );
+        let mut req = query(91, "race.example");
+        req.queries_mut()[0].set_query_type(RecordType::A);
+        let fwd = prepare_forward(&req);
+        let bytes = fwd.to_vec().unwrap();
+        let started = Instant::now();
+        let (resp, label) = engine.race_query(&bytes, &req).await;
+        let elapsed = started.elapsed();
+        assert_eq!(label, "备用·污染复核", "主上游可疑时必须等备用复核");
+        assert!(elapsed >= Duration::from_millis(50), "不能提前采纳主上游");
+        let msg = Message::from_vec(&resp.expect("fallback response")).unwrap();
+        assert!(matches!(
+            msg.answers().first().and_then(|a| a.data()),
+            Some(RData::A(a)) if a.0 == Ipv4Addr::new(93, 184, 216, 34)
+        ));
     }
 
     #[test]

@@ -209,6 +209,8 @@ pub struct HitStore {
     total_hits: AtomicU64,
     history_path: Mutex<Option<PathBuf>>,
     history_dirty: AtomicBool,
+    /// 待落盘状态的变更序号：写盘期间有新命中时，不能被旧快照清掉 dirty。
+    history_seq: AtomicU64,
     history_error: AtomicBool,
     last_error: Mutex<String>,
     /// 落盘串行化：定期落盘与「清空」不能交叉，否则清空成功后旧快照可能
@@ -228,6 +230,7 @@ impl Default for HitStore {
             total_hits: AtomicU64::new(0),
             history_path: Mutex::new(None),
             history_dirty: AtomicBool::new(false),
+            history_seq: AtomicU64::new(0),
             history_error: AtomicBool::new(false),
             last_error: Mutex::new(String::new()),
             io_lock: Mutex::new(()),
@@ -360,6 +363,9 @@ impl HitStore {
 
     fn persist_inner(&self) -> bool {
         let _io = self.io_lock.lock().unwrap_or_else(|p| p.into_inner());
+        // 先取变更序号再读快照：写盘期间若有新命中，序号变化会让 dirty 保留，
+        // 下一轮必须重写，不能把新记录的待写标记一起清掉。
+        let seq_at_start = self.history_seq.load(Ordering::Relaxed);
         let path = self
             .history_path
             .lock()
@@ -402,7 +408,9 @@ impl HitStore {
         };
         match write_atomic(&path, &text) {
             Ok(()) => {
-                self.history_dirty.store(false, Ordering::Relaxed);
+                if self.history_seq.load(Ordering::Relaxed) == seq_at_start {
+                    self.history_dirty.store(false, Ordering::Relaxed);
+                }
                 true
             }
             Err(e) => {
@@ -569,7 +577,12 @@ impl HitStore {
         self.bucket_mut(|b| {
             *b.per_source_hits.entry(key).or_insert(0) += 1;
         });
+        self.mark_history_dirty();
+    }
+
+    fn mark_history_dirty(&self) {
         self.history_dirty.store(true, Ordering::Relaxed);
+        self.history_seq.fetch_add(1, Ordering::Relaxed);
     }
 
     /// 一次 DNS 查询（含被拦截、缓存、上游）。
@@ -614,7 +627,7 @@ impl HitStore {
         if let Some(b) = buckets.last_mut() {
             f(b);
         }
-        self.history_dirty.store(true, Ordering::Relaxed);
+        self.mark_history_dirty();
     }
 
     pub fn snapshot_json(&self, since_seq: i64) -> String {
@@ -840,6 +853,18 @@ mod tests {
             source_name: std::sync::Arc::from(name),
             order,
         }
+    }
+
+    #[test]
+    fn history_dirty_seq_catches_records_during_snapshot() {
+        let store = HitStore::default();
+        let before = store.history_seq.load(Ordering::Relaxed);
+        store.record_query(false);
+        assert!(store.history_dirty.load(Ordering::Relaxed));
+        assert!(
+            store.history_seq.load(Ordering::Relaxed) > before,
+            "每次标脏都必须推进变更序号，写盘结束才能判断快照是否过期"
+        );
     }
 
     #[test]
