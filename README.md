@@ -1,6 +1,27 @@
+# 南门 DNS 4.7.6（内核 1.20.15，versionCode 276）
+
+> **最新版下载**：[APK](https://github.com/nanmenyuze/nanmen/releases/download/v4.7.6/NanmenDNS-4.7.6-official.apk) · [完整源码](https://github.com/nanmenyuze/nanmen/releases/download/v4.7.6/NanmenDNS-4.7.6-source.zip) · [mapping](https://github.com/nanmenyuze/nanmen/releases/download/v4.7.6/NanmenDNS-4.7.6-mapping.zip) · [Release 说明](https://github.com/nanmenyuze/nanmen/releases/tag/v4.7.6)
+> **历史版本**：[4.7.5](https://github.com/nanmenyuze/nanmen/releases/tag/v4.7.5) · [4.7.4](https://github.com/nanmenyuze/nanmen/releases/tag/v4.7.4) · [4.7.3](https://github.com/nanmenyuze/nanmen/releases/tag/v4.7.3) · [4.7.2](https://github.com/nanmenyuze/nanmen/releases/tag/v4.7.2) · [全部 Release](https://github.com/nanmenyuze/nanmen/releases)
+>
+> 2026-12-05 4.7.6 正式版。MITM UID 隔离、QUIC/TCP 接管、UDP 晚到归属、CA 复用与 ZIP 事务、坏配置恢复、DNS 状态、IPv6 合并、离线待应用、快照清理共 13 项：
+> ① **同域名不同 UID 的 MITM 失败计数互相污染**（`mitm/mod.rs`、`mitm/rewrite.rs`）：握手处理接收 `client_uid`，失败计数、成功清零、临时放行查询统一按 `(UID, 域名)`；归属未知时不累计域名级失败、不写域名级放行，只跳过当前连接。
+> ② **关闭域名嗅探后 QUIC 仍丢、回落 TCP 不进改写**（`netstack.rs`）：拆分 `routing_sniff` 与 `mitm_sni_peek`；关闭嗅探只停止 SNI 参与选路，443 仍为 MITM 读取 ClientHello；QUIC 迫降独立使用 `quic_host_sni`，与 TCP MITM 接管范围一致。
+> ③ **UDP 归属晚到后沿旧规则**（`netstack.rs`）：`UdpClient` 记录 `decision_uid`；同一五元组从“未知”补齐为真实 UID（或 UID 变化）时强制重判。出口不变保留会话并更新归属，拦截或出口变化关闭旧会话。
+> ④ **慢速整表读取卡住 UID 快查**（`UidTablePublisher.kt`）：拆成 `namu-uid-fast` 与 `namu-uid-full` 两条线程；快车道只处理内核排队的新连接，整表线程独立超时、失败计数与 10s 退避；两线程用 token/会话号隔离迟到结果。
+> ⑤ **替换 CA 后热重载继续用旧私钥签证**（`mitm/ca.rs`、`mitm/mod.rs`）：`MitmCa` 记录实际加载证书 DER 的 SHA-256；`can_reuse` 改为比较候选 CA 的实际 DER 指纹，指纹变化即重建签发器与叶证书缓存。
+> ⑥ **重新生成 CA 后 Root 信任模块 ZIP 同名覆盖**（`TrustModuleGenerator.kt`）：ZIP 按证书 DER SHA-256 前 8 位命名；先写临时名、删旧同名 ID、再发布正式名并核对 MediaStore 实际 `DISPLAY_NAME`，失败清理临时文件并保留旧包。
+> ⑦ **未生效的新配置卡死切网恢复**（`NamuVpnService.kt`）：缓存 `lastGoodConfig` / `lastGoodJson` / profile；切网恢复时最新配置构建或校验失败，回退上一份成功配置与冻结规则，并按新网络重新解析跟随系统的 DNS。
+> ⑧ **冷启动回滚删掉正在用的规则快照**（`ConfigStore.kt`）：清理引用集除 `_frozen_rule_sets` 外，直接扫描当前及上一版 JSON 的 `rules[].value` 中 `RULE-SET` / `DOMAIN-SET` 绝对路径；旧备份缺标记也保护实际文件。
+> ⑨ **系统 DNS 变化在应用成功前被记为已处理**（`NamuVpnService.kt`）：拆分 `lastObservedDnsSignature` 与 `lastAppliedDnsSignature`；失败后同一 DNS 再次上报仍重试，启动/热重载/重建/回滚成功才推进已应用值。
+> ⑩ **模块关闭 IPv6 后系统仍收到内核不应答的 IPv6 DNS**（`ConfigStore.kt`、`NamuVpnService.kt`）：新增实际 IPv6 合并值（显式配置优先，否则取启用模块 `generalOptions.ipv6`），建 TUN、发布 DNS 地址、重建比较统一使用该值。
+> ⑪ **离线保存 MTU/接管范围一直停在“应用中”**（`ApplyCoordinator.kt`、`NamuVpnService.kt`）：新增 `pendingApplyAttempt` 与“等待网络”状态；无网络不推进 revision、不丢弃请求，网络恢复后即使底层网络对象没变也补跑。
+> ⑫ **重启内核时坏 CA 先停掉旧内核**（`lib.rs`）：`nativeStart` 在 `stop_engine()` 前创建 stats、构建并校验 `MitmState`；坏 CA 直接报错返回，旧引擎继续工作，后续启动复用同一份已校验对象。
+> ⑬ **热重载 2 秒去重窗口吞掉 CA 变化**（`lib.rs`）：热重载去重摘要加入 `mitm_ca_stamp`（CA 路径 + 实际 DER 指纹），CA 原子替换后即使 JSON 完全相同也会触发重载。
+> 构建验证：Rust 633、MITM 116、Android 429 全过；内核 1.20.15，JNI 36 符号 × 2 ABI；lintVitalRelease/assembleRelease/M0 通过。
+
 # 南门 DNS 4.7.2（内核 1.20.11，versionCode 272）
 
-> **最新版下载**：[APK](https://github.com/nanmenyuze/nanmen/releases/download/v4.7.2/NanmenDNS-4.7.2-official.apk) · [完整源码](https://github.com/nanmenyuze/nanmen/releases/download/v4.7.2/NanmenDNS-4.7.2-source.zip) · [mapping](https://github.com/nanmenyuze/nanmen/releases/download/v4.7.2/NanmenDNS-4.7.2-mapping.zip) · [Release 说明](https://github.com/nanmenyuze/nanmen/releases/tag/v4.7.2)
+> **4.7.2 下载**：[APK](https://github.com/nanmenyuze/nanmen/releases/download/v4.7.2/NanmenDNS-4.7.2-official.apk) · [完整源码](https://github.com/nanmenyuze/nanmen/releases/download/v4.7.2/NanmenDNS-4.7.2-source.zip) · [mapping](https://github.com/nanmenyuze/nanmen/releases/download/v4.7.2/NanmenDNS-4.7.2-mapping.zip) · [Release 说明](https://github.com/nanmenyuze/nanmen/releases/tag/v4.7.2)
 > **历史版本**：[4.6.9](https://github.com/nanmenyuze/nanmen/releases/tag/v4.6.9) · [4.6.8](https://github.com/nanmenyuze/nanmen/releases/tag/v4.6.8) · [4.6.7](https://github.com/nanmenyuze/nanmen/releases/tag/v4.6.7) · [4.6.5](https://github.com/nanmenyuze/nanmen/releases/tag/v4.6.5) · [4.6.4](https://github.com/nanmenyuze/nanmen/releases/tag/v4.6.4) · [4.6.3](https://github.com/nanmenyuze/nanmen/releases/tag/v4.6.3) · [4.6.2](https://github.com/nanmenyuze/nanmen/releases/tag/v4.6.2) · [4.6.1](https://github.com/nanmenyuze/nanmen/releases/tag/v4.6.1) · [4.6](https://github.com/nanmenyuze/nanmen/releases/tag/v4.6) · [全部 Release](https://github.com/nanmenyuze/nanmen/releases)
 >
 
