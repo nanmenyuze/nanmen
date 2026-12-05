@@ -365,17 +365,13 @@ internal object UidTablePublisher {
         val json = sb.toString()
         runCatching { NativeCore.nativeSetUidOverlay(json, session) }
             .onSuccess { r ->
-                // 旧线程的迟到结果不能把新一代线程停掉。
-                if (generation != token) return@onSuccess
                 if (r == SESSION_STALE) {
                     Log.i(TAG, "UID 覆盖层会话已换代，换线程重新采集")
-                    synchronized(this@UidTablePublisher) {
-                        staleSession = true
-                        running = false
-                    }
+                    markStaleIfCurrent(token)
                 } else if (r >= 0) {
                     // 只清已提交的键：发送失败时下一轮还会重试，不会悄悄丢归属。
-                    dirty.clear()
+                    // 代次已变时旧线程不再碰共享状态，交给新线程自己的 dirty 集合。
+                    if (currentGeneration(token)) dirty.clear()
                 }
             }
             .onFailure { Log.w(TAG, "nativeSetUidOverlay 失败", it) }
@@ -386,18 +382,29 @@ internal object UidTablePublisher {
         return runCatching {
             val r = NativeCore.nativeSetUidMap(json, session)
             // -2：内核已换代。旧线程立即退出，由新一轮会话重新拉起。
-            if (generation == token && r == SESSION_STALE) {
+            if (r == SESSION_STALE) {
                 Log.i(TAG, "UID 表会话已换代，换线程重新采集")
-                synchronized(this@UidTablePublisher) {
-                    staleSession = true
-                    running = false
-                }
+                markStaleIfCurrent(token)
             }
             r >= 0
         }.getOrElse {
             Log.w(TAG, "nativeSetUidMap 失败", it)
             false
         }
+    }
+
+    /**
+     * 代次检查必须和状态修改在同一把锁里。旧实现先在锁外看到 generation==token，
+     * 进锁前新代次已经启动，进锁后仍把 running 置 false，会把新线程一起停掉。
+     */
+    private fun markStaleIfCurrent(token: Int) = synchronized(this) {
+        if (generation != token) return
+        staleSession = true
+        running = false
+    }
+
+    private fun currentGeneration(token: Int): Boolean = synchronized(this) {
+        generation == token
     }
 
     private const val SESSION_STALE = -2
@@ -418,7 +425,9 @@ internal fun needsUidMap(cfg: AppConfig, global: GlobalRuleStore.State = GlobalR
     val appRules = global.localRulesEnabled && global.localRules.any {
         it.enabled && AppUidResolver.isAppRule(it)
     }
-    val perAppMitm = scope.enabled && scope.appMode != "all" && scope.apps.isNotEmpty()
+    val perAppMitm = scope.enabled &&
+        com.namu.dns.core.config.normalizeMitmAppMode(scope.appMode) != "all" &&
+        scope.apps.isNotEmpty()
     val financeUid = scope.enabled && cfg.financeProtect
     val heuristic = appRules ||
         ConfigStore.profileRoutingRules(cfg).any(AppUidResolver::isAppRule) ||

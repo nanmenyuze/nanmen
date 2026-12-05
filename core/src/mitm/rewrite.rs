@@ -201,7 +201,9 @@ impl AppScope {
         let set: HashSet<u32> = uids.iter().copied().collect();
         match mode.trim().to_ascii_lowercase().as_str() {
             "allow" | "only" => AppScope::Allow(set),
-            "deny" | "skip" | "bypass" if !set.is_empty() => AppScope::Deny(set),
+            // deny 即使列表为空也不能退回 All：空列表通常意味着包名全部解析失败，
+            // 此时未知归属必须保持放行（Deny::allows(None) == false）。
+            "deny" | "skip" | "bypass" => AppScope::Deny(set),
             _ => AppScope::All,
         }
     }
@@ -1830,6 +1832,13 @@ mod tests {
         assert!(!empty.should_mitm_uid("x.ads.com", None));
         assert!(!empty.should_mitm_uid("x.ads.com", Some(7)));
         assert_eq!(empty.app_scope.mode_name(), "allow");
+
+        // deny 的空列表不能回退成 All：那通常表示包名全部解析失败，
+        // 未知归属必须保守放行，已知归属才继续按名单判断。
+        let empty_deny = MitmEngine::from_config(&app_conf("deny", &[]));
+        assert!(!empty_deny.should_mitm_uid("x.ads.com", None));
+        assert!(empty_deny.should_mitm_uid("x.ads.com", Some(7)));
+        assert_eq!(empty_deny.app_scope.mode_name(), "deny");
 
         let mut incomplete = app_conf("deny", &[10086]);
         incomplete.app_scope_incomplete = true;

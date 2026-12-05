@@ -406,6 +406,11 @@ data class RuleItem(
      * 业务域名命中时不得先解析成 IP 再套 IP 规则，否则域名规则与 IP 规则会互相截胡。
      */
     val noResolve: Boolean = false,
+    /**
+     * 包名规则展开成 UID 前的原始包名。只写入下发内核的 JSON，供回滚/切网
+     * 重放时按当前安装状态重新解析。普通规则为空。
+     */
+    val appPackage: String = "",
 ) {
     fun toJson(): JSONObject = JSONObject().apply {
         put("type", type)
@@ -418,6 +423,7 @@ data class RuleItem(
         meta?.let { put("meta", it.toJson()) }
         if (subscriptionSource.isNotBlank()) put("subscriptionSource", subscriptionSource)
         if (noResolve) put("noResolve", true)
+        if (appPackage.isNotBlank()) put("app_package", appPackage)
     }
 
     companion object {
@@ -435,6 +441,7 @@ data class RuleItem(
             if (o.has("meta") && !o.isNull("meta")) RuleMeta.fromJson(o.getJSONObject("meta")) else null,
             o.optString("subscriptionSource", ""),
             o.optBoolean("noResolve", o.optBoolean("no_resolve", false)),
+            o.optString("app_package", ""),
         )
 
         private fun sanitizeRuleAction(raw: String, type: String): String {

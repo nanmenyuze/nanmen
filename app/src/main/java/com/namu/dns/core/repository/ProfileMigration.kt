@@ -91,7 +91,8 @@ object ProfileMigration {
                 )
                 return@forEach
             }
-            plans += Triple(f, next, text)
+            // 只重写确实需要迁移的文件；已是最新的 Profile 不备份、不覆盖。
+            if (changed) plans += Triple(f, next, text)
             items += ProfileMigrationItem(
                 profile = f.name,
                 changed = changed,
@@ -102,23 +103,76 @@ object ProfileMigration {
             )
         }
         val backupDir = File(dir, "profile-migration-backup")
-        if (apply && items.any { it.ok && it.changed }) {
-            backupDir.mkdirs()
-            val manifest = JSONObject().apply { put("version", 4); put("createdAt", System.currentTimeMillis()) }
-            val names = mutableListOf<String>()
-            plans.forEach { (f, next, _) ->
-                // 只在本次确实需要改写的 Profile 上备份；备份不覆盖已有文件。
+        if (apply && plans.isNotEmpty()) {
+            fun markFailed(name: String, message: String) {
+                val index = items.indexOfFirst { it.profile == name }
+                if (index >= 0) items[index] = items[index].copy(ok = false, message = message)
+            }
+            if (!backupDir.isDirectory && !backupDir.mkdirs()) {
+                plans.forEach { markFailed(it.first.name, "创建迁移备份目录失败") }
+                return ProfileMigrationReport(applied = false, items = items, backupDir = backupDir.absolutePath)
+            }
+            // 先把本次要改写的每一份都备份成功，任何一份失败都不动原文件。
+            // 旧实现忽略 copyTo 结果，备份失败后仍 writeRaw，回滚点直接丢失。
+            val backedUp = mutableListOf<Triple<File, ConfigFile, String>>()
+            var backupFailed = false
+            plans.forEach { plan ->
+                val f = plan.first
                 val backup = File(backupDir, f.name)
-                if (!backup.exists()) runCatching { f.copyTo(backup, overwrite = false) }
-                val written = writeRaw(f, next.toJson())
-                if (!written) {
-                    items += ProfileMigrationItem(profile = f.name, changed = true, ok = false, groupCount = 0, selectionCount = 0, message = "写入失败，已保留备份")
+                val ok = if (backup.isFile && backup.length() > 0L) {
+                    true
                 } else {
-                    names += f.name
+                    runCatching {
+                        f.copyTo(backup, overwrite = false)
+                        backup.isFile && backup.length() == f.length()
+                    }.getOrDefault(false)
+                }
+                if (ok) {
+                    backedUp += plan
+                } else {
+                    backupFailed = true
+                    markFailed(f.name, "备份失败，未改写")
                 }
             }
-            manifest.put("profiles", names)
-            runCatching { File(dir, MANIFEST).writeText(manifest.toString()) }
+            if (backupFailed) {
+                return ProfileMigrationReport(applied = false, items = items, backupDir = backupDir.absolutePath)
+            }
+            // 清单必须在替换原文件之前落盘：进程在批量改写中途被杀时，
+            // 下次 rollback 才能知道哪些 Profile 有备份可还原。
+            val manifest = JSONObject().apply {
+                put("version", 4)
+                put("createdAt", System.currentTimeMillis())
+                put("profiles", org.json.JSONArray(backedUp.map { it.first.name }))
+            }
+            if (!writeRaw(File(dir, MANIFEST), manifest.toString())) {
+                backedUp.forEach { markFailed(it.first.name, "迁移清单写入失败，未改写") }
+                return ProfileMigrationReport(applied = false, items = items, backupDir = backupDir.absolutePath)
+            }
+            var writeFailed = false
+            backedUp.forEach { (f, next, _) ->
+                if (!writeRaw(f, next.toJson())) {
+                    writeFailed = true
+                    markFailed(f.name, "写入失败，已保留备份")
+                }
+            }
+            if (writeFailed) {
+                // 一份失败就整批回到迁移前；清单与备份在确认全部还原后才删，
+                // 否则留下「部分新、部分旧」且没有回滚依据的状态。
+                var rolledBack = true
+                backedUp.forEach { (f, _, _) ->
+                    val backup = File(backupDir, f.name)
+                    if (!runCatching { backup.copyTo(f, overwrite = true) }.isSuccess) {
+                        rolledBack = false
+                    }
+                }
+                if (rolledBack) File(dir, MANIFEST).delete()
+                return ProfileMigrationReport(
+                    applied = false,
+                    items = items,
+                    backupDir = backupDir.absolutePath,
+                    rolledBack = rolledBack,
+                )
+            }
         }
         return ProfileMigrationReport(
             applied = apply,

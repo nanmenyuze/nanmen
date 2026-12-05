@@ -109,15 +109,19 @@ class DataStoreSettingsRepository(private val context: Context) : SettingsReposi
     }
 
     override fun applySavedProfile(name: String, config: AppConfig) {
-        synchronized(stateLock) {
-            activeConfigCache = name
-            val normalized = nodeStore.synchronize(config)
-            _config.value = normalized
-            val json = nodeStore.persistentConfig(normalized).toJson().toString()
-            enqueue(startUndispatched = true) {
-                dataStore.edit {
-                    it[Keys.ACTIVE_CONFIG] = name
-                    it[Keys.CONFIG] = json
+        // 与恢复事务保持同一锁序：fileIoBarrier → stateLock。配置文件已由
+        // ConfigFileGateway 在同一队列里写完，这里只提交内存与 DataStore。
+        ConfigStore.withProfileFileBarrier {
+            synchronized(stateLock) {
+                activeConfigCache = name
+                val normalized = nodeStore.synchronize(config)
+                _config.value = normalized
+                val json = nodeStore.persistentConfig(normalized).toJson().toString()
+                enqueue(startUndispatched = true) {
+                    dataStore.edit {
+                        it[Keys.ACTIVE_CONFIG] = name
+                        it[Keys.CONFIG] = json
+                    }
                 }
             }
         }
@@ -130,23 +134,30 @@ class DataStoreSettingsRepository(private val context: Context) : SettingsReposi
     }
 
     override fun set(config: AppConfig) {
-        synchronized(stateLock) {
-            val normalized = nodeStore.synchronize(config)
-            _config.value = normalized
-            persist(normalized)
+        ConfigStore.withProfileFileBarrier {
+            synchronized(stateLock) {
+                val normalized = nodeStore.synchronize(config)
+                _config.value = normalized
+                persist(normalized)
+            }
         }
     }
 
-    override fun update(transform: (AppConfig) -> AppConfig): AppConfig = synchronized(stateLock) {
-        val candidate = transform(_config.value)
-        if (candidate == _config.value) return@synchronized candidate
-        val next = nodeStore.synchronize(candidate)
-        _config.value = next
-        persist(next)
-        next
-    }
+    override fun update(transform: (AppConfig) -> AppConfig): AppConfig =
+        ConfigStore.withProfileFileBarrier {
+            synchronized(stateLock) {
+                val candidate = transform(_config.value)
+                if (candidate == _config.value) return@synchronized candidate
+                val next = nodeStore.synchronize(candidate)
+                _config.value = next
+                persist(next)
+                next
+            }
+        }
 
-    override fun save() = synchronized(stateLock) { persist(_config.value) }
+    override fun save() = ConfigStore.withProfileFileBarrier {
+        synchronized(stateLock) { persist(_config.value) }
+    }
 
     private fun enqueue(
         startUndispatched: Boolean = false,

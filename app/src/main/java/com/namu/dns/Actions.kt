@@ -1269,7 +1269,15 @@ object Actions {
                     )
                     return@forEach
                 }
-                val text = fetched.text
+                val prepared = AppRuleSetRewriter.rewrite(App.context, fetched.text)
+                if (prepared.unresolved.isNotEmpty()) {
+                    android.util.Log.w(
+                        "NamuRules",
+                        "${src.displayName} 有 ${prepared.unresolved.size} 条包名规则无法解析：" +
+                            prepared.unresolved.take(4).joinToString(","),
+                    )
+                }
+                val text = prepared.text
                 val fmt = detectRuleSourceFormat(text, src.format)
                 // 条数绑实际展开数：分流源=expander 有效条数（与 apply 同一路径），
                 // 广告源先给非注释行数 provisional，运行期再由内核 per-file 计数覆盖。
@@ -1864,12 +1872,21 @@ object Actions {
             val cached = file.exists() && file.length() > 0
             try {
                 ModuleFetchPolicy.urlError(rs.url)?.let { throw RuntimeException(it) }
-                val text = fetchText(
+                val fetchedText = fetchText(
                     rs.url,
                     maxBytes = 8 * 1024 * 1024,
                     headers = headerMapFor(settings.current(), rs.url),
                 ).removePrefix("\uFEFF")
-                if (text.isBlank()) throw RuntimeException("内容为空")
+                if (fetchedText.isBlank()) throw RuntimeException("内容为空")
+                val prepared = AppRuleSetRewriter.rewrite(App.context, fetchedText)
+                if (prepared.unresolved.isNotEmpty()) {
+                    android.util.Log.w(
+                        "NamuRules",
+                        "模块规则集 $label 有 ${prepared.unresolved.size} 条包名规则无法解析：" +
+                            prepared.unresolved.take(4).joinToString(","),
+                    )
+                }
+                val text = prepared.text
                 // 正文非空不代表可用：只含错误注释/错误页的响应也能过 isBlank。
                 // 先按内核同款展开器解析，解析不出规则就保留上一份有效缓存。
                 val expanded = RuleSetExpander.expandDetailed(

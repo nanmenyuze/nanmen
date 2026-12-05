@@ -258,7 +258,7 @@ struct ConnectOutcome {
 /// 每条下游 h2 连接共享的上游连接槽：首个非拒绝流惰性建连，
 /// 同批流共享一次建连结果（含短期失败），等待有总时限。
 struct UpstreamHandle {
-    slot: tokio::sync::Mutex<UpstreamSlot>,
+    slot: Arc<tokio::sync::Mutex<UpstreamSlot>>,
     target: Target,
     route: Arc<MitmRoute>,
 }
@@ -270,13 +270,13 @@ impl UpstreamHandle {
 
     fn new(target: Target, route: Arc<MitmRoute>) -> Self {
         Self {
-            slot: tokio::sync::Mutex::new(UpstreamSlot {
+            slot: Arc::new(tokio::sync::Mutex::new(UpstreamSlot {
                 entry: None,
                 generation: 0,
                 key: None,
                 connecting: None,
                 failure: None,
-            }),
+            })),
             target,
             route,
         }
@@ -354,10 +354,24 @@ impl UpstreamHandle {
             match step {
                 Step::Wait(mut rx) => {
                     // 总时限必须盖住 leader 的两次拨号 + TLS + 150ms 退避；
-                    // 超时后不再无限等一个可能已经卡死的建连结果。
+                    // 超时或 leader 发送端异常关闭后立即退出，绝不在死通道上空转重试。
                     let wait = H2_CONNECT_TIMEOUT + Duration::from_secs(1);
-                    if tokio::time::timeout(wait, rx.changed()).await.is_err() {
-                        return Err("h2 等待同批建连结果超时".into());
+                    match tokio::time::timeout(wait, rx.changed()).await {
+                        Ok(Ok(())) => {}
+                        Ok(Err(_)) => {
+                            let mut slot = self.slot.lock().await;
+                            if slot
+                                .connecting
+                                .as_ref()
+                                .is_some_and(|cur| cur.has_changed().is_err())
+                            {
+                                slot.connecting = None;
+                            }
+                            return Err("h2 同批建连已取消".into());
+                        }
+                        Err(_) => {
+                            return Err("h2 等待同批建连结果超时".into());
+                        }
                     }
                     let outcome = rx.borrow().clone();
                     let Some(outcome) = outcome else {
@@ -400,6 +414,45 @@ impl UpstreamHandle {
         route: crate::netstack::MitmRouteSnapshot,
         tx: tokio::sync::watch::Sender<Option<Arc<ConnectOutcome>>>,
     ) -> Result<(super::pool::H2Lease, u64), String> {
+        struct LeaderGuard {
+            slot: Arc<tokio::sync::Mutex<UpstreamSlot>>,
+            tx: Option<tokio::sync::watch::Sender<Option<Arc<ConnectOutcome>>>>,
+            armed: bool,
+        }
+        impl Drop for LeaderGuard {
+            fn drop(&mut self) {
+                if !self.armed {
+                    return;
+                }
+                // 先释放 Sender，确保 has_changed().is_err() 立即成立并唤醒所有等待者。
+                self.tx.take();
+                if let Ok(mut slot) = self.slot.try_lock() {
+                    if slot
+                        .connecting
+                        .as_ref()
+                        .is_some_and(|cur| cur.has_changed().is_err())
+                    {
+                        slot.connecting = None;
+                    }
+                } else if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    let slot = self.slot.clone();
+                    handle.spawn(async move {
+                        let mut s = slot.lock().await;
+                        if s.connecting
+                            .as_ref()
+                            .is_some_and(|cur| cur.has_changed().is_err())
+                        {
+                            s.connecting = None;
+                        }
+                    });
+                }
+            }
+        }
+        let mut leader_guard = LeaderGuard {
+            slot: self.slot.clone(),
+            tx: Some(tx),
+            armed: true,
+        };
         let started = std::time::Instant::now();
         let mut last_error = String::new();
         let mut success: Option<Arc<super::pool::H2Entry>> = None;
@@ -436,10 +489,13 @@ impl UpstreamHandle {
                 slot.connecting = None;
                 slot.failure = Some((std::time::Instant::now(), message.clone()));
             }
-            let _ = tx.send(Some(Arc::new(ConnectOutcome {
-                entry: Err(message.clone()),
-                generation: 0,
-            })));
+            leader_guard.armed = false;
+            if let Some(tx) = leader_guard.tx.take() {
+                let _ = tx.send(Some(Arc::new(ConnectOutcome {
+                    entry: Err(message.clone()),
+                    generation: 0,
+                })));
+            }
             return Err(message);
         };
         let outcome = {
@@ -449,6 +505,7 @@ impl UpstreamHandle {
             slot.entry = Some((entry.clone(), generation));
             slot.connecting = None;
             slot.failure = None;
+            leader_guard.armed = false;
             if state.pool.enabled() {
                 state.pool.offer_h2(key, entry.clone());
             }
@@ -457,7 +514,9 @@ impl UpstreamHandle {
                 generation,
             })
         };
-        let _ = tx.send(Some(outcome.clone()));
+        if let Some(tx) = leader_guard.tx.take() {
+            let _ = tx.send(Some(outcome.clone()));
+        }
         let Some(lease) = entry.reserve() else {
             return Err("h2 新连接无可用流配额".into());
         };

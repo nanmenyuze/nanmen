@@ -36,19 +36,31 @@ object PrivateDnsController {
         val mode = Settings.Global.getString(cr, "private_dns_mode") ?: "opportunistic"
         val host = Settings.Global.getString(cr, "private_dns_specifier") ?: ""
         val settings = App.container.settings
-        val pending = settings.privateDnsPending()
-        // 快速重连时继承原来的备份，不能用已被接管的 off 覆盖它。
-        if (pending && mode == "off") return true
-        if (!pending) {
-            settings.setPrivateDnsSnapshot(mode, host, pending = true)
-            val persisted = runCatching {
+        // 先以磁盘为准确认快照真的存在。内存里的 pending 只是镜像：上一次
+        // setPrivateDnsSnapshot 写盘失败时它仍可能是 true，若直接相信它，
+        // 第二次 disable 会跳过落盘检查，进程随后被回收就永久丢失原始模式。
+        val persisted = runCatching {
+            runBlocking { withTimeout(1_500L) { settings.awaitPrivateDnsPending() } }
+        }.getOrDefault(false)
+        if (!persisted) {
+            // 系统已经是 off 且内存里也没有旧快照：可能是用户本来就把私人 DNS
+            // 关着，不能把 off 当原始值再备份一遍；直接沿用现状。
+            if (mode == "off" && !settings.privateDnsPending()) return true
+            // 优先重用内存里的原始 mode/host（可能正是上次写盘失败的那份），
+            // 没有旧快照时才记录当前系统值。
+            val snapshotMode = if (settings.privateDnsPending()) settings.privateDnsMode() else mode
+            val snapshotHost = if (settings.privateDnsPending()) settings.privateDnsHost() else host
+            settings.setPrivateDnsSnapshot(snapshotMode, snapshotHost, pending = true)
+            val ok = runCatching {
                 runBlocking { withTimeout(1_500L) { settings.awaitPrivateDnsPending() } }
             }.getOrDefault(false)
-            if (!persisted) return false
+            if (!ok) return false
         }
-        val ok = su("settings put global private_dns_mode off") == 0
-        if (!ok && !pending) settings.setPrivateDnsPending(false)
-        return ok
+        // 系统本来就是 off（且快照已确认落盘/无需接管），无需重复执行 su。
+        if (mode == "off") return true
+        // su 失败也不清 pending：快照可能刚写入成功，清掉会让下一次 disable
+        // 把已被接管的 off 当成原始值。保留快照最多多一次无害的恢复尝试。
+        return su("settings put global private_dns_mode off") == 0
     }
 
     /**

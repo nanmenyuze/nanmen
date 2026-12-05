@@ -64,9 +64,11 @@ object M7Backup {
     )
 
     /** 生成完整 JSON 备份；调用方负责用 SAF/MediaStore 落盘。 */
-    fun exportJson(context: Context): String {
-        val cfg = App.container.settings.current()
-        val active = ConfigFileStore.sanitize(ConfigFileStore.activeName(context))
+    fun exportJson(context: Context): String = ConfigStore.runProfileFileIo {
+        // 与普通保存共用同一个文件队列边界：先等已入队的 .conf 写完，再在
+        // 队列任务里同时取内存快照和磁盘正文，避免 app 配置是新版、正文是旧版。
+        val (activeName, cfg) = App.container.settings.activeSnapshot()
+        val active = ConfigFileStore.sanitize(activeName)
         val text = ConfigFileStore.exportText(context, active) ?: ConfigFile.fromAppConfig(cfg).toJson()
         val raw = JSONObject().apply {
             put("schema", SCHEMA)
@@ -98,7 +100,7 @@ object M7Backup {
         require(raw.toByteArray(Charsets.UTF_8).size <= MAX_BYTES) {
             "备份超过 ${MAX_BYTES / 1024 / 1024} MiB，请减少模块/规则集正文后重试"
         }
-        return raw
+        return@runProfileFileIo raw
     }
 
     /** 文件选择器入口：边读边限长，不能先读完 36 MiB 再检查。 */

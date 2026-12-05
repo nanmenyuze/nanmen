@@ -5,6 +5,7 @@ import com.namu.dns.core.config.REMOTE_RULE_SOURCE
 import android.content.Context
 import android.os.Build
 import com.namu.dns.core.config.ScriptConfig
+import com.namu.dns.core.config.normalizeMitmAppMode
 import com.namu.dns.core.repository.NodeIdentity
 import org.json.JSONArray
 import org.json.JSONObject
@@ -171,6 +172,23 @@ object ConfigStore {
         fileIoBarrier.lock()
         try {
             fileIo.execute { runCatching { task() } }
+        } finally {
+            fileIoBarrier.unlock()
+        }
+    }
+
+    /**
+     * 配置状态与配置文件的统一事务边界。
+     *
+     * 普通保存以前在持有 DataStore stateLock 时再 submitFileIo（stateLock →
+     * fileIoBarrier），而备份恢复在 fileIoBarrier 内调用 applyRestored
+     * （fileIoBarrier → stateLock），两边反向会互等。所有同时碰这两把锁的
+     * 路径必须先拿 fileIoBarrier，再进 stateLock；此函数就是那个唯一入口。
+     */
+    fun <T> withProfileFileBarrier(task: () -> T): T {
+        fileIoBarrier.lock()
+        try {
+            return task()
         } finally {
             fileIoBarrier.unlock()
         }
@@ -574,7 +592,7 @@ object ConfigStore {
                     }
                     val label = source?.name?.ifBlank { rule.value }?.let { "规则集 $it" }
                         ?: rule.source.ifBlank { "规则集 ${file.name}" }
-                    val content = runCatching { file.readText() }.getOrNull()
+                    val content = AppRuleSetRewriter.prepareFile(context, file)
                     if (content.isNullOrBlank()) {
                         android.util.Log.w("NamuRules", "规则集内容为空：${rule.value}")
                         return@flatMap emptyList()
@@ -793,9 +811,10 @@ object ConfigStore {
             put("upstream_insecure", false)
             // 按 App MITM：配置里保留包名（可读、换机可重解析），下发前才展开成 UID。
             val (mitmUids, unresolved) = AppUidResolver.resolveUids(context, g.scope.apps)
-            put("app_mode", g.scope.appMode)
+            val appMode = normalizeMitmAppMode(g.scope.appMode)
+            put("app_mode", appMode)
             put("app_uids", JSONArray(mitmUids))
-            put("app_scope_incomplete", g.scope.appMode == "deny" && unresolved.isNotEmpty())
+            put("app_scope_incomplete", appMode == "deny" && unresolved.isNotEmpty())
             // 金融保护：支付/银行连接在 MITM 判定之前排除，默认开启。
             put("finance", FinanceProtect.toJson(context, cfg.financeProtect))
         })
@@ -1042,32 +1061,67 @@ object ConfigStore {
     fun refreshFollowedDns(context: Context, json: String, network: android.net.Network?): String {
         return runCatching {
             val root = JSONObject(json)
-            if (!root.has("_raw_dns_upstream") && !root.has("_raw_dns_fallback")) return json
-            val rawUp = root.optString("_raw_dns_upstream", "")
-            val rawFallback = root.optString("_raw_dns_fallback", "")
-            val allowFallback = root.optBoolean("_raw_allow_dns_fallback", true)
-            val sys = SystemDns.selection(context, network)
-            fun resolve(raw: String, systemValue: String?): String = raw.split(',', '\n')
-                .map { it.trim() }.filter { it.isNotBlank() }
-                .joinToString(",") { value ->
-                    if (SystemDns.isFollow(value)) systemValue.orEmpty() else value
+            // 跟随系统的 DNS 只在原配置确实写了 follow 时才重解析；包名→UID
+            // 的重解析则每次回滚/切网都要做，不能因为 DNS 不是 follow 就跳过。
+            if (root.has("_raw_dns_upstream") || root.has("_raw_dns_fallback")) {
+                val rawUp = root.optString("_raw_dns_upstream", "")
+                val rawFallback = root.optString("_raw_dns_fallback", "")
+                val allowFallback = root.optBoolean("_raw_allow_dns_fallback", true)
+                val sys = SystemDns.selection(context, network)
+                fun resolve(raw: String, systemValue: String?): String = raw.split(',', '\n')
+                    .map { it.trim() }.filter { it.isNotBlank() }
+                    .joinToString(",") { value ->
+                        if (SystemDns.isFollow(value)) systemValue.orEmpty() else value
+                    }
+                val upstream = resolve(
+                    rawUp,
+                    sys.primaryUpstream ?: SystemDns.FAIL_CLOSED,
+                ).ifBlank { sys.primaryUpstream ?: SystemDns.FAIL_CLOSED }
+                val fallback = resolve(rawFallback, sys.secondaryUpstream)
+                root.optJSONObject("dns")?.apply {
+                    put("upstream", upstream)
+                    put("fallback", if (allowFallback) fallback else "")
                 }
-            val upstream = resolve(
-                rawUp,
-                sys.primaryUpstream ?: SystemDns.FAIL_CLOSED,
-            ).ifBlank { sys.primaryUpstream ?: SystemDns.FAIL_CLOSED }
-            val fallback = resolve(rawFallback, sys.secondaryUpstream)
-            root.optJSONObject("dns")?.apply {
-                put("upstream", upstream)
-                put("fallback", if (allowFallback) fallback else "")
+                // 同一份返回值里更新签名，内核实际用的地址与提交记录必须同源。
+                root.put(
+                    "_dns_signature",
+                    listOf(sys.primary, sys.secondary).joinToString(",") { it.orEmpty() },
+                )
             }
-            // 同一份返回值里更新签名，内核实际用的地址与提交记录必须同源。
-            root.put(
-                "_dns_signature",
-                listOf(sys.primary, sys.secondary).joinToString(",") { it.orEmpty() },
-            )
+            val unresolved = refreshUidRules(root) { pkg -> AppUidResolver.uidOf(context, pkg) }
+            if (unresolved > 0) {
+                android.util.Log.w(
+                    "NamuUid",
+                    "回滚快照中有 $unresolved 条包名规则无法重新解析（应用可能已卸载），已停用",
+                )
+            }
             root.toString()
         }.getOrDefault(json)
+    }
+
+    /**
+     * 回滚/切网重放时重新解析快照里的包名。快照保存的是当时展开后的数字 UID；
+     * 应用重装会换 UID，直接复用会让分流或排除规则指向旧应用。
+     * 纯逻辑入口便于单测；返回无法解析的条数。
+     */
+    internal fun refreshUidRules(root: JSONObject, resolve: (String) -> Int?): Int {
+        val rules = root.optJSONArray("rules") ?: return 0
+        var unresolved = 0
+        for (i in 0 until rules.length()) {
+            val rule = rules.optJSONObject(i) ?: continue
+            val pkg = rule.optString("app_package", "").trim()
+            if (pkg.isEmpty()) continue
+            val uid = resolve(pkg)
+            if (uid == null) {
+                unresolved++
+                // 旧 UID 可能已经属于另一个应用，必须停用而不是继续用旧值。
+                rule.put("enabled", false)
+            } else {
+                rule.put("value", uid.toString())
+                rule.remove("enabled")
+            }
+        }
+        return unresolved
     }
 
     /** 规范化：对象键排序，数组保持原序；内部标记键不参与比较。 */
@@ -1368,7 +1422,7 @@ object ConfigStore {
                     ruleSetIssues.add("${src.name.ifBlank { "模块" }}｜${label}：内容未缓存，整个规则集不会生效（同步模块后重试）")
                     return@rsLoop
                 }
-                val content = runCatching { cache.readText() }.getOrDefault("")
+                val content = AppRuleSetRewriter.prepareFile(context, cache) ?: ""
                 val ruleSetLabel = src.name.ifBlank { "模块" } + "·规则集"
                 // 3.9.3：模块附带的规则集同样只下发文件路径、由内核直读，
                 // 展开结果只用来算诊断条数（走内容哈希缓存，正文没变不重复解析）。

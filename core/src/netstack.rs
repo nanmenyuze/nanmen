@@ -2225,6 +2225,7 @@ fn decide_detail_for(
     uid: Option<u32>,
     sniffed_domain: bool,
     base_domain: Option<&str>,
+    record_hits: bool,
 ) -> (Action, String, Option<String>) {
     // mihomo/sing-box 同款：853 是 DoT/DoQ，私人 DNS 开着时会绕过 53 劫持。
     // 直接拒绝，让 Android 的 opportunistic 模式回落到 VPN DNS。
@@ -2252,14 +2253,16 @@ fn decide_detail_for(
         );
     let filter = ctx.dns().filter_snapshot();
     let (mut action, mut detail, identity) = connection_filter_overlay(decision, domain, &filter);
-    if let Some(identity) = identity {
-        let host = domain.map(str::to_owned).unwrap_or_else(|| ip.to_string());
-        let label = if matches!(action, Action::Block) {
-            "block"
-        } else {
-            "route"
-        };
-        ctx.stats.hits.record_hit(&identity, &host, label);
+    if record_hits {
+        if let Some(identity) = identity {
+            let host = domain.map(str::to_owned).unwrap_or_else(|| ip.to_string());
+            let label = if matches!(action, Action::Block) {
+                "block"
+            } else {
+                "route"
+            };
+            ctx.stats.hits.record_hit(&identity, &host, label);
+        }
     }
     // 策略组只在规则/最终策略真正引用它时展开；global 模式仍走当前选中节点。
     let mut group = None;
@@ -3547,6 +3550,7 @@ async fn run_inner(fd: RawFd, ctx: Arc<Ctx>) -> io::Result<()> {
                             client_uid,
                             sni.is_some(),
                             domain.as_deref().filter(|_| has_dns_domain),
+                            true,
                         )
                     };
                     let conn_id = ctx.stats.new_conn_id();
@@ -3840,6 +3844,34 @@ async fn run_inner(fd: RawFd, ctx: Arc<Ctx>) -> io::Result<()> {
                         let dial_fails2 = dial_fails.clone();
                         let breaker_key = dial_key(route_domain.as_deref(), local_ip, port);
                         let ctx_for_dial = ctx.clone();
+                        // 备用 IP 补拨前用同一套规则与过滤 overlay 复判。首个 IP
+                        // 的 DIRECT 只代表它自己；同域名其他地址可能命中 IP-CIDR/
+                        // GEOIP 而落到 PROXY/BLOCK，直接补拨会绕过规则。
+                        let candidate_filter: Arc<outbound::CandidateFilter> = {
+                            let filter_ctx = ctx_for_dial.clone();
+                            let filter_domain = route_domain.clone();
+                            let filter_base = domain
+                                .as_deref()
+                                .filter(|_| has_dns_domain)
+                                .map(str::to_owned);
+                            let filter_source_port = remote.map(|endpoint| endpoint.port);
+                            let filter_sniffed = sni.is_some();
+                            Arc::new(move |ip| {
+                                let (action, _, _) = decide_detail_for(
+                                    &filter_ctx,
+                                    filter_domain.as_deref(),
+                                    ip,
+                                    port,
+                                    filter_source_port,
+                                    ConnKind::Tcp,
+                                    client_uid,
+                                    filter_sniffed,
+                                    filter_base.as_deref(),
+                                    false,
+                                );
+                                matches!(action, Action::Direct)
+                            })
+                        };
                         // 快照必须在 spawn 之前建好：拨号任务成功后会按实际出口修正它。
                         let (snap, meter) =
                             ctx.conns.write().unwrap_or_else(|p| p.into_inner()).insert(
@@ -3858,12 +3890,13 @@ async fn run_inner(fd: RawFd, ctx: Arc<Ctx>) -> io::Result<()> {
                             // 分段计时：排队（accept→任务首次执行）与拨号分开，
                             // 否则「耗时 7914ms」分不清是 2s 拨号超时还是任务被调度挂住。
                             let dial_start = Instant::now();
-                            let result = outbound::connect_routed(
+                            let result = outbound::connect_routed_with_filter(
                                 &action2,
                                 &nodes,
                                 selected.as_deref(),
                                 target,
                                 Some(&dns),
+                                Some(candidate_filter.as_ref()),
                             )
                             .await;
                             let dial_ms = dial_start.elapsed().as_millis();
@@ -4627,6 +4660,7 @@ async fn run_inner(fd: RawFd, ctx: Arc<Ctx>) -> io::Result<()> {
                         uid,
                         sniffed.is_some(),
                         domain.as_deref(),
+                        true,
                     );
                     (udp_mode(&ctx, &action), group)
                 };

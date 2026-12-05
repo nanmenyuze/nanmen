@@ -71,8 +71,10 @@ internal object AppUidResolver {
             out.add(
                 r.copy(
                     type = "UID",
-                    // 保留原始包名，方便日志与界面回溯「这条 UID 规则原本是谁」
+                    // 保留原始包名，回滚/切网重放时按当前安装状态重新解析；
+                    // 只写进内核 JSON，不影响配置持久化与界面展示。
                     value = uid.toString(),
+                    appPackage = packageName(r.value),
                 ),
             )
         }

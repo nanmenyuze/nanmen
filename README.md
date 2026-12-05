@@ -1,3 +1,31 @@
+# 南门 DNS 4.8.1（内核 1.20.20，versionCode 281）
+
+> **最新版下载**：[APK](https://github.com/nanmenyuze/nanmen/releases/download/v4.8.1/NanmenDNS-4.8.1-official.apk) · [完整源码](https://github.com/nanmenyuze/nanmen/releases/download/v4.8.1/NanmenDNS-4.8.1-source.zip) · [mapping](https://github.com/nanmenyuze/nanmen/releases/download/v4.8.1/NanmenDNS-4.8.1-mapping.zip) · [Release 说明](https://github.com/nanmenyuze/nanmen/releases/tag/v4.8.1)
+> **历史版本**：[4.8.0](https://github.com/nanmenyuze/nanmen/releases/tag/v4.8.0) · [4.7.9](https://github.com/nanmenyuze/nanmen/releases/tag/v4.7.9) · [全部 Release](https://github.com/nanmenyuze/nanmen/releases)
+
+>
+> 2026-12-05 4.8.1 正式版。4.8.0 审计剩余 11 项 + 用户增量包 2 项（H2 leader 取消释放、TUIC/Hysteria2 UDP 健康上报）共 13 项：
+>
+> **路由与规则**
+> ① **直连补拨备用 IP 绕过规则复判**（`outbound.rs`、`netstack.rs`）：直连首 IP 失败后，同域名备用地址不再直接 `connect_routed`；新增 `CandidateFilter`，每个候选 IP 都用同一份域名/端口/嗅探/UID 上下文重新判定，只有仍为 DIRECT 的地址才补拨，IP-CIDR/GEOIP 落到 PROXY/BLOCK 的候选被跳过。
+> ② **未知 UID 时金融 App 整包保护失效**（`finance.rs`）：`bypass_reason` 先查 UID 整包与域名硬排除；已启用 UID 保护但归属查询返回未知时，不再继续按“全部应用”进入 MITM，返回“金融归属未知保守放行”并单独记日志；没有整包 UID 清单时保持原行为。
+> ③ **排除模式兼容写法会扩大解密范围**（`MitmConfig.kt`、`GlobalRuleStore.kt`、`ConfigStore.kt`、`rewrite.rs`）：壳层新增 `normalizeMitmAppMode()`，`allow/only→allow`、`deny/skip/bypass→deny`，读写与下发统一；内核 `AppScope::parse` 的空 deny 不再回退 `All`，未知归属保持放行、已知归属才按名单匹配。
+> ④ **回滚快照沿用重装前的旧 UID**（`Models.kt`、`AppUidResolver.kt`、`ConfigStore.kt`）：包名规则展开成 UID 时把原始包名写入 `app_package`；回滚/切网重放 `refreshFollowedDns()` 现在即使 DNS 不是 follow 也会重解析每条包名规则；应用重装后换成新 UID，已卸载应用则停用该条，不再让旧 UID 命中另一个应用。
+> ⑤ **外部 RULE-SET 里的应用规则被跳过**（`AppRuleSetRewriter.kt`、`RuleSetExpander.kt`、`ruleset.rs`）：下载/构建时把 `PROCESS-NAME`/`APP`/`APP-NAME` 行改写成等价 `UID` 行，保留顺序、缩进、策略与 `no-resolve` 等尾随选项；内核规则集解析新增 `UID` 类型；无法解析的包名保留原行并计数提示，不再静默漏看。
+>
+> **壳层事务与并发**
+> ⑥ **Root 私人 DNS 快照落盘失败后重试跳过确认**（`PrivateDnsController.kt`）：每次 disable 先以磁盘 `awaitPrivateDnsPending()` 为准；磁盘无快照时优先重用内存里的原始 mode/host 重新落盘；系统本来 off 且无旧快照直接返回；`su` 失败不再清掉刚写入的有效快照。
+> ⑦ **网络回调排队期间手动断开，旧请求仍拉起 VPN**（`AutoConnect.kt`）：事件到达时即冻结 `issuedAt` 与 `generation`；延迟结束和冷却补试都先校验代次，补试沿用原时刻，不再把“冷却结束”当成新的自动启动请求。
+> ⑧ **配置恢复与普通保存锁顺序相反**（`ConfigStore.kt`、`DataStoreSettingsRepository.kt`）：统一为 `fileIoBarrier → stateLock`；新增 `withProfileFileBarrier()`，`set/update/save/applySavedProfile` 全部先拿文件队列锁，`persist()` 内的 `submitFileIo` 依赖 `ReentrantLock` 重入，消除互等。
+> ⑨ **备份导出可能混入旧配置**（`M7Backup.kt`）：整个 `exportJson()` 放进 `runProfileFileIo`，在文件队列边界内用 `activeSnapshot()` 同时取活动方案名与内存配置，再读磁盘正文；配置与正文不再来自两个时间点。
+> ⑩ **方案迁移覆盖无需改动的文件、清单写在重写之后**（`ProfileMigration.kt`）：只把 `changed=true` 的文件加入计划；先逐份备份并校验长度，任一失败整批不动；清单用原子写提前落盘并列出全部待改文件；任一 Profile 写入失败则整批用备份还原，确认还原成功后才删清单。
+> ⑪ **UID 采集代次竞态会停掉新线程**（`UidTablePublisher.kt`）：新增 `markStaleIfCurrent()` 与 `currentGeneration()`，代次复查与 `staleSession/running` 修改放进同一把锁；覆盖层成功清 dirty 前也复查代次，旧线程不再碰新一代的共享状态。
+>
+> **用户增量包**
+> ⑫ **H2 leader 取消/失败后同批流一直等不到连接**（`mitm/h2.rs`）：`UpstreamSlot` 改为共享槽，等待 `rx.changed()` 并处理 sender 关闭；新增 `LeaderGuard`，leader 取消或失败时释放 sender、清 `connecting`，同批流立即拿到失败结果而不是挂到超时。
+> ⑬ **TUIC/Hysteria2 UDP 建连结果不写健康**（`udp.rs`）：UDP 建连成功/失败向 `UdpHealth` 记健康，失败节点进入冷却/恢复判定，避免自动组持续把坏 UDP 节点当可用。
+> 构建验证：Rust 653、MITM 120、Android 442 全过；内核 1.20.20，JNI 36 符号 × 2 ABI；lintVitalRelease/assembleRelease/M0 通过。
+
 # 南门 DNS 4.8（内核 1.20.19，versionCode 280）
 
 > **最新版下载**：[APK](https://github.com/nanmenyuze/nanmen/releases/download/v4.8.0/NanmenDNS-4.8.0-official.apk) · [完整源码](https://github.com/nanmenyuze/nanmen/releases/download/v4.8.0/NanmenDNS-4.8.0-source.zip) · [mapping](https://github.com/nanmenyuze/nanmen/releases/download/v4.8.0/NanmenDNS-4.8.0-mapping.zip) · [Release 说明](https://github.com/nanmenyuze/nanmen/releases/tag/v4.8.0)

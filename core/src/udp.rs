@@ -167,8 +167,8 @@ pub async fn run(
         UdpMode::Socks5(node) => socks_udp(client, node, rx, resp, health).await,
         UdpMode::Trojan(node) => trojan_udp(client, node, rx, resp, health).await,
         UdpMode::Vless(node) => vless_udp(client, node, rx, resp, health).await,
-        UdpMode::Tuic(node) => tuic_udp(client, node, rx, resp).await,
-        UdpMode::Hysteria2(node) => hysteria2_udp(client, node, rx, resp).await,
+        UdpMode::Tuic(node) => tuic_udp(client, node, rx, resp, health).await,
+        UdpMode::Hysteria2(node) => hysteria2_udp(client, node, rx, resp, health).await,
         UdpMode::Unsupported(reason) => {
             crate::logging::warn("udp", format!("UDP 未转发: {}", reason));
         }
@@ -784,14 +784,21 @@ async fn tuic_udp(
     node: Node,
     mut rx: mpsc::Receiver<(Target, Vec<u8>)>,
     resp: ReplySender,
+    health: Option<UdpHealth>,
 ) {
     let assoc = match tuic::connect_udp(&node, client.port).await {
         Ok(a) => a,
         Err(e) => {
+            if let Some(h) = &health {
+                h.record(false);
+            }
             crate::logging::warn("udp", format!("TUIC UDP 建连失败: {}", e));
             return;
         }
     };
+    if let Some(h) = &health {
+        h.record(true);
+    }
     crate::logging::info("udp", format!("TUIC UDP 已启用: {}", node.label()));
     let mut target_map: BoundedMap<String, IpEndpoint> = BoundedMap::new(1024);
     // recv_packet 内部的 accept_uni + 读头/地址/载荷不能跨 select 取消：
@@ -842,14 +849,21 @@ async fn hysteria2_udp(
     node: Node,
     mut rx: mpsc::Receiver<(Target, Vec<u8>)>,
     resp: ReplySender,
+    health: Option<UdpHealth>,
 ) {
     let mut assoc = match hysteria2::connect_udp(&node).await {
         Ok(a) => a,
         Err(e) => {
+            if let Some(h) = &health {
+                h.record(false);
+            }
             crate::logging::warn("udp", format!("Hysteria2 UDP 建连失败: {}", e));
             return;
         }
     };
+    if let Some(h) = &health {
+        h.record(true);
+    }
     crate::logging::info("udp", format!("Hysteria2 UDP 已启用: {}", node.label()));
     let mut target_map: BoundedMap<String, IpEndpoint> = BoundedMap::new(1024);
     loop {

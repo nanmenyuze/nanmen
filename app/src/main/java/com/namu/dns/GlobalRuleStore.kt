@@ -6,6 +6,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import com.namu.dns.core.config.MitmConfig
 import com.namu.dns.core.config.ScriptConfig
+import com.namu.dns.core.config.normalizeMitmAppMode
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -75,7 +76,7 @@ object GlobalRuleStore {
             put("enabled", enabled)
             put("hostnames", JSONArray(hostnames))
             put("skipHostnames", JSONArray(skipHostnames))
-            put("appMode", appMode)
+            put("appMode", normalizeMitmAppMode(appMode))
             put("apps", JSONArray(apps))
             put("poolEnabled", poolEnabled)
             put("poolIdleSecs", poolIdleSecs)
@@ -90,13 +91,14 @@ object GlobalRuleStore {
                 }
                 return MitmScope(
                     o.optBoolean("enabled", false), arr("hostnames"), arr("skipHostnames"),
-                    o.optString("appMode", "all"), arr("apps"),
+                    normalizeMitmAppMode(o.optString("appMode", "all")), arr("apps"),
                     o.optBoolean("poolEnabled", false), o.optLong("poolIdleSecs", 30),
                 )
             }
 
             fun fromMitm(m: MitmConfig): MitmScope = MitmScope(
-                m.enabled, m.hostnames, m.skipHostnames, m.appMode, m.apps, m.poolEnabled, m.poolIdleSecs,
+                m.enabled, m.hostnames, m.skipHostnames, normalizeMitmAppMode(m.appMode),
+                m.apps, m.poolEnabled, m.poolIdleSecs,
             )
         }
     }

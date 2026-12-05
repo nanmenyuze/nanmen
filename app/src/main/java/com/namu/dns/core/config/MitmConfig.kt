@@ -6,6 +6,16 @@ import org.json.JSONObject
 import com.namu.dns.RuleMeta
 
 /**
+ * 按 App MITM 模式归一化：旧配置/导入配置可能写 skip、bypass、only 等别名。
+ * 壳层与内核必须用同一套拼写，否则“排除列表解析失败”不会触发保守分支。
+ */
+fun normalizeMitmAppMode(mode: String): String = when (mode.trim().lowercase()) {
+    "allow", "only" -> "allow"
+    "deny", "skip", "bypass" -> "deny"
+    else -> "all"
+}
+
+/**
  * 配置文件里的 MITM 分区（对齐小火箭：[MITM] hostname 归属 .conf）。
  *
  * 外壳先把数据形状定死：内核 1.10 会忽略未知字段，1.11 接入后直接消费，
@@ -177,7 +187,7 @@ data class MitmConfig(
         put("scriptArguments", JSONObject().apply {
             scriptArguments.forEach { (k, v) -> put(k, JSONObject(v as Map<*, *>)) }
         })
-        put("appMode", appMode)
+        put("appMode", normalizeMitmAppMode(appMode))
         put("apps", JSONArray(apps))
         put("poolEnabled", poolEnabled)
         put("poolIdleSecs", poolIdleSecs)
@@ -223,7 +233,7 @@ data class MitmConfig(
                         }
                     }
                 },
-                appMode = o.optString("appMode", "all").ifBlank { "all" },
+                appMode = normalizeMitmAppMode(o.optString("appMode", "all").ifBlank { "all" }),
                 apps = arr("apps"),
                 poolEnabled = o.optBoolean("poolEnabled", false),
                 poolIdleSecs = o.optLong("poolIdleSecs", 30),

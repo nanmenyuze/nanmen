@@ -172,10 +172,19 @@ impl FinanceProtect {
                 return Some("金融App整包排除");
             }
         }
-        let h = host?;
-        if suffix_matches(&self.blocked, h) {
-            return Some("金融域名硬排除");
+        // 域名硬排除不依赖 UID，必须优先于“归属未知”判断。
+        if let Some(h) = host {
+            if suffix_matches(&self.blocked, h) {
+                return Some("金融域名硬排除");
+            }
         }
+        // 已启用整包保护但归属查询超时/返回未知时保守透传：Android 的
+        // getConnectionOwnerUid 允许未知，若按“全部应用”继续 MITM，银行/
+        // 支付类 App 仍可能被证书固定打断。宁可漏掉这条连接的改写。
+        if uid.is_none() && !self.uids.is_empty() {
+            return Some("金融归属未知保守放行");
+        }
+        let h = host?;
         if self.keyword_skip {
             if let Some(u) = uid {
                 if self.mixed_uids.contains(&u)
@@ -215,6 +224,31 @@ mod tests {
             p.bypass_reason(Some(10123), Some("mp.weixin.qq.com")),
             Some("金融App整包排除")
         );
+    }
+
+    #[test]
+    fn unknown_uid_is_conservatively_excluded_when_uid_protection_is_on() {
+        let p = protect();
+        // 有整包 UID 清单时，归属未知不能按“全部应用”继续 MITM。
+        assert_eq!(
+            p.bypass_reason(None, Some("ads.example.com")),
+            Some("金融归属未知保守放行")
+        );
+        assert_eq!(
+            p.bypass_reason(None, None),
+            Some("金融归属未知保守放行")
+        );
+        // 但明确的金融域名仍报更具体的硬排除原因。
+        assert_eq!(
+            p.bypass_reason(None, Some("pay.weixin.qq.com")),
+            Some("金融域名硬排除")
+        );
+        // 没有整包 UID 清单时保持原行为，不能因为未知 UID 全面停掉 MITM。
+        let no_uids = FinanceProtect::from_config(&FinanceConf {
+            mixed_uids: vec![10234],
+            ..Default::default()
+        });
+        assert_eq!(no_uids.bypass_reason(None, Some("ads.example.com")), None);
     }
 
     #[test]

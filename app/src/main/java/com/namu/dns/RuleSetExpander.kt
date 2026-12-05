@@ -23,6 +23,9 @@ object RuleSetExpander {
     private val LIST_TYPES = setOf(
         "DOMAIN", "DOMAIN-SUFFIX", "DOMAIN-KEYWORD", "DOMAIN-REGEX", "DOMAIN-WILDCARD",
         "IP-CIDR", "IP-CIDR6", "GEOIP", "PORT", "DST-PORT", "DEST-PORT", "SRC-PORT", "PROTOCOL",
+        // 外部规则集里的包名规则由 AppRuleSetRewriter 先转成 UID；UID 数值
+        // 规则内核可直接执行，必须和直接配置里的 UID 规则同口径参与计数。
+        "UID",
     )
     private val SINGBOX_KEYS = listOf("domain", "domain_suffix", "domain_keyword", "domain_regex")
 
@@ -376,7 +379,7 @@ internal object RuleContentGuard {
     private val RULE_TYPES = setOf(
         "DOMAIN", "DOMAIN-SUFFIX", "DOMAIN-KEYWORD", "DOMAIN-REGEX", "DOMAIN-WILDCARD",
         "IP-CIDR", "IP-CIDR6", "GEOIP", "PORT", "DST-PORT", "DEST-PORT", "SRC-PORT",
-        "PROTOCOL", "IP-ASN", "PROCESS-NAME", "USER-AGENT", "URL-REGEX",
+        "PROTOCOL", "IP-ASN", "PROCESS-NAME", "USER-AGENT", "URL-REGEX", "UID",
         "RULE-SET", "DOMAIN-SET", "SCRIPT", "AND", "OR", "NOT", "FINAL", "MATCH",
     )
     private val COSMETIC_MARKERS = listOf("##", "#@#", "#$#", "#%#", "#?#")
@@ -394,6 +397,7 @@ internal object RuleContentGuard {
             .matches(value.trim())
         "PORT", "DST-PORT", "DEST-PORT", "SRC-PORT" -> validPort(value)
         "PROTOCOL" -> value.trim().equals("TCP", true) || value.trim().equals("UDP", true)
+        "UID" -> value.trim().toUIntOrNull() != null
         else -> value.isNotBlank()
     }
 

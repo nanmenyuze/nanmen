@@ -17,7 +17,7 @@ use crate::hits::RuleMeta;
 
 /// 参与连接级匹配的规则类型；与壳层 `RuleSetExpander.LIST_TYPES` 对齐。
 /// `URL-REGEX` / `USER-AGENT` 不在此列：它们由壳层下沉到 MITM 分区。
-const LIST_TYPES: [&str; 13] = [
+const LIST_TYPES: [&str; 14] = [
     "DOMAIN",
     "DOMAIN-SUFFIX",
     "DOMAIN-KEYWORD",
@@ -31,6 +31,8 @@ const LIST_TYPES: [&str; 13] = [
     "DEST-PORT",
     "SRC-PORT",
     "PROTOCOL",
+    // 壳层把外部规则集里的包名规则先展开成 UID；内核按 UID 规则直接匹配。
+    "UID",
 ];
 
 const POLICIES: [&str; 7] = [

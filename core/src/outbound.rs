@@ -227,6 +227,10 @@ pub struct ConnectRoute {
     pub fallback_note: Option<String>,
 }
 
+/// 直连补拨候选的规则复判：返回 false 的地址在本次补拨中直接跳过。
+/// 只在首个真实 IP 拨号失败后使用；正常单 IP 路径不额外跑规则。
+pub type CandidateFilter = dyn Fn(IpAddr) -> bool + Send + Sync;
+
 pub async fn connect(
     action: &Action,
     nodes: &[Node],
@@ -247,13 +251,29 @@ pub async fn connect_routed(
     target: Target,
     dns: Option<&Arc<DnsEngine>>,
 ) -> io::Result<ConnectRoute> {
+    connect_routed_with_filter(action, nodes, selected, target, dns, None).await
+}
+
+/// 带直连候选复判的拨号入口。`candidate_filter` 由 netstack 用同一套规则/
+/// 过滤 overlay 生成：备用 IP 在补拨前必须仍是 DIRECT，不能拿首个 IP 的
+/// 决策结果直接套到同域名的其他地址上。
+pub async fn connect_routed_with_filter(
+    action: &Action,
+    nodes: &[Node],
+    selected: Option<&str>,
+    target: Target,
+    dns: Option<&Arc<DnsEngine>>,
+    candidate_filter: Option<&CandidateFilter>,
+) -> io::Result<ConnectRoute> {
     match action {
         Action::Block => Err(io_err("被规则拦截")),
-        Action::Direct => direct(&target, dns).await.map(|stream| ConnectRoute {
-            stream,
-            node: None,
-            fallback_note: None,
-        }),
+        Action::Direct => direct(&target, dns, candidate_filter)
+            .await
+            .map(|stream| ConnectRoute {
+                stream,
+                node: None,
+                fallback_note: None,
+            }),
         Action::Proxy => {
             if nodes.is_empty() {
                 return Err(io_err("没有可用节点，请先导入订阅"));
@@ -339,7 +359,11 @@ async fn proxy(node: &Node, target: Target) -> io::Result<BoxStream> {
     }
 }
 
-async fn direct(target: &Target, dns: Option<&Arc<DnsEngine>>) -> io::Result<BoxStream> {
+async fn direct(
+    target: &Target,
+    dns: Option<&Arc<DnsEngine>>,
+    candidate_filter: Option<&CandidateFilter>,
+) -> io::Result<BoxStream> {
     // Fake-IP 只用于让流量进入 TUN，直连前必须还原真实地址；
     // 代理节点则直接接收域名，不做本地解析。
     let sock = if is_fake_ip(target.ip) {
@@ -400,7 +424,11 @@ async fn direct(target: &Target, dns: Option<&Arc<DnsEngine>>) -> io::Result<Box
                 .flatten()
                 .map(|(addrs, _)| addrs)
                 .unwrap_or_default();
-                let candidates = fallback_candidates(&resolved, first.ip());
+                let candidates = fallback_candidates_filtered(
+                    &resolved,
+                    first.ip(),
+                    candidate_filter,
+                );
                 if candidates.is_empty() {
                     return Err(first_err);
                 }
@@ -434,10 +462,25 @@ async fn direct(target: &Target, dns: Option<&Arc<DnsEngine>>) -> io::Result<Box
 }
 
 /// 同域名补拨候选：排除刚失败的 IP、不可路由地址和重复项。
+#[cfg(test)]
 fn fallback_candidates(addrs: &[SocketAddr], failed: IpAddr) -> Vec<SocketAddr> {
+    fallback_candidates_filtered(addrs, failed, None)
+}
+
+/// 在 [`fallback_candidates`] 基础上再按候选 IP 复判规则。
+/// 首个 IP 的 DIRECT 结论不能直接套到同域名的其他地址：IP-CIDR/GEOIP
+/// 规则可能让备用地址落到代理或拦截，必须逐个过滤。
+fn fallback_candidates_filtered(
+    addrs: &[SocketAddr],
+    failed: IpAddr,
+    filter: Option<&CandidateFilter>,
+) -> Vec<SocketAddr> {
     let mut out = Vec::new();
     for addr in addrs {
         if addr.ip() == failed || is_unroutable(addr.ip()) || out.contains(addr) {
+            continue;
+        }
+        if filter.is_some_and(|allow| !allow(addr.ip())) {
             continue;
         }
         out.push(*addr);
@@ -1908,5 +1951,24 @@ mod tests {
             good,
         ];
         assert_eq!(fallback_candidates(&addrs, failed), vec![good]);
+    }
+
+    #[test]
+    fn fallback_candidates_rechecks_rule_decision() {
+        let failed: IpAddr = "221.231.92.65".parse().unwrap();
+        let direct: SocketAddr = "221.231.92.66:443".parse().unwrap();
+        let proxied: SocketAddr = "8.8.8.8:443".parse().unwrap();
+        let addrs = vec![
+            SocketAddr::new(failed, 443),
+            direct,
+            proxied,
+        ];
+        // 模拟第二个地址命中 IP-CIDR→PROXY：复判过滤器必须把它剔掉，
+        // 不能因为同域名首个地址是 DIRECT 就跟着直连。
+        let allow = move |ip: IpAddr| ip == direct.ip();
+        assert_eq!(
+            fallback_candidates_filtered(&addrs, failed, Some(&allow)),
+            vec![direct]
+        );
     }
 }

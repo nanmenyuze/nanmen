@@ -81,7 +81,7 @@ object AutoConnect {
             try {
                 delay(BOOT_DECISION_DELAY_MS)
                 if (generation != intentGeneration.get()) return@launch
-                attempt(app, issuedAt)
+                attempt(app, issuedAt, generation)
             } finally {
                 runCatching { result.finish() }
             }
@@ -103,16 +103,27 @@ object AutoConnect {
         val cfg = runCatching { App.container.settings.current() }.getOrNull() ?: return
         // S6 运行时接线：自动连接或 SSID 触发任一开启都要监听网络变化。
         if (!cfg.autoConnect && !cfg.ssidTriggerEnabled) return
+        // 事件到达时就冻结本次自动连接的“发出时刻”和代次。网络回调本身有
+        // 2.5s 去抖，若等延迟结束才取时刻，用户在这段时间手动停止后，旧事件
+        // 会带着“停止之后”的新时刻再次拉起 VPN。
+        val issuedAt = SystemClock.elapsedRealtime()
+        val generation = intentGeneration.get()
         pending?.cancel()
         retry?.cancel()
         pending = scope.launch {
             delay(delayMs)
-            attempt(context)
+            if (generation != intentGeneration.get()) return@launch
+            attempt(context, issuedAt, generation)
         }
     }
 
     /** 满足条件才启动；任何异常都降级为通知，不让广播接收器崩溃。 */
-    fun attempt(context: Context, issuedAt: Long = SystemClock.elapsedRealtime()) {
+    fun attempt(
+        context: Context,
+        issuedAt: Long = SystemClock.elapsedRealtime(),
+        generation: Long = intentGeneration.get(),
+    ) {
+        if (generation != intentGeneration.get()) return
         val app = context.applicationContext
         val cfg = runCatching { App.container.settings.current() }.getOrNull() ?: return
         if (!cfg.autoConnect && !cfg.ssidTriggerEnabled) return
@@ -134,7 +145,10 @@ object AutoConnect {
             retry?.cancel()
             retry = scope.launch {
                 delay(remaining + COOLDOWN_SLACK_MS)
-                attempt(context)
+                if (generation != intentGeneration.get()) return@launch
+                // 补试沿用原事件时刻与代次：不能把冷却结束时间当成新的
+                // 自动启动请求，否则手动停止后仍可能被拉起。
+                attempt(context, issuedAt, generation)
             }
             return
         }
