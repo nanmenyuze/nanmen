@@ -1,6 +1,24 @@
+# 南门 DNS 4.7.8（内核 1.20.17，versionCode 278）
+
+> **最新版下载**：[APK](https://github.com/nanmenyuze/nanmen/releases/download/v4.7.8/NanmenDNS-4.7.8-official.apk) · [完整源码](https://github.com/nanmenyuze/nanmen/releases/download/v4.7.8/NanmenDNS-4.7.8-source.zip) · [mapping](https://github.com/nanmenyuze/nanmen/releases/download/v4.7.8/NanmenDNS-4.7.8-mapping.zip) · [Release 说明](https://github.com/nanmenyuze/nanmen/releases/tag/v4.7.8)
+> **历史版本**：[4.7.7](https://github.com/nanmenyuze/nanmen/releases/tag/v4.7.7) · [4.7.6](https://github.com/nanmenyuze/nanmen/releases/tag/v4.7.6) · [4.7.5](https://github.com/nanmenyuze/nanmen/releases/tag/v4.7.5) · [全部 Release](https://github.com/nanmenyuze/nanmen/releases)
+>
+> 2026-12-05 4.7.8 正式版。冷启动回退 TUN 规格、离线连续保存、DNS 下发签名、备份正文、地理库更新、Fake-IP 直连解析器、QUIC 域名重判、双栈晚到拨号、VLESS 响应头超时共 10 项：
+> ① **冷启动回退后系统隧道仍沿用失败配置**（`ConfigStore.kt`、`NamuVpnService.kt`）：成功提交时把实际 `TunnelSpec` 写入回滚快照 `_tunnel_spec`；冷启动回退按旧规格重建 TUN（模式、MTU、IPv6、接管范围），不再只校正 MTU。
+> ② **离线连续保存两次，第二次可能漏应用**（`ApplyCoordinator.kt`、`NamuVpnService.kt`）：等待网络状态核对请求版本；离线收尾用最新 revision 接续，旧版本不覆盖新请求；恢复后按是否需要重建 TUN 走重建或热重载。
+> ③ **系统 DNS 在配置下发期间变化被误记已生效**（`NamuVpnService.kt`）：提交成功只认候选配置携带的 `_dns_signature`；缺失时置空，不再在提交瞬间重读系统 DNS 把 B 记成已应用。
+> ④ **备份缺配置正文，恢复后重启读回旧设置**（`M7Backup.kt`）：`sourceText` 为空时，在同一 `runProfileFileIo` 事务内用备份配置重写 `.conf` 并检查结果，不再因旧 `.conf` 已存在而跳过。
+> ⑤ **备份恢复被排队旧 `.conf` 覆盖**（`ConfigStore.kt`、`M7Backup.kt`）：恢复与普通保存共用文件队列和事务边界，先排完已入队写入，再提交恢复文件；4.7.7 的屏障继续保留。
+> ⑥ **地理库同路径更新后存量 UDP 流仍走旧出口**（`core/src/lib.rs`）：路由指纹对 `geoip_db_file`、`asn_db_file` 追加实际内容哈希，覆盖 mtime/size/inode 都不变的原地覆写。
+> ⑦ **修改 DNS 上游或 Host 后存量 Fake-IP 直连 UDP 仍用旧解析器**（`core/src/udp.rs`、`core/src/netstack.rs`）：直连会话每包读取当前 `Arc<RwLock<Arc<DnsEngine>>>`；按 `Arc` 指针识别实例更换，换实例时清空旧候选地址。
+> ⑧ **QUIC 后续才读到 SNI 时分流沿用首包出口**（`core/src/netstack.rs`）：`UdpClient` 记录 `route_domain`；复用条件加入域名比较，域名补齐时关闭旧会话重新选路，并保留 QUIC 流标记。
+> ⑨ **双栈直连仍等首族拨号失败才试另一族**（`core/src/outbound.rs`）：首族拨号与另一族晚到地址并行，晚到结果一到就错峰开拨，与首族竞速，不再等首族静默超时。
+> ⑩ **VLESS UDP 响应头 8 秒超时只覆盖前两个字节**（`core/src/proto/vless.rs`）：完整响应头共用一个 `Instant` 截止时间，扩展字段读取也受同一预算约束，超时走现有失败记录。
+> 构建验证：Rust 637、MITM 116、Android 436 全过；内核 1.20.17，JNI 36 符号 × 2 ABI；lintVitalRelease/assembleRelease/M0 通过。
+
 # 南门 DNS 4.7.7（内核 1.20.16，versionCode 277）
 
-> **最新版下载**：[APK](https://github.com/nanmenyuze/nanmen/releases/download/v4.7.7/NanmenDNS-4.7.7-official.apk) · [完整源码](https://github.com/nanmenyuze/nanmen/releases/download/v4.7.7/NanmenDNS-4.7.7-source.zip) · [mapping](https://github.com/nanmenyuze/nanmen/releases/download/v4.7.7/NanmenDNS-4.7.7-mapping.zip) · [Release 说明](https://github.com/nanmenyuze/nanmen/releases/tag/v4.7.7)
+> **4.7.7 下载**：[APK](https://github.com/nanmenyuze/nanmen/releases/download/v4.7.7/NanmenDNS-4.7.7-official.apk) · [完整源码](https://github.com/nanmenyuze/nanmen/releases/download/v4.7.7/NanmenDNS-4.7.7-source.zip) · [mapping](https://github.com/nanmenyuze/nanmen/releases/download/v4.7.7/NanmenDNS-4.7.7-mapping.zip) · [Release 说明](https://github.com/nanmenyuze/nanmen/releases/tag/v4.7.7)
 > **历史版本**：[4.7.6](https://github.com/nanmenyuze/nanmen/releases/tag/v4.7.6) · [4.7.5](https://github.com/nanmenyuze/nanmen/releases/tag/v4.7.5) · [4.7.4](https://github.com/nanmenyuze/nanmen/releases/tag/v4.7.4) · [4.7.3](https://github.com/nanmenyuze/nanmen/releases/tag/v4.7.3) · [全部 Release](https://github.com/nanmenyuze/nanmen/releases)
 >
 > 2026-12-05 4.7.7 正式版。规则热重载、切网恢复、模块事务、DNS 签名、CA 私钥、恢复队列、Root ZIP、自动连接、磁贴状态、订阅重试共 10 项：

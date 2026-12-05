@@ -62,7 +62,9 @@ object ApplyCoordinator {
      * 离线时保存了需要重建 TUN 的变更：请求没有失败，只是没有底层网络。
      * 保持版本号不变，等网络恢复后服务补跑；界面明确显示「等待网络」。
      */
-    internal fun onWaitingForNetwork() = synchronized(lock) {
+    internal fun onWaitingForNetwork(attempt: Long? = null) = synchronized(lock) {
+        // 离线收尾可能晚于下一次保存：旧请求不能把新请求的「应用中」改成等待网络。
+        if (attempt != null && attempt != revision) return
         applying = false
         lastResult = ApplyResult(false, "等待网络", System.currentTimeMillis())
     }

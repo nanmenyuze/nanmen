@@ -9,6 +9,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
+use tokio::sync::mpsc;
 
 pub trait AsyncStream: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> AsyncStream for T {}
@@ -355,26 +356,24 @@ async fn direct(target: &Target, dns: Option<&Arc<DnsEngine>>) -> io::Result<Box
             None => (resolve_all(domain, target.port).await?, 0),
         };
         let prefer = dns.map(|d| d.prefer_ipv6()).unwrap_or(false);
-        match connect_any_with_pref(&addrs, prefer).await {
-            Ok(s) => s,
-            Err(first_err) => {
-                // 首族地址先到即拨号；若这条路径失败，再等另一族晚到地址。
-                // 只有失败路径才付这 900ms 补探成本，成功首连不再白等 AAAA。
-                let Some(d) = dns else {
-                    return Err(first_err);
-                };
-                let late = d
-                    .resolve_real_late(domain, target.port, &addrs, Some(dial_id))
+        if let Some(d) = dns {
+            // 首族拨号与另一族的晚到结果并行：另一族一到就错峰开拨，
+            // 不再等首族 2s 静默超时后才去取 AAAA/其它地址。
+            let d = d.clone();
+            let domain = domain.to_string();
+            let first = addrs.clone();
+            let port = target.port;
+            let late = async move {
+                d.resolve_real_late(&domain, port, &first, Some(dial_id))
                     .await
                     .unwrap_or_default()
                     .into_iter()
-                    .filter(|a| !addrs.contains(a))
-                    .collect::<Vec<_>>();
-                if late.is_empty() {
-                    return Err(first_err);
-                }
-                connect_any_with_pref(&late, prefer).await?
-            }
+                    .filter(|a| !first.contains(a))
+                    .collect::<Vec<_>>()
+            };
+            connect_with_late(&addrs, prefer, late).await?
+        } else {
+            connect_any_with_pref(&addrs, prefer).await?
         }
     } else {
         // 已有真实 IP 就直接连该地址，不再重复解析（避免连到 CDN 的另一个节点）
@@ -689,6 +688,59 @@ const DIAL_TOTAL_BUDGET: Duration = Duration::from_secs(4);
 /// 非首选族短暂领先让位（Happy Eyeballs 同款）：首选族通常 10~50ms 就通，
 /// 让 250ms 能避免大多数「v4 明明可用却多开一条 v6」的浪费。
 const DIAL_HEAD_START: Duration = Duration::from_millis(250);
+
+/// 首族拨号与「另一族晚到地址」并行：晚到结果一到就单独开拨，
+/// 与仍在跑的首族竞速。旧实现要等首族完整失败（2~4s）才消费晚到结果，
+/// 双栈首连因此白等一个拨号周期。
+async fn connect_with_late<F>(
+    addrs: &[SocketAddr],
+    prefer_v6: bool,
+    late: F,
+) -> io::Result<TcpStream>
+where
+    F: std::future::Future<Output = Vec<SocketAddr>> + Send + 'static,
+{
+    let mut first = Box::pin(connect_any_with_pref(addrs, prefer_v6));
+    let (tx, mut rx) = mpsc::channel::<io::Result<TcpStream>>(1);
+    let late_task = tokio::spawn(async move {
+        let extra = late.await;
+        if extra.is_empty() {
+            return;
+        }
+        let r = connect_any_with_pref(&extra, prefer_v6).await;
+        let _ = tx.send(r).await;
+    });
+    let mut first_err: Option<io::Error> = None;
+    let mut first_done = false;
+    let mut late_done = false;
+    loop {
+        if first_done && late_done {
+            return Err(first_err.unwrap_or_else(|| io_err("没有可用地址")));
+        }
+        tokio::select! {
+            r = &mut first, if !first_done => {
+                first_done = true;
+                match r {
+                    Ok(s) => {
+                        late_task.abort();
+                        return Ok(s);
+                    }
+                    Err(e) => first_err = Some(e),
+                }
+            }
+            msg = rx.recv(), if !late_done => {
+                match msg {
+                    Some(Ok(s)) => {
+                        late_task.abort();
+                        return Ok(s);
+                    }
+                    Some(Err(_)) => {}
+                    None => late_done = true,
+                }
+            }
+        }
+    }
+}
 
 pub async fn connect_any_with_pref(addrs: &[SocketAddr], prefer_v6: bool) -> io::Result<TcpStream> {
     let ordered = order_candidates(addrs, prefer_v6);

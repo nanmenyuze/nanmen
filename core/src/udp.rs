@@ -137,6 +137,11 @@ impl<K: std::hash::Hash + Eq + Clone, V> BoundedMap<K, V> {
         self.map.get(k)
     }
 
+    fn clear(&mut self) {
+        self.map.clear();
+        self.order.clear();
+    }
+
     fn remove(&mut self, k: &K) {
         self.map.remove(k);
     }
@@ -153,7 +158,7 @@ pub async fn run(
     mode: UdpMode,
     rx: mpsc::Receiver<(Target, Vec<u8>)>,
     resp: ReplySender,
-    dns: Arc<DnsEngine>,
+    dns: Arc<std::sync::RwLock<Arc<DnsEngine>>>,
     health: Option<UdpHealth>,
 ) {
     match mode {
@@ -188,7 +193,7 @@ async fn direct(
     client: IpEndpoint,
     mut rx: mpsc::Receiver<(Target, Vec<u8>)>,
     resp: ReplySender,
-    dns: Arc<DnsEngine>,
+    dns_slot: Arc<std::sync::RwLock<Arc<DnsEngine>>>,
 ) {
     // 按地址族各开一条 socket：Fake-IP 客户端请求是 IPv4，但还原后的真实目标
     // 可能是 IPv6；用客户端地址族绑 socket 会必然 send_to 失败。
@@ -201,6 +206,9 @@ async fn direct(
     let mut sent_targets: BoundedMap<SocketAddr, IpEndpoint> = BoundedMap::new(1024);
     // 按流记住已选地址：后续包继续走同一候选，不在多地址间来回跳。
     let mut selected: BoundedMap<String, SocketAddr> = BoundedMap::new(1024);
+    // 热重载会替换 DnsEngine；直连会话不能用创建时的旧实例一直解析。
+    // 记录上次使用的解析器身份，换实例时清掉按旧解析结果选出的候选地址。
+    let mut last_dns_ptr = 0usize;
 
     async fn socket_for<'a>(
         family: bool,
@@ -255,8 +263,18 @@ async fn direct(
                         // 保留全部候选：首地址发送失败时按顺序试下一个；
                         // 普通 UDP 不因「没回包」重复发送/切址（可能造成重复副作用）。
                         let candidates: Vec<SocketAddr> = if outbound::is_fake_ip(target.ip) {
+                            let dns = {
+                                let guard = dns_slot.read().unwrap_or_else(|p| p.into_inner());
+                                guard.clone()
+                            };
+                            let ptr = Arc::as_ptr(&dns) as usize;
+                            if ptr != last_dns_ptr {
+                                // 解析器/上游/Host 已变：旧候选不能继续沿用。
+                                selected.clear();
+                                last_dns_ptr = ptr;
+                            }
                             match target.domain.as_deref() {
-                                // 走本地 DNS 引擎（带缓存），不再逐包问系统 DNS。
+                                // 走当前 DNS 引擎（带缓存），不再逐包问系统 DNS。
                                 Some(domain) => dns.resolve_real(domain, target.port).await.unwrap_or_default(),
                                 None => continue,
                             }

@@ -915,12 +915,22 @@ object ConfigStore {
      * 清理必须保护「正在应用」「当前生效」「上一版可回滚」三处的文件引用，
      * 只删无人引用的旧快照。
      */
-    fun commitRollback(context: Context, json: String, profile: String = "") {
-        commitRollback(File(context.filesDir, "rollback"), json, profile)
+    internal fun commitRollback(
+        context: Context,
+        json: String,
+        profile: String = "",
+        spec: TunnelSpec? = null,
+    ) {
+        commitRollback(File(context.filesDir, "rollback"), json, profile, spec)
     }
 
     @Synchronized
-    internal fun commitRollback(dir: File, json: String, profile: String = "") {
+    internal fun commitRollback(
+        dir: File,
+        json: String,
+        profile: String = "",
+        spec: TunnelSpec? = null,
+    ) {
         runCatching {
             dir.mkdirs()
             val active = File(dir, "active.json")
@@ -939,6 +949,20 @@ object ConfigStore {
             // 一次原子替换提交两代配置。重复提交当前配置时保留原来的上一代。
             val protected = referencedSnapshots(current) + referencedSnapshots(previous)
             if (previous != null) current.put("_rollback_previous", previous)
+            // TUN 规格必须和快照一起落盘：冷启动回退到旧 JSON 时，IPv6/接管范围
+            // 若仍按当前配置的规格建 TUN，内核与系统实际接管的流量会不一致。
+            if (spec != null) {
+                current.put(
+                    "_tunnel_spec",
+                    JSONObject()
+                        .put("mode", spec.mode)
+                        .put("mtu", spec.mtu)
+                        .put("fullRoute", spec.fullRoute)
+                        .put("ipv6", spec.ipv6),
+                )
+            } else {
+                current.remove("_tunnel_spec")
+            }
             // 回滚目录是全局的：标上所属方案，冷启动恢复时不能把别的方案的
             // 规则/节点当成「上次成功配置」套用。
             if (profile.isNotBlank()) current.put("_profile", profile)
@@ -973,11 +997,35 @@ object ConfigStore {
         loadRollbackSnapshot(File(context.filesDir, "rollback"), profile)
 
     internal fun loadRollbackSnapshot(dir: File, profile: String): JSONObject? {
+        val root = readRollbackRoot(dir, profile) ?: return null
+        root.remove("_rollback_previous")
+        root.remove("_frozen_rule_sets")
+        root.remove("_tunnel_spec")
+        return root
+    }
+
+    /** 冷启动回退前按上次成功提交的 TUN 规格重建，而不是只把新 JSON 的 MTU 改掉。 */
+    internal fun loadRollbackTunnelSpec(context: Context, profile: String): TunnelSpec? =
+        loadRollbackTunnelSpec(File(context.filesDir, "rollback"), profile)
+
+    internal fun loadRollbackTunnelSpec(dir: File, profile: String): TunnelSpec? {
+        val root = readRollbackRoot(dir, profile) ?: return null
+        val spec = root.optJSONObject("_tunnel_spec") ?: return null
+        val mode = spec.optString("mode", "").trim()
+        val mtu = spec.optInt("mtu", 0)
+        if (mode.isBlank() || mtu !in 1280..9000) return null
+        return TunnelSpec(
+            mode = mode,
+            mtu = mtu,
+            fullRoute = spec.optBoolean("fullRoute", true),
+            ipv6 = spec.optBoolean("ipv6", true),
+        )
+    }
+
+    private fun readRollbackRoot(dir: File, profile: String): JSONObject? {
         val active = File(dir, "active.json")
         if (!active.isFile) return null
         val root = runCatching { JSONObject(active.readText()) }.getOrNull() ?: return null
-        root.remove("_rollback_previous")
-        root.remove("_frozen_rule_sets")
         val owner = root.optString("_profile", "")
         root.remove("_profile")
         if (owner.isNotEmpty() && profile.isNotEmpty() && owner != profile) return null
@@ -1025,7 +1073,7 @@ object ConfigStore {
     /** 规范化：对象键排序，数组保持原序；内部标记键不参与比较。 */
     private fun canonicalConfig(value: Any?): String = when (value) {
         is JSONObject -> value.keys().asSequence().sorted()
-            .filter { it != "_rollback_previous" && it != "_profile" }
+            .filter { it != "_rollback_previous" && it != "_profile" && it != "_tunnel_spec" }
             .joinToString(prefix = "{", postfix = "}") { key ->
                 JSONObject.quote(key) + ":" + canonicalConfig(value.opt(key))
             }

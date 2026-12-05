@@ -1625,6 +1625,9 @@ struct UdpClient {
     /// 上次选路实际使用的归属。首包可能因 UID 晚到先按未知转发；
     /// 一旦补齐就必须用真实 UID 重判，不能沿用旧出口或旧拦截结论。
     decision_uid: Option<u32>,
+    /// 上次选路使用的域名快照。QUIC 后续包才读出 SNI 时，路由域名变化
+    /// 必须重判；否则会复用首包（无域名）时的出口。
+    route_domain: Option<String>,
     tx: mpsc::Sender<(Target, Vec<u8>)>,
     mode: UdpMode,
     task: tokio::task::JoinHandle<()>,
@@ -2125,7 +2128,8 @@ fn spawn_udp_client(
     client: IpEndpoint,
     mode: UdpMode,
     resp_tx: mpsc::Sender<UdpReply>,
-    dns: Arc<DnsEngine>,
+    dns: Arc<std::sync::RwLock<Arc<DnsEngine>>>,
+    route_domain: Option<String>,
     route_generation: u64,
     health: Option<crate::udp::UdpHealth>,
     decision_uid: Option<u32>,
@@ -2152,6 +2156,7 @@ fn spawn_udp_client(
         mode,
         task,
         generation,
+        route_domain,
         route_generation,
         last: Instant::now(),
     }
@@ -4583,8 +4588,15 @@ async fn run_inner(fd: RawFd, ctx: Arc<Ctx>) -> io::Result<()> {
                 let reusable = udp_clients.get(&key).filter(|sess| {
                     !sess.tx.is_closed()
                         && sess.route_generation == route_generation
+                        && sess.route_domain.as_deref() == route_domain
                         && !uid_changed
                 });
+                // 不能复用时必须显式丢掉旧会话：后续 entry().or_insert_with()
+                // 会直接拿回旧会话，只改 mode 变量不会换出口。
+                // 丢掉前记住它是否为 QUIC 流：后续包通常不再带 Initial，
+                // 不能因为换域名/换代次就把 QUIC 探测与黑洞保护一起丢掉。
+                let was_quic = udp_clients.get(&key).is_some_and(|sess| sess.quic);
+                let reusable_session = reusable.is_some();
                 let (mode, action_group) = if let Some(sess) = reusable {
                     (sess.mode.clone(), None)
                 } else {
@@ -4605,6 +4617,9 @@ async fn run_inner(fd: RawFd, ctx: Arc<Ctx>) -> io::Result<()> {
                     udp_clients.remove(&key);
                     continue;
                 }
+                if !reusable_session {
+                    udp_clients.remove(&key);
+                }
 
                 let target = Target {
                     ip,
@@ -4614,9 +4629,7 @@ async fn run_inner(fd: RawFd, ctx: Arc<Ctx>) -> io::Result<()> {
                 // 先确认这条流是 QUIC，再谈探测与黑洞丢包：
                 // 普通 UDP 443（自建服务、游戏、探测报文）没有 Initial 特征，
                 // 不能因为端口是 443 就被当成 QUIC 静默丢弃。
-                let quic_flow = dst.port == 443
-                    && (quic_like
-                        || udp_clients.get(&key).is_some_and(|sess| sess.quic));
+                let quic_flow = dst.port == 443 && (quic_like || was_quic);
                 let quic_path = if quic_flow
                     && ctx
                         .cfg
@@ -4682,7 +4695,8 @@ async fn run_inner(fd: RawFd, ctx: Arc<Ctx>) -> io::Result<()> {
                         client,
                         mode,
                         udp_resp_tx.clone(),
-                        dns,
+                        ctx.dns.clone(),
+                        route_domain.map(str::to_owned),
                         route_generation,
                         health,
                         uid,
@@ -6103,6 +6117,7 @@ mod tests {
             quic_path: None,
             quic: false,
             decision_uid: None,
+            route_domain: None,
             tx: mpsc::channel(1).0,
             mode: UdpMode::Direct,
             route_generation: 0,

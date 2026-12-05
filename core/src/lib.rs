@@ -1433,7 +1433,43 @@ fn external_rule_stamp(cfg: &Config) -> u64 {
             Err(_) => 0u8.hash(&mut h),
         }
     }
+    // 地理库/ASN 库常由下载器原地覆写；极端情况下 size/mtime/inode 都可能
+    // 保持原值（保留时间戳的 copy -p）。路由指纹必须再看实际内容，否则
+    // 同路径换库后存量 UDP 流仍会走旧出口。
+    for p in [cfg.geoip_db_file.as_deref(), cfg.asn_db_file.as_deref()]
+        .into_iter()
+        .flatten()
+    {
+        hash_file_content(p, &mut h);
+    }
     h.finish()
+}
+
+fn hash_file_content(path: &str, h: &mut impl std::hash::Hasher) {
+    use std::hash::Hash;
+    match std::fs::File::open(path) {
+        Ok(mut f) => {
+            let mut buf = [0u8; 64 * 1024];
+            let mut any = false;
+            loop {
+                match std::io::Read::read(&mut f, &mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        any = true;
+                        buf[..n].hash(h);
+                    }
+                    Err(_) => {
+                        0u8.hash(h);
+                        break;
+                    }
+                }
+            }
+            if !any {
+                0u8.hash(h);
+            }
+        }
+        Err(_) => 0u8.hash(h),
+    }
 }
 
 /// CNIP 库版本：只跟这一个文件的身份，用于 DNS 答案缓存作用域。
@@ -2219,13 +2255,13 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeVersion<'local>(
     mut env: JNIEnv<'local>,
     _class: JClass<'local>,
 ) -> jstring {
-    to_jstring(&mut env, "1.20.16".into())
+    to_jstring(&mut env, "1.20.17".into())
 }
 
 /// 给发布产物做独立校验用：即使 JNI 入口被裁剪，`llvm-strings` 仍能在
 /// libnanmen_core.so 里读到 `nanmen_core-1.18.2`，不必只信清单文件。
 #[no_mangle]
-pub static NAMU_CORE_VERSION: [u8; 19] = *b"nanmen_core-1.20.16";
+pub static NAMU_CORE_VERSION: [u8; 19] = *b"nanmen_core-1.20.17";
 
 #[cfg(test)]
 mod rule_test_transport_tests {
@@ -2281,6 +2317,21 @@ mod rule_test_transport_tests {
         let mut log_only = loaded_cfg.clone();
         log_only.dns.query_log = !loaded_cfg.dns.query_log;
         assert!(!udp_route_stamp_changed(loaded, &log_only));
+    }
+
+    #[test]
+    fn udp_route_stamp_detects_same_path_geo_db_content_change() {
+        let dir = std::env::temp_dir().join(format!("namu-geo-stamp-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let geo = dir.join("geoip.db");
+        std::fs::write(&geo, b"geo-v1").unwrap();
+        let mut cfg = Config::default();
+        cfg.geoip_db_file = Some(geo.to_string_lossy().to_string());
+        let loaded = udp_route_stamp(&cfg);
+        // 同路径原地覆写：即使 size/mtime 未变，内容指纹也必须让候选不同。
+        std::fs::write(&geo, b"geo-v2").unwrap();
+        assert!(udp_route_stamp_changed(loaded, &cfg));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

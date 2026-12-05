@@ -304,15 +304,16 @@ object M7Backup {
             ConfigStore.runProfileFileIo {
                 if (sourceText != null) {
                     check(ConfigFileStore.writeRaw(context, active, sourceText)) { "写入 $active 失败" }
+                } else {
+                    // 旧备份可能只有 DataStore/节点，没有 .conf 正文。若此时
+                    // 目标机已有旧 .conf 就跳过重建，重启后旧 .conf 会覆盖
+                    // 刚恢复的设置。必须在同一事务内用备份配置重写正文并校验。
+                    check(ConfigFileStore.save(context, active, restored)) { "写入 $active 失败" }
                 }
                 // DataStore 的配置/活动文件必须在同一事务里等到磁盘确认；
                 // 只改内存会让“已恢复成功”在进程被杀后回到旧设置。
                 // applyRestored 同时设置 activeConfigCache，不再额外调用 setActive。
                 runBlocking(Dispatchers.IO) { App.container.settings.applyRestored(restored, active) }
-                // 让 active .conf 与恢复后的内存配置保持一致；节点/订阅不写入 .conf。
-                if (!ConfigFileStore.exists(context, active)) {
-                    check(ConfigFileStore.save(context, active, restored)) { "创建 $active 失败" }
-                }
             }
             // 全局规则状态：新备份整段替换（含规则集源与本地规则）；旧备份只合并模块清单。
             val incoming = info.ruleState

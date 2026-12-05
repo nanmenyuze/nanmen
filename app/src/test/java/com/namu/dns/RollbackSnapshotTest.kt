@@ -174,6 +174,24 @@ class RollbackSnapshotTest {
     }
 
     @Test
+    fun rollbackSnapshotKeepsLastAppliedTunnelSpec() {
+        val dir = File(tmp.root, "rollback").apply { mkdirs() }
+        val json = JSONObject().apply {
+            put("nodes", JSONArray().put(JSONObject().put("name", "节点")))
+            put("mode", "rule")
+            put("mtu", 1400)
+        }.toString()
+        val spec = TunnelSpec(mode = "rule", mtu = 1400, fullRoute = true, ipv6 = false)
+        ConfigStore.commitRollback(dir, json, "方案A", spec)
+
+        val loadedSpec = ConfigStore.loadRollbackTunnelSpec(dir, "方案A")
+        assertEquals(spec, loadedSpec)
+        val loadedJson = ConfigStore.loadRollbackSnapshot(dir, "方案A")!!
+        assertFalse("TUN 规格是快照元数据，不能下发给内核配置", loadedJson.has("_tunnel_spec"))
+        assertEquals("rule", loadedJson.optString("mode"))
+    }
+
+    @Test
     fun rollbackSnapshotWithoutNodesIsRejected() {
         val dir = File(tmp.root, "rollback").apply { mkdirs() }
         ConfigStore.commitRollback(dir, JSONObject().put("mode", "rule").toString(), "方案A")

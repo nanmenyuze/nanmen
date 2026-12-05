@@ -200,13 +200,19 @@ impl AsyncWrite for ResponseHeaderStream {
 }
 
 pub(crate) async fn read_response_header(stream: &mut BoxStream) -> io::Result<()> {
+    read_response_header_with_timeout(stream, std::time::Duration::from_secs(8)).await
+}
+
+/// 整个响应头共用一个截止时间：2 字节头 + 后续扩展字段。
+/// 旧实现只给前 2 字节套 8s，扩展字段读不到时 UDP 转发和节点健康
+/// 会一直悬着，既不出结果也不记失败。
+async fn read_response_header_with_timeout(
+    stream: &mut BoxStream,
+    budget: std::time::Duration,
+) -> io::Result<()> {
+    let deadline = tokio::time::Instant::now() + budget;
     let mut hdr = [0u8; 2];
-    match tokio::time::timeout(
-        std::time::Duration::from_secs(8),
-        stream.read_exact(&mut hdr),
-    )
-    .await
-    {
+    match tokio::time::timeout_at(deadline, stream.read_exact(&mut hdr)).await {
         Ok(Ok(_)) => {}
         Ok(Err(e)) => return Err(e),
         Err(_) => return Err(io_err("VLESS 响应头超时")),
@@ -214,7 +220,11 @@ pub(crate) async fn read_response_header(stream: &mut BoxStream) -> io::Result<(
     let addons = hdr[1] as usize;
     if addons > 0 {
         let mut skip = vec![0u8; addons];
-        stream.read_exact(&mut skip).await?;
+        match tokio::time::timeout_at(deadline, stream.read_exact(&mut skip)).await {
+            Ok(Ok(_)) => {}
+            Ok(Err(e)) => return Err(e),
+            Err(_) => return Err(io_err("VLESS 响应头超时")),
+        }
     }
     Ok(())
 }
@@ -595,4 +605,21 @@ mod tests {
         writer.await.unwrap();
         assert!(bridge.await.is_ok());
     }
+    /// 扩展字段读不到时也必须按整个响应头预算失败，不能只卡前两个字节。
+    #[tokio::test]
+    async fn response_header_timeout_covers_addons() {
+        let (mut client, mut server) = tokio::io::duplex(64);
+        let writer = tokio::spawn(async move {
+            // 头声明 4 字节扩展字段，但只发头不发扩展。
+            server.write_all(&[0u8, 4]).await.unwrap();
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        });
+        let mut stream: BoxStream = Box::new(client);
+        let started = Instant::now();
+        let result = read_response_header_with_timeout(&mut stream, Duration::from_millis(80)).await;
+        assert!(result.is_err(), "扩展字段停住时响应头必须超时");
+        assert!(started.elapsed() < Duration::from_secs(1), "响应头预算没有被共用");
+        writer.abort();
+    }
+
 }
