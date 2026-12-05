@@ -1513,7 +1513,11 @@ object Actions {
      * 下载 [Script] 的 script-path 正文并缓存。缓存按 URL 哈希落盘，
      * 模块重建时直接读本地文件，不联网；syncModules 会强制刷新。
      */
-    private suspend fun hydrateScripts(parsed: ParsedModule, refresh: Boolean): ParsedModule =
+    private suspend fun hydrateScripts(
+        parsed: ParsedModule,
+        refresh: Boolean,
+        tx: ModuleWriteTx? = null,
+    ): ParsedModule =
         withContext(Dispatchers.IO) {
             if (parsed.scripts.isEmpty()) return@withContext parsed
             val rules = mutableListOf<com.namu.dns.core.config.ScriptConfig>()
@@ -1551,11 +1555,14 @@ object Actions {
                             NativeCore.nativeValidateScript(text)?.let { error ->
                                 throw RuntimeException("脚本语法校验失败: $error")
                             }
-                            cache.parentFile?.mkdirs()
-                            ConfigStore.withModuleBuildLock {
-                                ConfigStore.writeAtomicPublic(cache, text)
-                                check(cache.exists() && cache.readText() == text) {
-                                    "脚本缓存写入失败"
+                            if (tx != null) {
+                                tx.stage(cache, text)
+                            } else {
+                                ConfigStore.withModuleBuildLock {
+                                    ConfigStore.writeAtomicPublic(cache, text)
+                                    check(cache.exists() && cache.readText() == text) {
+                                        "脚本缓存写入失败"
+                                    }
                                 }
                             }
                             source = text
@@ -1587,6 +1594,120 @@ object Actions {
     }
 
     /**
+     * 模块发布事务：正文、脚本缓存、规则集缓存全部先写同目录暂存文件，
+     * 只有主线程确认模块仍有效后才一起原子换入。下载中途取消/失败只会
+     * 删除 .pending 文件，不会留下“正文还是旧的、依赖已经是新的”半套状态。
+     *
+     * commit 后仍保留旧文件副本，聚合重建失败时 rollback 可把全部依赖一起还原；
+     * 聚合成功必须 seal，否则 close 会清掉副本但不会回滚已提交内容。
+     */
+    internal class ModuleWriteTx : AutoCloseable {
+        private data class Entry(val target: File, val staged: File)
+
+        private val entries = LinkedHashMap<String, Entry>()
+        private val backups = LinkedHashMap<String, File?>()
+        private var committed = false
+        private var sealed = false
+
+        fun stage(target: File, text: String): File {
+            check(!committed) { "事务已提交，不能再暂存" }
+            val key = target.absolutePath
+            val existing = entries[key]
+            val staged = existing?.staged ?: run {
+                target.parentFile?.mkdirs()
+                File.createTempFile(".${target.name}-tx-", ".pending", target.parentFile)
+            }
+            staged.writeText(text)
+            check(staged.isFile && staged.readText() == text) { "暂存写入校验失败: ${target.name}" }
+            entries[key] = Entry(target, staged)
+            return staged
+        }
+
+        fun stagedText(target: File): String? {
+            val entry = entries[target.absolutePath] ?: return null
+            return runCatching { entry.staged.readText() }.getOrNull()
+        }
+
+        /** 所有文件在同一把构建锁内换入；任何一个失败就还原已换入的文件。 */
+        fun commit(): Boolean = ConfigStore.withModuleBuildLock {
+            check(!committed) { "事务只能提交一次" }
+            if (entries.isEmpty()) {
+                committed = true
+                return@withModuleBuildLock true
+            }
+            val prepared = mutableListOf<Pair<Entry, File?>>()
+            try {
+                entries.values.forEach { entry ->
+                    val backup = if (entry.target.isFile) {
+                        File.createTempFile(".${entry.target.name}-bak-", ".tmp", entry.target.parentFile).also {
+                            entry.target.copyTo(it, overwrite = true)
+                        }
+                    } else {
+                        null
+                    }
+                    prepared.add(entry to backup)
+                }
+            } catch (_: Exception) {
+                prepared.forEach { (_, backup) -> backup?.delete() }
+                return@withModuleBuildLock false
+            }
+            val done = mutableListOf<Pair<Entry, File?>>()
+            for ((entry, backup) in prepared) {
+                if (!ConfigStore.commitTempPublic(entry.staged, entry.target)) {
+                    // moveReplace 可能已经换入再在长度校验处返回 false，失败项也要还原。
+                    restore(done + (entry to backup))
+                    prepared.forEach { (_, b) -> b?.delete() }
+                    return@withModuleBuildLock false
+                }
+                backups[entry.target.absolutePath] = backup
+                done.add(entry to backup)
+            }
+            committed = true
+            true
+        }
+
+        fun rollback() = ConfigStore.withModuleBuildLock {
+            if (!committed) {
+                cleanupStaged()
+                return@withModuleBuildLock
+            }
+            restore(backups.mapNotNull { (key, backup) ->
+                entries[key]?.let { it to backup }
+            })
+            backups.clear()
+            sealed = true
+            committed = false
+        }
+
+        /** 聚合与元数据均已发布，删除回滚副本。 */
+        fun seal() = ConfigStore.withModuleBuildLock {
+            backups.values.filterNotNull().forEach { runCatching { it.delete() } }
+            backups.clear()
+            sealed = true
+        }
+
+        private fun restore(done: List<Pair<Entry, File?>>) {
+            done.forEach { (entry, backup) ->
+                runCatching {
+                    if (backup != null && backup.isFile) backup.copyTo(entry.target, overwrite = true)
+                    else entry.target.delete()
+                }
+            }
+        }
+
+        private fun cleanupStaged() {
+            entries.values.forEach { runCatching { it.staged.delete() } }
+            entries.clear()
+        }
+
+        override fun close() {
+            cleanupStaged()
+            if (sealed) backups.values.filterNotNull().forEach { runCatching { it.delete() } }
+            backups.clear()
+        }
+    }
+
+    /**
      * 重建三份模块聚合；失败时把内存状态回滚到调用前，并返回 false。
      * 所有调用方都必须在 false 时放弃热重载、成功提示和后续文件删除。
      */
@@ -1607,14 +1728,24 @@ object Actions {
     private data class RuleSetFetchResult(val updated: Int = 0, val errors: List<String> = emptyList())
 
     /** 模块依赖文件（规则集 + 脚本缓存）的内容指纹，用于判断 304 后依赖是否真的变化。 */
-    private fun dependencyFingerprint(parsed: ParsedModule): String {
+    private fun dependencyFingerprint(parsed: ParsedModule, tx: ModuleWriteTx? = null): String {
         val md = java.security.MessageDigest.getInstance("SHA-256")
-        fun feed(label: String, file: File) {
+        fun feed(label: String, bytes: ByteArray) {
             md.update(label.toByteArray())
-            if (file.exists() && file.length() > 0L) md.update(file.readBytes()) else md.update(byteArrayOf(0))
+            md.update(bytes)
         }
-        parsed.ruleSets.forEach { feed("rs:${it.url}", ConfigStore.ruleSetFile(App.context, it.url)) }
-        parsed.scripts.forEach { feed("sc:${it.scriptPath}", ConfigStore.scriptCacheFile(App.context, it.scriptPath)) }
+        fun feedFile(label: String, file: File) {
+            val staged = tx?.stagedText(file)
+            if (staged != null) feed(label, staged.toByteArray())
+            else if (file.exists() && file.length() > 0L) feed(label, file.readBytes())
+            else feed(label, byteArrayOf(0))
+        }
+        parsed.ruleSets.forEach { feedFile("rs:${it.url}", ConfigStore.ruleSetFile(App.context, it.url)) }
+        parsed.scripts.forEach {
+            val source = it.source
+            if (source.isNotBlank()) feed("sc:${it.scriptPath}", source.toByteArray())
+            else feedFile("sc:${it.scriptPath}", ConfigStore.scriptCacheFile(App.context, it.scriptPath))
+        }
         return md.digest().joinToString("") { "%02x".format(it) }
     }
 
@@ -1623,7 +1754,11 @@ object Actions {
      * 单个规则集失败时保留旧缓存，并把失败原因交给「同步全部」汇总；
      * 不能因为一个依赖失败就丢掉整份模块。
      */
-    private suspend fun fetchRuleSets(parsed: ParsedModule, sourceName: String = ""): RuleSetFetchResult {
+    private suspend fun fetchRuleSets(
+        parsed: ParsedModule,
+        sourceName: String = "",
+        tx: ModuleWriteTx? = null,
+    ): RuleSetFetchResult {
         var updated = 0
         val errors = mutableListOf<String>()
         parsed.ruleSets.forEach { rs ->
@@ -1654,9 +1789,13 @@ object Actions {
                 if (RuleContentGuard.validRuleCount(expanded.items) == 0) {
                     throw RuntimeException("没有通过校验的域名/CIDR 规则")
                 }
-                ConfigStore.withModuleBuildLock {
-                    ConfigStore.writeAtomicPublic(file, text)
-                    if (!file.exists() || file.readText() != text) error("缓存写入失败")
+                if (tx != null) {
+                    tx.stage(file, text)
+                } else {
+                    ConfigStore.withModuleBuildLock {
+                        ConfigStore.writeAtomicPublic(file, text)
+                        if (!file.exists() || file.readText() != text) error("缓存写入失败")
+                    }
                 }
                 updated++
             } catch (e: CancellationException) {
@@ -1671,36 +1810,6 @@ object Actions {
         return RuleSetFetchResult(updated, errors)
     }
 
-    private fun saveModuleFile(id: String, text: String) {
-        ConfigStore.withModuleBuildLock {
-            val file = ConfigStore.moduleFile(App.context, id)
-            val tmp = File(file.parentFile, file.name + ".tmp")
-            tmp.parentFile?.mkdirs()
-            tmp.writeText(text)
-            if (!tmp.renameTo(file)) {
-                file.writeText(text)
-                tmp.delete()
-            }
-        }
-    }
-
-    /** 同步专用：先写暂存，等主线程确认模块仍存在且 URL 未变后再提交。 */
-    private fun stageModuleFile(id: String, text: String): File {
-        val file = ConfigStore.moduleFile(App.context, id)
-        val staged = File(file.parentFile, file.name + ".pending")
-        staged.parentFile?.mkdirs()
-        staged.writeText(text)
-        check(staged.isFile && staged.readText() == text) { "模块暂存写入校验失败" }
-        return staged
-    }
-
-    private fun commitStagedModule(staged: File, id: String): Boolean {
-        val target = ConfigStore.moduleFile(App.context, id)
-        val expected = staged.length()
-        if (!ConfigStore.commitTempPublic(staged, target)) return false
-        return target.isFile && target.length() == expected
-    }
-
     /** 从 URL 导入一个小火箭式模块；同一个 URL 再次导入会更新原模块。 */
     suspend fun importModule(url: String, displayName: String = ""): ModuleResult = withContext(Dispatchers.IO) {
         val target = url.trim()
@@ -1711,11 +1820,14 @@ object Actions {
             headers = headerMapFor(settings.current(), target),
         )
         ModuleFetchPolicy.controlCharError(text)?.let { throw RuntimeException(it) }
-        val parsed = hydrateScripts(ModuleParser.parse(text), refresh = true)
-        if (!hasUsableRules(parsed)) {
-            throw RuntimeException("模块里没有可用的 DNS/分流或 MITM/重写规则")
+        ModuleWriteTx().use { tx ->
+            val parsed = hydrateScripts(ModuleParser.parse(text), refresh = true, tx = tx)
+            if (!hasUsableRules(parsed)) {
+                throw RuntimeException("模块里没有可用的 DNS/分流或 MITM/重写规则")
+            }
+            val sets = fetchRuleSets(parsed, tx = tx)
+            saveParsedModule(target, displayName, text, parsed, tx = tx, depsFetched = true, dependencyErrors = sets.errors)
         }
-        saveParsedModule(target, displayName, text, parsed)
     }
 
     data class ModulePreview(
@@ -1751,7 +1863,10 @@ object Actions {
         val text = rawText.removePrefix("\uFEFF")
         ModuleFetchPolicy.sizeError(text.toByteArray().size.toLong())?.let { throw RuntimeException(it) }
         ModuleFetchPolicy.controlCharError(text)?.let { throw RuntimeException(it) }
-        val parsed = hydrateScripts(ModuleParser.parse(text), refresh = false)
+        val parsed = ModuleWriteTx().use { tx ->
+            // 预览只是候选版本：脚本可以下载到内存参与解析，但绝不能提前写正式缓存。
+            hydrateScripts(ModuleParser.parse(text), refresh = false, tx = tx)
+        }
         if (!hasUsableRules(parsed)) {
             throw RuntimeException("模块里没有可用的 DNS/分流或 MITM/重写规则")
         }
@@ -1789,7 +1904,25 @@ object Actions {
 
     /** 预览确认后直接落盘导入，不再重复下载。 */
     suspend fun importPreview(preview: ModulePreview, approveDns: Boolean = false): ModuleResult {
-        saveParsedModule(preview.url, preview.name, preview.text, preview.parsed, dnsApproved = approveDns)
+        ModuleWriteTx().use { tx ->
+            // 预览阶段脚本只保存在内存里；确认导入时才和正文、规则集一起暂存。
+            preview.parsed.scripts.forEach { rule ->
+                if (rule.source.isNotBlank()) {
+                    tx.stage(ConfigStore.scriptCacheFile(App.context, rule.scriptPath), rule.source)
+                }
+            }
+            val sets = fetchRuleSets(preview.parsed, tx = tx)
+            saveParsedModule(
+                preview.url,
+                preview.name,
+                preview.text,
+                preview.parsed,
+                dnsApproved = approveDns,
+                tx = tx,
+                depsFetched = true,
+                dependencyErrors = sets.errors,
+            )
+        }
         return ModuleResult(
             preview.name,
             preview.parsed.app,
@@ -1807,13 +1940,23 @@ object Actions {
         text: String,
         parsed: ParsedModule,
         dnsApproved: Boolean? = null,
+        tx: ModuleWriteTx,
+        depsFetched: Boolean = false,
+        dependencyErrors: List<String> = emptyList(),
     ): ModuleResult {
         val existing = GlobalRuleStore.state.modules.firstOrNull { it.url == target }
         val id = existing?.id ?: moduleId(target)
         val moduleFile = ConfigStore.moduleFile(App.context, id)
-        val oldModuleText = if (moduleFile.exists()) runCatching { moduleFile.readText() }.getOrNull() else null
-        saveModuleFile(id, text)
-        fetchRuleSets(parsed)
+        val transaction = tx
+        transaction.stage(moduleFile, text)
+        if (!depsFetched) {
+            parsed.scripts.forEach { rule ->
+                if (rule.source.isNotBlank()) {
+                    transaction.stage(ConfigStore.scriptCacheFile(App.context, rule.scriptPath), rule.source)
+                }
+            }
+            fetchRuleSets(parsed, tx = transaction)
+        }
         val source = ModuleSource(
             id = id,
             name = displayName.trim().ifBlank { parsed.name.ifBlank { target.removePrefix("local://").substringAfter("://").substringBefore('/').ifBlank { "模块" } } },
@@ -1827,26 +1970,28 @@ object Actions {
             mitmRules = mitmRuleCount(parsed),
             allowRules = parsed.allowLines.size,
             ignored = parsed.ignored,
-            error = "",
+            error = dependencyErrors.firstOrNull().orEmpty(),
             intervalSeconds = existing?.intervalSeconds ?: 21600L,
             lastAttemptAt = System.currentTimeMillis(),
             etag = existing?.etag ?: "",
             lastModified = existing?.lastModified ?: "",
-            stale = false,
+            stale = dependencyErrors.isNotEmpty(),
             cacheBytes = text.toByteArray().size.toLong(),
             dnsApproved = dnsApproved ?: existing?.dnsApproved ?: false,
             order = existing?.order ?: -1,
         )
         withContext(Dispatchers.Main) {
+            check(transaction.commit()) { "模块正文或依赖提交失败，本次导入未生效" }
             val rulesBefore = GlobalRuleStore.state
             GlobalRuleStore.update(App.context) { st ->
                 st.copy(modules = st.modules.filterNot { it.url == target } + source)
             }
             if (!rebuildModulesOrRestore(rulesBefore, null, "模块规则写入失败，本次导入未生效")) {
-                if (oldModuleText != null) ConfigStore.writeAtomicPublic(moduleFile, oldModuleText)
-                else runCatching { moduleFile.delete() }
+                GlobalRuleStore.update(App.context) { rulesBefore }
+                transaction.rollback()
                 throw IllegalStateException("模块规则写入失败，本次导入未生效")
             }
+            transaction.seal()
         }
         return ModuleResult(
             source.name,
@@ -1865,7 +2010,9 @@ object Actions {
         val url: String,
         val etag: String,
         val lastModified: String,
-        val file: File,
+        val tx: ModuleWriteTx,
+        /** true=含模块正文；false=仅依赖（304/本地模块刷新脚本或规则集）。 */
+        val hasBody: Boolean,
     )
 
     private val moduleSyncLock = Mutex()
@@ -1955,34 +2102,42 @@ object Actions {
         var updated = 0
         val errors = mutableListOf<String>()
         val results = mutableMapOf<String, ModuleSource>()
-        // 下载结果先写 <module>.pending，主线程核对模块 ID/URL 仍有效后才原子提交。
-        // 取消/删除/换址只清理暂存，不会把旧请求的正文写回磁盘。
+        // 下载结果先写 <module>.pending，脚本与规则集也暂存在同一事务里；
+        // 主线程核对模块 ID/URL 仍有效后才一起原子提交。取消/删除/换址只清理
+        // 暂存文件，不会把旧请求的正文或依赖写回正式缓存。
         val stagedModules = mutableMapOf<String, StagedModule>()
         // 正文或依赖实际变化的模块；304 且依赖没变时不应重建/热重载。
         val contentChanged = mutableSetOf<String>()
-        // 200 正文已替换的模块：聚合失败时连同模块文件一起回滚，避免状态是旧的、
-        // 下次启动却从磁盘读到新正文的半套结果。
-        val replacedFiles = mutableMapOf<String, File?>()
         GlobalRuleStore.state.modules.filter(matches).forEach { src ->
             val now = System.currentTimeMillis()
             val file = ConfigStore.moduleFile(App.context, src.id)
             // 本地模块不重新下载自身：读取已落盘的模块正文，只刷新其中引用的远程 RULE-SET。
             // 依赖失败时保留旧缓存，不把 local:// 当成非 HTTPS 远程源报错。
             if (src.url.startsWith("local://")) {
+                val tx = ModuleWriteTx()
+                var keep = false
                 try {
                     if (!file.exists() || file.length() == 0L) throw RuntimeException("本地模块文件不存在")
                     val text = file.readText()
+                    val parsedBase = ModuleParser.parse(text)
+                    val before = dependencyFingerprint(parsedBase)
                     // 与远程路径同口径：模块正文不变，脚本仍按各自 script-path 刷新，
                     // 否则本地模块里「只改了脚本」永远拉不到新版正文。
-                    val parsed = hydrateScripts(ModuleParser.parse(text), refresh = true)
+                    val parsed = hydrateScripts(parsedBase, refresh = true, tx = tx)
                     // 脚本地址失效时不能拿「其他规则还有效」当整包可用：
                     // 保留上一版聚合，避免原改写规则被新模块悄悄顶掉。
                     if (parsed.scriptIssues.isNotEmpty()) {
                         throw RuntimeException(parsed.scriptIssues.joinToString("；"))
                     }
                     if (!hasUsableRules(parsed)) throw RuntimeException("没有可用的 DNS/分流或 MITM/重写规则")
-                    val sets = fetchRuleSets(parsed, src.name)
+                    val sets = fetchRuleSets(parsed, src.name, tx = tx)
                     errors.addAll(sets.errors)
+                    val changed = parsed.scriptIssues.isEmpty() && dependencyFingerprint(parsed, tx) != before
+                    if (changed) {
+                        contentChanged.add(src.id)
+                        stagedModules[src.id] = StagedModule(src.url, src.etag, src.lastModified, tx, hasBody = false)
+                        keep = true
+                    }
                     results[src.id] = src.copy(
                         lastAttemptAt = now,
                         error = sets.errors.firstOrNull().orEmpty(),
@@ -2005,6 +2160,8 @@ object Actions {
                         stale = file.exists() && file.length() > 0,
                         cacheBytes = if (file.exists()) file.length() else 0,
                     )
+                } finally {
+                    if (!keep) tx.close()
                 }
                 return@forEach
             }
@@ -2017,6 +2174,8 @@ object Actions {
                 errors.add("${src.name}: 非 HTTPS 源未更新")
                 return@forEach
             }
+            val tx = ModuleWriteTx()
+            var keep = false
             try {
                 val conditional = buildMap {
                     if (file.length() > 0L) {
@@ -2036,16 +2195,18 @@ object Actions {
                     // 否则「只改了脚本」的模块永远拉不到新正文（脚本缓存一直是旧的）。
                     val parsedBase = ModuleParser.parse(file.readText())
                     val before = dependencyFingerprint(parsedBase)
-                    val parsed = hydrateScripts(parsedBase, refresh = true)
-                    val sets = fetchRuleSets(parsed, src.name)
+                    val parsed = hydrateScripts(parsedBase, refresh = true, tx = tx)
+                    val sets = fetchRuleSets(parsed, src.name, tx = tx)
                     // 依赖确实变了才重建；脚本刷新失败时不能把「缺口」当成
                     // 新版本发布，否则会拿旧正文配不完整脚本重建聚合。
-                    val changed = parsed.scriptIssues.isEmpty() && dependencyFingerprint(parsed) != before
+                    val changed = parsed.scriptIssues.isEmpty() && dependencyFingerprint(parsed, tx) != before
                     errors.addAll(sets.errors)
                     errors.addAll(parsed.scriptIssues)
                     if (changed) {
                         contentChanged.add(src.id)
                         updated++
+                        stagedModules[src.id] = StagedModule(src.url, src.etag, src.lastModified, tx, hasBody = false)
+                        keep = true
                     }
                     results[src.id] = src.copy(
                         lastAttemptAt = now,
@@ -2063,28 +2224,24 @@ object Actions {
                 val text = fetched.text
                 ModuleFetchPolicy.sizeError(text.toByteArray().size.toLong())?.let { throw RuntimeException(it) }
                 ModuleFetchPolicy.controlCharError(text)?.let { throw RuntimeException(it) }
-                val parsed = hydrateScripts(ModuleParser.parse(text), refresh = true)
+                val parsed = hydrateScripts(ModuleParser.parse(text), refresh = true, tx = tx)
                 if (parsed.scriptIssues.isNotEmpty()) {
                     // 新脚本地址下载/校验失败：整包保留上一版，不发布半套模块。
                     throw RuntimeException(parsed.scriptIssues.joinToString("；"))
                 }
                 if (!hasUsableRules(parsed)) throw RuntimeException("没有可用的 DNS/分流或 MITM/重写规则")
-                if (file.exists()) {
-                    val bak = File(file.parentFile, file.name + ".bak")
-                    file.copyTo(bak, overwrite = true)
-                    replacedFiles[src.id] = bak
-                } else {
-                    replacedFiles[src.id] = null
-                }
+                tx.stage(file, text)
+                val sets = fetchRuleSets(parsed, src.name, tx = tx)
+                errors.addAll(sets.errors)
                 stagedModules[src.id] = StagedModule(
                     src.url,
                     src.etag,
                     src.lastModified,
-                    stageModuleFile(src.id, text),
+                    tx,
+                    hasBody = true,
                 )
                 contentChanged.add(src.id)
-                val sets = fetchRuleSets(parsed, src.name)
-                errors.addAll(sets.errors)
+                keep = true
                 results[src.id] = src.copy(
                     name = if (src.name.isBlank() || (src.updatedAt == 0L && src.name == pluginName(src.url))) {
                         parsed.name.ifBlank { src.name }
@@ -2118,6 +2275,8 @@ object Actions {
                     stale = cached,
                     cacheBytes = if (cached) file.length() else 0,
                 )
+            } finally {
+                if (!keep) tx.close()
             }
         }
         var effectiveChanged = emptySet<String>()
@@ -2128,7 +2287,8 @@ object Actions {
                 val currentModules = GlobalRuleStore.state.modules
                 val failedCommit = mutableSetOf<String>()
                 val committed = mutableSetOf<String>()
-                val pendingIds = stagedModules.keys.toSet()
+                val pendingIds = stagedModules.filterValues { it.hasBody }.keys.toSet()
+                val committedTxs = mutableListOf<ModuleWriteTx>()
                 stagedModules.forEach { (id, staged) ->
                     val current = currentModules.firstOrNull { it.id == id }
                     if (current == null ||
@@ -2136,17 +2296,18 @@ object Actions {
                         current.etag != staged.etag ||
                         current.lastModified != staged.lastModified
                     ) {
-                        staged.file.delete()
-                    } else if (!commitStagedModule(staged.file, id)) {
+                        staged.tx.close()
+                    } else if (!staged.tx.commit()) {
                         failedCommit.add(id)
-                        errors.add("${current.name.ifBlank { id }}: 模块正文提交失败，本次未生效")
+                        staged.tx.close()
+                        errors.add("${current.name.ifBlank { id }}: 模块${if (staged.hasBody) "正文与依赖" else "依赖"}提交失败，本次未生效")
                     } else {
                         // 304 等没有新正文的依赖变更保留在 contentChanged；
-                        // 重新下载的模块提交成功后才算本次实际变更。
+                        // 正文/依赖一起提交成功后才算本次实际变更。
                         committed.add(id)
+                        committedTxs.add(staged.tx)
                     }
                 }
-                stagedModules.clear()
                 // 有暂存正文的模块必须提交成功；没有暂存的 304 依赖变更直接算。
                 val changed = contentChanged
                     .filter { it !in pendingIds || it in committed }
@@ -2154,7 +2315,7 @@ object Actions {
                 effectiveChanged = changed
                 failedCommit.forEach { id ->
                     results[id]?.let {
-                        results[id] = it.copy(error = "模块正文提交失败", stale = true)
+                        results[id] = it.copy(error = "模块提交失败", stale = true)
                     }
                     updated = (updated - 1).coerceAtLeast(0)
                 }
@@ -2165,20 +2326,14 @@ object Actions {
                         st.copy(modules = mergeModuleSyncResults(st.modules, results))
                     }
                     if (!rebuildModulesOrRestore(rulesBefore, null, "模块规则写入失败，本次同步未生效")) {
-                        replacedFiles.forEach { (id, bak) ->
-                            val target = ConfigStore.moduleFile(App.context, id)
-                            runCatching {
-                                if (bak != null && bak.exists()) bak.copyTo(target, overwrite = true)
-                                else target.delete()
-                                bak?.delete()
-                            }
-                        }
+                        // 正文、脚本、规则集属于同一事务，聚合失败时一起回滚。
+                        committedTxs.forEach { runCatching { it.rollback() } }
                         errors.add("模块规则写入失败，本次同步未生效")
                         updated = 0
                         effectiveChanged = emptySet()
                     } else {
-                        // 聚合成功后才删旧副本；失败时它还要用于回滚。
-                        replacedFiles.values.filterNotNull().forEach { runCatching { it.delete() } }
+                        // 聚合成功后才删回滚副本；失败时它还要用于还原。
+                        committedTxs.forEach { it.seal() }
                     }
                 } else {
                     // 内容没变也要合并同步元数据（etag/时间），但不重建聚合。
@@ -2189,7 +2344,7 @@ object Actions {
             }
         } finally {
             // 取消/异常：未提交的暂存文件全部清理，正式模块文件不动。
-            stagedModules.values.forEach { runCatching { it.file.delete() } }
+            stagedModules.values.forEach { runCatching { it.tx.close() } }
             stagedModules.clear()
         }
         if (effectiveChanged.isNotEmpty() && runtime.current().connected) {

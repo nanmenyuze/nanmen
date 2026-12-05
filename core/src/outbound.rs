@@ -347,12 +347,12 @@ async fn direct(target: &Target, dns: Option<&Arc<DnsEngine>>) -> io::Result<Box
         };
         // 优先走本地 DNS 引擎（加密上游 + 缓存 + rebind 防护），
         // 不再向物理网络系统 DNS 泄露直连域名；无引擎时才回退系统解析。
-        let addrs = match dns {
+        let (addrs, dial_id) = match dns {
             Some(d) => d
-                .resolve_real(domain, target.port)
+                .resolve_real_for_dial(domain, target.port)
                 .await
                 .ok_or_else(|| io_err(format!("直连解析 {} 失败", domain)))?,
-            None => resolve_all(domain, target.port).await?,
+            None => (resolve_all(domain, target.port).await?, 0),
         };
         let prefer = dns.map(|d| d.prefer_ipv6()).unwrap_or(false);
         match connect_any_with_pref(&addrs, prefer).await {
@@ -364,7 +364,7 @@ async fn direct(target: &Target, dns: Option<&Arc<DnsEngine>>) -> io::Result<Box
                     return Err(first_err);
                 };
                 let late = d
-                    .resolve_real_late(domain, target.port, &addrs)
+                    .resolve_real_late(domain, target.port, &addrs, Some(dial_id))
                     .await
                     .unwrap_or_default()
                     .into_iter()
@@ -863,18 +863,43 @@ struct ProbeSlot {
     abort: std::sync::Mutex<Option<tokio::task::AbortHandle>>,
 }
 
-static PROBE_SHARED: std::sync::OnceLock<
-    tokio::sync::Mutex<std::collections::HashMap<String, std::sync::Arc<ProbeSlot>>>,
-> = std::sync::OnceLock::new();
-
-fn probe_shared() -> &'static tokio::sync::Mutex<
-    std::collections::HashMap<String, std::sync::Arc<ProbeSlot>>,
-> {
-    PROBE_SHARED.get_or_init(|| tokio::sync::Mutex::new(std::collections::HashMap::new()))
+/// 等待者计数的 RAII：调用方被外部取消（超时、协程取消）时也会在 Drop 里
+/// 释放计数。旧实现只在函数尾部 fetch_sub，取消路径会留下一个永久等待者，
+/// 共享条目因此再也不会被最后一个离开的调用清理。
+struct ProbeWaiter {
+    key: String,
+    slot: std::sync::Arc<ProbeSlot>,
 }
 
-async fn remove_probe_slot(key: &str, slot: &std::sync::Arc<ProbeSlot>) -> bool {
-    let mut map = probe_shared().lock().await;
+impl Drop for ProbeWaiter {
+    fn drop(&mut self) {
+        if self.slot.waiters.fetch_sub(1, Ordering::AcqRel) != 1 {
+            return;
+        }
+        // 最后一个等待者离开（含外部取消）时同步清理；std Mutex 不跨 await，
+        // 可以在 Drop 里直接完成，不留“表里有等待者且结果为空”的僵尸条目。
+        if remove_probe_slot(&self.key, &self.slot) {
+            if let Ok(mut abort) = self.slot.abort.lock() {
+                if let Some(h) = abort.take() {
+                    h.abort();
+                }
+            }
+        }
+    }
+}
+
+static PROBE_SHARED: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<String, std::sync::Arc<ProbeSlot>>>,
+> = std::sync::OnceLock::new();
+
+fn probe_shared() -> &'static std::sync::Mutex<
+    std::collections::HashMap<String, std::sync::Arc<ProbeSlot>>,
+> {
+    PROBE_SHARED.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+fn remove_probe_slot(key: &str, slot: &std::sync::Arc<ProbeSlot>) -> bool {
+    let mut map = probe_shared().lock().unwrap_or_else(|p| p.into_inner());
     if map
         .get(key)
         .map_or(false, |c| std::sync::Arc::ptr_eq(c, slot))
@@ -911,7 +936,7 @@ pub async fn probe_node_shared(
     );
     const SHARED_PROBE_MAX: Duration = Duration::from_secs(30);
     let (slot, leader) = {
-        let mut map = probe_shared().lock().await;
+        let mut map = probe_shared().lock().unwrap_or_else(|p| p.into_inner());
         if let Some(existing) = map.get(&key) {
             existing.waiters.fetch_add(1, Ordering::AcqRel);
             (existing.clone(), false)
@@ -926,6 +951,11 @@ pub async fn probe_node_shared(
             (slot, true)
         }
     };
+    // 从这里开始，任何提前返回/外部取消都由 Drop 归还等待者计数。
+    let _waiter = ProbeWaiter {
+        key: key.clone(),
+        slot: slot.clone(),
+    };
     // 真正拨号由独立任务领跑，拥有自己的 30s 截止时间；调用者只限制自己的
     // 等待时间，谁先超时都不会取消共享拨号。最后一个等待者离开时才清理。
     if leader {
@@ -936,7 +966,7 @@ pub async fn probe_node_shared(
         let handle = tokio::spawn(async move {
             let result = probe_node(&node, &url, SHARED_PROBE_MAX).await;
             let _ = slot2.tx.send(Some(result));
-            remove_probe_slot(&key2, &slot2).await;
+            remove_probe_slot(&key2, &slot2);
         });
         if let Ok(mut abort) = slot.abort.lock() {
             *abort = Some(handle.abort_handle());
@@ -958,15 +988,6 @@ pub async fn probe_node_shared(
             _ => Err(probe_timeout()),
         }
     };
-    if slot.waiters.fetch_sub(1, Ordering::AcqRel) == 1
-        && remove_probe_slot(&key, &slot).await
-    {
-        if let Ok(mut abort) = slot.abort.lock() {
-            if let Some(handle) = abort.take() {
-                handle.abort();
-            }
-        }
-    }
     result
 }
 
@@ -1703,6 +1724,32 @@ mod tests {
         );
         let same = [v4, "8.8.8.8:443".parse().unwrap()];
         assert_eq!(order_candidates(&same, true), same.to_vec(), "同族保持原序");
+    }
+
+    #[test]
+    fn canceled_waiter_is_removed_from_shared_probe_table() {
+        let key = format!("cancel-{}", std::process::id());
+        let (tx, _rx) = tokio::sync::watch::channel(None);
+        let slot = std::sync::Arc::new(ProbeSlot {
+            tx,
+            waiters: AtomicUsize::new(1),
+            abort: std::sync::Mutex::new(None),
+        });
+        probe_shared()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(key.clone(), slot.clone());
+        drop(ProbeWaiter {
+            key: key.clone(),
+            slot,
+        });
+        assert!(
+            !probe_shared()
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .contains_key(&key),
+            "取消路径必须释放等待者并清掉空结果条目"
+        );
     }
 
     #[test]

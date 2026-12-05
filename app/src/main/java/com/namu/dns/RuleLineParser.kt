@@ -28,8 +28,59 @@ object RuleLineParser {
         val trailing: List<String>,
     )
 
-    internal fun validPortExpression(value: String): Boolean {
-        fun port(text: String): Int? = text.trim().toIntOrNull()?.takeIf { it in 1..65535 }
+    /**
+     * Loon 动作链的顶层分号拆分：引号、括号、方括号、花括号和 `/regex/` 内的
+     * 分号属于参数本身，不能拆成动作。与内核 loon.rs 的同名逻辑同口径。
+     */
+    fun splitTopLevelSemicolons(text: String): List<String> {
+        val out = mutableListOf<String>()
+        var start = 0
+        var quote: Char? = null
+        var escaped = false
+        var paren = 0
+        var bracket = 0
+        var brace = 0
+        var regex = false
+        var lastSig = '\u0000'
+        for ((idx, c) in text.withIndex()) {
+            if (escaped) {
+                escaped = false
+                continue
+            }
+            if (c == '\\' && (quote != null || regex)) {
+                escaped = true
+                continue
+            }
+            val q = quote
+            if (q != null) {
+                if (c == q) quote = null
+                continue
+            }
+            if (regex) {
+                if (c == '/') regex = false
+                continue
+            }
+            when (c) {
+                '"', '\'' -> quote = c
+                '(' -> paren++
+                ')' -> if (paren > 0) paren--
+                '[' -> bracket++
+                ']' -> if (bracket > 0) bracket--
+                '{' -> brace++
+                '}' -> if (brace > 0) brace--
+                '/' -> if (lastSig == '(' || lastSig == ',' || lastSig == '=') regex = true
+                ';' -> if (paren == 0 && bracket == 0 && brace == 0) {
+                    out.add(text.substring(start, idx))
+                    start = idx + 1
+                }
+            }
+            if (!c.isWhitespace()) lastSig = c
+        }
+        out.add(text.substring(start))
+        return out
+    }
+
+    internal fun validPortExpression(value: String): Boolean {        fun port(text: String): Int? = text.trim().toIntOrNull()?.takeIf { it in 1..65535 }
 
         val text = value.trim()
         for (prefix in listOf(">=", "<=", ">", "<")) {
@@ -56,39 +107,40 @@ object RuleLineParser {
         if (parts.size < 2) return null
         val type = parts[0].trim().uppercase()
         if (type.isEmpty()) return null
-        val lastIdx = parts.size - 1
-        if (parts.size < 3) {
+        // 尾随修饰符先从右侧剥离；策略位只在剩余字段里找。正则量词 `{1,3}`
+        // 自带逗号，不能被当成字段边界，否则 REJECT 会被拼进正则值。
+        var end = parts.size
+        val trailing = mutableListOf<String>()
+        while (end > 2 && parts[end - 1].trim().lowercase() in TRAILING_OPTIONS) {
+            trailing.add(0, parts[end - 1].trim())
+            end--
+        }
+        if (end < 2) return null
+        if (end == 2) {
             if (requireAction) return null
             val v = parts[1].trim().trim('"')
-            return if (v.isEmpty()) null else Line(type, v, "", emptyList())
+            return if (v.isEmpty()) null else Line(type, v, "", trailing)
         }
-        var actionIdx = when {
-            isPolicy(parts[lastIdx]) -> lastIdx
+        val actionIdx = when {
+            isPolicy(parts[end - 1]) -> end - 1
             isPolicy(parts[2]) -> 2
+            requireAction -> {
+                // 保持旧语义：末段当作策略位，交给上层判 unsupported。
+                end - 1
+            }
             else -> -1
         }
         if (actionIdx == -1) {
-            if (requireAction) {
-                // 保持旧语义：末段当作策略位，交给上层判 unsupported。
-                actionIdx = lastIdx
-            } else {
-                var end = parts.size
-                val trailing = mutableListOf<String>()
-                while (end > 1 && parts[end - 1].trim().lowercase() in TRAILING_OPTIONS) {
-                    trailing.add(0, parts[end - 1].trim())
-                    end--
-                }
-                val value = parts.subList(1, end).joinToString(",").trim().trim('"')
-                if (value.isEmpty()) return null
-                return Line(type, value, "", trailing)
-            }
+            val value = parts.subList(1, end).joinToString(",").trim().trim('"')
+            if (value.isEmpty()) return null
+            return Line(type, value, "", trailing)
         }
         if (actionIdx < 1) return null
         val value = parts.subList(1, actionIdx).joinToString(",").trim().trim('"')
         if (value.isEmpty()) return null
-        val trailing = parts.subList(actionIdx + 1, parts.size)
+        val allTrailing = trailing + parts.subList(actionIdx + 1, end)
             .map { it.trim() }
             .filter { it.isNotEmpty() }
-        return Line(type, value, parts[actionIdx].trim(), trailing)
+        return Line(type, value, parts[actionIdx].trim(), allTrailing)
     }
 }

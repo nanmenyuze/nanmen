@@ -16,6 +16,7 @@ import com.namu.dns.core.config.ConfigFile
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -24,6 +25,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import java.util.concurrent.atomic.AtomicInteger
 
 private val Context.namuSettingsDataStore: DataStore<Preferences> by preferencesDataStore(name = "namu_settings")
 
@@ -46,6 +48,8 @@ class DataStoreSettingsRepository(private val context: Context) : SettingsReposi
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val writeLock = Mutex()
     private val stateLock = Any()
+    /** 已入队但尚未完成磁盘写入的 DataStore 任务；备份恢复前必须清零。 */
+    private val pendingWrites = AtomicInteger()
 
     private val _config = MutableStateFlow(AppConfig())
     override val config: StateFlow<AppConfig> = _config.asStateFlow()
@@ -110,12 +114,10 @@ class DataStoreSettingsRepository(private val context: Context) : SettingsReposi
             val normalized = nodeStore.synchronize(config)
             _config.value = normalized
             val json = nodeStore.persistentConfig(normalized).toJson().toString()
-            scope.launch(start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) {
-                writeLock.withLock {
-                    dataStore.edit {
-                        it[Keys.ACTIVE_CONFIG] = name
-                        it[Keys.CONFIG] = json
-                    }
+            enqueue(startUndispatched = true) {
+                dataStore.edit {
+                    it[Keys.ACTIVE_CONFIG] = name
+                    it[Keys.CONFIG] = json
                 }
             }
         }
@@ -146,12 +148,52 @@ class DataStoreSettingsRepository(private val context: Context) : SettingsReposi
 
     override fun save() = synchronized(stateLock) { persist(_config.value) }
 
+    private fun enqueue(
+        startUndispatched: Boolean = false,
+        block: suspend () -> Unit,
+    ) {
+        pendingWrites.incrementAndGet()
+        scope.launch(
+            start = if (startUndispatched) kotlinx.coroutines.CoroutineStart.UNDISPATCHED
+            else kotlinx.coroutines.CoroutineStart.DEFAULT,
+        ) {
+            try {
+                writeLock.withLock { block() }
+            } finally {
+                pendingWrites.decrementAndGet()
+            }
+        }
+    }
+
+    /** 等已入队的快照写入全部落盘，再做磁盘读取确认。 */
+    override suspend fun flush() {
+        while (pendingWrites.get() > 0) delay(5)
+        writeLock.withLock { dataStore.data.first() }
+    }
+
+    /**
+     * 恢复事务专用：配置与活动配置名在同一次 edit 内写入，并等到 DataStore
+     * 完成磁盘提交才返回。调用前应先 flush，避免旧异步任务反向覆盖。
+     */
+    override suspend fun applyRestored(config: AppConfig, activeName: String) {
+        val json = synchronized(stateLock) {
+            activeConfigCache = activeName
+            val normalized = nodeStore.synchronize(config)
+            _config.value = normalized
+            nodeStore.persistentConfig(normalized).toJson().toString()
+        }
+        writeLock.withLock {
+            dataStore.edit {
+                it[Keys.ACTIVE_CONFIG] = activeName
+                it[Keys.CONFIG] = json
+            }
+        }
+    }
+
     private fun persist(cfg: AppConfig) {
         val json = nodeStore.persistentConfig(cfg).toJson().toString()
-        scope.launch(start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) {
-            writeLock.withLock {
-                dataStore.edit { it[Keys.CONFIG] = json }
-            }
+        enqueue(startUndispatched = true) {
+            dataStore.edit { it[Keys.CONFIG] = json }
         }
         // 2.5：配置改动只写当前 active .conf，不再刷新全局 default.json。
         // DataStore 只保存设备侧兜底快照；节点/订阅/选择由 GlobalNodeStore 独立持久化。
@@ -169,28 +211,28 @@ class DataStoreSettingsRepository(private val context: Context) : SettingsReposi
 
     override fun setAssetStamp(stamp: Int) {
         synchronized(stateLock) { assetStampCache = stamp }
-        scope.launch { writeLock.withLock { dataStore.edit { it[Keys.ASSET_STAMP] = stamp } } }
+        enqueue { dataStore.edit { it[Keys.ASSET_STAMP] = stamp } }
     }
 
     override fun defaultRulesMigrated(): Boolean = defaultRulesMigratedCache
 
     override fun markDefaultRulesMigrated() {
         synchronized(stateLock) { defaultRulesMigratedCache = true }
-        scope.launch { writeLock.withLock { dataStore.edit { it[Keys.DEFAULT_RULES_V2] = true } } }
+        enqueue { dataStore.edit { it[Keys.DEFAULT_RULES_V2] = true } }
     }
 
     override fun legacyAdsMigrated(): Boolean = legacyAdsMigratedCache
 
     override fun markLegacyAdsMigrated() {
         synchronized(stateLock) { legacyAdsMigratedCache = true }
-        scope.launch { writeLock.withLock { dataStore.edit { it[Keys.LEGACY_ADS_MIGRATED] = true } } }
+        enqueue { dataStore.edit { it[Keys.LEGACY_ADS_MIGRATED] = true } }
     }
 
     override fun activeConfigName(): String = synchronized(stateLock) { activeConfigCache }
 
     override fun setActiveConfigName(name: String) {
         synchronized(stateLock) { activeConfigCache = name }
-        scope.launch { writeLock.withLock { dataStore.edit { it[Keys.ACTIVE_CONFIG] = name } } }
+        enqueue { dataStore.edit { it[Keys.ACTIVE_CONFIG] = name } }
     }
 
     override fun privateDnsPending(): Boolean = privateDnsPendingCache
@@ -201,21 +243,19 @@ class DataStoreSettingsRepository(private val context: Context) : SettingsReposi
         privateDnsModeCache = mode
         privateDnsHostCache = host
         privateDnsPendingCache = pending
-        scope.launch(start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) {
-            writeLock.withLock {
-                dataStore.edit {
-                    it[Keys.PRIVATE_DNS_MODE] = mode
-                    it[Keys.PRIVATE_DNS_HOST] = host
-                    it[Keys.PRIVATE_DNS_PENDING] = pending
-                }
+        enqueue(startUndispatched = true) {
+            dataStore.edit {
+                it[Keys.PRIVATE_DNS_MODE] = mode
+                it[Keys.PRIVATE_DNS_HOST] = host
+                it[Keys.PRIVATE_DNS_PENDING] = pending
             }
         }
     }
 
     override fun setPrivateDnsPending(pending: Boolean) {
         privateDnsPendingCache = pending
-        scope.launch(start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) {
-            writeLock.withLock { dataStore.edit { it[Keys.PRIVATE_DNS_PENDING] = pending } }
+        enqueue(startUndispatched = true) {
+            dataStore.edit { it[Keys.PRIVATE_DNS_PENDING] = pending }
         }
     }
 

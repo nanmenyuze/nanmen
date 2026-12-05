@@ -2659,7 +2659,8 @@ fn dispatch_udp_dns(
                 let _slot = slot;
                 let started = Instant::now();
                 if let Some(response) = resolve_with_current(dns, dns_slot, &query, started, false).await {
-                    let response = fit_dns.fit_udp_response(&query, response);
+                    let ipv6 = matches!(endpoint.addr, IpAddress::Ipv6(_));
+                    let response = fit_dns.fit_udp_response_for(&query, response, ipv6);
                     let _ = tx.send((binding, endpoint, response)).await;
                 }
             });

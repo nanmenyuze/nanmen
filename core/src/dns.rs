@@ -776,12 +776,16 @@ pub struct DnsEngine {
     /// 直连还原真实 IP 的解析缓存：走本引擎上游而不是物理网络系统 DNS，
     /// 避免直连域名泄露给 ISP，也避免逐连接/逐包重复解析。
     real_cache: Mutex<HashMap<String, (Vec<IpAddr>, Instant)>>,
+    /// 首连双栈接力：另一族晚到的结果即使 TTL=0 也留给本次拨号一次，
+    /// 只用于首路失败后的补探，不进入 real_cache、不影响后续连接。
+    real_handoff: Mutex<HashMap<u64, (String, u16, Vec<(IpAddr, Instant)>)>>,
+    next_real_dial_id: AtomicU64,
     /// `[Host]` 配置态；热重载换整颗 DNS 引擎，配置改动不会沿用旧结论。
     hosts: std::sync::RwLock<Arc<HostMap>>,
-    /// UDP DNS 单包上限：取 min(客户端 EDNS 声明, TUN MTU-IP/UDP 头)。
+    /// TUN MTU：UDP DNS 载荷上限按回包地址族换算（IPv4 扣 28，IPv6 扣 48）。
     /// 只按客户端 4096 发 1797 字节时，TUN MTU 1500 会把包直接丢掉，
     /// 客户端永远收不到截断标志，也不会改走 TCP。
-    udp_payload_limit: AtomicUsize,
+    udp_mtu: AtomicUsize,
 }
 
 struct DotConn {
@@ -915,8 +919,10 @@ impl DnsEngine {
             dot_pool: tokio::sync::Mutex::new(Vec::new()),
             dot_sem: tokio::sync::Semaphore::new(4),
             real_cache: Mutex::new(HashMap::new()),
+            real_handoff: Mutex::new(HashMap::new()),
+            next_real_dial_id: AtomicU64::new(1),
             hosts: std::sync::RwLock::new(Arc::new(hosts)),
-            udp_payload_limit: AtomicUsize::new(4096),
+            udp_mtu: AtomicUsize::new(1500),
         };
         if let Ok(mut rev) = engine.reverse.lock() {
             rev.set_active_generation(engine.generation);
@@ -1049,17 +1055,86 @@ impl DnsEngine {
         }
     }
 
-    /// TUN MTU 换算成 UDP DNS 载荷上限（IPv4 20 + UDP 8）。
-    /// 调用方在启动/热重载时按当前 cfg.mtu 设置。
+    /// TUN MTU 换算成 UDP DNS 载荷上限：IPv4 扣 20+8，IPv6 扣 40+8。
+    /// 调用方在启动/热重载时按当前 cfg.mtu 设置；具体扣多少由回包地址族决定。
     pub fn set_udp_payload_limit(&self, mtu: usize) {
-        self.udp_payload_limit
-            .store(mtu.saturating_sub(28).clamp(512, 4096), Ordering::Relaxed);
+        self.udp_mtu.store(mtu.clamp(576, 4096), Ordering::Relaxed);
+    }
+
+    fn udp_payload_limit_for(&self, ipv6: bool) -> usize {
+        let overhead = if ipv6 { 48 } else { 28 };
+        self.udp_mtu
+            .load(Ordering::Relaxed)
+            .saturating_sub(overhead)
+            .clamp(512, 4096)
     }
 
     /// 按客户端声明与 TUN MTU 双约束裁剪 UDP 应答。
     pub fn fit_udp_response(&self, req: &[u8], resp: Vec<u8>) -> Vec<u8> {
-        let limit = self.udp_payload_limit.load(Ordering::Relaxed);
-        fit_udp_response_limited(req, resp, limit)
+        self.fit_udp_response_for(req, resp, false)
+    }
+
+    /// `ipv6` 必须是承载本次应答的 TUN 包地址族，而不是 DNS 记录类型：
+    /// 同一个 A 记录查询走 IPv6 DNS 套接字时，外层 IPv6 头同样占 40 字节。
+    pub fn fit_udp_response_for(&self, req: &[u8], resp: Vec<u8>, ipv6: bool) -> Vec<u8> {
+        fit_udp_response_limited(req, resp, self.udp_payload_limit_for(ipv6))
+    }
+
+    fn record_real_handoff(&self, id: u64, key: &str, port: u16, ips: &[IpAddr]) {
+        let now = Instant::now();
+        let expire = now + Duration::from_secs(5);
+        if let Ok(mut map) = self.real_handoff.lock() {
+            map.retain(|_, (_, _, entries)| {
+                entries.iter().any(|(_, exp)| *exp > now)
+            });
+            map.insert(
+                id,
+                (
+                    key.to_string(),
+                    port,
+                    ips.iter().map(|ip| (*ip, expire)).collect(),
+                ),
+            );
+        }
+    }
+
+    fn take_real_handoff(
+        &self,
+        id: u64,
+        key: &str,
+        port: u16,
+        first: &[SocketAddr],
+    ) -> Vec<SocketAddr> {
+        let mut out = Vec::new();
+        let Ok(mut map) = self.real_handoff.lock() else {
+            return out;
+        };
+        let Some((entry_key, entry_port, entries)) = map.remove(&id) else {
+            return out;
+        };
+        if entry_key != key || entry_port != port {
+            return out;
+        }
+        let now = Instant::now();
+        for (ip, exp) in entries {
+            if exp <= now {
+                continue;
+            }
+            let addr = SocketAddr::new(ip, port);
+            if !first.contains(&addr) && !out.contains(&addr) {
+                out.push(addr);
+            }
+        }
+        out
+    }
+
+    fn cleanup_real_handoff(&self) {
+        let now = Instant::now();
+        if let Ok(mut map) = self.real_handoff.lock() {
+            map.retain(|_, (_, _, entries)| {
+                entries.iter().any(|(_, exp)| *exp > now)
+            });
+        }
     }
 
     pub fn set_fake_path(&mut self, path: Option<String>) {
@@ -1281,7 +1356,22 @@ impl DnsEngine {
     /// （DoH/DoT/UDP + 缓存 + rebind 防护），不经过 Fake-IP 与广告拦截，
     /// 也不再向物理网络系统 DNS 泄露直连域名。
     pub async fn resolve_real(self: &Arc<Self>, domain: &str, port: u16) -> Option<Vec<SocketAddr>> {
-        self.resolve_real_inner(domain, port, false).await
+        self.resolve_real_inner(domain, port, false, None).await
+    }
+
+    /// TCP 首连专用：返回本次拨号 ID。首族先返回后，另一族晚到的结果会以
+    /// 一次性接力条目的形式留给 `resolve_real_late`，TTL=0 也不会丢。
+    pub async fn resolve_real_for_dial(
+        self: &Arc<Self>,
+        domain: &str,
+        port: u16,
+    ) -> Option<(Vec<SocketAddr>, u64)> {
+        let dial_id = self.next_real_dial_id.fetch_add(1, Ordering::Relaxed);
+        self.cleanup_real_handoff();
+        let addrs = self
+            .resolve_real_inner(domain, port, false, Some(dial_id))
+            .await?;
+        Some((addrs, dial_id))
     }
 
     /// 首路拨号失败后的补探：先等首轮已发出的另一族查询落进 real_cache
@@ -1293,6 +1383,7 @@ impl DnsEngine {
         domain: &str,
         port: u16,
         first: &[SocketAddr],
+        dial_id: Option<u64>,
     ) -> Option<Vec<SocketAddr>> {
         let key = domain.trim().trim_end_matches('.').to_ascii_lowercase();
         if key.is_empty() {
@@ -1306,6 +1397,9 @@ impl DnsEngine {
         let deadline = Instant::now() + Duration::from_millis(450);
         loop {
             let mut extra: Vec<SocketAddr> = Vec::new();
+            if let Some(id) = dial_id {
+                extra.extend(self.take_real_handoff(id, &key, port, first));
+            }
             if let Ok(cache) = self.real_cache.lock() {
                 for qt in &qtypes {
                     if let Some((ips, exp)) = cache.get(&real_cache_key(&key, *qt)) {
@@ -1328,7 +1422,7 @@ impl DnsEngine {
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        self.resolve_real_inner(domain, port, true).await
+        self.resolve_real_inner(domain, port, true, dial_id).await
     }
 
     async fn resolve_real_inner(
@@ -1336,6 +1430,7 @@ impl DnsEngine {
         domain: &str,
         port: u16,
         force_all: bool,
+        dial_id: Option<u64>,
     ) -> Option<Vec<SocketAddr>> {
         let key = domain.trim().trim_end_matches('.').to_ascii_lowercase();
         if key.is_empty() {
@@ -1414,6 +1509,8 @@ impl DnsEngine {
                 name.clone(),
                 qt,
                 filter.clone(),
+                dial_id,
+                port,
             )));
         }
         use std::future::Future;
@@ -1475,6 +1572,8 @@ impl DnsEngine {
         name: Name,
         qtype: RecordType,
         filter: Arc<FilterEngine>,
+        dial_id: Option<u64>,
+        port: u16,
     ) -> Option<(Vec<IpAddr>, Option<u32>)> {
         let mut msg = Message::new();
         msg.set_id(rand::random())
@@ -1526,6 +1625,11 @@ impl DnsEngine {
         }
         if out.is_empty() {
             return None;
+        }
+        // 首连接力先于 TTL 判断：TTL=0 的 AAAA 不能进 real_cache，但必须留给
+        // 本次拨号的失败补探一次，否则首路 IPv4 失败后只能白等到重查。
+        if let Some(id) = dial_id {
+            self.record_real_handoff(id, &key, port, &out);
         }
         // TTL 0 = 不缓存（每跳都重新解析），与 DNS 缓存语义保持一致。
         if let Some(ttl) = min_ttl.filter(|t| *t > 0) {
@@ -2098,26 +2202,9 @@ impl DnsEngine {
         };
         out.set_response_code(rcode);
         // 合并应答不写 ANY 缓存键：让 A/AAAA 各自命中自己的缓存，避免 TTL 混。
-        let mut bytes = out.to_vec().unwrap_or_default();
-        let limit = req
-            .extensions()
-            .as_ref()
-            .map(|e| e.max_payload() as usize)
-            .unwrap_or(512)
-            .max(512)
-            .min(self.udp_payload_limit.load(Ordering::Relaxed));
-        if !tcp && bytes.len() > limit {
-            // UDP 口径：超限截断置 TC，客户端走 TCP 重试（DNS TCP 路径已有）。
-            while bytes.len() > limit && out.answers().len() > 1 {
-                out.answers_mut().pop();
-                bytes = out.to_vec().unwrap_or_default();
-            }
-            out.set_truncated(true);
-            if bytes.len() > limit {
-                out.answers_mut().clear();
-            }
-            bytes = out.to_vec().unwrap_or_default();
-        }
+        // UDP 载荷裁剪统一放到 netstack 的 fit_udp_response_for：那里才知道
+        // 回包走 IPv4 还是 IPv6，不能在这里按 IPv4 的 28 字节一刀切。
+        let bytes = out.to_vec().unwrap_or_default();
         self.stats
             .record_dns_ms(started.elapsed().as_millis() as u64);
         if self.query_log {
@@ -4148,6 +4235,68 @@ mod tests {
         assert!(msg.truncated());
         assert!(msg.answers().is_empty());
         assert_eq!(msg.id(), 9);
+    }
+
+    #[test]
+    fn ipv6_dns_path_reserves_48_bytes_of_header() {
+        let engine = DnsEngine::new(
+            &DnsConfig::default(),
+            Arc::new(FilterEngine::new()),
+            Arc::new(Stats::new()),
+            "nxdomain",
+            true,
+            false,
+            false,
+        );
+        engine.set_udp_payload_limit(1500);
+        assert_eq!(engine.udp_payload_limit_for(false), 1472);
+        assert_eq!(engine.udp_payload_limit_for(true), 1452);
+
+        let mut req = query(10, "v6big.example.com");
+        let mut edns = Edns::new();
+        edns.set_max_payload(4096);
+        req.set_edns(edns);
+        let mut resp = response_of(&req);
+        for i in 0..88u8 {
+            resp.add_answer(Record::from_rdata(
+                Name::from_str("v6big.example.com").unwrap(),
+                300,
+                RData::A(A(Ipv4Addr::new(1, 2, 3, i))),
+            ));
+        }
+        let bytes = resp.to_vec().unwrap();
+        assert!(
+            bytes.len() > 1452 && bytes.len() < 1472,
+            "len={}",
+            bytes.len()
+        );
+        let v4 = engine.fit_udp_response_for(&req.to_vec().unwrap(), bytes.clone(), false);
+        assert!(!Message::from_vec(&v4).unwrap().truncated());
+        let v6 = engine.fit_udp_response_for(&req.to_vec().unwrap(), bytes, true);
+        let msg = Message::from_vec(&v6).unwrap();
+        assert!(msg.truncated());
+        assert!(msg.answers().is_empty());
+    }
+
+    #[test]
+    fn ttl_zero_late_family_is_handed_to_current_dial_once() {
+        let engine = DnsEngine::new(
+            &DnsConfig::default(),
+            Arc::new(FilterEngine::new()),
+            Arc::new(Stats::new()),
+            "nxdomain",
+            true,
+            false,
+            false,
+        );
+        let v6 = IpAddr::V6(Ipv6Addr::LOCALHOST);
+        engine.record_real_handoff(7, "late.example", 443, &[v6]);
+        let got = engine.take_real_handoff(7, "late.example", 443, &[]);
+        assert_eq!(got, vec![SocketAddr::new(v6, 443)]);
+        // 一次性：同一拨号不能重复拿到同一条晚到结果。
+        assert!(engine
+            .take_real_handoff(7, "late.example", 443, &[])
+            .is_empty());
     }
 
     #[test]

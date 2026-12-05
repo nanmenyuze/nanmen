@@ -86,8 +86,9 @@ fn unquote(text: &str) -> String {
         .to_string()
 }
 
-/// 与壳层 `RuleLineParser.split` 同口径：策略优先取末段，其次第三段；
-/// 未写策略时只剥掉已知尾随选项，其余整段算值（正则量词里的逗号不能被切开）。
+/// 与壳层 `RuleLineParser.split` 同口径：先从右侧剥掉已知修饰符，再定位策略段。
+/// 这样 `DOMAIN-REGEX,^ad{1,3}$,REJECT,extended-matching` 里正则自身的逗号
+/// 不会被当成字段分隔符，REJECT 也不会被拼进正则值。
 pub(crate) fn split_line(raw: &str, require_action: bool) -> Option<Line> {
     let parts: Vec<&str> = raw.split(',').collect();
     if parts.len() < 2 {
@@ -97,8 +98,18 @@ pub(crate) fn split_line(raw: &str, require_action: bool) -> Option<Line> {
     if kind.is_empty() {
         return None;
     }
-    let last = parts.len() - 1;
-    if parts.len() < 3 {
+    // 尾随修饰符先从右侧剥离；策略位只在剩余字段里找。
+    let mut end = parts.len();
+    let mut trailing: Vec<String> = Vec::new();
+    while end > 2 && is_trailing(parts[end - 1]) {
+        trailing.insert(0, parts[end - 1].trim().to_string());
+        end -= 1;
+    }
+    let flag = |name: &str| trailing.iter().any(|t| t.eq_ignore_ascii_case(name));
+    if end < 2 {
+        return None;
+    }
+    if end == 2 {
         if require_action {
             return None;
         }
@@ -110,51 +121,37 @@ pub(crate) fn split_line(raw: &str, require_action: bool) -> Option<Line> {
                 kind,
                 value,
                 action: String::new(),
-                no_resolve: false,
-                pre_match: false,
-                extended_match: false,
+                no_resolve: flag("no-resolve"),
+                pre_match: flag("pre-matching"),
+                extended_match: flag("extended-matching"),
             })
         };
     }
-    let mut action_idx = if is_policy(parts[last]) {
-        Some(last)
+    let action_idx = if is_policy(parts[end - 1]) {
+        Some(end - 1)
     } else if is_policy(parts[2]) {
         Some(2)
+    } else if require_action {
+        // 保持旧语义：末段当作策略位，交给上层判 unsupported。
+        Some(end - 1)
     } else {
         None
     };
-    if action_idx.is_none() {
-        if require_action {
-            action_idx = Some(last);
+    let Some(idx) = action_idx else {
+        let value = unquote(&parts[1..end].join(","));
+        return if value.is_empty() {
+            None
         } else {
-            let mut end = parts.len();
-            let mut trailing: Vec<String> = Vec::new();
-            while end > 1 && is_trailing(parts[end - 1]) {
-                trailing.insert(0, parts[end - 1].trim().to_string());
-                end -= 1;
-            }
-            let value = unquote(&parts[1..end].join(","));
-            return if value.is_empty() {
-                None
-            } else {
-                Some(Line {
-                    kind,
-                    value,
-                    action: String::new(),
-                    no_resolve: trailing
-                        .iter()
-                        .any(|t| t.eq_ignore_ascii_case("no-resolve")),
-                    pre_match: trailing
-                        .iter()
-                        .any(|t| t.eq_ignore_ascii_case("pre-matching")),
-                    extended_match: trailing
-                        .iter()
-                        .any(|t| t.eq_ignore_ascii_case("extended-matching")),
-                })
-            };
-        }
-    }
-    let idx = action_idx?;
+            Some(Line {
+                kind,
+                value,
+                action: String::new(),
+                no_resolve: flag("no-resolve"),
+                pre_match: flag("pre-matching"),
+                extended_match: flag("extended-matching"),
+            })
+        };
+    };
     if idx < 1 {
         return None;
     }
@@ -162,12 +159,13 @@ pub(crate) fn split_line(raw: &str, require_action: bool) -> Option<Line> {
     if value.is_empty() {
         return None;
     }
-    let trailing: Vec<String> = parts[idx + 1..]
-        .iter()
-        .map(|p| p.trim())
-        .filter(|p| !p.is_empty())
-        .map(|p| p.to_string())
-        .collect();
+    // 策略后的字段与前面剥出的修饰符一起参与判定。
+    for p in &parts[idx + 1..end] {
+        let p = p.trim();
+        if !p.is_empty() {
+            trailing.push(p.to_string());
+        }
+    }
     Some(Line {
         kind,
         value,
@@ -1076,6 +1074,28 @@ DOMAIN-SUFFIX,ext.example,PROXY,extended-matching
         assert_eq!(extended.rules.len(), 1);
         assert_eq!(extended.rules[0].action, "PROXY,extended-matching");
         assert_eq!(extended.rules[0].value, "ext.example");
+    }
+
+    #[test]
+    fn regex_quantifier_comma_with_trailing_modifier_stays_whole() {
+        let l = split_line(
+            "DOMAIN-REGEX,^ad{1,3}s\\.example$,REJECT,extended-matching",
+            true,
+        )
+        .expect("带量词逗号和修饰符的正则应能解析");
+        assert_eq!(l.value, r"^ad{1,3}s\.example$");
+        assert_eq!(l.action, "REJECT");
+        assert!(l.extended_match, "尾随 extended-matching 必须保留");
+
+        // 规则集无策略路径同样不能把 REJECT 拼进正则。
+        let l2 = split_line(
+            "DOMAIN-REGEX,^ad{1,3}s\\.example$,REJECT,pre-matching",
+            false,
+        )
+        .expect("规则集行应能解析");
+        assert_eq!(l2.value, r"^ad{1,3}s\.example$");
+        assert_eq!(l2.action, "REJECT");
+        assert!(l2.pre_match);
     }
 
     #[test]

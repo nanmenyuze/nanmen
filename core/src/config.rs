@@ -537,6 +537,11 @@ impl Node {
         if self.udp == Some(false) {
             return false;
         }
+        // VLESS Vision 的 UDP associate 在拨号层直接拒绝；能力矩阵必须同步，
+        // 否则节点被标成支持 UDP、一拨号就失败。
+        if self.kind == "vless" && self.flow.as_deref() == Some("xtls-rprx-vision") {
+            return false;
+        }
         matches!(
             self.kind.as_str(),
             "ss" | "socks5" | "trojan" | "vless" | "tuic" | "hysteria2"
@@ -822,6 +827,19 @@ mod lenient_tests {
 #[cfg(test)]
 mod mtu_lossy_tests {
     use super::Node;
+
+    #[test]
+    fn vless_vision_reports_no_udp() {
+        let vision: Node = serde_json::from_str(
+            r#"{"name":"v","type":"vless","server":"h","port":443,"flow":"xtls-rprx-vision"}"#,
+        )
+        .unwrap();
+        assert!(!vision.udp_supported(), "Vision 节点不能标成支持 UDP");
+
+        let plain: Node =
+            serde_json::from_str(r#"{"name":"v","type":"vless","server":"h","port":443}"#).unwrap();
+        assert!(plain.udp_supported(), "普通 VLESS 仍应允许 UDP");
+    }
 
     #[test]
     fn illegal_mtu_does_not_break_whole_config() {

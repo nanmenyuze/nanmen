@@ -843,8 +843,8 @@ fn build_old_rule(
                         LoonAction::ResponseHeader(op)
                     },
                     raw: line.into(),
-            meta_key: None,
-            arguments: HashMap::new(),
+                    meta_key: None,
+                    arguments: HashMap::new(),
                 })
                 .collect(),
         );
@@ -867,8 +867,8 @@ fn build_old_rule(
                         LoonAction::ResponseBody(op)
                     },
                     raw: line.into(),
-            meta_key: None,
-            arguments: HashMap::new(),
+                    meta_key: None,
+                    arguments: HashMap::new(),
                 })
                 .collect(),
         );
@@ -1622,7 +1622,7 @@ fn parse_new(line: &str) -> Option<Vec<LoonRule>> {
     let prefilter = cond_ast.prefilter().unwrap_or_else(|| ".*".to_string());
     let url = Regex::new(&prefilter).ok()?;
     let mut rules = Vec::new();
-    for call in actions.split(';') {
+    for call in split_top_level_semicolons(&actions) {
         let call = call.trim();
         if call.is_empty() {
             continue;
@@ -1642,6 +1642,63 @@ fn parse_new(line: &str) -> Option<Vec<LoonRule>> {
         return None;
     }
     Some(rules)
+}
+
+/// 按顶层分号拆分动作链：引号、括号、方括号、花括号和 `/regex/` 内的分号
+/// 都属于参数本身，不能当成动作分隔符。
+/// 之前直接 `actions.split(';')` 会把 `"a;b"` 拆成两段，整条改写规则被丢弃。
+fn split_top_level_semicolons(text: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    let mut paren = 0usize;
+    let mut bracket = 0usize;
+    let mut brace = 0usize;
+    let mut regex = false;
+    let mut last_sig = '\0';
+    for (idx, c) in text.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if c == '\\' && (quote.is_some() || regex) {
+            escaped = true;
+            continue;
+        }
+        if let Some(q) = quote {
+            if c == q {
+                quote = None;
+            }
+            continue;
+        }
+        if regex {
+            if c == '/' {
+                regex = false;
+            }
+            continue;
+        }
+        match c {
+            '"' | '\'' => quote = Some(c),
+            '(' => paren += 1,
+            ')' => paren = paren.saturating_sub(1),
+            '[' => bracket += 1,
+            ']' => bracket = bracket.saturating_sub(1),
+            '{' => brace += 1,
+            '}' => brace = brace.saturating_sub(1),
+            '/' if (last_sig == '(' || last_sig == ',' || last_sig == '=') => regex = true,
+            ';' if paren == 0 && bracket == 0 && brace == 0 => {
+                out.push(&text[start..idx]);
+                start = idx + c.len_utf8();
+            }
+            _ => {}
+        }
+        if !c.is_whitespace() {
+            last_sig = c;
+        }
+    }
+    out.push(&text[start..]);
+    out
 }
 
 pub fn parse_loon_rewrites(lines: &[String]) -> LoonSet {
@@ -2107,6 +2164,29 @@ pub fn action_label(action: &LoonAction) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn semicolon_inside_quoted_arguments_does_not_split_action_chain() {
+        let line = r#"request if ${url} ~= /^https:\/\/api\.x\.com\/v1/ then request.header.add("X-A", "a;b"); request.header.add("X-B", "c")"#
+            .to_string();
+        let set = parse_loon_rewrites(&[line]);
+        assert_eq!(set.unsupported.len(), 0, "{:?}", set.unsupported);
+        assert_eq!(set.rules.len(), 2, "引号内的分号不能拆成新动作");
+        match &set.rules[0].action {
+            LoonAction::RequestHeader(HeaderOp::Add { name, value }) => {
+                assert_eq!(name, "X-A");
+                assert_eq!(value, "a;b");
+            }
+            other => panic!("unexpected action: {:?}", other),
+        }
+        match &set.rules[1].action {
+            LoonAction::RequestHeader(HeaderOp::Add { name, value }) => {
+                assert_eq!(name, "X-B");
+                assert_eq!(value, "c");
+            }
+            other => panic!("unexpected action: {:?}", other),
+        }
+    }
 
     #[test]
     fn parses_old_common_actions() {

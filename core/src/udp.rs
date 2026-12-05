@@ -327,7 +327,9 @@ async fn ss_udp(
     let cipher = match SsUdpCipher::new(&node) {
         Ok(c) => c,
         Err(e) => {
-            if let Some(h) = &health { h.record(false); }
+            if let Some(h) = &health {
+                h.record(false);
+            }
             crate::logging::warn("udp", format!("SS UDP 初始化失败: {}", e));
             return;
         }
@@ -335,7 +337,9 @@ async fn ss_udp(
     let server = match outbound::resolve(&node.server, node.port).await {
         Ok(s) => s,
         Err(e) => {
-            if let Some(h) = &health { h.record(false); }
+            if let Some(h) = &health {
+                h.record(false);
+            }
             crate::logging::warn("udp", format!("SS UDP 解析服务器失败: {}", e));
             return;
         }
@@ -343,15 +347,21 @@ async fn ss_udp(
     let socket = match UdpSocket::bind(unspecified(IpAddress::from(server.ip()))).await {
         Ok(s) => s,
         Err(_) => {
-            if let Some(h) = &health { h.record(false); }
+            if let Some(h) = &health {
+                h.record(false);
+            }
             return;
         }
     };
     if socket.connect(server).await.is_err() {
-        if let Some(h) = &health { h.record(false); }
+        if let Some(h) = &health {
+            h.record(false);
+        }
         return;
     }
-    if let Some(h) = &health { h.record(true); }
+    if let Some(h) = &health {
+        h.record(true);
+    }
     crate::logging::info("udp", format!("SS UDP 已启用: {}", node.label()));
     let mut buf = vec![0u8; 65535];
     let mut last_target: Option<IpEndpoint> = None;
@@ -402,11 +412,15 @@ async fn socks_udp(
 ) {
     let mut s = match socks::udp_associate(&node).await {
         Ok(s) => {
-            if let Some(h) = &health { h.record(true); }
+            if let Some(h) = &health {
+                h.record(true);
+            }
             s
         }
         Err(e) => {
-            if let Some(h) = &health { h.record(false); }
+            if let Some(h) = &health {
+                h.record(false);
+            }
             crate::logging::warn("udp", format!("SOCKS5 UDP 初始化失败: {}", e));
             return;
         }
@@ -579,11 +593,15 @@ async fn trojan_udp(
     let original = IpEndpoint::new(IpAddress::from(first_target.ip), first_target.port);
     let mut stream = match trojan::udp_associate(&node, &first_target).await {
         Ok(s) => {
-            if let Some(h) = &health { h.record(true); }
+            if let Some(h) = &health {
+                h.record(true);
+            }
             s
         }
         Err(e) => {
-            if let Some(h) = &health { h.record(false); }
+            if let Some(h) = &health {
+                h.record(false);
+            }
             crate::logging::warn("udp", format!("Trojan UDP 初始化失败: {}", e));
             return;
         }
@@ -658,12 +676,11 @@ async fn vless_udp(
     };
     let original = IpEndpoint::new(IpAddress::from(first_target.ip), first_target.port);
     let mut stream = match vless::udp_associate(&node, &first_target).await {
-        Ok(s) => {
-            if let Some(h) = &health { h.record(true); }
-            s
-        }
+        Ok(s) => s,
         Err(e) => {
-            if let Some(h) = &health { h.record(false); }
+            if let Some(h) = &health {
+                h.record(false);
+            }
             crate::logging::warn("udp", format!("VLESS UDP 初始化失败: {}", e));
             return;
         }
@@ -671,15 +688,31 @@ async fn vless_udp(
     match vless_frame(&first_data) {
         Ok(frame) => {
             if stream.write_all(&frame).await.is_err() {
+                if let Some(h) = &health {
+                    h.record(false);
+                }
                 return;
             }
         }
-        Err(_) => return,
+        Err(_) => {
+            if let Some(h) = &health {
+                h.record(false);
+            }
+            return;
+        }
     }
     // 首包先发出去，再读响应头：Xray 系服务端可能等到第一个 UDP 包才回响应头。
+    // 只有收到有效响应头才算这条 UDP 通道健康；之前提前 record(true) 会在
+    // 服务端没回响应头就关闭时把失败记成成功。
     if let Err(e) = vless::read_response_header(&mut stream).await {
+        if let Some(h) = &health {
+            h.record(false);
+        }
         crate::logging::warn("udp", format!("VLESS UDP 响应头失败: {}", e));
         return;
+    }
+    if let Some(h) = &health {
+        h.record(true);
     }
     let (mut r, mut w) = tokio::io::split(stream);
     let mut rbuf: Vec<u8> = Vec::with_capacity(64 * 1024);
@@ -743,6 +776,10 @@ async fn tuic_udp(
     };
     crate::logging::info("udp", format!("TUIC UDP 已启用: {}", node.label()));
     let mut target_map: BoundedMap<String, IpEndpoint> = BoundedMap::new(1024);
+    // recv_packet 内部的 accept_uni + 读头/地址/载荷不能跨 select 取消：
+    // 发送分支先完成时若把正在读的 future 丢掉，已接受的 QUIC 流和整包都会丢。
+    // 这里让同一个 future 持续存活到读完一包，发送分支独立处理。
+    let mut recv_fut = Box::pin(assoc.recv_packet());
     loop {
         tokio::select! {
             msg = rx.recv() => {
@@ -758,7 +795,7 @@ async fn tuic_udp(
                     None => break,
                 }
             }
-            res = assoc.recv_packet() => {
+            res = &mut recv_fut => {
                 match res {
                     Ok((target, payload)) => {
                         let remote = target_map
@@ -768,6 +805,8 @@ async fn tuic_udp(
                         if resp.send(client, remote, payload).await.is_err() {
                             break;
                         }
+                        // 只有完整读完一包才重建 future，下一包从新流开始。
+                        recv_fut = Box::pin(assoc.recv_packet());
                     }
                     Err(e) => {
                         crate::logging::warn("udp", format!("TUIC UDP 回包失败: {}", e));
@@ -927,7 +966,10 @@ mod udp_proto_tests {
         let (tx, rx) = mpsc::channel::<(Target, Vec<u8>)>(8);
         let (resp_tx, mut resp_rx) = mpsc::channel::<UdpReply>(8);
         let client = IpEndpoint::new(IpAddress::v4(10, 0, 0, 1), 5555);
-        let reply = ReplySender { generation: 1, tx: resp_tx };
+        let reply = ReplySender {
+            generation: 1,
+            tx: resp_tx,
+        };
         let task = tokio::spawn(trojan_udp(client, node, rx, reply, None));
         tx.send((target(), b"ping".to_vec())).await.unwrap();
         let got = tokio::time::timeout(std::time::Duration::from_secs(5), resp_rx.recv())
@@ -968,7 +1010,10 @@ mod udp_proto_tests {
         let (tx, rx) = mpsc::channel::<(Target, Vec<u8>)>(8);
         let (resp_tx, mut resp_rx) = mpsc::channel::<UdpReply>(8);
         let client = IpEndpoint::new(IpAddress::v4(10, 0, 0, 1), 5556);
-        let reply = ReplySender { generation: 2, tx: resp_tx };
+        let reply = ReplySender {
+            generation: 2,
+            tx: resp_tx,
+        };
         let task = tokio::spawn(vless_udp(client, node, rx, reply, None));
         tx.send((target(), b"ping".to_vec())).await.unwrap();
         let got = tokio::time::timeout(std::time::Duration::from_secs(5), resp_rx.recv())

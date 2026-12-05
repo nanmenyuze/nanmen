@@ -194,17 +194,13 @@ async fn udp_associate_inner(node: &Node) -> io::Result<Socks5Udp> {
 
 pub async fn connect_http(node: &Node, target: Target) -> io::Result<BoxStream> {
     let use_tls = node.tls.unwrap_or(false);
-    let sni = node.sni.as_deref().filter(|s| !s.is_empty()).unwrap_or(&node.server);
+    let sni = node
+        .sni
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&node.server);
     let mut sock: BoxStream = if use_tls {
-        Box::new(
-            tls_connect(
-                &node.server,
-                node.port,
-                sni,
-                node.insecure.unwrap_or(false),
-            )
-            .await?,
-        )
+        Box::new(tls_connect(&node.server, node.port, sni, node.insecure.unwrap_or(false)).await?)
     } else {
         Box::new(tcp_connect(&node.server, node.port).await?)
     };
@@ -215,7 +211,12 @@ pub async fn connect_http(node: &Node, target: Target) -> io::Result<BoxStream> 
             }
             d.clone()
         }
-        None => target.ip.to_string(),
+        // IPv6 必须加方括号，否则 CONNECT 2001:db8::1:443 会被代理按
+        // “主机 2001 / 端口 db8…” 解析。
+        None => match target.ip {
+            IpAddr::V6(ip) => format!("[{}]", ip),
+            _ => target.ip.to_string(),
+        },
     };
     let mut req = format!(
         "CONNECT {}:{} HTTP/1.1\r\nHost: {}:{}\r\nProxy-Connection: keep-alive\r\n",
@@ -251,7 +252,12 @@ pub async fn connect_http(node: &Node, target: Target) -> io::Result<BoxStream> 
     let text = String::from_utf8_lossy(&head[..end]);
     let status_line = text.lines().next().unwrap_or("");
     // 只解析状态行的状态码，避免误匹配头部其它位置的 " 200 "。
-    let status_ok = status_line.split_whitespace().nth(1) == Some("200");
+    // HTTP 代理对 CONNECT 返回 204 等其它 2xx 也表示隧道建立成功。
+    let status_ok = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse::<u16>().ok())
+        .is_some_and(|code| (200..300).contains(&code));
     if !status_ok {
         return Err(io_err(format!("HTTP CONNECT 失败: {}", status_line)));
     }
@@ -271,5 +277,63 @@ pub async fn connect_http(node: &Node, target: Target) -> io::Result<BoxStream> 
         Ok(Box::new(crate::outbound::PrefixedStream::new(
             leftover, sock,
         )))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn http_connect_formats_ipv6_and_accepts_any_2xx() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 1024];
+            loop {
+                let n = sock.read(&mut tmp).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&tmp[..n]);
+                if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            let _ = tx.send(String::from_utf8_lossy(&buf).to_string());
+            sock.write_all(b"HTTP/1.1 204 No Content\r\n\r\n")
+                .await
+                .unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        });
+
+        let node = Node {
+            kind: "http".into(),
+            server: "127.0.0.1".into(),
+            port: addr.port(),
+            ..Default::default()
+        };
+        let target = Target {
+            ip: "2001:db8::1".parse().unwrap(),
+            port: 443,
+            domain: None,
+        };
+        let _stream = connect_http(&node, target)
+            .await
+            .expect("204 也是 CONNECT 成功");
+        let request = rx.await.unwrap();
+        assert!(
+            request.starts_with("CONNECT [2001:db8::1]:443 HTTP/1.1\r\n"),
+            "{}",
+            request
+        );
+        assert!(
+            request.contains("Host: [2001:db8::1]:443\r\n"),
+            "{}",
+            request
+        );
     }
 }

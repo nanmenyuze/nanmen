@@ -212,14 +212,7 @@ fn diagnose_uri(raw: &str, line: usize) -> NodeDiagnostic {
     );
     let known_unsupported = matches!(
         scheme.as_str(),
-        "hysteria"
-            | "ssr"
-            | "shadowtls"
-            | "juicity"
-            | "mieru"
-            | "ssh"
-            | "h2"
-            | "http2"
+        "hysteria" | "ssr" | "shadowtls" | "juicity" | "mieru" | "ssh" | "h2" | "http2"
     );
     let (category, reason) = if known_unsupported {
         (
@@ -282,8 +275,13 @@ fn classify_uri_failure(raw: &str, scheme: &str) -> (&'static str, String) {
             return ("invalid", "URI 格式无效".into());
         };
         let q: HashMap<String, String> = u.query_pairs().into_owned().collect();
-        if q.get("pinSHA256").is_some_and(|pin| crate::proto::hysteria2::parse_cert_pin(pin).is_none()) {
-            return ("invalid", "Hysteria2 证书指纹必须是 32 字节 SHA-256 十六进制".into());
+        if q.get("pinSHA256")
+            .is_some_and(|pin| crate::proto::hysteria2::parse_cert_pin(pin).is_none())
+        {
+            return (
+                "invalid",
+                "Hysteria2 证书指纹必须是 32 字节 SHA-256 十六进制".into(),
+            );
         }
         let obfs = q.get("obfs").map(|v| v.trim()).unwrap_or("");
         let psk = q
@@ -347,10 +345,7 @@ fn classify_uri_failure(raw: &str, scheme: &str) -> (&'static str, String) {
                     );
                 }
                 if reality && net != "tcp" {
-                    return (
-                        "unsupported_param",
-                        format!("Reality 不支持 {} 传输", net),
-                    );
+                    return ("unsupported_param", format!("Reality 不支持 {} 传输", net));
                 }
             }
             ("invalid", "VLESS 缺少 UUID 或主机/端口无效".into())
@@ -374,10 +369,7 @@ fn classify_uri_failure(raw: &str, scheme: &str) -> (&'static str, String) {
                     );
                 }
                 if reality && net != "tcp" {
-                    return (
-                        "unsupported_param",
-                        format!("Reality 不支持 {} 传输", net),
-                    );
+                    return ("unsupported_param", format!("Reality 不支持 {} 传输", net));
                 }
             }
             ("invalid", "Trojan 缺少密码或主机/端口无效".into())
@@ -455,7 +447,11 @@ fn yaml_str_list(v: &serde_yaml::Value, key: &str) -> Option<String> {
     let x = v.get(key)?;
     if let Some(s) = x.as_str() {
         let t = s.trim();
-        return if t.is_empty() { None } else { Some(t.to_string()) };
+        return if t.is_empty() {
+            None
+        } else {
+            Some(t.to_string())
+        };
     }
     let seq = x.as_sequence()?;
     let parts: Vec<String> = seq
@@ -464,7 +460,11 @@ fn yaml_str_list(v: &serde_yaml::Value, key: &str) -> Option<String> {
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .collect();
-    if parts.is_empty() { None } else { Some(parts.join(",")) }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join(","))
+    }
 }
 fn yaml_u16(v: &serde_yaml::Value, key: &str) -> u16 {
     // 超过 u16 的端口视为无效（0 会被调用方拒绝），避免 as u16 静默回绕到别的端口
@@ -506,11 +506,7 @@ fn diagnostic_summary(c: &DiagnosticCounts) -> String {
     }
     format!(
         "跳过 {} 个节点：{}",
-        c.unknown_scheme
-            + c.unsupported_protocol
-            + c.unsupported_param
-            + c.invalid
-            + c.info_line,
+        c.unknown_scheme + c.unsupported_protocol + c.unsupported_param + c.invalid + c.info_line,
         parts.join("，")
     )
 }
@@ -543,6 +539,39 @@ fn net_transport(net: &str) -> Option<String> {
         "httpupgrade" => Some("httpupgrade".into()),
         _ => None,
     }
+}
+
+/// 显式写了 `type=tcp` / `network: tcp` 时必须把 tcp 原样保存。
+/// 否则 Node.transport_kind 只能靠 ws_path 猜，带 path 的 TCP 节点会被拨成 WebSocket。
+/// 没写传输类型的旧配置仍返回 None，保持历史推断。
+fn explicit_net_transport(net: &str, explicit: bool) -> Option<String> {
+    if explicit && net.trim().eq_ignore_ascii_case("tcp") {
+        Some("tcp".into())
+    } else {
+        net_transport(net)
+    }
+}
+
+fn ss_method_supported(method: &str) -> bool {
+    matches!(
+        method.trim().to_ascii_lowercase().as_str(),
+        "aes-128-gcm"
+            | "aes128-gcm"
+            | "aes-256-gcm"
+            | "aes256-gcm"
+            | "chacha20-ietf-poly1305"
+            | "chacha20-poly1305"
+    )
+}
+
+/// SIP003 插件内核没有实现；只要显式出现 plugin/plugin-opts 就必须拒绝，
+/// 不能把带插件的节点当普通 SS 导入后必然连不上。
+fn ss_plugin_present(v: &serde_yaml::Value) -> bool {
+    v.get("plugin")
+        .and_then(|x| x.as_str())
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false)
+        || v.get("plugin-opts").is_some()
 }
 
 /// 从 Clash 节点取 h2 参数：`h2-opts: { path, host[] }`。
@@ -608,6 +637,56 @@ fn clash_diagnostic(v: &serde_yaml::Value, line: usize) -> NodeDiagnostic {
     let name = yaml_str(v, "name").unwrap_or_default();
     let (category, reason) = if server.is_empty() || port == 0 {
         ("invalid", format!("{} 节点缺少有效 server/port", kind))
+    } else if kind == "ss" || kind == "shadowsocks" {
+        let method = yaml_str(v, "cipher")
+            .or_else(|| yaml_str(v, "method"))
+            .unwrap_or_default();
+        if ss_plugin_present(v) {
+            (
+                "unsupported_param",
+                "Shadowsocks SIP003 插件暂不支持".into(),
+            )
+        } else if !ss_method_supported(&method) {
+            (
+                "unsupported_param",
+                format!("Shadowsocks 不支持加密方式 {}", method),
+            )
+        } else {
+            ("invalid", "Shadowsocks 节点字段无效".into())
+        }
+    } else if kind == "socks5" || kind == "socks" {
+        if yaml_bool(v, "tls").unwrap_or(false) {
+            (
+                "unsupported_param",
+                "SOCKS5 over TLS 暂不支持（缺 TLS 通路）".into(),
+            )
+        } else {
+            ("invalid", "SOCKS5 节点字段无效".into())
+        }
+    } else if kind == "wireguard" || kind == "wg" {
+        let private_key = yaml_str(v, "private-key")
+            .or_else(|| yaml_str(v, "private_key"))
+            .or_else(|| yaml_str(v, "privatekey"))
+            .unwrap_or_default();
+        let public_key = yaml_str(v, "public-key")
+            .or_else(|| yaml_str(v, "public_key"))
+            .or_else(|| yaml_str(v, "publickey"))
+            .unwrap_or_default();
+        let psk = yaml_str(v, "pre-shared-key")
+            .or_else(|| yaml_str(v, "preshared-key"))
+            .or_else(|| yaml_str(v, "presharedkey"));
+        if crate::proto::wireguard::parse_key(&private_key, "私钥").is_err() {
+            ("invalid", "WireGuard 私钥格式无效".into())
+        } else if crate::proto::wireguard::parse_key(&public_key, "对端公钥").is_err() {
+            ("invalid", "WireGuard 对端公钥格式无效".into())
+        } else if psk
+            .as_deref()
+            .is_some_and(|k| crate::proto::wireguard::parse_key(k, "预共享密钥").is_err())
+        {
+            ("invalid", "WireGuard 预共享密钥格式无效".into())
+        } else {
+            ("invalid", "WireGuard 节点字段无效".into())
+        }
     } else if kind == "vless" {
         let reality = v.get("reality-opts").is_some();
         let flow = yaml_str(v, "flow").map(|f| !f.is_empty()).unwrap_or(false);
@@ -998,28 +1077,39 @@ fn clash_node(v: &serde_yaml::Value) -> Option<Node> {
     }
     let name = yaml_str(v, "name").unwrap_or_else(|| format!("{}:{}", server, port));
     match kind.as_str() {
-        "ss" | "shadowsocks" => Some(Node {
-            name,
-            kind: "ss".into(),
-            server,
-            port,
-            method: yaml_str(v, "cipher").or_else(|| yaml_str(v, "method")),
-            password: yaml_str(v, "password"),
-            uuid: None,
-            sni: None,
-            insecure: None,
-            tls: None,
-            ws_path: None,
-            ws_host: None,
-            flow: None,
-            udp: yaml_bool(v, "udp"),
-            ..Default::default()
-        }),
+        "ss" | "shadowsocks" => {
+            if ss_plugin_present(v) {
+                return None;
+            }
+            let method = yaml_str(v, "cipher").or_else(|| yaml_str(v, "method"))?;
+            if !ss_method_supported(&method) {
+                return None;
+            }
+            let password = yaml_str(v, "password")?;
+            Some(Node {
+                name,
+                kind: "ss".into(),
+                server,
+                port,
+                method: Some(method),
+                password: Some(password),
+                uuid: None,
+                sni: None,
+                insecure: None,
+                tls: None,
+                ws_path: None,
+                ws_host: None,
+                flow: None,
+                udp: yaml_bool(v, "udp"),
+                ..Default::default()
+            })
+        }
         "vmess" => {
             if v.get("alterId").and_then(|x| x.as_u64()).unwrap_or(0) > 0 {
                 return None;
             }
             let net = yaml_str(v, "network").unwrap_or_else(|| "tcp".into());
+            let net_explicit = v.get("network").and_then(|x| x.as_str()).is_some();
             if !net_supported(&net) {
                 return None;
             }
@@ -1030,7 +1120,7 @@ fn clash_node(v: &serde_yaml::Value) -> Option<Node> {
             ) {
                 return None;
             }
-            let transport = net_transport(&net);
+            let transport = explicit_net_transport(&net, net_explicit);
             // h2c（明文 h2）没有实现：非 TLS 的 h2 在导入期就拒绝，
             // 否则会"导入成功、连接时 TLS 握手必失败"。
             if transport.as_deref() == Some("h2") && !yaml_bool(v, "tls").unwrap_or(false) {
@@ -1095,10 +1185,7 @@ fn clash_node(v: &serde_yaml::Value) -> Option<Node> {
                 return None;
             }
             // 版本存 method 槽位（Snell 没有加密方法名，这个字段天然空置）。
-            let version = v
-                .get("version")
-                .and_then(|x| x.as_u64())
-                .unwrap_or(1);
+            let version = v.get("version").and_then(|x| x.as_u64()).unwrap_or(1);
             if !(1..=3).contains(&version) {
                 return None;
             }
@@ -1147,10 +1234,19 @@ fn clash_node(v: &serde_yaml::Value) -> Option<Node> {
                 (_, Some(b)) if !b.trim().is_empty() => b,
                 _ => return None,
             };
-            let psk = yaml_str(v, "pre-shared-key")
+            let psk = match yaml_str(v, "pre-shared-key")
                 .or_else(|| yaml_str(v, "preshared-key"))
                 .or_else(|| yaml_str(v, "presharedkey"))
-                .filter(|k| crate::proto::wireguard::parse_key(k, "预共享密钥").is_ok());
+            {
+                Some(k) => {
+                    // 显式写了就必须校验；非法值不能静默变成“无 PSK”节点。
+                    if crate::proto::wireguard::parse_key(&k, "预共享密钥").is_err() {
+                        return None;
+                    }
+                    Some(k)
+                }
+                None => None,
+            };
             Some(Node {
                 name,
                 kind: "wireguard".into(),
@@ -1168,7 +1264,8 @@ fn clash_node(v: &serde_yaml::Value) -> Option<Node> {
                 reality_public_key: Some(public_key),
                 mtu: yaml_u64(v, "mtu").map(|m| (m as u16).clamp(576, 1500)),
                 preshared_key: psk,
-                allowed_ips: yaml_str_list(v, "allowed-ips").or_else(|| yaml_str_list(v, "allowed_ips")),
+                allowed_ips: yaml_str_list(v, "allowed-ips")
+                    .or_else(|| yaml_str_list(v, "allowed_ips")),
                 // IP 隧道里我们只跑用户态 TCP，UDP 不转发：显式关掉，避免上层误判可用。
                 udp: Some(false),
                 ..Default::default()
@@ -1176,10 +1273,11 @@ fn clash_node(v: &serde_yaml::Value) -> Option<Node> {
         }
         "trojan" => {
             let net = yaml_str(v, "network").unwrap_or_else(|| "tcp".into());
+            let net_explicit = v.get("network").and_then(|x| x.as_str()).is_some();
             if !net_supported(&net) {
                 return None;
             }
-            let transport = net_transport(&net);
+            let transport = explicit_net_transport(&net, net_explicit);
             if transport.as_deref() == Some("h2") && !yaml_bool(v, "tls").unwrap_or(false) {
                 return None;
             }
@@ -1242,10 +1340,11 @@ fn clash_node(v: &serde_yaml::Value) -> Option<Node> {
         "vless" => {
             // 传输类型覆盖 tcp/ws/grpc/httpupgrade；REALITY 仍只支持 TCP。
             let net = yaml_str(v, "network").unwrap_or_else(|| "tcp".into());
+            let net_explicit = v.get("network").and_then(|x| x.as_str()).is_some();
             if !net_supported(&net) {
                 return None;
             }
-            let transport = net_transport(&net);
+            let transport = explicit_net_transport(&net, net_explicit);
             if transport.as_deref() == Some("h2") && !yaml_bool(v, "tls").unwrap_or(false) {
                 return None;
             }
@@ -1340,10 +1439,13 @@ fn clash_node(v: &serde_yaml::Value) -> Option<Node> {
                 flow,
                 // Clash/mihomo 用 `ports`（也接受 mihomo 的 `mport` 别名），
                 port_hop: hysteria2_port_hop(
-                    yaml_str(v, "ports").or_else(|| yaml_str(v, "mport")).as_deref(),
+                    yaml_str(v, "ports")
+                        .or_else(|| yaml_str(v, "mport"))
+                        .as_deref(),
                 ),
                 pin_sha256: validated_hysteria2_pin(
-                    ["pinSHA256", "pin-sha256", "fingerprint"].into_iter()
+                    ["pinSHA256", "pin-sha256", "fingerprint"]
+                        .into_iter()
                         .find_map(|key| v.get(key))
                         .map(|pin| pin.as_str().unwrap_or("")),
                 )?,
@@ -1395,23 +1497,30 @@ fn clash_node(v: &serde_yaml::Value) -> Option<Node> {
                 ..Default::default()
             })
         }
-        "socks5" | "socks" => Some(Node {
-            name,
-            kind: "socks5".into(),
-            server,
-            port,
-            method: None,
-            password: yaml_str(v, "password"),
-            uuid: yaml_str(v, "username"),
-            sni: None,
-            insecure: None,
-            tls: None,
-            ws_path: None,
-            ws_host: None,
-            flow: None,
-            udp: yaml_bool(v, "udp"),
-            ..Default::default()
-        }),
+        "socks5" | "socks" => {
+            // 内核 SOCKS5 客户端只有明文通路；带 tls 的节点导入期明确拒绝，
+            // 不能保存成“看似可用”的节点。
+            if yaml_bool(v, "tls").unwrap_or(false) {
+                return None;
+            }
+            Some(Node {
+                name,
+                kind: "socks5".into(),
+                server,
+                port,
+                method: None,
+                password: yaml_str(v, "password"),
+                uuid: yaml_str(v, "username"),
+                sni: None,
+                insecure: None,
+                tls: Some(false),
+                ws_path: None,
+                ws_host: None,
+                flow: None,
+                udp: yaml_bool(v, "udp"),
+                ..Default::default()
+            })
+        }
         "http" | "https" => Some(Node {
             name,
             kind: "http".into(),
@@ -1420,9 +1529,9 @@ fn clash_node(v: &serde_yaml::Value) -> Option<Node> {
             method: None,
             password: yaml_str(v, "password"),
             uuid: yaml_str(v, "username"),
-            sni: None,
-            insecure: None,
-            tls: Some(kind == "https"),
+            sni: yaml_str(v, "sni").or_else(|| yaml_str(v, "servername")),
+            insecure: yaml_bool(v, "skip-cert-verify"),
+            tls: Some(kind == "https" || yaml_bool(v, "tls").unwrap_or(false)),
             ws_path: None,
             ws_host: None,
             flow: None,
@@ -1577,7 +1686,10 @@ fn hysteria2_port_hop(expr: Option<&str>) -> Option<String> {
         .map(str::trim)
         .filter_map(|segment| {
             if let Some((lo, hi)) = segment.split_once('-') {
-                let (lo, hi) = (lo.trim().parse::<u16>().ok()?, hi.trim().parse::<u16>().ok()?);
+                let (lo, hi) = (
+                    lo.trim().parse::<u16>().ok()?,
+                    hi.trim().parse::<u16>().ok()?,
+                );
                 return (lo != 0 && lo <= hi).then(|| format!("{lo}-{hi}"));
             }
             let port = segment.parse::<u16>().ok()?;
@@ -1628,13 +1740,19 @@ fn parse_hysteria2(line: &str) -> Option<Node> {
             .map(String::as_str),
     )?;
     let mut password = percent_encoding::percent_decode_str(u.username())
-        .decode_utf8().ok()?.into_owned();
+        .decode_utf8()
+        .ok()?
+        .into_owned();
     if password.is_empty() {
         return None;
     }
     if let Some(part) = u.password() {
         password.push(':');
-        password.push_str(&percent_encoding::percent_decode_str(part).decode_utf8().ok()?);
+        password.push_str(
+            &percent_encoding::percent_decode_str(part)
+                .decode_utf8()
+                .ok()?,
+        );
     }
     let insecure = q
         .get("insecure")
@@ -1666,7 +1784,11 @@ fn parse_hysteria2(line: &str) -> Option<Node> {
         ws_host: None,
         flow,
         port_hop: authority_ports.or_else(|| {
-            hysteria2_port_hop(q.get("mport").or_else(|| q.get("ports")).map(String::as_str))
+            hysteria2_port_hop(
+                q.get("mport")
+                    .or_else(|| q.get("ports"))
+                    .map(String::as_str),
+            )
         }),
         pin_sha256: validated_hysteria2_pin(q.get("pinSHA256").map(String::as_str))?,
         // Hysteria2 UDP relay 已接入 QUIC DATAGRAM；允许 `udp=false` 查询参数关闭。
@@ -1740,7 +1862,10 @@ fn parse_wireguard(line: &str) -> Option<Node> {
         reality_public_key: Some(public_key),
         preshared_key: preshared,
         mtu,
-        allowed_ips: q.get("allowedips").or_else(|| q.get("allowed-ips")).cloned(),
+        allowed_ips: q
+            .get("allowedips")
+            .or_else(|| q.get("allowed-ips"))
+            .cloned(),
         udp: Some(false),
         ..Default::default()
     })
@@ -1850,6 +1975,27 @@ fn parse_tuic(line: &str) -> Option<Node> {
     })
 }
 
+fn decode_ss_userinfo(raw: &str) -> Option<(String, String)> {
+    // SIP002 允许 `method:password` 明文（可百分号编码），也允许整段 Base64。
+    // 先按百分号解码后的明文找冒号；解不出来再回退 Base64。
+    let plain = percent_encoding::percent_decode_str(raw)
+        .decode_utf8()
+        .ok()?
+        .to_string();
+    if let Some((method, password)) = plain.split_once(':') {
+        if !method.trim().is_empty() && !password.is_empty() {
+            return Some((method.trim().to_string(), password.to_string()));
+        }
+    }
+    let decoded = b64_decode(raw)?;
+    let cred = String::from_utf8(decoded).ok()?;
+    let (method, password) = cred.split_once(':')?;
+    if method.trim().is_empty() || password.is_empty() {
+        return None;
+    }
+    Some((method.trim().to_string(), password.to_string()))
+}
+
 fn parse_ss(line: &str) -> Option<Node> {
     let body = line.strip_prefix("ss://")?;
     // SIP003 plugin 需要额外的本地插件进程；内核没有实现，不能静默丢掉 query 后
@@ -1878,9 +2024,10 @@ fn parse_ss(line: &str) -> Option<Node> {
         .unwrap_or_default();
 
     if let Some((userinfo, hostpart)) = main.rsplit_once('@') {
-        let decoded = b64_decode(userinfo)?;
-        let cred = String::from_utf8(decoded).ok()?;
-        let (method, password) = cred.split_once(':')?;
+        let (method, password) = decode_ss_userinfo(userinfo)?;
+        if !ss_method_supported(&method) {
+            return None;
+        }
         let (host, port) = split_host_port(hostpart)?;
         return Some(Node {
             name: if name.is_empty() {
@@ -1891,8 +2038,8 @@ fn parse_ss(line: &str) -> Option<Node> {
             kind: "ss".into(),
             server: host,
             port,
-            method: Some(method.to_string()),
-            password: Some(password.to_string()),
+            method: Some(method),
+            password: Some(password),
             uuid: None,
             sni: None,
             insecure: None,
@@ -1909,6 +2056,9 @@ fn parse_ss(line: &str) -> Option<Node> {
     let text = String::from_utf8(decoded).ok()?;
     let (cred, hostpart) = text.rsplit_once('@')?;
     let (method, password) = cred.split_once(':')?;
+    if !ss_method_supported(method) {
+        return None;
+    }
     let (host, port) = split_host_port(hostpart)?;
     Some(Node {
         name: if name.is_empty() {
@@ -2085,11 +2235,17 @@ fn parse_vless(line: &str) -> Option<Node> {
     }
     let q: HashMap<String, String> = u.query_pairs().into_owned().collect();
     // 传输类型：tcp/ws/grpc/httpupgrade；Reality 只接 TCP。
-    let network = q.get("type").cloned().unwrap_or_else(|| "tcp".into());
+    let network_raw = q.get("type").cloned().unwrap_or_default();
+    let network_explicit = !network_raw.trim().is_empty();
+    let network = if network_raw.trim().is_empty() {
+        "tcp".to_string()
+    } else {
+        network_raw
+    };
     if !net_supported(&network) {
         return None;
     }
-    let transport = net_transport(&network);
+    let transport = explicit_net_transport(&network, network_explicit);
     let security = q
         .get("security")
         .map(|s| s.to_ascii_lowercase())
@@ -2112,6 +2268,13 @@ fn parse_vless(line: &str) -> Option<Node> {
     // VLESS 分享链接规范：security 缺省为 none（明文 TCP），不能默认按 TLS 处理。
     // gRPC 例外：它本身就要求 TLS，服务端按 h2 提供服务，这里强制置位。
     let tls = reality || security == "tls" || transport.as_deref() == Some("grpc");
+    // 明文 h2 拨号层明确拒绝；导入期就拦下，避免保存必然连不上的节点。
+    if transport.as_deref() == Some("h2") && !tls {
+        return None;
+    }
+    let path_host = transport.as_deref() == Some("ws")
+        || transport.as_deref() == Some("h2")
+        || transport.as_deref() == Some("httpupgrade");
     // gRPC 的 serviceName 在分享链接里是 serviceName=；也有写 path= 的。
     let grpc_service_name = if transport.as_deref() == Some("grpc") {
         q.get("serviceName")
@@ -2143,8 +2306,16 @@ fn parse_vless(line: &str) -> Option<Node> {
         sni: q.get("sni").cloned().or_else(|| q.get("peer").cloned()),
         insecure: q.get("allowInsecure").map(|v| v == "1" || v == "true"),
         tls: Some(tls),
-        ws_path: q.get("path").cloned(),
-        ws_host: q.get("host").cloned(),
+        ws_path: if path_host {
+            q.get("path").cloned()
+        } else {
+            None
+        },
+        ws_host: if path_host {
+            q.get("host").cloned()
+        } else {
+            None
+        },
         flow,
         reality_public_key,
         reality_short_id: q.get("sid").cloned(),
@@ -2195,18 +2366,17 @@ fn parse_vmess(line: &str) -> Option<Node> {
     if vmess_aid(&v) > 0 {
         return None;
     }
-    let net = {
-        let n = vmess_str(&v, "net").to_ascii_lowercase();
-        if n.is_empty() {
-            "tcp".to_string()
-        } else {
-            n
-        }
+    let net_raw = vmess_str(&v, "net").to_ascii_lowercase();
+    let net_explicit = !net_raw.trim().is_empty();
+    let net = if net_raw.is_empty() {
+        "tcp".to_string()
+    } else {
+        net_raw
     };
     if !net_supported(&net) {
         return None;
     }
-    let transport = net_transport(&net);
+    let transport = explicit_net_transport(&net, net_explicit);
     let scy = {
         let s = vmess_str(&v, "scy").to_ascii_lowercase();
         if s.is_empty() {
@@ -2248,7 +2418,14 @@ fn parse_vmess(line: &str) -> Option<Node> {
         }
         _ => false,
     };
+    // 明文 h2 拨号层会拒绝，分享链接必须在导入期就拒绝，避免“导入成功、连接必失败”。
+    if transport.as_deref() == Some("h2") && !tls {
+        return None;
+    }
     let ws = transport.as_deref() == Some("ws");
+    // h2 与 ws 共用 ws_path/ws_host 槽位：proto/h2.rs 用它们作 :path 与 Host。
+    // 分享链接的 path/host 之前只在 ws 时保存，VMess H2 会退回默认 / 和 SNI。
+    let h2_style = matches!(transport.as_deref(), Some("h2") | Some("httpupgrade"));
     // gRPC：vmess 链接里 serviceName 写在 `path`；multiMode 看 `type` 后缀或 mode。
     let grpc_service_name = if transport.as_deref() == Some("grpc") {
         let p = vmess_str(&v, "path").trim().trim_matches('/').to_string();
@@ -2293,7 +2470,7 @@ fn parse_vmess(line: &str) -> Option<Node> {
         },
         insecure: Some(insecure),
         tls: Some(tls),
-        ws_path: if ws {
+        ws_path: if ws || h2_style {
             let p = vmess_str(&v, "path").trim();
             Some(if p.is_empty() {
                 "/".into()
@@ -2303,7 +2480,7 @@ fn parse_vmess(line: &str) -> Option<Node> {
         } else {
             None
         },
-        ws_host: if ws {
+        ws_host: if ws || h2_style {
             let h = vmess_str(&v, "host").trim();
             if h.is_empty() {
                 None
@@ -2354,6 +2531,17 @@ fn classify_vmess_failure(raw: &str) -> (&'static str, String) {
 fn parse_socks(line: &str) -> Option<Node> {
     let u = Url::parse(line).ok()?;
     let host = host_of(&u)?;
+    // socks5+tls 没有 TLS 通路，导入期明确拒绝，不能把 tls 参数丢掉后当明文节点。
+    let q: HashMap<String, String> = u.query_pairs().into_owned().collect();
+    let wants_tls = q
+        .get("tls")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false)
+        || q.get("security")
+            .is_some_and(|v| v.eq_ignore_ascii_case("tls"));
+    if wants_tls {
+        return None;
+    }
     let port = u.port().unwrap_or(1080);
     Some(Node {
         node_id: String::new(),
@@ -2393,6 +2581,7 @@ fn parse_socks(line: &str) -> Option<Node> {
 fn parse_http(line: &str) -> Option<Node> {
     let u = Url::parse(line).ok()?;
     let host = host_of(&u)?;
+    let q: HashMap<String, String> = u.query_pairs().into_owned().collect();
     let port = u
         .port()
         .unwrap_or(if u.scheme() == "https" { 443 } else { 80 });
@@ -2407,6 +2596,12 @@ fn parse_http(line: &str) -> Option<Node> {
     if user.is_empty() && pass.is_none() && u.port().is_none() {
         return None;
     }
+    let insecure = q
+        .get("allowInsecure")
+        .or_else(|| q.get("insecure"))
+        .or_else(|| q.get("skip-cert-verify"))
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
     Some(Node {
         node_id: String::new(),
         name: {
@@ -2423,8 +2618,8 @@ fn parse_http(line: &str) -> Option<Node> {
         method: None,
         password: pass,
         uuid: if user.is_empty() { None } else { Some(user) },
-        sni: None,
-        insecure: None,
+        sni: q.get("sni").cloned().or_else(|| q.get("peer").cloned()),
+        insecure: Some(insecure),
         tls: Some(u.scheme() == "https"),
         ws_path: None,
         ws_host: None,
@@ -2447,6 +2642,126 @@ pub fn value_of(json_text: &str) -> Option<Value> {
 mod tests {
     /// Clash 订阅的 `ports` 与分享链接的 `mport` 必须落到 Node.port_hop：
     /// 内核的导入器不认这两个字段时，端口跳跃只在壳层生效，内核仍拨固定端口。
+    #[test]
+    fn clash_http_keeps_tls_sni_verify_and_socks5_tls_is_rejected() {
+        let y = serde_yaml::from_str::<serde_yaml::Value>(
+            r#"
+type: http
+name: h
+server: proxy.example
+port: 443
+username: u
+password: p
+tls: true
+sni: edge.example
+skip-cert-verify: true
+"#,
+        )
+        .unwrap();
+        let n = super::clash_node(&y).expect("HTTP TLS 节点应可导入");
+        assert_eq!(n.tls, Some(true));
+        assert_eq!(n.sni.as_deref(), Some("edge.example"));
+        assert_eq!(n.insecure, Some(true));
+
+        let s = serde_yaml::from_str::<serde_yaml::Value>(
+            "type: socks5\nname: s\nserver: proxy.example\nport: 1080\ntls: true\n",
+        )
+        .unwrap();
+        assert!(
+            super::clash_node(&s).is_none(),
+            "SOCKS5 over TLS 缺 TLS 通路，导入期必须拒绝"
+        );
+        let d = super::clash_diagnostic(&s, 1);
+        assert!(d.reason.contains("SOCKS5 over TLS"), "{}", d.reason);
+    }
+
+    #[test]
+    fn ss_accepts_sip002_percent_userinfo_and_rejects_unsupported() {
+        let n = super::parse_ss("ss://aes-256-gcm:p%40ss@1.2.3.4:8388#node")
+            .expect("SIP002 非 Base64 用户信息应可解析");
+        assert_eq!(n.method.as_deref(), Some("aes-256-gcm"));
+        assert_eq!(n.password.as_deref(), Some("p@ss"));
+
+        assert!(
+            super::parse_ss("ss://2022-blake3-aes-128-gcm:p@1.2.3.4:8388#node").is_none(),
+            "未知加密方式必须在导入期拒绝"
+        );
+        assert!(
+            super::parse_ss("ss://aes-256-gcm:p@1.2.3.4:8388?plugin=obfs-local#node").is_none(),
+            "SIP003 插件必须在导入期拒绝"
+        );
+
+        let y = serde_yaml::from_str::<serde_yaml::Value>(
+            "type: ss\nname: s\nserver: 1.2.3.4\nport: 8388\ncipher: 2022-blake3-aes-128-gcm\npassword: p\n",
+        )
+        .unwrap();
+        assert!(super::clash_node(&y).is_none());
+        let y2 = serde_yaml::from_str::<serde_yaml::Value>(
+            "type: ss\nname: s\nserver: 1.2.3.4\nport: 8388\ncipher: aes-256-gcm\npassword: p\nplugin: obfs\n",
+        )
+        .unwrap();
+        assert!(super::clash_node(&y2).is_none());
+    }
+
+    #[test]
+    fn explicit_tcp_is_not_turned_into_websocket() {
+        let n = super::parse_vless(
+            "vless://11111111-1111-1111-1111-111111111111@1.2.3.4:443?type=tcp&path=%2Fx&host=a.example&security=none#n",
+        )
+        .expect("显式 TCP VLESS 应可解析");
+        assert_eq!(n.transport.as_deref(), Some("tcp"));
+        assert!(n.ws_path.is_none(), "显式 TCP 不能保存 ws path");
+        assert!(n.ws_host.is_none(), "显式 TCP 不能保存 ws host");
+        assert_eq!(n.transport_kind(), "tcp");
+    }
+
+    #[test]
+    fn vmess_h2_keeps_path_host_and_rejects_plaintext_h2() {
+        use base64::Engine as _;
+        let json = r#"{"v":"2","ps":"h2","add":"1.2.3.4","port":"443","id":"11111111-1111-1111-1111-111111111111","aid":"0","net":"h2","host":"h2.example","path":"/h2","tls":"tls"}"#;
+        let link = format!(
+            "vmess://{}",
+            base64::engine::general_purpose::STANDARD.encode(json)
+        );
+        let n = super::parse_vmess(&link).expect("VMess H2 应可解析");
+        assert_eq!(n.transport.as_deref(), Some("h2"));
+        assert_eq!(n.ws_path.as_deref(), Some("/h2"));
+        assert_eq!(n.ws_host.as_deref(), Some("h2.example"));
+
+        let plain = json.replace("\"tls\":\"tls\"", "\"tls\":\"\"");
+        let link = format!(
+            "vmess://{}",
+            base64::engine::general_purpose::STANDARD.encode(plain)
+        );
+        assert!(
+            super::parse_vmess(&link).is_none(),
+            "明文 H2 拨号层拒绝，导入期必须同步拒绝"
+        );
+    }
+
+    #[test]
+    fn wireguard_invalid_explicit_psk_is_rejected_not_silently_dropped() {
+        let y = serde_yaml::from_str::<serde_yaml::Value>(
+            r#"
+type: wireguard
+name: wg
+server: 1.2.3.4
+port: 51820
+private-key: "0000000000000000000000000000000000000000000000000000000000000000"
+public-key: "1111111111111111111111111111111111111111111111111111111111111111"
+ip: 10.0.0.2/32
+pre-shared-key: bad
+"#,
+        )
+        .unwrap();
+        assert!(
+            super::clash_node(&y).is_none(),
+            "显式非法 PSK 必须拒绝，不能生成无 PSK 节点"
+        );
+        let d = super::clash_diagnostic(&y, 7);
+        assert!(d.reason.contains("预共享密钥"), "{}", d.reason);
+    }
+
     #[test]
     fn hysteria2_port_hop_from_clash_and_link() {
         let y = serde_yaml::from_str::<serde_yaml::Value>(
@@ -2474,10 +2789,9 @@ obfs-password: s
         let n2 = super::clash_node(&y2).expect("hy2 节点应可导入");
         assert_eq!(n2.port_hop.as_deref(), Some("41000-41002"));
 
-        let official = super::parse_hysteria2(
-            "hysteria2://p@[2001:db8::1]:20000-20005,30000/?sni=a.com#hy",
-        )
-        .expect("官方 IPv6 多端口链接应可解析");
+        let official =
+            super::parse_hysteria2("hysteria2://p@[2001:db8::1]:20000-20005,30000/?sni=a.com#hy")
+                .expect("官方 IPv6 多端口链接应可解析");
         assert_eq!(official.server, "2001:db8::1");
         assert_eq!(official.port, 20000);
         assert_eq!(official.port_hop.as_deref(), Some("20000-20005,30000"));
@@ -2492,8 +2806,8 @@ obfs-password: s
             .expect("hy2 链接应可解析");
         assert_eq!(link2.port_hop.as_deref(), Some("30000-30010"));
         // 坏表达式不阻断导入，只回落固定端口
-        let bad = super::parse_hysteria2("hysteria2://p@h:443/?mport=abc")
-            .expect("hy2 链接应可解析");
+        let bad =
+            super::parse_hysteria2("hysteria2://p@h:443/?mport=abc").expect("hy2 链接应可解析");
         assert!(bad.port_hop.is_none(), "非法端口表达式不能写进节点");
         assert_eq!(bad.port, 443);
     }
@@ -2587,11 +2901,15 @@ version: 2
 
     #[test]
     fn snell_uri_roundtrip() {
-        let n = super::parse_uri("snell://pass123@1.2.3.4:8388?version=3#hkg").expect("snell:// 必须可导入");
+        let n = super::parse_uri("snell://pass123@1.2.3.4:8388?version=3#hkg")
+            .expect("snell:// 必须可导入");
         assert_eq!(n.kind, "snell");
         assert_eq!(n.password.as_deref(), Some("pass123"));
         assert_eq!(n.method.as_deref(), Some("3"));
-        assert!(super::parse_uri("snell://p@1.2.3.4:8388?version=4").is_none(), "v4 未实现必须拒绝");
+        assert!(
+            super::parse_uri("snell://p@1.2.3.4:8388?version=4").is_none(),
+            "v4 未实现必须拒绝"
+        );
     }
 
     #[test]
@@ -2711,7 +3029,9 @@ allowed-ips: 0.0.0.0/0
     #[test]
     fn hysteria2_preserves_full_auth_and_rejects_invalid_pins() {
         let pin = "AB".repeat(32);
-        let uri = format!("hysteria2://demo:my%40p%3Ass@hy.example.com:20000-20002/?insecure=1&pinSHA256={pin}");
+        let uri = format!(
+            "hysteria2://demo:my%40p%3Ass@hy.example.com:20000-20002/?insecure=1&pinSHA256={pin}"
+        );
         let parsed = super::parse_subscription(&uri);
         let node = &parsed.nodes[0];
         assert_eq!(node.password.as_deref(), Some("demo:my@p:ss"));
@@ -2726,7 +3046,10 @@ allowed-ips: 0.0.0.0/0
             "hy2://pw@hy.example.com:20000-20002/?insecure=1&pinSHA256=bad",
         );
         assert!(invalid.nodes.is_empty());
-        assert!(invalid.diagnostics.iter().any(|d| d.reason.contains("证书指纹")));
+        assert!(invalid
+            .diagnostics
+            .iter()
+            .any(|d| d.reason.contains("证书指纹")));
         let invalid_yaml = super::parse_subscription(
             "proxies:\n  - {name: hy, type: hy2, server: hy.example.com, port: 443, password: pw, fingerprint: false}",
         );

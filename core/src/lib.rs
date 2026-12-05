@@ -1333,6 +1333,44 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeSelectNode<'local>(
     matches!(result, Ok(true)) as jboolean
 }
 
+/// UDP 现有五元组是否需要重新选出口的路由输入指纹。
+/// 刻意不含 DNS 查询日志、MTU、BBR 等只影响观测/性能的字段：它们变化会重建
+/// DNS 引擎或刷新配置，但不改变「这条流该走哪个出口」。
+fn udp_route_stamp(cfg: &Config) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let value = serde_json::json!({
+        "mode": cfg.mode,
+        "final": cfg.final_policy,
+        "rules": cfg.rules,
+        "groups": cfg.proxy_groups,
+        "groupSelections": cfg.group_selections,
+        "nodes": cfg.nodes,
+        "selected": cfg.selected,
+        "blockEnabled": cfg.block_enabled,
+        "blockMode": cfg.block_mode,
+        "cnDirect": cfg.cn_direct,
+        "blockWhenNoNode": cfg.block_when_no_node,
+        "lanDirect": cfg.lan_direct,
+        "skipProxy": cfg.skip_proxy,
+        "blockDot": cfg.block_dot,
+        "ipv6": cfg.ipv6,
+        "preferIpv6": cfg.prefer_ipv6,
+        "fakeIp": cfg.fake_ip,
+        "sniff": cfg.sniff,
+        "adsFiles": cfg.ads_files,
+        "adsLabels": cfg.ads_file_labels,
+        "cnDomains": cfg.cn_domains_file,
+        "cnIp": cfg.cn_ip_file,
+        "geoip": cfg.geoip_db_file,
+        "asn": cfg.asn_db_file,
+        "externalStamp": external_rule_stamp(cfg),
+        "cnIpStamp": cn_ip_stamp(cfg),
+    });
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    value.to_string().hash(&mut h);
+    h.finish()
+}
+
 /// 外部规则文件版本戳：CNIP / GEOIP / ASN / 域名库 / 广告源 / 规则集路径。
 /// 内容替换但配置 JSON 不变时，热重载去重必须看见文件版本变化。
 fn external_rule_stamp(cfg: &Config) -> u64 {
@@ -1547,11 +1585,12 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeReloadRules<'local>(
             .read()
             .unwrap_or_else(|p| p.into_inner())
             .clone();
-        let (reuse_mitm, reuse_dns) = {
+        let (reuse_mitm, reuse_dns, udp_route_changed) = {
             let previous = engine.ctx.cfg.read().unwrap_or_else(|p| p.into_inner());
             (
                 old_mitm.can_reuse(&cfg.mitm, &previous.mitm),
                 dns_config_reusable(&cfg, &previous, old_dns.loaded_rule_stamp()),
+                udp_route_stamp(&previous) != udp_route_stamp(&cfg),
             )
         };
         let new_mitm = if reuse_mitm {
@@ -1718,11 +1757,15 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeReloadRules<'local>(
         // 配置、节点和脚本表全部发布完才唤醒调度器：先 wake 会让 cron 在
         // 旧空表上重新挂起，空表热加载后的第一条定时脚本要等下一轮才发现。
         crate::cron::wake_scheduler();
-        // 规则/策略/节点选择已整体提交：现有 UDP 五元组下一包必须按新规则重判。
-        engine
-            .ctx
-            .udp_route_generation
-            .fetch_add(1, Ordering::Relaxed);
+        // 规则/策略/节点选择/过滤输入实际变化时，现有 UDP 五元组下一包才需要
+        // 按新规则重判；只改 DNS 日志开关等非路由项不能推进代次，否则同一条
+        // UDP 流会被无谓拆掉并按策略组轮询换到另一个出口。
+        if udp_route_changed {
+            engine
+                .ctx
+                .udp_route_generation
+                .fetch_add(1, Ordering::Relaxed);
+        }
         if let Ok(mut last) = LAST_RELOAD.lock() {
             *last = Some((digest, std::time::Instant::now(), session));
         }
@@ -2137,13 +2180,13 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeVersion<'local>(
     mut env: JNIEnv<'local>,
     _class: JClass<'local>,
 ) -> jstring {
-    to_jstring(&mut env, "1.20.13".into())
+    to_jstring(&mut env, "1.20.14".into())
 }
 
 /// 给发布产物做独立校验用：即使 JNI 入口被裁剪，`llvm-strings` 仍能在
 /// libnanmen_core.so 里读到 `nanmen_core-1.18.2`，不必只信清单文件。
 #[no_mangle]
-pub static NAMU_CORE_VERSION: [u8; 19] = *b"nanmen_core-1.20.13";
+pub static NAMU_CORE_VERSION: [u8; 19] = *b"nanmen_core-1.20.14";
 
 #[cfg(test)]
 mod rule_test_transport_tests {
@@ -2185,5 +2228,17 @@ mod rule_test_transport_tests {
         assert!(tcp.chain.contains(&"仅TCP".to_string()));
         assert_eq!(udp.label, "BLOCK");
         assert!(udp.note.contains("不支持 UDP"));
+    }
+
+    #[test]
+    fn udp_route_stamp_ignores_query_log_but_sees_route_changes() {
+        let mut a = Config::default();
+        a.dns.query_log = false;
+        let mut b = a.clone();
+        b.dns.query_log = true;
+        assert_eq!(udp_route_stamp(&a), udp_route_stamp(&b));
+
+        b.final_policy = "direct".to_string();
+        assert_ne!(udp_route_stamp(&a), udp_route_stamp(&b));
     }
 }

@@ -625,7 +625,9 @@ object ModuleParser {
                 "request.json.add(", "request.json.replace(", "request.json.delete(", "request.json.del(",
                 "response.json.add(", "response.json.replace(", "response.json.delete(", "response.json.del(",
             )
-            return thenPart.split(';').map { it.trim() }.all { call -> supportedFns.any { call.startsWith(it) } }
+            return RuleLineParser.splitTopLevelSemicolons(thenPart)
+                .map { it.trim() }
+                .all { call -> supportedFns.any { call.startsWith(it) } }
         }
         val parts = line.split(Regex("\\s+")).filter { it.isNotBlank() }
         // 动作可能在末位（Loon 官方写法 `url target header|302`），也可能在第二位

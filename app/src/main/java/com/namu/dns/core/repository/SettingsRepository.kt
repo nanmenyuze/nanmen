@@ -31,6 +31,19 @@ interface SettingsRepository {
     fun activeConfigName(): String
     fun setActiveConfigName(name: String)
 
+    /**
+     * 等所有已入队的 DataStore 写入真正落盘。备份恢复/回滚在宣布结果前调用，
+     * 避免“界面已成功、进程被杀后设置又回到旧值”。
+     */
+    suspend fun flush() {}
+
+    /** 原子写入配置与活动配置名，并等持久化确认；恢复事务专用。 */
+    suspend fun applyRestored(config: AppConfig, activeName: String) {
+        set(config)
+        setActiveConfigName(activeName)
+        flush()
+    }
+
     fun privateDnsPending(): Boolean
     fun privateDnsMode(): String
     fun privateDnsHost(): String

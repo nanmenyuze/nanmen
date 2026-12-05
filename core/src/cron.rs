@@ -144,19 +144,24 @@ pub async fn run_cron_loop(
             if due_at > now {
                 continue;
             }
-            // 只有实际触发前才重算下一次有效时刻；算不出来说明当前日期无解，
-            // 回到 Recheck，不执行本脚本。
-            let Some(mut following) = spec.next_after(now) else {
-                next.insert(
-                    schedule_key,
-                    CronNext::Recheck(now + UNSOLVABLE_RECHECK_SECS),
-                );
-                continue;
-            };
-            if following < now + 30 {
-                following = now + 30;
+            // 已经到期的这一分钟必须先触发，再安排下一次。闰日表达式在下一次
+            // 触发超过一年时 `next_after` 会返回 None；旧实现先算下一次，
+            // 把本次已经到期的任务一起跳过。先更新表项再 spawn，避免同一分钟
+            // 被下一轮循环重复入队。
+            match spec.next_after(now) {
+                Some(mut following) => {
+                    if following < now + 30 {
+                        following = now + 30;
+                    }
+                    next.insert(schedule_key, CronNext::At(following));
+                }
+                None => {
+                    next.insert(
+                        schedule_key,
+                        CronNext::Recheck(now + UNSOLVABLE_RECHECK_SECS),
+                    );
+                }
             }
-            next.insert(schedule_key, CronNext::At(following));
             let jitter = 5 + (now % 26);
             spawn_trigger(rule, shutdown.clone(), jitter as u64, mitm.clone());
         }
@@ -412,8 +417,14 @@ impl CronSpec {
     /// 下一次触发（严格晚于 from），按本地时区计算；无解时返回 None。
     pub fn next_after(&self, from: u64) -> Option<u64> {
         let mut t = from.saturating_sub(from % 60) + 60;
-        // 上限 366 天，避免 2 月 30 日这类表达式空转。
-        for _ in 0..(366 * 24 * 60) {
+        // 普通表达式 366 天内必有一次；只有 2 月 29 日会跨 4/8 年，
+        // 扫描窗口必须覆盖到下一个闰日，否则到期后算不出下一次。
+        let days = if self.month[2] && self.dom[29] {
+            366 * 8
+        } else {
+            366
+        };
+        for _ in 0..(days * 24 * 60) {
             if self.matches_local(t) {
                 return Some(t);
             }
@@ -491,5 +502,27 @@ mod tests {
         // 2 月 30 日永远不会到来；扫描一年后返回 None，而不是死循环。
         let spec = CronSpec::parse("0 0 30 2 *").unwrap();
         assert_eq!(spec.next_after(now_secs()), None);
+    }
+
+    fn local_epoch(year: i32, month: i32, day: i32, hour: i32, minute: i32) -> u64 {
+        let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+        tm.tm_year = year - 1900;
+        tm.tm_mon = month - 1;
+        tm.tm_mday = day;
+        tm.tm_hour = hour;
+        tm.tm_min = minute;
+        tm.tm_isdst = -1;
+        let v = unsafe { libc::mktime(&mut tm) };
+        assert!(v > 0);
+        v as u64
+    }
+
+    #[test]
+    fn leap_day_after_due_is_still_scheduled() {
+        let spec = CronSpec::parse("0 0 29 2 *").unwrap();
+        let due = local_epoch(2028, 2, 29, 0, 0);
+        assert_eq!(spec.next_after(due - 60), Some(due));
+        // 到期后再算下一次必须跨到 2032，而不是因为一年内无解就丢掉闰日任务。
+        assert_eq!(spec.next_after(due), Some(local_epoch(2032, 2, 29, 0, 0)));
     }
 }

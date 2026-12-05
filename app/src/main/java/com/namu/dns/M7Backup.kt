@@ -8,6 +8,7 @@ import java.io.File
 import java.io.InputStream
 import java.security.MessageDigest
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
@@ -21,6 +22,8 @@ import org.json.JSONObject
 object M7Backup {
     const val SCHEMA = 1
     private const val MAX_BYTES = 32 * 1024 * 1024
+    /** DataStore 的实际落盘文件；恢复前必须纳入同一份事务日志。 */
+    private const val DATASTORE_REL = "datastore/namu_settings.preferences_pb"
 
     data class BackupInfo(
         val appVersion: String,
@@ -237,6 +240,9 @@ object M7Backup {
         // 先处理上次崩溃/回滚失败留下的事务；旧文件没有确认还原前不能开始新恢复，
         // 否则新的暂存/备份会覆盖掉唯一一份旧副本。
         recoverPending(context)
+        // 恢复前把已入队的 DataStore 快照全部落盘：接下来的文件备份才是最新状态，
+        // 也避免旧异步任务在恢复完成后反向覆盖备份里的设置。
+        runBlocking(Dispatchers.IO) { App.container.settings.flush() }
         val tx = newTransaction(context)
         val staging = File(tx, STAGING_SUBDIR)
         check(staging.mkdirs() || staging.isDirectory) { "创建恢复暂存目录失败" }
@@ -295,7 +301,9 @@ object M7Backup {
         try {
             if (sourceText != null) check(ConfigFileStore.writeRaw(context, active, sourceText)) { "写入 $active 失败" }
             ConfigFileStore.setActive(context, active)
-            App.container.settings.set(restored)
+            // DataStore 的配置/活动文件必须在同一事务里等到磁盘确认；
+            // 只改内存会让“已恢复成功”在进程被杀后回到旧设置。
+            runBlocking(Dispatchers.IO) { App.container.settings.applyRestored(restored, active) }
             // 让 active .conf 与恢复后的内存配置保持一致；节点/订阅不写入 .conf。
             if (!ConfigFileStore.exists(context, active)) {
                 check(ConfigFileStore.save(context, active, restored)) { "创建 $active 失败" }
@@ -340,11 +348,14 @@ object M7Backup {
             if (!runCatching { PresetStore.setActive(context, oldActivePresetId) }.getOrDefault(false)) {
                 stateFailures += "活动方案"
             }
-            // 配置状态接口没有返回值：内存写回后由节点库/文件落盘校验兜底。
-            runCatching {
-                App.container.settings.set(oldSettings)
-                App.container.settings.setActiveConfigName(oldActive)
-            }.onFailure { stateFailures += "配置状态" }
+            // 配置状态必须走 DataStore 等待落盘；异步写会让回滚结果不可确认。
+            val stateOk = runCatching {
+                runBlocking(Dispatchers.IO) {
+                    App.container.settings.applyRestored(oldSettings, oldActive)
+                    App.container.settings.flush()
+                }
+            }.isSuccess
+            if (!stateOk) stateFailures += "配置状态"
             val clean = assetsOk && confOk && stateFailures.isEmpty()
             // 回滚不干净时绝不能删备份：那里是唯一的旧资产副本。
             if (clean) tx.deleteRecursively() else writeJournal(tx, PHASE_ROLLBACK_FAILED, entries)
@@ -469,6 +480,9 @@ object M7Backup {
             PresetStore.file(context),
             File(root, "preset-active.txt"),
             ConfigStore.modulePointerFile(context),
+            // DataStore 设置同样属于恢复事务；崩溃发生在设置写入一半时，
+            // 启动恢复要能把 preferences_pb 一起还原。
+            File(root, DATASTORE_REL),
         ).map { it.relativeTo(root).path }.distinct()
         return rels.map { rel ->
             require(!rel.contains("..")) { "非法恢复路径 $rel" }
