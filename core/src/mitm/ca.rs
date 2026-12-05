@@ -123,14 +123,46 @@ fn der_fingerprint(der: &[u8]) -> [u8; 32] {
     Sha256::digest(der).into()
 }
 
+struct CaMaterial {
+    cert_pem: String,
+    key: KeyPair,
+    ca_der: CertificateDer<'static>,
+    fingerprint: [u8; 32],
+}
+
+/// 一次读取同时解析证书与私钥，并验证公钥匹配。指纹、复用判断、去重都必须
+/// 基于这份已验证的材料：只比证书 DER 会让“证书没变、私钥被删/换掉”的热重载
+/// 误判为可复用，继续用内存里的旧私钥签证。
+fn parse_ca_material(pem: &str) -> io::Result<CaMaterial> {
+    let cert_pem =
+        pem_section(pem, CERT_MARK, CERT_END).ok_or_else(|| io_err("CA 文件缺少证书段"))?;
+    let key_pem =
+        pem_section(pem, KEY_MARK, KEY_END).ok_or_else(|| io_err("CA 文件缺少私钥段"))?;
+    let key =
+        KeyPair::from_pem(&key_pem).map_err(|e| io_err(format!("CA 私钥解析失败: {}", e)))?;
+    let ca_der = CertificateDer::from(pem_to_der(&cert_pem)?);
+    let fingerprint = der_fingerprint(ca_der.as_ref());
+    let (_, parsed) = x509_parser::parse_x509_certificate(ca_der.as_ref())
+        .map_err(|e| io_err(format!("CA 证书解析失败: {}", e)))?;
+    if parsed.public_key().raw != key.public_key_der().as_slice() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "CA 证书与私钥不匹配",
+        ));
+    }
+    Ok(CaMaterial {
+        cert_pem,
+        key,
+        ca_der,
+        fingerprint,
+    })
+}
+
 /// 读取候选 CA 文件并返回证书 DER 指纹；不修改磁盘、不生成新 CA。
-/// 热重载复用判断和去重都调用它，确保比较的是实际证书内容而不是元数据。
+/// 会同时验证私钥存在且与证书匹配，热重载复用判断和去重都调用它。
 pub fn fingerprint_from_pem_file(path: &str) -> io::Result<[u8; 32]> {
     let pem = fs::read_to_string(path)?;
-    let cert_pem =
-        pem_section(&pem, CERT_MARK, CERT_END).ok_or_else(|| io_err("CA 文件缺少证书段"))?;
-    let der = pem_to_der(&cert_pem)?;
-    Ok(der_fingerprint(&der))
+    Ok(parse_ca_material(&pem)?.fingerprint)
 }
 
 pub struct MitmCa {
@@ -205,22 +237,12 @@ impl MitmCa {
     }
 
     fn load_pem(pem: &str) -> io::Result<Self> {
-        let cert_pem =
-            pem_section(pem, CERT_MARK, CERT_END).ok_or_else(|| io_err("CA 文件缺少证书段"))?;
-        let key_pem =
-            pem_section(pem, KEY_MARK, KEY_END).ok_or_else(|| io_err("CA 文件缺少私钥段"))?;
-        let key =
-            KeyPair::from_pem(&key_pem).map_err(|e| io_err(format!("CA 私钥解析失败: {}", e)))?;
-        let ca_der = CertificateDer::from(pem_to_der(&cert_pem)?);
-        let fingerprint = der_fingerprint(ca_der.as_ref());
-        let (_, parsed) = x509_parser::parse_x509_certificate(ca_der.as_ref())
-            .map_err(|e| io_err(format!("CA 证书解析失败: {}", e)))?;
-        if parsed.public_key().raw != key.public_key_der().as_slice() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "CA 证书与私钥不匹配",
-            ));
-        }
+        let CaMaterial {
+            cert_pem,
+            key,
+            ca_der,
+            fingerprint,
+        } = parse_ca_material(pem)?;
         let params = CertificateParams::from_ca_cert_pem(&cert_pem)
             .map_err(|e| io_err(format!("CA 证书解析失败: {}", e)))?;
         let issuer = params
@@ -552,6 +574,25 @@ mod tests {
             .expect("must reject mixed CA");
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
         assert_eq!(fs::read_to_string(&path).unwrap(), pem);
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn fingerprint_rejects_missing_or_mismatched_private_key() {
+        let path = tmp_path("fingerprint-key.pem");
+        let _ = fs::remove_file(&path);
+        let ca = MitmCa::load_or_generate(&path).unwrap();
+        let pem = fs::read_to_string(&path).unwrap();
+        let cert_pem = pem_section(&pem, CERT_MARK, CERT_END).unwrap();
+        // 证书段没变、私钥段丢失：指纹检查必须失败，不能只按证书 DER 判定可复用。
+        fs::write(&path, &cert_pem).unwrap();
+        assert!(fingerprint_from_pem_file(&path).is_err());
+        // 证书不变但换成另一把私钥：同样必须拒绝。
+        let other = KeyPair::generate().unwrap();
+        fs::write(&path, cert_pem + &other.serialize_pem()).unwrap();
+        let err = fingerprint_from_pem_file(&path).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(!ca.ca_der().is_empty());
         fs::remove_file(path).unwrap();
     }
 

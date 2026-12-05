@@ -160,13 +160,31 @@ object ConfigStore {
     /** 配置文件落盘统一走单线程队列：不阻塞主线程，且保证写入顺序。 */
     private val fileIo = java.util.concurrent.Executors.newSingleThreadExecutor()
 
+    /**
+     * 入队与“等待队列清空后执行”必须互斥：备份恢复要先把旧写入排完，
+     * 再在同一个队列边界内提交恢复文件和 DataStore；否则恢复直写 .conf 后，
+     * 队列里旧的普通保存还会晚一步覆盖回去。
+     */
+    private val fileIoBarrier = java.util.concurrent.locks.ReentrantLock()
+
     fun submitFileIo(task: () -> Unit) {
-        fileIo.execute { runCatching { task() } }
+        fileIoBarrier.lock()
+        try {
+            fileIo.execute { runCatching { task() } }
+        } finally {
+            fileIoBarrier.unlock()
+        }
     }
 
     /** 等待已入队的配置写入，然后读取或写入指定方案。 */
-    fun <T> runProfileFileIo(task: () -> T): T =
-        fileIo.submit(java.util.concurrent.Callable { task() }).get()
+    fun <T> runProfileFileIo(task: () -> T): T {
+        fileIoBarrier.lock()
+        try {
+            return fileIo.submit(java.util.concurrent.Callable { task() }).get()
+        } finally {
+            fileIoBarrier.unlock()
+        }
+    }
 
     fun baseConfigFile(context: Context): File = File(context.filesDir, "default.json")
 
@@ -483,6 +501,12 @@ object ConfigStore {
             root.put("_raw_dns_upstream", cfg.dnsUpstream)
             root.put("_raw_dns_fallback", cfg.dnsFallback)
             root.put("_raw_allow_dns_fallback", cfg.allowDnsFallback)
+            // 保存生成这份候选配置时实际读到的系统 DNS 签名；提交时不能再读一次
+            // 系统 DNS 来当“已应用”，否则提交瞬间系统切到 B 会把内核实际使用的 A 记成 B。
+            root.put(
+                "_dns_signature",
+                listOf(sysDns.primary, sysDns.secondary).joinToString(",") { it.orEmpty() },
+            )
         }
         root.put("nodes", JSONArray().apply {
             if (!nodelessMode) cfg.nodes.forEach { put(it.toJson(includeSource = false)) }
@@ -989,6 +1013,11 @@ object ConfigStore {
                 put("upstream", upstream)
                 put("fallback", if (allowFallback) fallback else "")
             }
+            // 同一份返回值里更新签名，内核实际用的地址与提交记录必须同源。
+            root.put(
+                "_dns_signature",
+                listOf(sys.primary, sys.secondary).joinToString(",") { it.orEmpty() },
+            )
             root.toString()
         }.getOrDefault(json)
     }

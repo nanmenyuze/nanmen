@@ -418,6 +418,8 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeStart<'local>(
                 }
             }
         }
+        // 在 cfg 移入 Ctx 之前冻结本次实际加载的路由指纹；后续热重载以它为基线。
+        let started_udp_route_stamp = udp_route_stamp(&cfg);
         let ctx = Arc::new(Ctx {
             cfg: std::sync::RwLock::new(cfg),
             rules: Arc::new(std::sync::RwLock::new(rules)),
@@ -567,6 +569,7 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeStart<'local>(
         });
         *ENGINE_STATS.lock().unwrap_or_else(|p| p.into_inner()) = stats;
         ENGINE_SESSION.fetch_add(1, Ordering::Relaxed);
+        LAST_UDP_ROUTE_STAMP.store(started_udp_route_stamp, Ordering::Relaxed);
         logging::info("core", "服务已启动");
         true
     }));
@@ -1375,6 +1378,11 @@ fn udp_route_stamp(cfg: &Config) -> u64 {
     h.finish()
 }
 
+/// 比较“上次实际加载成功”的路由指纹与候选配置；不能重新计算旧配置。
+fn udp_route_stamp_changed(loaded: u64, candidate: &Config) -> bool {
+    udp_route_stamp(candidate) != loaded
+}
+
 /// 外部规则文件版本戳：CNIP / GEOIP / ASN / 域名库 / 广告源 / 规则集路径。
 /// 内容替换但配置 JSON 不变时，热重载去重必须看见文件版本变化。
 fn external_rule_stamp(cfg: &Config) -> u64 {
@@ -1506,6 +1514,11 @@ static LAST_RELOAD: std::sync::Mutex<Option<(u64, std::time::Instant, u64)>> =
 /// 会命中上一会话的记录，返回成功但内核仍跑 B。
 static ENGINE_SESSION: AtomicU64 = AtomicU64::new(0);
 
+/// 上一次实际加载成功的 UDP 路由指纹。热重载比较必须用“已加载”而不是
+/// 再读一次磁盘：同路径规则文件更新后，新旧配置都会读到新文件，直接比较
+/// 两份 Config 会误判为没有变化，旧五元组继续走旧出口。
+static LAST_UDP_ROUTE_STAMP: AtomicU64 = AtomicU64::new(0);
+
 /// 热切节点等运行状态变更后作废去重记录：下一次同配置热重载必须真正提交，
 /// 不能拿「上一次配置已应用」的记录冒充当前状态。
 fn invalidate_reload_dedupe() {
@@ -1563,6 +1576,9 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeReloadRules<'local>(
             h.finish()
         };
         let session = ENGINE_SESSION.load(Ordering::Relaxed);
+        // 候选配置的路由指纹必须在提交前只计算一次；文件内容更新后不能再用
+        // 磁盘现状重新计算旧配置的指纹，否则新旧两边都会读到新文件而误判未变。
+        let candidate_udp_route_stamp = udp_route_stamp(&cfg);
         // 运行状态检查、去重判断和后续提交必须共用 ENGINE 锁：
         // 否则热切节点可以插在「去重命中」与「返回成功」之间，导致
         // 明明重放了旧配置却仍选着刚热切的节点。
@@ -1603,14 +1619,17 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeReloadRules<'local>(
             .read()
             .unwrap_or_else(|p| p.into_inner())
             .clone();
-        let (reuse_mitm, reuse_dns, udp_route_changed) = {
+        let (reuse_mitm, reuse_dns) = {
             let previous = engine.ctx.cfg.read().unwrap_or_else(|p| p.into_inner());
             (
                 old_mitm.can_reuse(&cfg.mitm, &previous.mitm),
                 dns_config_reusable(&cfg, &previous, old_dns.loaded_rule_stamp()),
-                udp_route_stamp(&previous) != udp_route_stamp(&cfg),
             )
         };
+        // 与“上次实际加载成功的指纹”比较，而不是重新计算上一份 Config：
+        // 规则文件同路径原地更新时，两次磁盘读取都会看到新内容。
+        let udp_route_changed =
+            udp_route_stamp_changed(LAST_UDP_ROUTE_STAMP.load(Ordering::Relaxed), &cfg);
         let new_mitm = if reuse_mitm {
             // 复用实例保留 CA/连接池/脚本编译结果，但参数覆盖必须回到本次
             // 提交的配置，否则刚才热改的参数会继续冒充新配置。
@@ -1784,6 +1803,8 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeReloadRules<'local>(
                 .udp_route_generation
                 .fetch_add(1, Ordering::Relaxed);
         }
+        // 只有本次提交真正成功后才推进“已加载”指纹；失败/回滚不会走到这里。
+        LAST_UDP_ROUTE_STAMP.store(candidate_udp_route_stamp, Ordering::Relaxed);
         if let Ok(mut last) = LAST_RELOAD.lock() {
             *last = Some((digest, std::time::Instant::now(), session));
         }
@@ -2198,13 +2219,13 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeVersion<'local>(
     mut env: JNIEnv<'local>,
     _class: JClass<'local>,
 ) -> jstring {
-    to_jstring(&mut env, "1.20.15".into())
+    to_jstring(&mut env, "1.20.16".into())
 }
 
 /// 给发布产物做独立校验用：即使 JNI 入口被裁剪，`llvm-strings` 仍能在
 /// libnanmen_core.so 里读到 `nanmen_core-1.18.2`，不必只信清单文件。
 #[no_mangle]
-pub static NAMU_CORE_VERSION: [u8; 19] = *b"nanmen_core-1.20.15";
+pub static NAMU_CORE_VERSION: [u8; 19] = *b"nanmen_core-1.20.16";
 
 #[cfg(test)]
 mod rule_test_transport_tests {
@@ -2246,6 +2267,20 @@ mod rule_test_transport_tests {
         assert!(tcp.chain.contains(&"仅TCP".to_string()));
         assert_eq!(udp.label, "BLOCK");
         assert!(udp.note.contains("不支持 UDP"));
+    }
+
+    #[test]
+    fn udp_route_change_uses_loaded_baseline_not_current_config() {
+        let loaded_cfg = Config::default();
+        let loaded = udp_route_stamp(&loaded_cfg);
+        // 同一份磁盘文件被原地改成路由变化后，候选指纹必须不同于“上次已加载”。
+        let mut candidate = loaded_cfg.clone();
+        candidate.final_policy = "direct".to_string();
+        assert!(udp_route_stamp_changed(loaded, &candidate));
+        // 只改日志不切换出口。
+        let mut log_only = loaded_cfg.clone();
+        log_only.dns.query_log = !loaded_cfg.dns.query_log;
+        assert!(!udp_route_stamp_changed(loaded, &log_only));
     }
 
     #[test]

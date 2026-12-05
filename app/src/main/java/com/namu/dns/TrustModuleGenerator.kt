@@ -76,15 +76,15 @@ object TrustModuleGenerator {
                 val fingerprint = sha256Hex(der)
                 val bytes = buildModuleBytes(pem.toByteArray(), systemName)
                 val fileName = moduleZipFileName(fingerprint)
-                // 先记下旧同名文件的 ID：等新文件写成并改名后再按 ID 删除，
-                // 不能在新文件已占用正式名时按名字查询，否则会把新文件一起删掉。
+                // 先记下旧同名文件的 ID：新包完整写入并确认可读之前绝不清理旧包。
                 val oldIds = existingDownloadIds(context, fileName)
-                // 先把新文件写成临时名；旧 ZIP 在改名成功之前绝不删除。
-                val tempName = ".$fileName.${System.nanoTime()}.tmp"
+                // 直接以正式名插入，但标记 IS_PENDING：其他应用在发布前看不到半个包。
+                // MediaStore 遇到重名可能分配 “(1)” 名称，发布后以实际 DISPLAY_NAME 为准。
                 val values = ContentValues().apply {
-                    put(MediaStore.MediaColumns.DISPLAY_NAME, tempName)
+                    put(MediaStore.MediaColumns.DISPLAY_NAME, fileName)
                     put(MediaStore.MediaColumns.MIME_TYPE, "application/zip")
                     put(MediaStore.MediaColumns.RELATIVE_PATH, "Download/NamuDNS")
+                    put(MediaStore.MediaColumns.IS_PENDING, 1)
                 }
                 val uri = context.contentResolver.insert(
                     MediaStore.Downloads.EXTERNAL_CONTENT_URI, values,
@@ -94,14 +94,11 @@ object TrustModuleGenerator {
                     out.write(bytes)
                     out.flush()
                 } ?: return@withContext fail("写入下载目录失败")
-                // 临时文件写完后先删旧同名 ZIP，再把临时名改成正式名。
-                // MediaStore 遇到重名可能自动加 “(1)”，所以发布后还要核对实际
-                // DISPLAY_NAME，不能只看 update() 的返回值。
-                deleteDownloads(context, oldIds)
-                val renamed = ContentValues().apply {
-                    put(MediaStore.MediaColumns.DISPLAY_NAME, fileName)
+                // 完整写入后发布。发布失败时删除的只是新包，旧包仍在。
+                val published = ContentValues().apply {
+                    put(MediaStore.MediaColumns.IS_PENDING, 0)
                 }
-                if (context.contentResolver.update(uri, renamed, null, null) <= 0) {
+                if (context.contentResolver.update(uri, published, null, null) <= 0) {
                     return@withContext fail("发布模块 ZIP 失败")
                 }
                 val actualName = runCatching {
@@ -112,15 +109,30 @@ object TrustModuleGenerator {
                         null,
                         null,
                     )?.use { c -> if (c.moveToFirst()) c.getString(0) else null }
-                }.getOrNull()
-                if (actualName != fileName) {
-                    return@withContext fail("模块 ZIP 命名冲突: ${actualName ?: "未知"}")
+                }.getOrNull()?.takeIf { it.isNotBlank() }
+                    ?: return@withContext fail("无法确认模块 ZIP 文件名")
+                // 发布后完整读一遍，确认不是 0 字节或不可读的条目，再清理旧包。
+                val readable = runCatching {
+                    context.contentResolver.openInputStream(uri)?.use { input ->
+                        val buf = ByteArray(8192)
+                        var total = 0L
+                        while (true) {
+                            val n = input.read(buf)
+                            if (n < 0) break
+                            total += n
+                        }
+                        total == bytes.size.toLong()
+                    } ?: false
+                }.getOrDefault(false)
+                if (!readable) {
+                    return@withContext fail("模块 ZIP 发布后读取校验失败")
                 }
                 createdUri = null
+                deleteDownloads(context, oldIds)
                 Result(
                     true,
-                    path = "下载/NamuDNS/$fileName",
-                    fileName = fileName,
+                    path = "下载/NamuDNS/$actualName",
+                    fileName = actualName,
                     fingerprint = fingerprint.substring(0, 8),
                 )
             } catch (e: Exception) {

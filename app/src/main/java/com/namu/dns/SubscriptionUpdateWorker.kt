@@ -26,9 +26,11 @@ class SubscriptionUpdateWorker(
                     android.util.Log.w("NamuSubscription", "${o.name}: ${o.message}")
                 }
             }
-            // 全部来源都没有成功且存在网络类失败时交给 WorkManager 重试；
-            // 单个来源失败不影响其他来源的结果。
-            if (outcomes.isNotEmpty() && outcomes.none { it.ok }) Result.retry() else Result.success()
+            // 只有“全部来源都失败且失败都是可恢复网络错误”才交给 WorkManager 退避；
+            // 内容不合法的订阅保留旧节点和错误提示，等下个周期或手动刷新，
+            // 不能当成临时断网反复重试。
+            val failed = outcomes.filter { !it.ok }
+            if (failed.isNotEmpty() && failed.all { it.retryable }) Result.retry() else Result.success()
         } catch (e: kotlinx.coroutines.CancellationException) {
             throw e
         } catch (_: Exception) {

@@ -74,7 +74,7 @@ object AutoConnect {
         val app = context.applicationContext
         // 广播到达时就固定「启动意图」时刻与代次：延迟期间用户手动停止后，
         // 不能把停止之后才生成的时刻当成新请求再拉起。
-        val issuedAt = System.currentTimeMillis()
+        val issuedAt = SystemClock.elapsedRealtime()
         val generation = intentGeneration
         bootJob?.cancel()
         bootJob = scope.launch {
@@ -112,7 +112,7 @@ object AutoConnect {
     }
 
     /** 满足条件才启动；任何异常都降级为通知，不让广播接收器崩溃。 */
-    fun attempt(context: Context, issuedAt: Long = System.currentTimeMillis()) {
+    fun attempt(context: Context, issuedAt: Long = SystemClock.elapsedRealtime()) {
         val app = context.applicationContext
         val cfg = runCatching { App.container.settings.current() }.getOrNull() ?: return
         if (!cfg.autoConnect && !cfg.ssidTriggerEnabled) return

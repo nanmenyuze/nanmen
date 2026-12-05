@@ -4,12 +4,22 @@ import android.content.Intent
 import android.net.VpnService
 import android.service.quicksettings.Tile
 import android.service.quicksettings.TileService
+import com.namu.dns.core.runtime.RuntimeState
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
 
 /**
  * 快捷设置磁贴：下拉通知栏一键连接/断开 VPN（A1）。
  * 未授权 VPN 时打开 App 引导授权，不在磁贴里弹权限框。
  */
 class NamuTileService : TileService() {
+
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private var stateJob: Job? = null
 
     override fun onCreate() {
         super.onCreate()
@@ -18,7 +28,26 @@ class NamuTileService : TileService() {
 
     override fun onStartListening() {
         super.onStartListening()
-        updateTile()
+        App.init(applicationContext)
+        // 面板可见期间订阅运行状态：启动失败、协议栈退出、断开中都能及时更新，
+        // 不能只在打开面板/点击时取一次快照，否则会一直显示上一次的“已连接”。
+        stateJob?.cancel()
+        stateJob = scope.launch {
+            App.container.runtime.state.collect { state -> updateTile(state) }
+        }
+    }
+
+    override fun onStopListening() {
+        stateJob?.cancel()
+        stateJob = null
+        super.onStopListening()
+    }
+
+    override fun onDestroy() {
+        stateJob?.cancel()
+        stateJob = null
+        scope.cancel()
+        super.onDestroy()
     }
 
     override fun onClick() {
@@ -40,18 +69,22 @@ class NamuTileService : TileService() {
                 NamuVpnService.start(this)
             }
         }
-        updateTile()
+        updateTile(runtime)
     }
 
-    private fun updateTile() {
+    private fun updateTile(runtime: RuntimeState = App.container.runtime.current()) {
         val tile = qsTile ?: return
-        // 点击启动后服务尚未 connected，用 runtime.starting 让磁贴立即变为激活态。
-        val runtime = App.container.runtime.current()
-        val running = !runtime.stopping &&
-            (runtime.connected || runtime.starting || NamuVpnService.isRunning())
-        tile.state = if (running) Tile.STATE_ACTIVE else Tile.STATE_INACTIVE
+        val label = when {
+            runtime.stopping -> "断开中"
+            runtime.starting -> "连接中"
+            runtime.connected -> "已连接"
+            else -> "未连接"
+        }
+        val active = runtime.stopping || runtime.starting || runtime.connected ||
+            NamuVpnService.isRunning()
+        tile.state = if (active) Tile.STATE_ACTIVE else Tile.STATE_INACTIVE
         tile.label = "南门DNS"
-        tile.contentDescription = if (running) "南门DNS 已连接，点击断开" else "南门DNS 未连接，点击连接"
+        tile.contentDescription = "南门DNS $label，点击${if (active) "断开" else "连接"}"
         tile.updateTile()
     }
 }

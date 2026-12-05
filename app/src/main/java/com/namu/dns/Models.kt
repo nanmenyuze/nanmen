@@ -490,11 +490,18 @@ data class GroupHealth(
     val members: List<GroupMemberHealth> = emptyList(),
 )
 
-/** 当前配置是否允许零节点运行：仅 DNS/纯过滤，或 FINAL=DIRECT 的直连分流。 */
+/**
+ * 当前配置是否允许零节点运行。零节点不等于不可用：
+ * - 仅 DNS / 纯过滤；
+ * - 规则模式（含 FINAL=DIRECT 或“指定流量直连、其余拦截”）；
+ * - 全局模式但允许无节点回落直连。
+ * 只有“全局模式且要求所有流量必须走节点”才拒绝。
+ */
 fun AppConfig.canRunWithoutNodes(): Boolean {
     if (nodes.isNotEmpty()) return true
     if (mode == "dns_only" || mode == "filter_only") return true
-    return mode != "global" && finalPolicy.equals("direct", true)
+    if (mode != "global") return true
+    return !blockWhenNoNode
 }
 
 data class MitmHostRow(

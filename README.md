@@ -1,6 +1,24 @@
+# 南门 DNS 4.7.7（内核 1.20.16，versionCode 277）
+
+> **最新版下载**：[APK](https://github.com/nanmenyuze/nanmen/releases/download/v4.7.7/NanmenDNS-4.7.7-official.apk) · [完整源码](https://github.com/nanmenyuze/nanmen/releases/download/v4.7.7/NanmenDNS-4.7.7-source.zip) · [mapping](https://github.com/nanmenyuze/nanmen/releases/download/v4.7.7/NanmenDNS-4.7.7-mapping.zip) · [Release 说明](https://github.com/nanmenyuze/nanmen/releases/tag/v4.7.7)
+> **历史版本**：[4.7.6](https://github.com/nanmenyuze/nanmen/releases/tag/v4.7.6) · [4.7.5](https://github.com/nanmenyuze/nanmen/releases/tag/v4.7.5) · [4.7.4](https://github.com/nanmenyuze/nanmen/releases/tag/v4.7.4) · [4.7.3](https://github.com/nanmenyuze/nanmen/releases/tag/v4.7.3) · [全部 Release](https://github.com/nanmenyuze/nanmen/releases)
+>
+> 2026-12-05 4.7.7 正式版。规则热重载、切网恢复、模块事务、DNS 签名、CA 私钥、恢复队列、Root ZIP、自动连接、磁贴状态、订阅重试共 10 项：
+> ① **同路径更新规则后旧 UDP 会话仍走旧出口**（`lib.rs`）：保存上次实际加载成功的路由指纹，热重载与候选指纹比较；提交成功后再推进，只改日志等非路由项不切出口。
+> ② **切网回退重新混入有问题的模块或规则**（`NamuVpnService.kt`）：恢复优先使用已冻结的 `lastGoodJson` 与对应 `TunnelSpec`，只刷新随网络变化的 DNS 地址，不再从当前全局规则/模块版本重建配置。
+> ③ **两个模块共用规则集时聚合失败回滚不到同步前**（`Actions.kt`）：事务按提交逆序回滚，并逐文件校验还原结果；还原失败保留备份并明确报错，不再静默当成功。
+> ④ **系统 DNS 签名与内核实际使用地址对不上**（`ConfigStore.kt`、`NamuVpnService.kt`）：候选配置生成时写入 `_dns_signature`，提交后记录随配置携带的签名；最新观察值不同则补跑一次热重载。
+> ⑤ **CA 证书没变、私钥丢失时热重载仍报成功**（`mitm/ca.rs`、`mitm/mod.rs`）：每次指纹检查都从同一份 PEM 解析证书与私钥并校验公钥匹配；复用和去重都基于已验证材料，坏文件保留旧内核并明确失败。
+> ⑥ **备份恢复后排队旧任务仍可能覆盖 `.conf`**（`ConfigStore.kt`、`M7Backup.kt`）：恢复与普通保存共用文件队列和事务边界，先排完旧写入，再提交恢复后的 `.conf` 与 DataStore。
+> ⑦ **Root 信任模块 ZIP 重新导出同一张 CA 仍可能丢旧包**（`TrustModuleGenerator.kt`）：用 `IS_PENDING` 完整写入再发布，发布后完整读取校验，确认可读后才清理旧包；名称冲突返回 MediaStore 实际文件名。
+> ⑧ **自动连接误拒绝可运行配置、时钟回拨误丢启动请求**（`Models.kt`、`AutoConnect.kt`、`NamuVpnService.kt`）：零节点规则模式与“无节点回落直连”允许自动连接；启停请求先后改用 `elapsedRealtime()`。
+> ⑨ **快捷磁贴一直显示上一次连接状态**（`NamuTileService.kt`）：面板可见期间订阅 `runtime.state`，区分连接中/已连接/断开中/未连接，离开面板取消订阅。
+> ⑩ **无效订阅被当作临时网络故障反复重试**（`Actions.kt`、`SubscriptionUpdateWorker.kt`）：保留结构化 `retryable` 失败原因，只有超时/断网/5xx 等可恢复错误进入 WorkManager 退避；内容不合法保留旧节点和错误提示。
+> 构建验证：Rust 635、MITM 116、Android 435 全过；内核 1.20.16，JNI 36 符号 × 2 ABI；lintVitalRelease/assembleRelease/M0 通过。
+
 # 南门 DNS 4.7.6（内核 1.20.15，versionCode 276）
 
-> **最新版下载**：[APK](https://github.com/nanmenyuze/nanmen/releases/download/v4.7.6/NanmenDNS-4.7.6-official.apk) · [完整源码](https://github.com/nanmenyuze/nanmen/releases/download/v4.7.6/NanmenDNS-4.7.6-source.zip) · [mapping](https://github.com/nanmenyuze/nanmen/releases/download/v4.7.6/NanmenDNS-4.7.6-mapping.zip) · [Release 说明](https://github.com/nanmenyuze/nanmen/releases/tag/v4.7.6)
+> **4.7.6 下载**：[APK](https://github.com/nanmenyuze/nanmen/releases/download/v4.7.6/NanmenDNS-4.7.6-official.apk) · [完整源码](https://github.com/nanmenyuze/nanmen/releases/download/v4.7.6/NanmenDNS-4.7.6-source.zip) · [mapping](https://github.com/nanmenyuze/nanmen/releases/download/v4.7.6/NanmenDNS-4.7.6-mapping.zip) · [Release 说明](https://github.com/nanmenyuze/nanmen/releases/tag/v4.7.6)
 > **历史版本**：[4.7.5](https://github.com/nanmenyuze/nanmen/releases/tag/v4.7.5) · [4.7.4](https://github.com/nanmenyuze/nanmen/releases/tag/v4.7.4) · [4.7.3](https://github.com/nanmenyuze/nanmen/releases/tag/v4.7.3) · [4.7.2](https://github.com/nanmenyuze/nanmen/releases/tag/v4.7.2) · [全部 Release](https://github.com/nanmenyuze/nanmen/releases)
 >
 > 2026-12-05 4.7.6 正式版。MITM UID 隔离、QUIC/TCP 接管、UDP 晚到归属、CA 复用与 ZIP 事务、坏配置恢复、DNS 状态、IPv6 合并、离线待应用、快照清理共 13 项：

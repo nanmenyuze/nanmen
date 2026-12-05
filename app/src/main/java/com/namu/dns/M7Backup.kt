@@ -299,14 +299,20 @@ object M7Backup {
         val mergedNodes = (backupNodes + info.config.nodes).distinctBy { it.name }
         val restored = info.config.copy(nodes = mergedNodes)
         try {
-            if (sourceText != null) check(ConfigFileStore.writeRaw(context, active, sourceText)) { "写入 $active 失败" }
-            ConfigFileStore.setActive(context, active)
-            // DataStore 的配置/活动文件必须在同一事务里等到磁盘确认；
-            // 只改内存会让“已恢复成功”在进程被杀后回到旧设置。
-            runBlocking(Dispatchers.IO) { App.container.settings.applyRestored(restored, active) }
-            // 让 active .conf 与恢复后的内存配置保持一致；节点/订阅不写入 .conf。
-            if (!ConfigFileStore.exists(context, active)) {
-                check(ConfigFileStore.save(context, active, restored)) { "创建 $active 失败" }
+            // 和普通设置保存共用同一条文件队列：先在队列边界内排完旧写入，
+            // 再提交恢复后的 .conf 与 DataStore，避免旧任务晚一步把文件覆盖回去。
+            ConfigStore.runProfileFileIo {
+                if (sourceText != null) {
+                    check(ConfigFileStore.writeRaw(context, active, sourceText)) { "写入 $active 失败" }
+                }
+                // DataStore 的配置/活动文件必须在同一事务里等到磁盘确认；
+                // 只改内存会让“已恢复成功”在进程被杀后回到旧设置。
+                // applyRestored 同时设置 activeConfigCache，不再额外调用 setActive。
+                runBlocking(Dispatchers.IO) { App.container.settings.applyRestored(restored, active) }
+                // 让 active .conf 与恢复后的内存配置保持一致；节点/订阅不写入 .conf。
+                if (!ConfigFileStore.exists(context, active)) {
+                    check(ConfigFileStore.save(context, active, restored)) { "创建 $active 失败" }
+                }
             }
             // 全局规则状态：新备份整段替换（含规则集源与本地规则）；旧备份只合并模块清单。
             val incoming = info.ruleState

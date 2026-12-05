@@ -30,6 +30,34 @@ class ModuleWriteTxTest {
     }
 
     @Test
+    fun two_transactions_on_same_target_roll_back_in_reverse_order() {
+        val dir = tempDir()
+        try {
+            val target = File(dir, "shared.txt").apply { writeText("old") }
+            val first = Actions.ModuleWriteTx()
+            val second = Actions.ModuleWriteTx()
+            try {
+                first.stage(target, "first")
+                assertTrue(first.commit())
+                second.stage(target, "second")
+                assertTrue(second.commit())
+                assertEquals("second", target.readText())
+                // 第二个事务先回滚，必须回到第一个事务写入的内容；
+                // 再回滚第一个事务，才回到同步前的 old。
+                assertTrue(second.rollback())
+                assertEquals("first", target.readText())
+                assertTrue(first.rollback())
+                assertEquals("old", target.readText())
+            } finally {
+                first.close()
+                second.close()
+            }
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
     fun close_without_commit_leaves_target_and_removes_staging() {
         val dir = tempDir()
         try {

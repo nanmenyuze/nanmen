@@ -932,7 +932,29 @@ object Actions {
         val ok: Boolean,
         val message: String,
         val nodes: Int = 0,
+        /** 只有超时/断网/5xx 等可恢复失败才允许 WorkManager 退避重试。 */
+        val retryable: Boolean = false,
     )
+
+    /** 区分临时网络故障与“订阅内容本身不合法”，后者反复退避重试也不会变好。 */
+    internal fun subscriptionFailureRetryable(t: Throwable?, message: String): Boolean {
+        if (t is java.net.SocketTimeoutException ||
+            t is java.net.UnknownHostException ||
+            t is java.net.ConnectException ||
+            t is java.io.InterruptedIOException
+        ) return true
+        val text = message.lowercase()
+        val code = Regex("""\b(?:http\s*)?([45]\d{2})\b""").find(text)
+            ?.groupValues?.getOrNull(1)?.toIntOrNull()
+        if (code != null) {
+            return code == 408 || code == 425 || code == 429 || code >= 500
+        }
+        return listOf(
+            "timeout", "timed out", "超时", "连接失败", "connection refused",
+            "unable to resolve host", "network is unreachable",
+            "temporarily unavailable", "econnreset", "unexpected eof",
+        ).any { text.contains(it) }
+    }
 
     /** 后台任务/「全部刷新」入口：逐条来源刷新，单个失败不影响其他来源。 */
     suspend fun refreshAllSubscriptions(): List<SourceRefreshOutcome> = withContext(Dispatchers.IO) {
@@ -942,14 +964,26 @@ object Actions {
             try {
                 check(settings.activeConfigName() == profile) { "配置已切换" }
                 val result = refreshSubscription(source.id)
+                val message = subscriptionRefreshMessage(result)
+                val ok = result.nodes > 0
                 SourceRefreshOutcome(
-                    source.id, source.displayName, result.nodes > 0, subscriptionRefreshMessage(result), result.nodes,
+                    source.id,
+                    source.displayName,
+                    ok,
+                    message,
+                    result.nodes,
+                    retryable = !ok && subscriptionFailureRetryable(null, message),
                 )
             } catch (e: kotlinx.coroutines.CancellationException) {
                 throw e
             } catch (e: Exception) {
+                val message = e.message ?: "刷新失败"
                 SourceRefreshOutcome(
-                    source.id, source.displayName, false, e.message ?: "刷新失败",
+                    source.id,
+                    source.displayName,
+                    false,
+                    message,
+                    retryable = subscriptionFailureRetryable(e, message),
                 )
             }
         }
@@ -1655,8 +1689,9 @@ object Actions {
             for ((entry, backup) in prepared) {
                 if (!ConfigStore.commitTempPublic(entry.staged, entry.target)) {
                     // moveReplace 可能已经换入再在长度校验处返回 false，失败项也要还原。
-                    restore(done + (entry to backup))
-                    prepared.forEach { (_, b) -> b?.delete() }
+                    val restored = restore((done + (entry to backup)).asReversed())
+                    // 还原失败时保留备份文件，不能再把它们删掉，否则原始内容无处可找回。
+                    if (restored) prepared.forEach { (_, b) -> b?.delete() }
                     return@withModuleBuildLock false
                 }
                 backups[entry.target.absolutePath] = backup
@@ -1666,17 +1701,25 @@ object Actions {
             true
         }
 
-        fun rollback() = ConfigStore.withModuleBuildLock {
+        /** 按提交逆序还原；两个事务先后写同一缓存时，逆序才能回到同步前的内容。 */
+        fun rollback(): Boolean = ConfigStore.withModuleBuildLock {
             if (!committed) {
                 cleanupStaged()
-                return@withModuleBuildLock
+                return@withModuleBuildLock true
             }
-            restore(backups.mapNotNull { (key, backup) ->
+            val restored = restore(backups.mapNotNull { (key, backup) ->
                 entries[key]?.let { it to backup }
-            })
-            backups.clear()
-            sealed = true
+            }.asReversed())
+            if (restored) {
+                backups.values.filterNotNull().forEach { runCatching { it.delete() } }
+                backups.clear()
+                sealed = true
+            } else {
+                // 还原失败：保留备份和未封口状态，close() 不会删掉仅存的原始副本。
+                sealed = false
+            }
             committed = false
+            restored
         }
 
         /** 聚合与元数据均已发布，删除回滚副本。 */
@@ -1686,13 +1729,22 @@ object Actions {
             sealed = true
         }
 
-        private fun restore(done: List<Pair<Entry, File?>>) {
+        /** 还原并校验结果；任一文件没有回到备份内容就返回 false，不能静默当成功。 */
+        private fun restore(done: List<Pair<Entry, File?>>): Boolean {
+            var ok = true
             done.forEach { (entry, backup) ->
-                runCatching {
-                    if (backup != null && backup.isFile) backup.copyTo(entry.target, overwrite = true)
-                    else entry.target.delete()
-                }
+                val restored = runCatching {
+                    if (backup != null && backup.isFile) {
+                        backup.copyTo(entry.target, overwrite = true)
+                        entry.target.isFile &&
+                            entry.target.readBytes().contentEquals(backup.readBytes())
+                    } else {
+                        !entry.target.exists() || entry.target.delete()
+                    }
+                }.getOrDefault(false)
+                if (!restored) ok = false
             }
+            return ok
         }
 
         private fun cleanupStaged() {
@@ -1988,8 +2040,11 @@ object Actions {
             }
             if (!rebuildModulesOrRestore(rulesBefore, null, "模块规则写入失败，本次导入未生效")) {
                 GlobalRuleStore.update(App.context) { rulesBefore }
-                transaction.rollback()
-                throw IllegalStateException("模块规则写入失败，本次导入未生效")
+                val restored = transaction.rollback()
+                throw IllegalStateException(
+                    if (restored) "模块规则写入失败，本次导入未生效"
+                    else "模块规则写入失败，且回滚未完成，已保留备份",
+                )
             }
             transaction.seal()
         }
@@ -2326,9 +2381,15 @@ object Actions {
                         st.copy(modules = mergeModuleSyncResults(st.modules, results))
                     }
                     if (!rebuildModulesOrRestore(rulesBefore, null, "模块规则写入失败，本次同步未生效")) {
-                        // 正文、脚本、规则集属于同一事务，聚合失败时一起回滚。
-                        committedTxs.forEach { runCatching { it.rollback() } }
-                        errors.add("模块规则写入失败，本次同步未生效")
+                        // 正文、脚本、规则集属于同一事务，聚合失败时按提交逆序一起回滚；
+                        // 两个事务先后写同一缓存时，正序回滚会把第一个事务的新内容留下。
+                        val restored = committedTxs.asReversed()
+                            .map { tx -> runCatching { tx.rollback() }.getOrDefault(false) }
+                            .all { it }
+                        errors.add(
+                            if (restored) "模块规则写入失败，本次同步未生效"
+                            else "模块规则写入失败，且回滚未完成，已保留备份",
+                        )
                         updated = 0
                         effectiveChanged = emptySet()
                     } else {
