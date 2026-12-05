@@ -431,8 +431,8 @@ class DefaultHitRepository(
     }
 
     override fun setEnabled(enabled: Boolean) {
-        facade.setEnabled(enabled)
-        _state.value = _state.value.copy(historyEnabled = enabled)
+        val actual = facade.setEnabled(enabled)
+        _state.value = _state.value.copy(historyEnabled = actual)
         poll()
     }
 }

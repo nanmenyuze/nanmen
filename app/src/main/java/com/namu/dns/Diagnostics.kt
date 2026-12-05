@@ -43,6 +43,7 @@ object Diagnostics {
         // 增量读会拿到 0 条。导出单独取「含待合并记录」的只读快照，
         // 页面的游标和合并周期完全不动。
         val dnsLogs = runCatching {
+            if (!NativeCore.available) return@runCatching emptyList<DnsLogEntry>()
             val arr = org.json.JSONArray(NativeCore.nativeDnsLogsSnapshot())
             buildList {
                 for (i in 0 until arr.length()) {
@@ -254,7 +255,7 @@ object Diagnostics {
             // uptime 是毫秒；旧代码直接当秒用，14s 运行显示成 0.0 轮/秒。
             val upSec = (statsJson.optLong("uptime").coerceAtLeast(1) / 1000.0)
             sb.appendLine(
-                "主循环轮数：累计 $rounds（空闲 $roundsIdle），平均 ${String.format("%.1f", rounds.toDouble() / upSec)} 轮/秒；" +
+                "主循环轮数：累计 $rounds（空闲 $roundsIdle），平均 ${String.format(java.util.Locale.US, "%.1f", rounds.toDouble() / upSec)} 轮/秒；" +
                     "省电档：QUIC 保活 15s，cron 空闲 30s，池回收 15s，无连接兜底 1s",
             )
             sb.appendLine(
@@ -422,6 +423,10 @@ object Diagnostics {
      * 但报告此前只打印统计计数器，用户看到的永远是「命中 0」。这里直接读同一份快照。
      */
     private fun appendHits(sb: StringBuilder) {
+        if (!NativeCore.available) {
+            sb.appendLine("命中快照：native 库不可用")
+            return
+        }
         val snap = runCatching { HitSnapshotParser.parse(NativeCore.nativeHits(0)) }.getOrNull()
         if (snap == null) {
             sb.appendLine("命中快照读取失败（JNI 异常）")

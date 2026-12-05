@@ -220,7 +220,7 @@ pub async fn connect(node: &Node, target: Target) -> io::Result<BoxStream> {
     let (app_side, inner) = tokio::io::duplex(128 * 1024);
     let (mut inner_r, mut inner_w) = tokio::io::split(inner);
 
-    tokio::spawn(async move {
+    let writer_task = tokio::spawn(async move {
         let mut buf = vec![0u8; MAX_CHUNK];
         loop {
             let n = match inner_r.read(&mut buf).await {
@@ -239,7 +239,7 @@ pub async fn connect(node: &Node, target: Target) -> io::Result<BoxStream> {
     });
 
     let psk_read = psk.clone();
-    tokio::spawn(async move {
+    let reader_task = tokio::spawn(async move {
         let mut r_salt = [0u8; SALT_LEN];
         if let Err(e) = rd.read_exact(&mut r_salt).await {
             crate::logging::warn("snell", format!("未收到服务端 salt: {e}"));
@@ -312,7 +312,52 @@ pub async fn connect(node: &Node, target: Target) -> io::Result<BoxStream> {
         "snell",
         format!("已连接 {}（v{}，{}）", node.label(), version, host),
     );
-    Ok(Box::new(app_side))
+    struct SnellStream {
+        inner: tokio::io::DuplexStream,
+        reader: tokio::task::JoinHandle<()>,
+        writer: tokio::task::JoinHandle<()>,
+    }
+    impl Drop for SnellStream {
+        fn drop(&mut self) {
+            self.reader.abort();
+            self.writer.abort();
+        }
+    }
+    impl tokio::io::AsyncRead for SnellStream {
+        fn poll_read(
+            self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<io::Result<()>> {
+            std::pin::Pin::new(&mut self.get_mut().inner).poll_read(cx, buf)
+        }
+    }
+    impl tokio::io::AsyncWrite for SnellStream {
+        fn poll_write(
+            self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> std::task::Poll<io::Result<usize>> {
+            std::pin::Pin::new(&mut self.get_mut().inner).poll_write(cx, buf)
+        }
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<io::Result<()>> {
+            std::pin::Pin::new(&mut self.get_mut().inner).poll_flush(cx)
+        }
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<io::Result<()>> {
+            std::pin::Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
+        }
+    }
+    Ok(Box::new(SnellStream {
+        inner: app_side,
+        reader: reader_task,
+        writer: writer_task,
+    }))
 }
 
 #[cfg(test)]

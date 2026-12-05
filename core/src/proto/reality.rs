@@ -63,11 +63,11 @@ impl RealityAuth {
     }
 
     fn set_key(&self, key: [u8; 32]) {
-        *self.auth_key.lock().unwrap() = Some(key);
+        *self.auth_key.lock().unwrap_or_else(|e| e.into_inner()) = Some(key);
     }
 
     fn key(&self) -> Option<[u8; 32]> {
-        *self.auth_key.lock().unwrap()
+        *self.auth_key.lock().unwrap_or_else(|e| e.into_inner())
     }
 }
 
@@ -392,13 +392,23 @@ impl AsyncWrite for RealityTlsStream {
         }
         let n = match std::io::Write::write(&mut this.conn.writer(), buf) {
             Ok(n) => n,
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Poll::Pending,
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                if let Err(de) = this.drain_tls() {
+                    return Poll::Ready(Err(de));
+                }
+                if let Poll::Ready(Err(fe)) = this.poll_flush_tls(cx) {
+                    return Poll::Ready(Err(fe));
+                }
+                return Poll::Pending;
+            }
             Err(e) => return Poll::Ready(Err(e)),
         };
         if let Err(e) = this.drain_tls() {
             return Poll::Ready(Err(e));
         }
-        let _ = this.poll_flush_tls(cx)?;
+        if let Poll::Ready(Err(e)) = this.poll_flush_tls(cx) {
+            return Poll::Ready(Err(e));
+        }
         Poll::Ready(Ok(n))
     }
 

@@ -202,7 +202,10 @@ async fn drive_request(
         let (reply, sent) = tokio::select! {
             biased;
             reply = &mut response => (reply, false),
-            _ = &mut upload => (response.await, true),
+            r = &mut upload => {
+                r?;
+                (response.await, true)
+            }
         };
         let reply = reply
             .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "h2 响应头超时"))?

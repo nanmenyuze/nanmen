@@ -583,6 +583,7 @@ impl MitmState {
                 )
             })
             .collect();
+        let base_body = base.body_bytes().to_vec();
         let result = tokio::task::spawn_blocking(move || {
             let mut out = ScriptBatchResult {
                 message: base.clone(),
@@ -620,7 +621,11 @@ impl MitmState {
                     environment: environment.clone(),
                     notification_file: notification_file.clone(),
                 };
+                out.entered += 1;
                 let r = pool.run(&rule.source, phase, &current, &opts);
+                if !r.queued {
+                    out.executed += 1;
+                }
                 out.done_calls += r.done_calls;
                 out.http_calls += r.http_calls;
                 out.logs.extend(r.logs.iter().cloned());
@@ -640,6 +645,9 @@ impl MitmState {
                         .push(format!("{}: 输出正文超过上限，已丢弃该脚本结果", rule.name));
                     continue;
                 }
+                if r.message.body_bytes() != current.body_bytes() {
+                    out.body_changed = true;
+                }
                 current = r.message;
                 if r.aborted {
                     out.aborted = true;
@@ -655,6 +663,7 @@ impl MitmState {
                 }
                 out.message = current.clone();
             }
+            out.body_changed |= out.message.body_bytes() != base_body.as_slice();
             out
         })
         .await
@@ -855,6 +864,18 @@ pub(crate) fn split_host_port(host: &str) -> (&str, Option<u16>) {
     }
 }
 
+/// HTTP `Host` / h2 `:authority` 的目标标识：默认 443 省略端口，非默认端口显式带上。
+/// URL 改写可能只改端口（443→8443→443），拨号目标与线上 authority 必须同源。
+pub(crate) fn host_authority(host: &str, port: u16) -> String {
+    let (bare, embedded) = split_host_port(host);
+    let port = embedded.unwrap_or(port);
+    if port == 443 {
+        bare.to_string()
+    } else {
+        format!("{bare}:{port}")
+    }
+}
+
 /// 规则与脚本匹配用的 URL。与 Loon / Surge / QuantumultX 的约定一致：
 /// pattern 一律按「host 不带默认端口」写。
 ///
@@ -881,16 +902,37 @@ pub fn match_url(host: &str, _port: u16, path: &str) -> String {
     format!("https://{}{}", bare, path)
 }
 
-fn parse_rewrite_url(url: &str) -> Option<(String, String, u16)> {
+/// URL 字符串里是否真的写了端口。`url::Url::parse` 会把 `:443` 规范化掉，
+/// 不能用 `u.port().is_some()` 判断，否则「8443 改回显式 443」会被漏掉。
+fn url_has_explicit_port(url: &str) -> bool {
+    let Some((_, rest)) = url.split_once("://") else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host_port = authority.rsplit('@').next().unwrap_or(authority);
+    if let Some(rest) = host_port.strip_prefix('[') {
+        // IPv6：[::1]:443
+        rest.split_once("]:").is_some_and(|(_, port)| {
+            !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit())
+        })
+    } else {
+        host_port.rsplit_once(':').is_some_and(|(_, port)| {
+            !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit())
+        })
+    }
+}
+
+fn parse_rewrite_url(url: &str) -> Option<(String, String, u16, bool)> {
     let u = url::Url::parse(url).ok()?;
     let host = u.host_str()?.to_string();
+    let explicit_port = url_has_explicit_port(url);
     let port = u.port_or_known_default().unwrap_or(443);
     let path = if u.query().is_some() {
         format!("{}?{}", u.path(), u.query().unwrap())
     } else {
         u.path().to_string()
     };
-    Some((host, path, port))
+    Some((host, path, port, explicit_port))
 }
 
 /// D5 Rewrite↔Script disable 表：
@@ -983,9 +1025,12 @@ fn plan_loon_request<'a>(
                     continue;
                 };
                 let new_url = loon::expand_url_template(template, &caps);
-                if let Some((new_host, new_path, new_port)) = parse_rewrite_url(&new_url) {
+                if let Some((new_host, new_path, new_port, explicit_port)) =
+                    parse_rewrite_url(&new_url)
+                {
                     req.path = new_path;
-                    if !new_host.eq_ignore_ascii_case(&host_now) || new_port != 443 {
+                    let host_changed = !new_host.eq_ignore_ascii_case(&host_now);
+                    if host_changed {
                         // 跨域改写：直连用 198.18.0.1 占位，让 outbound 按新域名解析；
                         // 代理节点直接拿域名，无需本地解析。
                         target_now = Target {
@@ -994,6 +1039,11 @@ fn plan_loon_request<'a>(
                             domain: Some(new_host.clone()),
                         };
                         host_now = new_host;
+                    } else if explicit_port && target_now.port != new_port {
+                        // 只有显式写了端口才改拨号目标。URL 不写端口时 port 是
+                        // TUN 路由产物（测试 harness 甚至是随机端口），按默认 443
+                        // 覆盖会把请求拨到错误端口。显式 :443 才允许从 8443 改回。
+                        target_now.port = new_port;
                     }
                 } else if new_url.starts_with('/') {
                     req.path = new_url;
@@ -1480,11 +1530,21 @@ where
             })
         }
         http1::BodyKind::Length(n) => {
-            let wire = cio.read_n(n as usize).await?;
+            let wire = tokio::time::timeout(
+                Duration::from_secs(15),
+                cio.read_n(n as usize),
+            )
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "读取请求体超时"))??;
             (Some(wire.clone()), wire)
         }
         http1::BodyKind::Chunked => {
-            let (wire, remainder) = cio.read_chunked_raw_limit(limit).await?;
+            let (wire, remainder) = tokio::time::timeout(
+                Duration::from_secs(15),
+                cio.read_chunked_raw_limit(limit),
+            )
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "读取 chunked 请求体超时"))??;
             let body = if remainder.is_none() {
                 http1::decode_chunked(&wire)
             } else {
@@ -1556,7 +1616,12 @@ where
             return Ok(None);
         }
         http1::BodyKind::Length(n) => {
-            let wire = cio.read_n(n as usize).await?;
+            let wire = tokio::time::timeout(
+                Duration::from_secs(15),
+                cio.read_n(n as usize),
+            )
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "读取请求体超时"))??;
             // 整段替换不需要原文：压缩字节丢弃，别把压缩流当明文喂给规则。
             if encoded {
                 Vec::new()
@@ -1567,7 +1632,12 @@ where
         http1::BodyKind::Chunked => {
             // chunked 不能用「读到超限就报错」：先把原始字节读进缓冲再判断，
             // 超限时原样回填、按原始上传继续转发，规则只跳过改写。
-            let (wire, remainder) = cio.read_chunked_raw_limit(limit).await?;
+            let (wire, remainder) = tokio::time::timeout(
+                Duration::from_secs(15),
+                cio.read_chunked_raw_limit(limit),
+            )
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "读取 chunked 请求体超时"))??;
             let body = if remainder.is_none() {
                 http1::decode_chunked(&wire)
             } else {
@@ -2407,6 +2477,24 @@ pub async fn handle<S>(
     log_conn_summary(conn_id, &host, &trace, t0);
 }
 
+/// 读上游最终响应头；1xx 先收集起来，等上传/响应 select 结束后再写给客户端。
+/// 不在这里写客户端，避免和并发上传同时借 `cio`。
+async fn read_final_head(
+    up: &mut Buffered<tokio::io::ReadHalf<outbound::BoxStream>>,
+) -> io::Result<(http1::ResponseHead, Vec<http1::ResponseHead>)> {
+    let mut interims = Vec::new();
+    loop {
+        let head = tokio::time::timeout(Duration::from_secs(30), http1::read_response_head(up))
+            .await
+            .map_err(|_| outbound::io_err("上游响应头超时"))??;
+        if (100..200).contains(&head.status) && head.status != 101 {
+            interims.push(head);
+            continue;
+        }
+        return Ok((head, interims));
+    }
+}
+
 /// 转发单个请求并按需改写响应。返回客户端连接是否可继续复用。
 async fn forward<S>(
     cio: &mut Buffered<S>,
@@ -2509,7 +2597,7 @@ where
     ] {
         http1::remove_header(&mut headers, h);
     }
-    http1::set_header(&mut headers, "Host", host);
+    http1::set_header(&mut headers, "Host", &host_authority(host, target.port));
     let upstream_pool = state.pool.enabled() && !websocket;
     http1::set_header(
         &mut headers,
@@ -2611,8 +2699,20 @@ where
     let mut attempt = 0u8;
     let mut head = loop {
         let up = lease.up();
+        // 上传与读响应必须并发：源站可以在收完正文前就回 413/401 并停止读。
+        // 旧实现先写完整个上传再读响应，客户端会卡在上传阶段。
+        let stream = std::mem::replace(
+            &mut up.stream,
+            Box::new(tokio::io::empty()) as outbound::BoxStream,
+        );
+        let buf = std::mem::take(&mut up.buf);
+        let (read_half, mut write_half) = tokio::io::split(stream);
+        let mut up_read = Buffered {
+            stream: read_half,
+            buf,
+        };
         let exchange = async {
-            up.stream.write_all(&head_bytes).await?;
+            write_half.write_all(&head_bytes).await?;
             if expect_continue {
                 // 客户端在等 100；先本地应答，避免它一直不发送大请求体。
                 cio.stream
@@ -2620,42 +2720,82 @@ where
                     .await?;
                 cio.stream.flush().await?;
             }
-            if let Some(body) = buffered_body {
-                up.stream.write_all(body).await?;
+            let has_body = buffered_body.is_some() || req.body != http1::BodyKind::None;
+            let upload = async {
+                if let Some(body) = buffered_body {
+                    write_half.write_all(body).await?;
+                } else {
+                    tokio::time::timeout(
+                        Duration::from_secs(300),
+                        http1::forward_request_body(cio, &mut write_half, req.body),
+                    )
+                    .await
+                    .map_err(|_| outbound::io_err("上游请求体转发超时"))??;
+                }
+                write_half.flush().await?;
+                Ok::<(), io::Error>(())
+            };
+            let mut read = Box::pin(read_final_head(&mut up_read));
+            let (head, interims, upload_aborted) = if !has_body {
+                let (head, interims) = read.as_mut().await?;
+                (head, interims, false)
             } else {
-                tokio::time::timeout(
-                    Duration::from_secs(300),
-                    http1::forward_request_body(cio, &mut up.stream, req.body),
-                )
-                .await
-                .map_err(|_| outbound::io_err("上游请求体转发超时"))??;
-            }
-            up.stream.flush().await?;
-
-            tokio::time::timeout(Duration::from_secs(30), async {
-                loop {
-                    let head = http1::read_response_head(up).await?;
-                    if !(100..200).contains(&head.status) || head.status == 101 {
-                        break Ok::<_, io::Error>(head);
+                // select 放在独立块里：读分支获胜时 upload future 必须在这里
+                // 析构，之后才能再次借用 cio.stream 写 1xx/响应。
+                tokio::select! {
+                    biased;
+                    upload_res = upload => {
+                        upload_res?;
+                        let (head, interims) = read.as_mut().await?;
+                        (head, interims, false)
                     }
+                    read_res = &mut read => {
+                        // 源站提前响应：停止上传，客户端请求体没有读完。
+                        let (head, interims) = read_res?;
+                        (head, interims, true)
+                    }
+                }
+            };
+            Ok::<_, io::Error>((head, interims, upload_aborted))
+        }
+        .await;
+        // 无论交换成功/失败，都把拆开的读写半与残留缓冲还原，后续正文搬运
+        // 和连接池复用仍走原来的 H1Conn。
+        let Buffered {
+            stream: read_half,
+            buf,
+        } = up_read;
+        up.buf = buf;
+        up.stream = read_half.unsplit(write_half);
+
+        match exchange {
+            Ok((head, interims, upload_aborted)) => {
+                for interim in interims {
                     cio.stream
                         .write_all(&http1::serialize_response(
-                            head.status,
-                            &head.reason,
-                            &head.headers,
+                            interim.status,
+                            &interim.reason,
+                            &interim.headers,
                             &[],
                         ))
                         .await?;
                     cio.stream.flush().await?;
                 }
-            })
-            .await
-            .map_err(|_| outbound::io_err("上游响应头超时"))?
-        }
-        .await;
-
-        match exchange {
-            Ok(head) => break head,
+                if upload_aborted {
+                    // 客户端正文没读完，当前客户端连接不能复用；上游请求体也没发完，
+                    // 这条上游连接同样不能回池。
+                    req.keep_alive = false;
+                    lease.mark_closed();
+                    logging::info(
+                        "mitm",
+                        format!(
+                            "#{} {} 源站提前响应，已中止请求体上传（客户端连接关闭）",
+                            conn_id, host
+                        ),
+                    );
+                }
+                break head;
+            }
             Err(e) => {
                 // 这条连接已确认不可复用，Drop 时不得回池。
                 lease.mark_closed();
@@ -2835,6 +2975,9 @@ where
             ),
         );
     }
+    if let Err(e) = http1::validate_response_headers(&head.headers) {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, format!("上游响应分帧头冲突: {e}")));
+    }
     let framing = http1::response_framing(&head, &req.method);
     let upstream_keep = state.pool.enabled()
         && framing != Framing::Eof
@@ -2924,22 +3067,35 @@ where
         .has_phase(&script_url, ScriptPhase::Response);
     // 状态码/方法/请求头已能排除的脚本不触发正文缓冲；否则「只匹配 404」
     // 的脚本会让 200 响应的头也等到正文收完才发。
-    let response_scripts_possible = state.engine.scripts.response_scripts_possible_status(
+    let response_scripts_possible = state.engine.scripts.response_scripts_possible_head(
         &script_url,
         &req.method,
         &req.headers,
         known_body.unwrap_or(&[]),
         known_body.is_some() || req.body == http1::BodyKind::None,
-        Some(head.status),
+        head.status,
+        &head.headers,
     );
     let response_scripts = !body_encoding_skip && scripts_for_url && response_scripts_possible;
+    // 只有「确实可能读/改响应正文」的脚本才值得等正文；纯头脚本必须在响应头
+    // 阶段执行，否则普通 JSON/chunked 会被无谓地缓冲到结束。
+    let response_scripts_need_body = response_scripts
+        && state.engine.scripts.response_body_possible_head(
+            &script_url,
+            &req.method,
+            &req.headers,
+            known_body.unwrap_or(&[]),
+            known_body.is_some() || req.body == http1::BodyKind::None,
+            head.status,
+            &head.headers,
+        );
     let binary_response_scripts = response_scripts
         && state
             .engine
             .scripts
             .has_binary_phase(&script_url, ScriptPhase::Response);
-    let has_body_work =
-        !body_encoding_skip && (response_body_rewrite || response_scripts || deferred_rules);
+    let has_body_work = !body_encoding_skip
+        && (response_body_rewrite || response_scripts_need_body || deferred_rules);
     let content_length = match framing {
         Framing::Length(n) => Some(n as usize),
         _ => None,
@@ -4292,6 +4448,57 @@ mod tests {
         );
         assert_eq!(plan.response_rules[0].0.raw, "resp-new");
         assert_eq!(plan.response_rules[0].1, "https://api.x.com/new");
+    }
+
+    #[test]
+    fn url_rewrite_port_tracks_final_target_and_authority() {
+        let target = Target {
+            ip: "127.0.0.1".parse().unwrap(),
+            port: 443,
+            domain: Some("api.x.com".into()),
+        };
+        let rules = vec![compact_rule(
+            r"^https://api\.x\.com/old$",
+            LoonAction::UrlReplace("https://api.x.com:8443/mid".into()),
+            "to-8443",
+        )];
+        let all: Vec<&LoonRule> = rules.iter().collect();
+        let mut req = RequestHead {
+            method: "GET".into(),
+            path: "/old".into(),
+            headers: Vec::new(),
+            keep_alive: true,
+            body: BodyKind::None,
+        };
+        let plan = plan_loon_request(&all, "api.x.com", &target, &mut req, Some(&[]));
+        assert_eq!(plan.target.port, 8443);
+        assert_eq!(host_authority(&plan.host, plan.target.port), "api.x.com:8443");
+
+        // 再从 8443 改回 443：不能因为 host 没变就保留旧端口。
+        let rules = vec![
+            compact_rule(
+                r"^https://api\.x\.com/old$",
+                LoonAction::UrlReplace("https://api.x.com:8443/mid".into()),
+                "to-8443",
+            ),
+            compact_rule(
+                r"^https://api\.x\.com/mid$",
+                LoonAction::UrlReplace("https://api.x.com:443/final".into()),
+                "back-443",
+            ),
+        ];
+        let all: Vec<&LoonRule> = rules.iter().collect();
+        let mut req = RequestHead {
+            method: "GET".into(),
+            path: "/old".into(),
+            headers: Vec::new(),
+            keep_alive: true,
+            body: BodyKind::None,
+        };
+        let plan = plan_loon_request(&all, "api.x.com", &target, &mut req, Some(&[]));
+        assert_eq!(req.path, "/final");
+        assert_eq!(plan.target.port, 443, "改回默认端口必须同步拨号目标");
+        assert_eq!(host_authority(&plan.host, plan.target.port), "api.x.com");
     }
 
     #[test]

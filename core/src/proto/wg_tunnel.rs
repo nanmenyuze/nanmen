@@ -148,6 +148,13 @@ impl AsyncWrite for AppWriter {
     }
 }
 
+impl Drop for AppWriter {
+    fn drop(&mut self) {
+        self.closed.store(true, Ordering::Relaxed);
+        self.notify.notify_one();
+    }
+}
+
 struct PktRx {
     queue: Arc<Mutex<VecDeque<Vec<u8>>>>,
 }
@@ -1113,7 +1120,8 @@ async fn driver_with(
                 c.to_app = None;
             }
             // 只有协议栈真正 Closed（双向都完）才移除；半关闭要留着收下行。
-            if s.state() == tcp::State::Closed || s.state() == tcp::State::TimeWait {
+            let app_rx_dropped = c.to_app.as_ref().is_some_and(|tx| tx.is_closed());
+            if s.state() == tcp::State::Closed || s.state() == tcp::State::TimeWait || app_rx_dropped {
                 drop_idx.push(i);
             } else if c.last_rx.elapsed() > Duration::from_secs(CONN_IDLE_SECS) {
                 drop_idx.push(i);

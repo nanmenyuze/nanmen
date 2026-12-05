@@ -752,6 +752,7 @@ pub fn local_day_start_ms() -> i64 {
     tm.tm_hour = 0;
     tm.tm_min = 0;
     tm.tm_sec = 0;
+    tm.tm_isdst = -1;
     unsafe { (libc::mktime(&mut tm) as i64) * 1000 }
 }
 

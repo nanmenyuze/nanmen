@@ -38,13 +38,13 @@ object AutoConnect {
     const val EXTRA_AUTO_ISSUED_AT = "com.namu.dns.extra.AUTO_ISSUED_AT"
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
-    private var installed = false
-    private var pending: Job? = null
-    private var retry: Job? = null
-    private var bootJob: Job? = null
-    private var lastAttemptAt = 0L
+    @Volatile private var installed = false
+    @Volatile private var pending: Job? = null
+    @Volatile private var retry: Job? = null
+    @Volatile private var bootJob: Job? = null
+    @Volatile private var lastAttemptAt = 0L
     /** 广播/延迟启动意图代次：手动停止后旧协程不得再发出启动请求。 */
-    private var intentGeneration = 0L
+    private val intentGeneration = java.util.concurrent.atomic.AtomicLong(0L)
 
     fun install(context: Context) {
         val app = context.applicationContext
@@ -75,12 +75,12 @@ object AutoConnect {
         // 广播到达时就固定「启动意图」时刻与代次：延迟期间用户手动停止后，
         // 不能把停止之后才生成的时刻当成新请求再拉起。
         val issuedAt = SystemClock.elapsedRealtime()
-        val generation = intentGeneration
+        val generation = intentGeneration.get()
         bootJob?.cancel()
         bootJob = scope.launch {
             try {
                 delay(BOOT_DECISION_DELAY_MS)
-                if (generation != intentGeneration) return@launch
+                if (generation != intentGeneration.get()) return@launch
                 attempt(app, issuedAt)
             } finally {
                 runCatching { result.finish() }
@@ -90,7 +90,7 @@ object AutoConnect {
 
     /** 用户手动停止：已排队的自动连接与冷却补试全部作废。 */
     fun cancelPending() {
-        intentGeneration++
+        intentGeneration.incrementAndGet()
         pending?.cancel()
         pending = null
         retry?.cancel()

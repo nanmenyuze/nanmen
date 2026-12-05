@@ -115,20 +115,21 @@ fun MitmScreen(certificateOnly: Boolean) {
     }
 
     // 启用模块合并出的 MITM 域名 + 两类重写规则总数，每行算一条。
-    val moduleMitmCount = remember(mitm, GlobalRuleStore.state) {
-        runCatching {
-            val o = JSONObject(ConfigStore.moduleMitmFile(ctx).readText())
-            (o.optJSONArray("hostnames")?.length() ?: 0) +
-                (o.optJSONArray("urlRewrites")?.length() ?: 0) +
-                (o.optJSONArray("headerRewrites")?.length() ?: 0)
-        }.getOrDefault(0)
-    }
-    // 参数编辑覆盖 active 脚本 + 启用模块脚本；键与内核 CompiledScriptRule.key 一致。
-    val scriptsForArgs = remember(mitm, GlobalRuleStore.state) {
-        val out = LinkedHashMap<String, com.namu.dns.core.config.ScriptConfig>()
-        mitm.scripts.forEach { out[ConfigStore.scriptKey(it)] = it }
-        runCatching {
-            JSONObject(ConfigStore.moduleMitmFile(ctx).readText()).optJSONArray("scripts")?.let { a ->
+    val mitmFileInfo by androidx.compose.runtime.produceState(
+        initialValue = 0 to mitm.scripts.filter { it.arguments.isNotEmpty() },
+        mitm,
+        GlobalRuleStore.state,
+    ) {
+        value = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+            val raw = runCatching { JSONObject(ConfigStore.moduleMitmFile(ctx).readText()) }.getOrNull()
+            val cnt = if (raw == null) 0 else {
+                (raw.optJSONArray("hostnames")?.length() ?: 0) +
+                    (raw.optJSONArray("urlRewrites")?.length() ?: 0) +
+                    (raw.optJSONArray("headerRewrites")?.length() ?: 0)
+            }
+            val out = LinkedHashMap<String, com.namu.dns.core.config.ScriptConfig>()
+            mitm.scripts.forEach { out[ConfigStore.scriptKey(it)] = it }
+            raw?.optJSONArray("scripts")?.let { a ->
                 for (i in 0 until a.length()) {
                     a.optJSONObject(i)?.let {
                         val sc = com.namu.dns.core.config.ScriptConfig.fromJsonObject(it)
@@ -136,9 +137,11 @@ fun MitmScreen(certificateOnly: Boolean) {
                     }
                 }
             }
+            cnt to out.values.filter { it.arguments.isNotEmpty() }
         }
-        out.values.filter { it.arguments.isNotEmpty() }
     }
+    val moduleMitmCount = mitmFileInfo.first
+    val scriptsForArgs = mitmFileInfo.second
 
     DetailList {
         if (certificateOnly) {
@@ -383,7 +386,7 @@ private fun HostTopRows(
                 Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
                     TextButton(onClick = { onSkip(row.host) }) {
                         Text(
-                            if (skipHosts.contains(row.host)) "取消跳过" else "加入跳过",
+                            if (skipHosts.any { it.equals(row.host, ignoreCase = true) }) "取消跳过" else "加入跳过",
                             fontSize = 11.sp,
                         )
                     }

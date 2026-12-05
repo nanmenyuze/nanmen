@@ -238,6 +238,29 @@ impl MitmPool {
             st.mitm_pool_h1_evict.fetch_add(1, Ordering::Relaxed);
         }
     }
+
+    /// 热重载替换池时让旧池显式退场：空闲 h2 立即关闭，活跃 h2 退租后关闭。
+    /// 只依赖当前池的 sweep 不会扫到旧池；旧池的驱动任务还持有条目 Arc，
+    /// 不发关闭信号会一直挂到下游连接断开。
+    pub fn retire_all(&self) {
+        self.h1.lock().unwrap_or_else(|p| p.into_inner()).clear();
+        let entries: Vec<Arc<H2Entry>> = self
+            .h2
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .drain()
+            .flat_map(|(_, list)| list)
+            .collect();
+        for entry in entries {
+            entry.close_if_idle();
+        }
+    }
+}
+
+impl Drop for MitmPool {
+    fn drop(&mut self) {
+        self.retire_all();
+    }
 }
 
 struct H2State {
@@ -754,6 +777,23 @@ mod tests {
         drop(second);
         entry.set_capacity(1);
         assert!(entry.reserve().is_some());
+    }
+
+    #[tokio::test]
+    async fn dropping_replaced_pool_retires_idle_and_active_h2() {
+        let pool = MitmPool::new(true, 30, None);
+        let idle = h2_entry().await;
+        let active = h2_entry().await;
+        let lease = active.reserve().unwrap();
+        pool.offer_h2("idle".into(), idle.clone());
+        pool.offer_h2("active".into(), active.clone());
+
+        // 热重载替换池：旧池 Drop 必须显式退场，不能只靠当前池的 sweep。
+        drop(pool);
+        assert!(idle.is_closed(), "空闲旧连接应立即关闭");
+        assert!(!active.is_closed(), "活跃旧连接不能打断当前请求");
+        drop(lease);
+        assert!(active.is_closed(), "活跃请求结束后旧连接必须关闭");
     }
 
     #[tokio::test]

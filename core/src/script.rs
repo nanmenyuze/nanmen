@@ -25,6 +25,8 @@ use std::time::{Duration, Instant};
 
 pub const DEFAULT_TIMEOUT_MS: u64 = 5_000;
 pub const MAX_TIMEOUT_MS: u64 = 10_000;
+/// 调用方等待工作线程的余量。队列里的任务用同一绝对截止时间，过期即丢。
+const SCRIPT_QUEUE_DEADLINE_GRACE_MS: u64 = 250;
 pub const MEMORY_LIMIT: usize = 32 * 1024 * 1024;
 pub const STACK_LIMIT: usize = 512 * 1024;
 pub const HTTP_LIMIT: usize = 1024 * 1024;
@@ -229,16 +231,28 @@ fn script_key(phase: &str, pattern: &str, name: &str) -> String {
 /// D5：Loon 默认每阶段只执行首条条件为 true 的脚本；
 /// 仅当首条脚本所属模块显式开启 legacy-chain 时保留 2.8 的链式集合。
 /// 只编译不执行：脚本落盘前的语法检查。
-/// 用 module 语义的 compile-only 路径，普通 Loon 脚本（顶层调用/IIFE）同样适用；
-/// 目的是拦住「下载到半截 / 语法错误」的新正文覆盖掉上一份可用脚本。
+/// 必须与运行时 `ctx.eval::<Value,_>(source)` 一样按 global script 编译；
+/// 旧实现用 `Module::declare`（ES module），带 `export` 的半截脚本能过校验，
+/// 真正执行时才报语法错，还会把上一份可用脚本覆盖掉。
 pub fn validate_source(source: &str) -> Result<(), String> {
     let rt = rquickjs::Runtime::new().map_err(|e| format!("QuickJS 初始化失败: {e}"))?;
     let ctx = rquickjs::Context::full(&rt).map_err(|e| format!("QuickJS 上下文创建失败: {e}"))?;
+    // 包成函数表达式求值：只编译不执行，既保留 global script 的语法规则
+    // （export/import、半截语句都会报错），又不依赖各 ABI 不同的 JSValue 布局。
+    // 直接调 JS_Eval 在 arm64 返回 struct、armv7 返回 u64，无法共用字段访问。
+    let wrapped = format!("(function(){{\n{}\n}})", source);
     ctx.with(|ctx| {
-        rquickjs::Module::declare(ctx.clone(), "script", source.to_string())
+        ctx.eval::<rquickjs::Value, _>(wrapped)
             .map(|_| ())
-            .map_err(|e| format!("{e}"))
+            .map_err(|e| e.to_string())
     })
+}
+
+/// 纯响应头脚本不应触发正文缓冲；源码里出现 `body`（`$response.body`、
+/// `$done({body:...})` 等）就按需要正文处理。保守判定：宁可多缓冲，
+/// 也不能让改正文的脚本在头阶段被当成纯头脚本提前执行。
+fn script_mentions_body(source: &str) -> bool {
+    source.to_ascii_lowercase().contains("body")
 }
 
 pub fn select_phase_hits(mut hits: Vec<CompiledScriptRule>) -> Vec<CompiledScriptRule> {
@@ -361,7 +375,7 @@ impl ScriptEngine {
                 trigger: c.trigger.trim().to_ascii_lowercase(),
                 timeout_ms: c.timeout_ms.max(50).min(MAX_TIMEOUT_MS),
                 max_size: c.max_size.clamp(4096, 8 * 1024 * 1024),
-                requires_body: c.requires_body,
+                requires_body: c.requires_body || script_mentions_body(&c.source),
                 binary_body_mode: c.binary_body_mode,
                 meta: c.meta.clone(),
                 legacy_chain: c.legacy_chain,
@@ -640,12 +654,13 @@ impl ScriptEngine {
         request_body: &[u8],
         request_body_known: bool,
     ) -> bool {
-        self.response_body_possible_status(
+        self.response_body_possible_inner(
             url,
             method,
             request_headers,
             request_body,
             request_body_known,
+            None,
             None,
         )
     }
@@ -661,6 +676,50 @@ impl ScriptEngine {
         request_body: &[u8],
         request_body_known: bool,
         status: Option<u16>,
+    ) -> bool {
+        self.response_body_possible_inner(
+            url,
+            method,
+            request_headers,
+            request_body,
+            request_body_known,
+            status,
+            None,
+        )
+    }
+
+    /// 响应头已经到达：`$response.header[...]` 条件也按实际值求值。
+    /// 只处理 JSON 的脚本遇到 `text/html` 时直接排除，不再先缓冲整包正文。
+    pub fn response_body_possible_head(
+        &self,
+        url: &str,
+        method: &str,
+        request_headers: &[(String, String)],
+        request_body: &[u8],
+        request_body_known: bool,
+        status: u16,
+        response_headers: &[(String, String)],
+    ) -> bool {
+        self.response_body_possible_inner(
+            url,
+            method,
+            request_headers,
+            request_body,
+            request_body_known,
+            Some(status),
+            Some(response_headers),
+        )
+    }
+
+    fn response_body_possible_inner(
+        &self,
+        url: &str,
+        method: &str,
+        request_headers: &[(String, String)],
+        request_body: &[u8],
+        request_body_known: bool,
+        status: Option<u16>,
+        response_headers: Option<&[(String, String)]>,
     ) -> bool {
         self.hits(url, ScriptPhase::Response).iter().any(|rule| {
             let needs = rule.requires_body
@@ -682,16 +741,20 @@ impl ScriptEngine {
                 method,
                 status: status.unwrap_or(0),
                 request_headers,
+                response_headers: response_headers.unwrap_or_default(),
                 request_body,
                 arguments: &args,
                 ..Default::default()
             };
-            // 三值求值：请求侧条件按实际值；响应状态已知时按实际值，
-            // 其余响应侧条件（响应头/响应正文）未知。
-            // 只有「确定不命中」才算排除——`method == POST && $status == 200`
-            // 在 GET 上应直接排除，而不是因为引用了状态码就被当成可能命中。
+            // 三值求值：请求侧条件按实际值；响应状态/响应头已知时按实际值，
+            // 只有响应正文未知。只有「确定不命中」才算排除。
             !matches!(
-                cond.matches_before_response_status(&ctx, request_body_known, status.is_some()),
+                cond.matches_before_response_context(
+                    &ctx,
+                    request_body_known,
+                    status.is_some(),
+                    response_headers.is_some(),
+                ),
                 Some(false)
             )
         })
@@ -709,6 +772,49 @@ impl ScriptEngine {
         request_body_known: bool,
         status: Option<u16>,
     ) -> bool {
+        self.response_scripts_possible_inner(
+            url,
+            method,
+            request_headers,
+            request_body,
+            request_body_known,
+            status,
+            None,
+        )
+    }
+
+    /// 响应头已到达：响应头条件也按实际值排除确定不命中的脚本。
+    pub fn response_scripts_possible_head(
+        &self,
+        url: &str,
+        method: &str,
+        request_headers: &[(String, String)],
+        request_body: &[u8],
+        request_body_known: bool,
+        status: u16,
+        response_headers: &[(String, String)],
+    ) -> bool {
+        self.response_scripts_possible_inner(
+            url,
+            method,
+            request_headers,
+            request_body,
+            request_body_known,
+            Some(status),
+            Some(response_headers),
+        )
+    }
+
+    fn response_scripts_possible_inner(
+        &self,
+        url: &str,
+        method: &str,
+        request_headers: &[(String, String)],
+        request_body: &[u8],
+        request_body_known: bool,
+        status: Option<u16>,
+        response_headers: Option<&[(String, String)]>,
+    ) -> bool {
         self.hits(url, ScriptPhase::Response).iter().any(|rule| {
             let Some(cond) = rule.cond.as_ref() else {
                 return true;
@@ -719,16 +825,18 @@ impl ScriptEngine {
                 method,
                 status: status.unwrap_or(0),
                 request_headers,
+                response_headers: response_headers.unwrap_or_default(),
                 request_body,
                 arguments: &args,
                 ..Default::default()
             };
-            // 三值求值：请求侧条件按实际值；响应状态已知时按实际值，
-            // 其余响应侧条件（响应头/响应正文）未知。
-            // 只有「确定不命中」才算排除——`method == POST && $status == 200`
-            // 在 GET 上应直接排除，而不是因为引用了状态码就被当成可能命中。
             !matches!(
-                cond.matches_before_response_status(&ctx, request_body_known, status.is_some()),
+                cond.matches_before_response_context(
+                    &ctx,
+                    request_body_known,
+                    status.is_some(),
+                    response_headers.is_some(),
+                ),
                 Some(false)
             )
         })
@@ -780,7 +888,14 @@ pub struct ScriptNotification {
 #[derive(Debug, Clone, Default)]
 pub struct ScriptBatchResult {
     pub message: ScriptMessage,
+    /// 选中的候选脚本数（条件命中，不代表进入工作线程）。
     pub matched: usize,
+    /// 实际提交给脚本工作线程的数量。
+    pub entered: usize,
+    /// 工作线程真正开始执行的数量（排队过期/调用方放弃不算）。
+    pub executed: usize,
+    /// 脚本执行后正文相对输入是否发生变化。
+    pub body_changed: bool,
     pub skipped: bool,
     pub short_circuit: bool,
     /// Loon `$done()`：放弃请求并断开；仅 http 阶段。
@@ -807,6 +922,8 @@ pub struct ScriptOutcome {
     pub logs: Vec<String>,
     pub error: Option<String>,
     pub timed_out: bool,
+    /// 排队期间已过绝对截止时间，工作线程未执行就丢弃；不能算「已执行」。
+    pub queued: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -908,9 +1025,15 @@ impl RuntimeStats {
 
 /// 进程内 + 可选文件落盘的脚本存储。每个 MitmEngine 持有独立实例，
 /// 避免测试/多实例互相污染；写入后立即原子落盘。
+struct ScriptStoreState {
+    map: HashMap<String, String>,
+    /// 单调递增的临时文件名后缀：并发/连续写入不能共用同一个 tmp。
+    serial: u64,
+}
+
 pub struct ScriptStore {
     file: Option<PathBuf>,
-    map: Mutex<HashMap<String, String>>,
+    state: Mutex<ScriptStoreState>,
 }
 
 impl Default for ScriptStore {
@@ -933,67 +1056,115 @@ impl ScriptStore {
             .unwrap_or_default();
         Self {
             file,
-            map: Mutex::new(map),
+            state: Mutex::new(ScriptStoreState {
+                map,
+                serial: 0,
+            }),
         }
     }
 
     pub fn read(&self, key: &str) -> Option<String> {
-        self.map.lock().unwrap().get(key).cloned()
+        self.state.lock().unwrap().map.get(key).cloned()
     }
 
     pub fn remove(&self, key: &str) -> bool {
-        let removed = self.map.lock().unwrap().remove(key).is_some();
-        if removed {
-            self.persist();
+        let mut state = self.state.lock().unwrap();
+        let Some(previous) = state.map.remove(key) else {
+            return false;
+        };
+        if self.persist_locked(&mut state) {
+            true
+        } else {
+            state.map.insert(key.to_string(), previous);
+            false
         }
-        removed
     }
 
     pub fn clear(&self) -> bool {
-        self.map.lock().unwrap().clear();
-        self.persist();
-        true
+        let mut state = self.state.lock().unwrap();
+        let previous = state.map.clone();
+        state.map.clear();
+        if self.persist_locked(&mut state) {
+            true
+        } else {
+            state.map = previous;
+            false
+        }
     }
 
     pub fn write(&self, value: String, key: String) -> bool {
-        let previous;
-        {
-            let mut map = self.map.lock().unwrap();
-            if !map.contains_key(&key) && map.len() >= STORE_MAX_KEYS {
-                return false;
-            }
-            previous = map.insert(key.clone(), value);
-            let over = serde_json::to_string(&*map)
-                .map(|t| t.len() > STORE_LIMIT)
-                .unwrap_or(true);
-            if over {
-                match previous {
-                    Some(v) => {
-                        map.insert(key, v);
-                    }
-                    None => {
-                        map.remove(&key);
-                    }
-                }
-                return false;
-            }
+        let mut state = self.state.lock().unwrap();
+        if !state.map.contains_key(&key) && state.map.len() >= STORE_MAX_KEYS {
+            return false;
         }
-        self.persist();
-        true
+        let previous = state.map.insert(key.clone(), value);
+        let over = serde_json::to_string(&state.map)
+            .map(|t| t.len() > STORE_LIMIT)
+            .unwrap_or(true);
+        if over {
+            match previous {
+                Some(v) => {
+                    state.map.insert(key, v);
+                }
+                None => {
+                    state.map.remove(&key);
+                }
+            }
+            return false;
+        }
+        if self.persist_locked(&mut state) {
+            true
+        } else {
+            // 写盘失败必须回滚内存，避免脚本读到「写成功」但重启后丢失。
+            match previous {
+                Some(v) => {
+                    state.map.insert(key, v);
+                }
+                None => {
+                    state.map.remove(&key);
+                }
+            }
+            false
+        }
     }
 
-    fn persist(&self) {
-        let Some(path) = &self.file else { return };
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        let Ok(text) = serde_json::to_string(&*self.map.lock().unwrap()) else {
-            return;
+    /// 状态变更与落盘在同一把锁内完成；临时文件带独立序号，写盘结果对调用方可见。
+    fn persist_locked(&self, state: &mut ScriptStoreState) -> bool {
+        let Some(path) = &self.file else {
+            return true;
         };
-        let tmp = path.with_extension("json.tmp");
-        if std::fs::write(&tmp, text).is_ok() {
-            let _ = std::fs::rename(&tmp, path);
+        if let Some(parent) = path.parent() {
+            if std::fs::create_dir_all(parent).is_err() {
+                return false;
+            }
         }
+        let Ok(text) = serde_json::to_string(&state.map) else {
+            return false;
+        };
+        state.serial = state.serial.wrapping_add(1);
+        let file_name = path
+            .file_name()
+            .and_then(|v| v.to_str())
+            .unwrap_or("store.json");
+        let tmp = path.with_file_name(format!(
+            ".{}.{}.{}.tmp",
+            file_name,
+            std::process::id(),
+            state.serial
+        ));
+        let write_res = (|| -> std::io::Result<()> {
+            use std::io::Write as _;
+            let mut f = std::fs::File::create(&tmp)?;
+            f.write_all(text.as_bytes())?;
+            f.sync_all()?;
+            std::fs::rename(&tmp, path)?;
+            Ok(())
+        })();
+        if write_res.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+            return false;
+        }
+        true
     }
 }
 
@@ -1697,58 +1868,110 @@ fn make_http_function<'js>(
     Ok(f)
 }
 
-/// 等待异步 HTTP 完成并在脚本上下文里调用回调。每次回调后继续驱动微任务，
-/// 允许回调里再发请求或 Promise 续体继续执行。
-fn drain_http(
+/// 定时器、`$httpClient` 完成事件和 Promise 续体共用一个事件循环。
+/// 旧实现先跑完定时器再等 HTTP；HTTP 回调里新加的 setTimeout 没有下一轮，
+/// 放在里面的 `$done` 永远不会执行。
+fn drive_events(
     context: &Context,
     rt: &Runtime,
     stats: &RuntimeStats,
+    timers: &Arc<Mutex<Vec<TimerEntry>>>,
     deadline: Instant,
 ) -> Option<String> {
     loop {
         drain_jobs(rt, deadline);
-        if stats.pending_http.lock().unwrap().is_empty() {
+        let now = Instant::now();
+        if now >= deadline {
+            if rt.is_job_pending() || !stats.pending_http.lock().unwrap().is_empty() {
+                return Some("脚本执行超时".into());
+            }
             return None;
         }
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            return Some("脚本等待 $httpClient 回调超时".into());
+        let next_at = timers
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|t| t.at)
+            .min();
+        if next_at.is_some_and(|at| at <= now) {
+            let entry = {
+                let mut q = timers.lock().unwrap();
+                let idx = q
+                    .iter()
+                    .enumerate()
+                    .min_by_key(|(_, t)| t.at)
+                    .map(|(i, _)| i)
+                    .unwrap();
+                q.remove(idx)
+            };
+            let cb_res = context.with(|ctx| {
+                let cb = entry
+                    .cb
+                    .restore(&ctx)
+                    .map_err(|_| rquickjs::Error::Unknown)?;
+                cb.call::<_, ()>(())
+            });
+            if let Err(e) = cb_res {
+                return Some(format!("定时器回调失败: {e}"));
+            }
+            continue;
         }
-        let outcome = {
-            let rx = stats.http_queue.rx.lock().unwrap();
-            rx.recv_timeout(remaining)
-        };
-        let outcome = match outcome {
-            Ok(v) => v,
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                return Some("脚本等待 $httpClient 回调超时".into())
+        let pending = !stats.pending_http.lock().unwrap().is_empty();
+        if pending {
+            let wait_until = next_at.map(|at| at.min(deadline)).unwrap_or(deadline);
+            let wait = wait_until.saturating_duration_since(Instant::now());
+            if wait.is_zero() {
+                continue;
             }
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                return Some("脚本 HTTP 完成队列已断开".into())
-            }
-        };
-        let cb = stats.pending_http.lock().unwrap().remove(&outcome.id);
-        let Some(cb) = cb else { continue };
-        let call_res = context.with(|ctx| {
-            let cb = cb.restore(&ctx).map_err(|_| rquickjs::Error::Unknown)?;
-            if let Some(e) = &outcome.error {
-                cb.call::<_, ()>((e.as_str(), Undefined, Undefined))
-            } else {
-                let resp = Object::new(ctx.clone())?;
-                resp.set("status", outcome.status)?;
-                resp.set("statusCode", outcome.status)?;
-                let hobj = Object::new(ctx.clone())?;
-                for (k, v) in &outcome.headers {
-                    hobj.set(k.as_str(), v.as_str())?;
+            let outcome = {
+                let rx = stats.http_queue.rx.lock().unwrap();
+                rx.recv_timeout(wait)
+            };
+            let outcome = match outcome {
+                Ok(v) => v,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    return Some("脚本 HTTP 完成队列已断开".into())
                 }
-                resp.set("headers", hobj)?;
-                cb.call::<_, ()>((Null, resp, outcome.body.as_str()))
+            };
+            let cb = stats.pending_http.lock().unwrap().remove(&outcome.id);
+            let Some(cb) = cb else { continue };
+            let call_res = context.with(|ctx| {
+                let cb = cb.restore(&ctx).map_err(|_| rquickjs::Error::Unknown)?;
+                if let Some(e) = &outcome.error {
+                    cb.call::<_, ()>((e.as_str(), Undefined, Undefined))
+                } else {
+                    let resp = Object::new(ctx.clone())?;
+                    resp.set("status", outcome.status)?;
+                    resp.set("statusCode", outcome.status)?;
+                    let hobj = Object::new(ctx.clone())?;
+                    for (k, v) in &outcome.headers {
+                        hobj.set(k.as_str(), v.as_str())?;
+                    }
+                    resp.set("headers", hobj)?;
+                    cb.call::<_, ()>((Null, resp, outcome.body.as_str()))
+                }
+            });
+            if let Err(e) = call_res {
+                return Some(format!("$httpClient 回调失败: {e}"));
             }
-        });
-        if let Err(e) = call_res {
-            return Some(format!("$httpClient 回调失败: {e}"));
+            continue;
         }
-        drain_jobs(rt, deadline);
+        if let Some(at) = next_at {
+            if at > deadline {
+                // 截止时间外的定时器与旧行为一致：不执行，也不因此把脚本判超时。
+                return None;
+            }
+            let wait = at.saturating_duration_since(Instant::now());
+            if !wait.is_zero() {
+                std::thread::sleep(wait);
+            }
+            continue;
+        }
+        if rt.is_job_pending() {
+            continue;
+        }
+        return None;
     }
 }
 
@@ -2119,55 +2342,17 @@ fn run_script_with_runtime(
         out.error = Some(format!("脚本执行失败: {e}"));
     }
     drain_jobs(rt, deadline);
-    // 阶段2：定时器回调；每次回调后在外部驱动其 resolve 的 Promise 续体。
-    loop {
-        if Instant::now() >= deadline {
-            break;
-        }
-        let next = {
-            let mut q = timers.lock().unwrap();
-            if q.is_empty() {
-                break;
-            }
-            let idx = q
-                .iter()
-                .enumerate()
-                .min_by_key(|(_, t)| t.at)
-                .map(|(i, _)| i)
-                .unwrap();
-            Some(q.remove(idx))
-        };
-        let Some(entry) = next else { break };
-        if entry.at > deadline {
-            break;
-        }
-        if entry.at > Instant::now() {
-            std::thread::sleep(entry.at - Instant::now());
-        }
-        let cb_res = context.with(|ctx| {
-            let cb = entry
-                .cb
-                .restore(&ctx)
-                .map_err(|_| rquickjs::Error::Unknown)?;
-            cb.call::<_, ()>(())
-        });
-        if let Err(e) = cb_res {
-            eval_error.get_or_insert_with(|| format!("定时器回调失败: {e}"));
-            break;
-        }
-        drain_jobs(rt, deadline);
-    }
-    // 阶段2b：等待异步 HTTP 完成；回调仍在本脚本上下文里执行，但网络 I/O
-    // 在独立 runtime 上，不占用脚本工作线程。
     if eval_error.is_none() {
-        if let Some(e) = drain_http(&context, rt, &stats, deadline) {
-            eval_error.get_or_insert(e);
+        if let Some(e) = drive_events(&context, rt, &stats, &timers, deadline) {
+            eval_error = Some(e);
         }
     }
-    // 阶段3：停表后再回读 JS 对象；否则超时脚本的后续属性访问会立刻再次触发中断。
-    finished.store(true, Ordering::Relaxed);
+    // 回读也必须在同一截止时间内：$request/$response 上脚本定义的 getter
+    // 仍是 JS 代码，旧实现先停表再读，getter 死循环会永久占住 QuickJS 工作线程。
+    let timed_out_before_readback =
+        interrupted.load(Ordering::Relaxed) || Instant::now() >= deadline;
     let host_objects_ready =
-        req_p.is_some() && (phase != ScriptPhase::Response || resp_p.is_some());
+        !timed_out_before_readback && req_p.is_some() && (phase != ScriptPhase::Response || resp_p.is_some());
     let read_res = if host_objects_ready {
         context.with(|ctx| {
             let phase_base = message;
@@ -2200,16 +2385,27 @@ fn run_script_with_runtime(
             Ok::<(), rquickjs::Error>(())
         })
     } else {
-        // 宿主对象注入失败（如 OOM/引擎错误）：保留原文，不再 expect 回读。
+        // 宿主对象注入失败（如 OOM/引擎错误），或脚本已超时：保留原文，不再回读。
         Ok(())
     };
+    // 回读全部 JS 访问结束后才关闭中断保护。
+    finished.store(true, Ordering::Relaxed);
     if let Err(e) = read_res {
         out.error = Some(format!("脚本执行失败: {e}"));
+    }
+    let timed_out_after_readback =
+        interrupted.load(Ordering::Relaxed) || Instant::now() >= deadline;
+    if timed_out_before_readback || timed_out_after_readback {
+        // 已超时的脚本结果全部舍弃，不能把读到一半的 $request/$response 发出去。
+        evaluated = message.clone();
+        short_circuit = false;
+        aborted = false;
     }
 
     out.error = out.error.or(eval_error);
     let elapsed = started.elapsed();
-    out.timed_out = interrupted.load(Ordering::Relaxed)
+    out.timed_out = timed_out_before_readback
+        || interrupted.load(Ordering::Relaxed)
         || (elapsed >= timeout
             && out
                 .error
@@ -2250,6 +2446,9 @@ struct ScriptJob {
     phase: ScriptPhase,
     message: ScriptMessage,
     options: ScriptOptions,
+    /// 绝对截止时间：排队时间计入脚本超时，过期任务直接丢弃，不能等排到后
+    /// 才重新拿一整段执行时间，把后续请求堵在过期任务后面。
+    deadline: std::time::Instant,
     reply: std::sync::mpsc::SyncSender<ScriptOutcome>,
 }
 
@@ -2291,6 +2490,16 @@ impl ScriptWorkerPool {
                 .spawn(move || {
                     let rt = Runtime::new();
                     for job in rx {
+                        if std::time::Instant::now() >= job.deadline {
+                            let _ = job.reply.send(ScriptOutcome {
+                                message: job.message,
+                                error: Some("脚本排队超时，任务已丢弃".into()),
+                                timed_out: true,
+                                queued: true,
+                                ..Default::default()
+                            });
+                            continue;
+                        }
                         let out = match &rt {
                             Ok(rt) => run_script_with_runtime(
                                 rt,
@@ -2335,11 +2544,14 @@ impl ScriptWorkerPool {
         }
         let idx = self.next.fetch_add(1, Ordering::Relaxed) % self.senders.len();
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let timeout_ms = options.timeout_ms.max(50).min(MAX_TIMEOUT_MS);
         let job = ScriptJob {
             source: source.to_string(),
             phase,
             message: message.clone(),
             options: options.clone(),
+            deadline: std::time::Instant::now()
+                + Duration::from_millis(timeout_ms + SCRIPT_QUEUE_DEADLINE_GRACE_MS),
             reply: tx,
         };
         if let Err(e) = self.senders[idx].send(job) {
@@ -2350,8 +2562,9 @@ impl ScriptWorkerPool {
                 ..Default::default()
             };
         }
-        let timeout_ms = options.timeout_ms.max(50).min(MAX_TIMEOUT_MS);
-        match rx.recv_timeout(Duration::from_millis(timeout_ms + 250)) {
+        match rx.recv_timeout(Duration::from_millis(
+            timeout_ms + SCRIPT_QUEUE_DEADLINE_GRACE_MS,
+        )) {
             Ok(out) => {
                 if out.timed_out {
                     self.stats.timed_out.fetch_add(1, Ordering::Relaxed);
@@ -2368,6 +2581,7 @@ impl ScriptWorkerPool {
                     message: message.clone(),
                     error: Some("脚本工作线程响应超时（已放弃本次结果）".into()),
                     timed_out: true,
+                    queued: true,
                     ..Default::default()
                 }
             }
@@ -2545,6 +2759,26 @@ mod tests {
     }
 
     #[test]
+    fn readback_getter_is_covered_by_deadline() {
+        // 脚本本体很快结束，但回读 $request.url 的 getter 死循环；
+        // 旧实现先 finished.store(true) 再回读，会永久占住 QuickJS 工作线程。
+        let started = Instant::now();
+        let out = run_script(
+            r#"Object.defineProperty($request, "url", { get: function() { while (true) {} } });"#,
+            ScriptPhase::Request,
+            &req(),
+            &ScriptOptions {
+                timeout_ms: 100,
+                ..Default::default()
+            },
+        );
+        assert!(started.elapsed() < Duration::from_secs(3));
+        assert!(out.timed_out, "{out:?}");
+        assert_eq!(out.message.body, "{\"a\":1}");
+        assert!(out.error.is_some());
+    }
+
+    #[test]
     fn persistent_store_undefined_deletes_key() {
         let out = run_script(
             r#"$persistentStore.write("v","k"); $persistentStore.write(undefined,"k"); $done({body:$persistentStore.read("k") || "deleted"});"#,
@@ -2570,6 +2804,16 @@ mod tests {
         assert_eq!(out.message.body, "later");
         assert_eq!(out.done_calls, 1);
         assert!(out.error.is_none());
+    }
+
+    #[test]
+    fn validate_source_uses_global_script_semantics() {
+        // 正常 Loon 脚本：顶层调用/IIFE，global script 必须通过。
+        assert!(validate_source(r#"var u = $request.url; $done({body: u});"#).is_ok());
+        // ES module 的 export 在运行时 global eval 里是语法错误，校验也必须拒绝。
+        assert!(validate_source("export default { ok: true };").is_err());
+        // 半截脚本必须被拦住，不能覆盖上一份可用缓存。
+        assert!(validate_source("if (true) {").is_err());
     }
 
     #[test]
@@ -2599,6 +2843,22 @@ mod tests {
         assert_eq!(reopened.read("k"), Some("persisted".into()));
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_dir(&dir);
+    }
+
+    #[test]
+    fn persistent_store_reports_write_failure_and_keeps_old_value() {
+        let dir = std::env::temp_dir().join(format!("namu_store_bad_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let blocker = dir.join("not_a_dir");
+        std::fs::write(&blocker, b"x").unwrap();
+        let path = blocker.join("store.json");
+        let store = ScriptStore::new(path.to_string_lossy().as_ref());
+        assert!(!store.write("v".into(), "k".into()));
+        assert_eq!(store.read("k"), None);
+        assert!(!store.remove("k"));
+        assert!(!store.clear());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -3214,6 +3474,39 @@ mod tests {
     }
 
     #[test]
+    fn http_callback_can_schedule_timer_and_done() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = s.read(&mut buf);
+            let _ = s.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+            );
+        });
+        let source = format!(
+            r#"$httpClient.get("http://{addr}/x", function(err, resp, data) {{
+                setTimeout(function() {{ $done({{body: "timer-after-http"}}); }}, 10);
+            }});"#
+        );
+        let out = run_script(
+            &source,
+            ScriptPhase::Request,
+            &req(),
+            &ScriptOptions {
+                allow_private_network: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(out.message.body, "timer-after-http");
+        assert!(out.error.is_none(), "{:?}", out.error);
+        assert_eq!(out.http_calls, 1);
+    }
+
+    #[test]
     fn http_client_honors_headers_array_and_timeout_option() {
         use std::io::{Read, Write};
         use std::net::TcpListener;
@@ -3355,6 +3648,54 @@ mod tests {
         let health = pool.health();
         assert_eq!(health.completed, 2);
         assert_eq!(health.timed_out, 1);
+    }
+
+    /// 排队期间已过绝对截止时间的任务，工作线程取到后必须直接丢弃；
+    /// 否则调用方早已放弃，过期任务还会占满一整段执行时间堵住后续请求。
+    #[test]
+    fn expired_queued_job_is_discarded_before_execution() {
+        let pool = Arc::new(ScriptWorkerPool::new(1));
+        let first_pool = pool.clone();
+        let first = std::thread::spawn(move || {
+            first_pool.run(
+                "while(true){}",
+                ScriptPhase::Request,
+                &req(),
+                &ScriptOptions {
+                    timeout_ms: 600,
+                    ..Default::default()
+                },
+            )
+        });
+        std::thread::sleep(std::time::Duration::from_millis(120));
+        let started = Instant::now();
+        let queued = pool.run(
+            r#"$done({body:"late"});"#,
+            ScriptPhase::Request,
+            &req(),
+            &ScriptOptions {
+                timeout_ms: 50,
+                ..Default::default()
+            },
+        );
+        assert!(queued.queued, "调用方超时放弃的任务必须标记为未执行");
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(500),
+            "队列任务不应拖住调用方: {:?}",
+            started.elapsed()
+        );
+        assert_eq!(first.join().unwrap().message.body, "{\"a\":1}");
+        let next = pool.run(
+            r#"$done({body:"after-expired"});"#,
+            ScriptPhase::Response,
+            &req(),
+            &ScriptOptions {
+                timeout_ms: 1000,
+                ..Default::default()
+            },
+        );
+        assert_eq!(next.message.body, "after-expired");
+        assert!(next.error.is_none());
     }
     #[test]
     fn loon_done_empty_aborts_and_empty_object_passes() {
@@ -3711,6 +4052,42 @@ mod cache_precheck_tests {
             &[],
             &[],
             false,
+        ));
+    }
+
+    /// 响应头已到达时，只处理 JSON 的正文脚本遇到 HTML 必须直接排除，
+    /// 不能先缓冲整包再发现条件不满足。
+    #[test]
+    fn known_response_headers_exclude_mismatched_body_script() {
+        let engine = engine("${response.header['Content-Type']} == \"application/json\"");
+        let html = vec![("content-type".to_string(), "text/html".to_string())];
+        let json = vec![("content-type".to_string(), "application/json".to_string())];
+        assert!(!engine.response_body_possible_head(
+            "https://api.example.com/v1",
+            "GET",
+            &[],
+            &[],
+            false,
+            200,
+            &html,
+        ));
+        assert!(engine.response_body_possible_head(
+            "https://api.example.com/v1",
+            "GET",
+            &[],
+            &[],
+            false,
+            200,
+            &json,
+        ));
+        assert!(!engine.response_scripts_possible_head(
+            "https://api.example.com/v1",
+            "GET",
+            &[],
+            &[],
+            false,
+            200,
+            &html,
         ));
     }
 

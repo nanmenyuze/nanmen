@@ -285,6 +285,87 @@ async fn spawn_h2_origin_with_fail(
     spawn_h2_origin_with_body(fail_first, b"hello").await
 }
 
+/// P2 专用源站：/hang-headers 收到请求后一直不回响应头；
+/// /stall-body 先发头和 `first`，再停住等客户端动作。
+/// 两者都通过 poll_reset 观察上游流是否被 MITM 取消，并把阶段名回传测试。
+async fn spawn_h2_cancel_watch_origin() -> (
+    u16,
+    tokio::sync::mpsc::UnboundedReceiver<&'static str>,
+) {
+    let key = rcgen::KeyPair::generate().unwrap();
+    let mut params = rcgen::CertificateParams::new(vec!["grpc.test.local".to_string()]).unwrap();
+    params.not_before = rcgen::date_time_ymd(2024, 1, 1);
+    params.not_after = rcgen::date_time_ymd(2040, 1, 1);
+    let cert = params.self_signed(&key).unwrap();
+    let key_der = rustls::pki_types::PrivatePkcs8KeyDer::from(key.serialize_der());
+    let mut scfg = rustls::ServerConfig::builder()
+        .with_no_client_auth()
+        .with_single_cert(vec![cert.der().clone()], key_der.into())
+        .unwrap();
+    scfg.alpn_protocols = vec![b"h2".to_vec()];
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(scfg));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        loop {
+            let Ok((sock, _)) = listener.accept().await else {
+                break;
+            };
+            let acceptor = acceptor.clone();
+            let tx = tx.clone();
+            tokio::spawn(async move {
+                let Ok(tls) = acceptor.accept(sock).await else {
+                    return;
+                };
+                let Ok(mut conn) = h2::server::handshake(tls).await else {
+                    return;
+                };
+                while let Some(Ok((req, mut respond))) = conn.accept().await {
+                    let path = req.uri().path().to_string();
+                    let tx = tx.clone();
+                    tokio::spawn(async move {
+                        let _ = tx.send("accepted");
+                        match path.as_str() {
+                            "/hang-headers" => {
+                                let _ = std::future::poll_fn(|cx| respond.poll_reset(cx)).await;
+                                let _ = tx.send("headers");
+                            }
+                            "/stall-body" => {
+                                let response = http::Response::builder()
+                                    .status(200)
+                                    .header("content-type", "text/plain")
+                                    .body(())
+                                    .unwrap();
+                                let Ok(mut send) = respond.send_response(response, false) else {
+                                    return;
+                                };
+                                if send
+                                    .send_data(bytes::Bytes::from_static(b"first"), false)
+                                    .is_err()
+                                {
+                                    return;
+                                }
+                                let _ = tx.send("body-started");
+                                let _ = std::future::poll_fn(|cx| send.poll_reset(cx)).await;
+                                let _ = tx.send("body");
+                            }
+                            _ => {
+                                let response =
+                                    http::Response::builder().status(200).body(()).unwrap();
+                                if let Ok(mut send) = respond.send_response(response, false) {
+                                    let _ = send.send_data(bytes::Bytes::from_static(b"ok"), true);
+                                }
+                            }
+                        }
+                    });
+                }
+            });
+        }
+    });
+    (port, rx)
+}
+
 async fn spawn_h2_origin_with_body(
     fail_first: usize,
     plain_body: &'static [u8],
@@ -386,6 +467,30 @@ async fn spawn_h2_origin_with_body(
                         });
                         continue;
                     }
+                    // /stall：先发响应头和一段正文，再停住 5s。用于验证正文预读
+                    // 超时后不能把响应头一起扣着，已读前缀要按原编码先下发。
+                    if path == "/stall" {
+                        tokio::spawn(async move {
+                            let response = http::Response::builder()
+                                .status(200)
+                                .header("content-type", "text/plain")
+                                .body(())
+                                .unwrap();
+                            let Ok(mut send) = respond.send_response(response, false) else {
+                                return;
+                            };
+                            if send
+                                .send_data(bytes::Bytes::from_static(b"first"), false)
+                                .is_err()
+                            {
+                                return;
+                            }
+                            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                            let _ = send.send_data(bytes::Bytes::from_static(b"last"), true);
+                        });
+                        continue;
+                    }
+
                     // /echo-headers：回显请求 Content-Type/Content-Length 与正文，用于验证
                     // Loon 请求 mock 改写后上游收到的头与正文一致。
                     if path == "/echo-headers" {
@@ -1582,11 +1687,19 @@ async fn h1_script_200_to_205_sends_no_body_and_drops_digest() {
     // 205 与 204/304 同属无正文状态：脚本把 200 改成 205 后不得再发原正文。
     assert_eq!(status, 205);
     assert!(body.is_empty(), "205 不得带正文，实际 {} 字节", body.len());
+    // 205 需要显式零长度，客户端不能按源站旧长度/分块头继续等正文。
+    let cl: Vec<_> = headers
+        .iter()
+        .filter(|(k, _)| k.eq_ignore_ascii_case("content-length"))
+        .map(|(_, v)| v.clone())
+        .collect();
+    assert_eq!(cl, vec!["0".to_string()], "205 Content-Length: {:?}", headers);
     assert!(
         !headers
             .iter()
-            .any(|(k, _)| k.eq_ignore_ascii_case("content-length")),
-        "205 不得带 Content-Length: {:?}",
+            .any(|(k, _)| k.eq_ignore_ascii_case("transfer-encoding")
+                || k.eq_ignore_ascii_case("content-encoding")),
+        "205 不得保留旧组帧头: {:?}",
         headers
     );
     let _ = std::fs::remove_file(&ca_path);
@@ -2150,6 +2263,72 @@ async fn mitm_h2_upstream_connect_retries_transient_failure() {
     // 第一次 TCP 连接被上游丢掉，第二次成功；客户端仍拿到 200。
     assert_eq!(origin_tcp_accepts.load(Ordering::Relaxed), 2);
     assert_eq!(origin_accepts.load(Ordering::Relaxed), 1);
+    let _ = std::fs::remove_file(&ca_path);
+}
+
+#[tokio::test]
+async fn mitm_h2_concurrent_streams_share_one_failed_connect_result() {
+    // 首连失败时，同批首页请求必须共享一次建连结果（含短期失败），不能逐个
+    // 拿连接槽锁重拨。两条流同时到达，源站只应看到 leader 的两次 TCP 尝试。
+    let ca_path = tmp_ca("e2e_h2_shared_fail.pem");
+    let (origin_port, _origin_key, _origin_accepts, origin_tcp_accepts) =
+        spawn_h2_origin_with_fail(2).await;
+    let cfg = MitmConfig {
+        enabled: true,
+        ca_file: ca_path.clone(),
+        hostnames: vec!["grpc.test.local".into()],
+        upstream_insecure: true,
+        ..Default::default()
+    };
+    let state = Arc::new(MitmState::build(&cfg));
+    let stats = Arc::new(nanmen_core::stats::Stats::new());
+    let ctx = test_ctx(state.clone(), stats);
+    let ca = nanmen_core::mitm::ca::MitmCa::load_or_generate(&ca_path).unwrap();
+    let (client_side, server_side) = tokio::io::duplex(64 * 1024);
+    let target = Target {
+        ip: "127.0.0.1".parse().unwrap(),
+        port: origin_port,
+        domain: Some("grpc.test.local".into()),
+    };
+    let ctx2 = ctx.clone();
+    let st2 = state.clone();
+    tokio::spawn(async move {
+        nanmen_core::mitm::handle(
+            server_side,
+            "grpc.test.local".into(),
+            target,
+            Action::Direct,
+            ctx2,
+            st2,
+            None,
+            49,
+        )
+        .await;
+    });
+    let connector = tokio_rustls::TlsConnector::from(h2_client_config(ca.ca_der()));
+    let name = rustls::pki_types::ServerName::try_from("grpc.test.local").unwrap();
+    let tls = connector.connect(name, client_side).await.unwrap();
+    let (mut send, conn) = h2::client::handshake(tls).await.unwrap();
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    let request = |path: &'static str| {
+        http::Request::get(format!("https://grpc.test.local{path}"))
+            .body(())
+            .unwrap()
+    };
+    let (first, _) = send.send_request(request("/a"), true).unwrap();
+    let (second, _) = send.send_request(request("/b"), true).unwrap();
+    let wait = std::time::Duration::from_secs(5);
+    let _ = tokio::join!(
+        tokio::time::timeout(wait, first),
+        tokio::time::timeout(wait, second)
+    );
+    assert_eq!(
+        origin_tcp_accepts.load(Ordering::Relaxed),
+        2,
+        "两条并发流只能共享 leader 的两次拨号，不能逐条重拨"
+    );
     let _ = std::fs::remove_file(&ca_path);
 }
 
@@ -2993,6 +3172,146 @@ async fn grpc_bidi_first_message_is_rewritten_while_upload_open() {
         let _ = body.flow_control().release_capacity(len);
     }
     let _ = std::fs::remove_file(&ca_path);
+}
+
+#[tokio::test]
+async fn h2_body_preread_timeout_streams_prefix_without_waiting_for_end() {
+    let ca = tmp_ca("h2_body_preread_timeout.pem");
+    let (port, _, _) = spawn_h2_origin().await;
+    let cfg = MitmConfig {
+        enabled: true,
+        ca_file: ca.clone(),
+        hostnames: vec!["grpc.test.local".into()],
+        rules: vec![rule(
+            r"^https://grpc\.test\.local/stall",
+            "body",
+            "first",
+            "changed",
+        )],
+        upstream_insecure: true,
+        ..Default::default()
+    };
+    let (_, _, tls) = start_h2_mitm(&ca, port, cfg).await;
+    let (mut send, conn) = h2::client::handshake(tls).await.unwrap();
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    let started = std::time::Instant::now();
+    let req = http::Request::get("https://grpc.test.local/stall")
+        .body(())
+        .unwrap();
+    let (resp_fut, _req_body) = send.send_request(req, true).unwrap();
+    let resp = tokio::time::timeout(std::time::Duration::from_secs(4), resp_fut)
+        .await
+        .expect("正文预读超时后响应头必须及时下发")
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(4),
+        "响应头被正文预读拖住了: {:?}",
+        started.elapsed()
+    );
+    let mut body = resp.into_body();
+    let first = tokio::time::timeout(std::time::Duration::from_secs(1), body.data())
+        .await
+        .expect("已读前缀必须立即下发")
+        .unwrap()
+        .unwrap();
+    assert_eq!(&first[..], b"first");
+    let _ = body.flow_control().release_capacity(first.len());
+    let mut rest = Vec::new();
+    while let Some(chunk) = body.data().await {
+        let chunk = chunk.unwrap();
+        let len = chunk.len();
+        rest.extend_from_slice(&chunk);
+        let _ = body.flow_control().release_capacity(len);
+    }
+    assert_eq!(rest, b"last");
+    let _ = std::fs::remove_file(&ca);
+}
+
+#[tokio::test]
+async fn h2_downstream_cancel_stops_waiting_for_upstream_headers() {
+    let ca = tmp_ca("h2_cancel_headers.pem");
+    let (port, mut events) = spawn_h2_cancel_watch_origin().await;
+    let cfg = MitmConfig {
+        enabled: true,
+        ca_file: ca.clone(),
+        hostnames: vec!["grpc.test.local".into()],
+        upstream_insecure: true,
+        ..Default::default()
+    };
+    let (_, _, tls) = start_h2_mitm(&ca, port, cfg).await;
+    let (mut send, conn) = h2::client::handshake(tls).await.unwrap();
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    let req = http::Request::get("https://grpc.test.local/hang-headers")
+        .body(())
+        .unwrap();
+    let (resp_fut, mut req_body) = send.send_request(req, true).unwrap();
+    let first = tokio::time::timeout(std::time::Duration::from_secs(2), events.recv())
+        .await
+        .expect("源站未收到请求")
+        .unwrap();
+    assert_eq!(first, "accepted");
+    // 下游取消：客户端退出/刷新时旧请求不能继续占着上游流。
+    req_body.send_reset(h2::Reason::CANCEL);
+    drop(resp_fut);
+    let stage = tokio::time::timeout(std::time::Duration::from_secs(1), events.recv())
+        .await
+        .expect("下游取消后，MITM 仍在等上游响应头")
+        .unwrap();
+    assert_eq!(stage, "headers");
+    let _ = std::fs::remove_file(&ca);
+}
+
+#[tokio::test]
+async fn h2_downstream_cancel_stops_buffering_upstream_body() {
+    let ca = tmp_ca("h2_cancel_body.pem");
+    let (port, mut events) = spawn_h2_cancel_watch_origin().await;
+    let cfg = MitmConfig {
+        enabled: true,
+        ca_file: ca.clone(),
+        hostnames: vec!["grpc.test.local".into()],
+        rules: vec![rule(
+            r"^https://grpc\.test\.local/stall-body",
+            "body",
+            "first",
+            "changed",
+        )],
+        upstream_insecure: true,
+        body_limit: 4096,
+        ..Default::default()
+    };
+    let (_, _, tls) = start_h2_mitm(&ca, port, cfg).await;
+    let (mut send, conn) = h2::client::handshake(tls).await.unwrap();
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    let req = http::Request::get("https://grpc.test.local/stall-body")
+        .body(())
+        .unwrap();
+    let (resp_fut, mut req_body) = send.send_request(req, true).unwrap();
+    let first = tokio::time::timeout(std::time::Duration::from_secs(2), events.recv())
+        .await
+        .expect("源站未收到请求")
+        .unwrap();
+    assert_eq!(first, "accepted");
+    let started = tokio::time::timeout(std::time::Duration::from_secs(2), events.recv())
+        .await
+        .expect("源站未发出正文前缀")
+        .unwrap();
+    assert_eq!(started, "body-started");
+    // 此时 MITM 正为正文改写缓冲，下游取消必须立刻停读并释放额度。
+    req_body.send_reset(h2::Reason::CANCEL);
+    drop(resp_fut);
+    let stage = tokio::time::timeout(std::time::Duration::from_secs(1), events.recv())
+        .await
+        .expect("下游取消后，MITM 仍在等上游正文")
+        .unwrap();
+    assert_eq!(stage, "body");
+    let _ = std::fs::remove_file(&ca);
 }
 
 #[tokio::test]

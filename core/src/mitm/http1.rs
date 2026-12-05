@@ -631,6 +631,37 @@ pub enum Framing {
     None,
 }
 
+pub fn validate_response_headers(headers: &Headers) -> io::Result<()> {
+    let mut cl: Option<u64> = None;
+    let mut has_te = false;
+    for (name, value) in headers {
+        if name.eq_ignore_ascii_case("content-length") {
+            let raw = value.trim();
+            let n: u64 = raw
+                .parse()
+                .map_err(|_| io_err(format!("非法响应 Content-Length: {}", raw)))?;
+            if let Some(old) = cl {
+                if old != n {
+                    return Err(io_err("响应存在冲突的 Content-Length"));
+                }
+            }
+            cl = Some(n);
+        } else if name.eq_ignore_ascii_case("transfer-encoding") {
+            has_te = true;
+            let has_chunked = value
+                .split(',')
+                .any(|tok| tok.trim().eq_ignore_ascii_case("chunked"));
+            if !has_chunked {
+                return Err(io_err("不支持的响应 Transfer-Encoding"));
+            }
+        }
+    }
+    if has_te && cl.is_some() {
+        return Err(io_err("响应同时包含 Content-Length 与 Transfer-Encoding"));
+    }
+    Ok(())
+}
+
 pub fn response_framing(head: &ResponseHead, req_method: &str) -> Framing {
     // 204/205/304 与 1xx 一律无正文：205 少判会让下游一直等一个不会来的正文，
     // 复用连接时还会把下一帧当成本响应正文。
@@ -1060,7 +1091,9 @@ pub fn choose_reencode(upstream_encoding: &str, accept: Option<&str>) -> Option<
 
 pub fn serialize_response(status: u16, reason: &str, headers: &Headers, body: &[u8]) -> Vec<u8> {
     // 兜底：204/205/304 不得带正文。即使某个分支漏了状态码判断，
-    // 这里也不会把正文和长度头写出去（RFC 9110 §8.6 / §15.3.5）。
+    // 这里也不会把正文和旧组帧头写出去（RFC 9110 §8.6 / §15.3.5）。
+    // 205 显式发 Content-Length: 0：代理停止发正文后，不能让客户端继续
+    // 按源站旧长度/分块头等待。
     let bodyless = crate::mitm::h1_bodyless(status);
     let mut out = Vec::with_capacity(256 + if bodyless { 0 } else { body.len() });
     let clean_reason = strip_crlf_nul(reason);
@@ -1070,15 +1103,25 @@ pub fn serialize_response(status: u16, reason: &str, headers: &Headers, body: &[
         if sk.is_empty() {
             continue;
         }
-        if bodyless
-            && (sk.eq_ignore_ascii_case("content-length")
-                || sk.eq_ignore_ascii_case("transfer-encoding")
-                || sk.eq_ignore_ascii_case("content-encoding"))
-        {
-            continue;
+        if bodyless {
+            let name = sk.to_ascii_lowercase();
+            let framing = name == "content-length"
+                || name == "transfer-encoding"
+                || name == "content-encoding"
+                || name == "trailer";
+            let digest = name == "content-digest"
+                || name == "digest"
+                || name == "content-md5";
+            // 205 统一在头部末尾补零长度；其余无正文状态按语义清掉长度/编码。
+            if framing || digest {
+                continue;
+            }
         }
         let sv = strip_crlf_nul(v);
         out.extend_from_slice(format!("{}: {}\r\n", sk, sv).as_bytes());
+    }
+    if bodyless && status == 205 {
+        out.extend_from_slice(b"Content-Length: 0\r\n");
     }
     out.extend_from_slice(b"\r\n");
     if !bodyless {

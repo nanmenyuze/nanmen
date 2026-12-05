@@ -369,8 +369,10 @@ internal object UidTablePublisher {
                 if (generation != token) return@onSuccess
                 if (r == SESSION_STALE) {
                     Log.i(TAG, "UID 覆盖层会话已换代，换线程重新采集")
-                    staleSession = true
-                    running = false
+                    synchronized(this@UidTablePublisher) {
+                        staleSession = true
+                        running = false
+                    }
                 } else if (r >= 0) {
                     // 只清已提交的键：发送失败时下一轮还会重试，不会悄悄丢归属。
                     dirty.clear()
@@ -386,8 +388,10 @@ internal object UidTablePublisher {
             // -2：内核已换代。旧线程立即退出，由新一轮会话重新拉起。
             if (generation == token && r == SESSION_STALE) {
                 Log.i(TAG, "UID 表会话已换代，换线程重新采集")
-                staleSession = true
-                running = false
+                synchronized(this@UidTablePublisher) {
+                    staleSession = true
+                    running = false
+                }
             }
             r >= 0
         }.getOrElse {

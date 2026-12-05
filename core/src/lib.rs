@@ -496,7 +496,7 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeStart<'local>(
         // 每轮 10ms、最多 300 轮（约 3s）；fd 无效时 `netstack::run` 会立刻返回 Err：这种情况必须判启动失败，
         // 不能靠「超时就先当成功」把控制权交回壳层（否则界面显示已连接、流量无人处理）。
         let mut waited = 0u32;
-        while !netstack::STACK_READY.load(Ordering::Acquire) && waited < 300 {
+        while !netstack::STACK_READY.load(Ordering::Acquire) && waited < 3000 {
             if stack_task.is_finished() {
                 break;
             }
@@ -2223,10 +2223,14 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeValidateScript<'local>
         Ok(value) => value.into(),
         Err(_) => return std::ptr::null_mut(),
     };
-    match crate::script::validate_source(&src) {
-        Ok(()) => std::ptr::null_mut(),
-        Err(message) => env
+    match catch_unwind(AssertUnwindSafe(|| crate::script::validate_source(&src))) {
+        Ok(Ok(())) => std::ptr::null_mut(),
+        Ok(Err(message)) => env
             .new_string(message)
+            .map(|value| value.into_raw())
+            .unwrap_or(std::ptr::null_mut()),
+        Err(_) => env
+            .new_string("脚本校验内部异常")
             .map(|value| value.into_raw())
             .unwrap_or(std::ptr::null_mut()),
     }
@@ -2237,17 +2241,20 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeStackFailed<'local>(
     _env: JNIEnv<'local>,
     _class: JClass<'local>,
 ) -> jboolean {
-    if netstack::STACK_FAILED.load(Ordering::Relaxed)
-        && !ENGINE
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .as_ref()
-            .map_or(true, |e| e.shutdown.load(Ordering::Relaxed))
-    {
-        1
-    } else {
-        0
-    }
+    catch_unwind(AssertUnwindSafe(|| {
+        if netstack::STACK_FAILED.load(Ordering::Relaxed)
+            && !ENGINE
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .as_ref()
+                .map_or(true, |e| e.shutdown.load(Ordering::Relaxed))
+        {
+            1
+        } else {
+            0
+        }
+    }))
+    .unwrap_or(0)
 }
 
 #[no_mangle]
@@ -2255,13 +2262,13 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeVersion<'local>(
     mut env: JNIEnv<'local>,
     _class: JClass<'local>,
 ) -> jstring {
-    to_jstring(&mut env, "1.20.18".into())
+    to_jstring(&mut env, "1.20.19".into())
 }
 
 /// 给发布产物做独立校验用：即使 JNI 入口被裁剪，`llvm-strings` 仍能在
 /// libnanmen_core.so 里读到 `nanmen_core-1.18.2`，不必只信清单文件。
 #[no_mangle]
-pub static NAMU_CORE_VERSION: [u8; 19] = *b"nanmen_core-1.20.18";
+pub static NAMU_CORE_VERSION: [u8; 19] = *b"nanmen_core-1.20.19";
 
 #[cfg(test)]
 mod rule_test_transport_tests {

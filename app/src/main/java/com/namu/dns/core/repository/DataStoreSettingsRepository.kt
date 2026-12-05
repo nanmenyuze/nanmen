@@ -54,17 +54,17 @@ class DataStoreSettingsRepository(private val context: Context) : SettingsReposi
     private val _config = MutableStateFlow(AppConfig())
     override val config: StateFlow<AppConfig> = _config.asStateFlow()
 
-    private var assetStampCache = -1
-    private var defaultRulesMigratedCache = false
-    private var legacyAdsMigratedCache = false
+    @Volatile private var assetStampCache = -1
+    @Volatile private var defaultRulesMigratedCache = false
+    @Volatile private var legacyAdsMigratedCache = false
     private val _activeProfile = MutableStateFlow(ConfigFileStore.DEFAULT_NAME)
     override val activeProfile = _activeProfile.asStateFlow()
     private var activeConfigCache: String
         get() = _activeProfile.value
         set(value) { _activeProfile.value = value }
-    private var privateDnsPendingCache = false
-    private var privateDnsModeCache = "opportunistic"
-    private var privateDnsHostCache = ""
+    @Volatile private var privateDnsPendingCache = false
+    @Volatile private var privateDnsModeCache = "opportunistic"
+    @Volatile private var privateDnsHostCache = ""
 
     init {
         // 只在首次启动读一次磁盘；之后全部走内存 StateFlow + DataStore 异步落盘。
@@ -240,9 +240,11 @@ class DataStoreSettingsRepository(private val context: Context) : SettingsReposi
     override fun privateDnsHost(): String = privateDnsHostCache
 
     override fun setPrivateDnsSnapshot(mode: String, host: String, pending: Boolean) {
-        privateDnsModeCache = mode
-        privateDnsHostCache = host
-        privateDnsPendingCache = pending
+        synchronized(stateLock) {
+            privateDnsModeCache = mode
+            privateDnsHostCache = host
+            privateDnsPendingCache = pending
+        }
         enqueue(startUndispatched = true) {
             dataStore.edit {
                 it[Keys.PRIVATE_DNS_MODE] = mode
@@ -253,7 +255,9 @@ class DataStoreSettingsRepository(private val context: Context) : SettingsReposi
     }
 
     override fun setPrivateDnsPending(pending: Boolean) {
-        privateDnsPendingCache = pending
+        synchronized(stateLock) {
+            privateDnsPendingCache = pending
+        }
         enqueue(startUndispatched = true) {
             dataStore.edit { it[Keys.PRIVATE_DNS_PENDING] = pending }
         }

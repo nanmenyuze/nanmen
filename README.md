@@ -1,6 +1,45 @@
+# 南门 DNS 4.8（内核 1.20.19，versionCode 280）
+
+> **最新版下载**：[APK](https://github.com/nanmenyuze/nanmen/releases/download/v4.8.0/NanmenDNS-4.8.0-official.apk) · [完整源码](https://github.com/nanmenyuze/nanmen/releases/download/v4.8.0/NanmenDNS-4.8.0-source.zip) · [mapping](https://github.com/nanmenyuze/nanmen/releases/download/v4.8.0/NanmenDNS-4.8.0-mapping.zip) · [Release 说明](https://github.com/nanmenyuze/nanmen/releases/tag/v4.8.0)
+> **历史版本**：[4.7.9](https://github.com/nanmenyuze/nanmen/releases/tag/v4.7.9) · [4.7.8](https://github.com/nanmenyuze/nanmen/releases/tag/v4.7.8) · [4.7.7](https://github.com/nanmenyuze/nanmen/releases/tag/v4.7.7) · [全部 Release](https://github.com/nanmenyuze/nanmen/releases)
+>
+> 2026-12-05 4.8 正式版。MITM 脚本/HTTP2 并发与取消、正文组帧、脚本存储、重写端口、Cron 步长、直连补拨，以及用户提供的 4.7.9 全量修复包共 27 项：
+>
+> **MITM 与脚本**
+> ① **脚本超时后属性回读仍继续执行**（`script.rs`）：`$request/$response` 的属性回读纳入同一 deadline；进入回读前已超时直接跳过，回读全部结束才置 finished；超时恢复原始 message 并清 short_circuit/aborted。
+> ② **上传期间源站提前响应会卡到上传结束**（`mitm/mod.rs`、`h2.rs`）：H1 把上游读写半拆开，上传与读响应头 `select!` 并发，提前响应立即中止上传、连接不复用；H2 已缓冲请求体与响应 future 并发，提前响应 abort 上传任务。
+> ③ **`$persistentStore` 落盘失败仍返回成功**（`script.rs`）：写入改为 pid+serial 临时文件、`sync_all` 后 rename；写/删/清返回实际落盘结果，失败回滚内存旧值。
+> ④ **`$httpClient` 回调里再设定时器不执行**（`script.rs`）：删除“先 timers 再 drain_http”的两段式，统一 `drive_events()` 处理微任务、到期 timers 与 HTTP 完成队列，全部分支共享 deadline。
+> ⑤ **纯响应头脚本仍等正文字节**（`mitm/mod.rs`、`h2.rs`）：新增“脚本是否需要正文”预判；只改头的脚本走 header-only/直通，不再为不读正文的脚本缓冲整包。
+> ⑥ **HTTP/1.1 无正文状态组帧不干净**（`http1.rs`）：204/205/304 过滤 Content-Length/Transfer-Encoding/Content-Encoding/Trailer/摘要头；205 显式补 `Content-Length: 0`，204/304 不补。
+> ⑦ **H2 请求体 Mock 后响应脚本仍执行**（`h2.rs`）：`copy_response` 新增 `response_scripts_enabled`，缓冲与流式两条路径一致禁用响应脚本。
+> ⑧ **URL 重写端口与 `:authority` 不一致**（`mitm/mod.rs`、`h1/h2`）：新增 `host_authority()`，默认 443 省略端口；只有 URL 显式写端口才同步 target，H1 Host 与 H2 URI 使用同一结果。
+> ⑨ **Cron `*/2` 被当成 wildcard**（`cron.rs`）：只有整个字段严格 `*` 才是 wildcard；`*/N` 按步长集合。DOM/DOW 保留“都限定时取并集”的语义。
+> ⑩ **脚本下载校验与执行语法不一致**（`script.rs`）：`validate_source` 改为 global script 编译语义，普通 Loon 脚本通过、`export default` 与半截脚本拒绝；改为函数表达式编译，避开 armv7/arm64 `JSValue` 布局差异。
+> ⑪ **DIRECT 单 IP SYN 超时后整条请求失败**（`outbound.rs`）：真实 IP 先拨 2s，失败后在总预算 4s 内按同域名解析其他地址补拨一次；排除失败 IP、不可路由地址与重复项，正常路径仍只拨单 IP。
+> ⑫ **H2 首连失败被同批每条流各拨一次**（`h2.rs`）：`UpstreamHandle` 增加 connecting watch 与 failure 冷却；只有 leader 拨号，同批流共享失败结果 500ms，总预算 10s/等待 11s。
+> ⑬ **H2 正文预读占满改写额度**（`h2.rs`）：预读增加 3s 截止；超时立即释放 rewrite permit，已读前缀按原编码先下发，剩余 RecvStream 继续透传，纯头脚本照常执行。
+> ⑭ **脚本排队过期仍被执行**（`script.rs`）：`ScriptJob` 带绝对 deadline（timeout+250ms），worker 取到过期任务直接回 `queued=true/timed_out=true` 并丢弃，不再占用工作线程。
+> ⑮ **响应头条件不参与脚本预判**（`script.rs`、`loon.rs`）：`matches_before_response_context` 在响应头已知时按实际值求值；JSON 脚本遇 HTML 直接排除，不先缓冲整包正文。
+> ⑯ **H2 上传流 RESET 被当成连接级错误**（`h2.rs`）：上传错误分 Stream/Fatal；CANCEL/NO_ERROR/REFUSED_STREAM 只结束当前流并继续等响应，不淘汰共享连接。
+> ⑰ **热重载替换下来的旧池不回收**（`mitm/pool.rs`）：`MitmPool::retire_all()` 清 H1、drain H2、逐条 `close_if_idle()`；`Drop` 自动退场，空闲立即关、活跃退租后关。
+> ⑱ **脚本日志把“命中”误报成“已执行”**（`script.rs`、`h2.rs`）：新增 entered/executed/body_changed 三相；排队过期不算执行，日志区分命中/进入/执行/正文变化。
+> ⑲ **H2 客户端取消后仍等上游**（`h2.rs`）：P2。等上游响应头、缓冲正文、等 trailers 三个阶段都 `select!` 监听下游 `poll_reset`；取消后立即放弃上传/响应/正文，释放上游流配额与改写内存。
+>
+> **4.7.9 全量修复包（壳层/协议）**
+> ⑳ **H1/H2 请求体读取无上限等待、响应头可夹带冲突组帧**（`mitm/mod.rs`、`http1.rs`）：固定长度/chunked 请求体读取加 15s 超时；响应头校验重复/冲突 Content-Length 与非法 Transfer-Encoding，冲突直接拒绝。
+> ㉑ **规则集缓存写入后模块重建失败不回滚**（`Actions.kt`）：导入/换源先备份 `.txbak`，模块重建失败恢复旧缓存或删除新建文件；`block/deny/reject-*` 统一按拦截动作判断，大小写与订阅写法不再漏判。
+> ㉒ **协议握手可永久挂起、流任务泄漏**（`proto/`）：AnyTLS 心跳改有界通道并把会话读写任务绑到流生命周期；Snell 同样在流 drop 时 abort；SOCKS5/HTTP CONNECT/WebSocket 握手加 10s 超时；VMess 分块计数 checked_add、读关闭 10s 回收；Reality 写路径补 TLS flush/drain 错误；SS 加密失败不再返回空密文；WireGuard 应用侧断开即回收连接。
+> ㉓ **壳层并发状态与主线程 IO**（`AutoConnect.kt`、`UidTablePublisher.kt`、`DataStoreSettingsRepository.kt`、`HitRepository.kt`、`MitmScreen.kt`、`ScanScreen.kt`）：自动连接代次改 AtomicLong/volatile；UID 会话换代加锁；设置缓存 volatile+synchronized；命中开关回写实际生效值；MITM 脚本统计移出主线程；扫码页销毁时移除回调并解绑 CameraX provider。
+> ㉔ **备份/恢复与界面边界条件**（`M7Backup.kt`、`ProfileMigration.kt`、`ConfigDnsScreen.kt`、`RoutingScreen.kt`）：备份 `ruleState` 存在但格式错误时明确失败，不再静默丢规则；配置迁移复用原子写；删除 DNS 行前检查索引；路由页重写/脚本计数改用本地 MITM 内容，跳过大写域名按忽略大小写判断。
+> ㉕ **诊断与命中日期边界**（`Diagnostics.kt`、`hits.rs`）：native 库不可用时不再调用 JNI；格式化固定 Locale.US；`mktime` 置 `tm_isdst=-1`，夏令时地区日界线不再偏移。
+> ㉖ **Loon 条件嵌套可无限递归**（`loon.rs`）：条件解析深度上限 64，超深表达式按不支持处理，避免栈溢出。
+> ㉗ **H2 协议层上传错误被吞**（`proto/h2.rs`）：上传任务返回错误时先向上传播，不再继续等响应导致连接挂住。
+> 构建验证：Rust 651、MITM 120、Android 439 全过；内核 1.20.19，JNI 36 符号 × 2 ABI；lintVitalRelease/assembleRelease/M0 通过。
+
 # 南门 DNS 4.7.9（内核 1.20.18，versionCode 279）
 
-> **最新版下载**：[APK](https://github.com/nanmenyuze/nanmen/releases/download/v4.7.9/NanmenDNS-4.7.9-official.apk) · [完整源码](https://github.com/nanmenyuze/nanmen/releases/download/v4.7.9/NanmenDNS-4.7.9-source.zip) · [mapping](https://github.com/nanmenyuze/nanmen/releases/download/v4.7.9/NanmenDNS-4.7.9-mapping.zip) · [Release 说明](https://github.com/nanmenyuze/nanmen/releases/tag/v4.7.9)
+> **4.7.9 下载**：[APK](https://github.com/nanmenyuze/nanmen/releases/download/v4.7.9/NanmenDNS-4.7.9-official.apk) · [完整源码](https://github.com/nanmenyuze/nanmen/releases/download/v4.7.9/NanmenDNS-4.7.9-source.zip) · [mapping](https://github.com/nanmenyuze/nanmen/releases/download/v4.7.9/NanmenDNS-4.7.9-mapping.zip) · [Release 说明](https://github.com/nanmenyuze/nanmen/releases/tag/v4.7.9)
 > **历史版本**：[4.7.8](https://github.com/nanmenyuze/nanmen/releases/tag/v4.7.8) · [4.7.7](https://github.com/nanmenyuze/nanmen/releases/tag/v4.7.7) · [4.7.6](https://github.com/nanmenyuze/nanmen/releases/tag/v4.7.6) · [全部 Release](https://github.com/nanmenyuze/nanmen/releases)
 >
 > 2026-12-05 4.7.9 正式版。模块更新原子性、自动组 UDP 复试、订阅并发、Clash UUID、规则缓存、SOCKS5 UDP 共 10 项：

@@ -31,20 +31,24 @@ pub async fn wrap(mut stream: BoxStream, path: &str, host: &str) -> io::Result<B
     let mut resp = Vec::new();
     let mut buf = [0u8; 1024];
     let mut scan_from = 0usize;
-    let end = loop {
-        let n = stream.read(&mut buf).await?;
+    let end = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            let n = stream.read(&mut buf).await?;
         if n == 0 {
             return Err(io_err("WebSocket 握手被关闭"));
         }
         resp.extend_from_slice(&buf[..n]);
         if let Some(pos) = resp[scan_from..].windows(4).position(|w| w == b"\r\n\r\n") {
-            break scan_from + pos + 4;
+            break Ok(scan_from + pos + 4);
         }
         scan_from = resp.len().saturating_sub(3);
-        if resp.len() > 8192 {
-            return Err(io_err("WebSocket 响应过长"));
+            if resp.len() > 8192 {
+                return Err(io_err("WebSocket 响应过长"));
+            }
         }
-    };
+    })
+    .await
+    .map_err(|_| io_err("WebSocket 握手超时"))??;
     let head = String::from_utf8_lossy(&resp[..end]);
     let status_ok = head.starts_with("HTTP/1.1 101") || head.starts_with("HTTP/1.0 101");
     if !status_ok {

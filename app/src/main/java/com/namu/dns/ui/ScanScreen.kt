@@ -102,8 +102,11 @@ fun ScanScreen(onDone: () -> Unit) {
         if (manual) analysis?.clearAnalyzer()
     }
 
+    var disposed by remember { mutableStateOf(false) }
     DisposableEffect(Unit) {
         onDispose {
+            disposed = true
+            mainHandler.removeCallbacksAndMessages(null)
             analysis?.clearAnalyzer()
             scanner?.close()
             cameraProvider?.unbindAll()
@@ -145,6 +148,10 @@ fun ScanScreen(onDone: () -> Unit) {
                     future.addListener({
                         runCatching {
                             val provider = future.get()
+                            if (disposed) {
+                                provider.unbindAll()
+                                return@runCatching
+                            }
                             cameraProvider = provider
                             val preview = Preview.Builder().build().also {
                                 it.setSurfaceProvider(previewView.surfaceProvider)

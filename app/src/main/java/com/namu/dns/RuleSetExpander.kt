@@ -419,10 +419,7 @@ internal object RuleContentGuard {
         return octets.all { it.toInt() in 0..255 } && prefix in 0..32
     }
 
-    private fun validPort(value: String): Boolean = value.split(',', '-', '/')
-        .map { it.trim() }
-        .filter { it.isNotEmpty() }
-        .let { parts -> parts.isNotEmpty() && parts.all { p -> p.toIntOrNull()?.let { it in 0..65535 } == true } }
+    private fun validPort(value: String): Boolean = RuleLineParser.validPortExpression(value)
 
     /** 返回可识别规则条数；0 表示不是可用规则集（错误页/坏 JSON/未知格式）。 */
     fun count(text: String, kind: String = "RULE-SET"): Int {

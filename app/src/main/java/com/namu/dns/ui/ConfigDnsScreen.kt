@@ -480,7 +480,7 @@ private fun EditableDnsRow(title: String, subtitle: String? = null, onEdit: () -
     RowDivider()
 }
 
-private fun <T> List<T>.without(index: Int): List<T> = toMutableList().apply { removeAt(index) }
+private fun <T> List<T>.without(index: Int): List<T> = if (index !in indices) this else toMutableList().apply { removeAt(index) }
 private fun <T> List<T>.replacing(index: Int, value: T): List<T> = toMutableList().apply {
     if (index == size) add(value) else set(index, value)
 }

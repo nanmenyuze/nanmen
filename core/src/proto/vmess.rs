@@ -16,6 +16,7 @@ use md5::{Digest, Md5};
 use rand::RngCore;
 use sha2::Sha256;
 use std::io;
+use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
 
 const CMD_TCP: u8 = 0x01;
@@ -321,7 +322,10 @@ impl BodyCipher {
 
     fn seal_chunk(&mut self, plain: &[u8]) -> io::Result<Vec<u8>> {
         let nonce = chunk_nonce(&self.iv, self.count);
-        self.count = self.count.wrapping_add(1);
+        self.count = self
+            .count
+            .checked_add(1)
+            .ok_or_else(|| io_err("VMess 单连接分块计数已达上限"))?;
         let cipher = self.aead.seal(&nonce, plain)?;
         let mut wire = Vec::with_capacity(2 + cipher.len());
         let len = (cipher.len() as u16) ^ self.mask.next_u16();
@@ -332,7 +336,10 @@ impl BodyCipher {
 
     fn open_chunk(&mut self, _wire_len: u16, cipher: &[u8]) -> io::Result<Vec<u8>> {
         let nonce = chunk_nonce(&self.iv, self.count);
-        self.count = self.count.wrapping_add(1);
+        self.count = self
+            .count
+            .checked_add(1)
+            .ok_or_else(|| io_err("VMess 单连接分块计数已达上限"))?;
         self.aead.open(&nonce, cipher)
     }
 
@@ -592,7 +599,11 @@ pub async fn connect(node: &Node, target: Target) -> io::Result<BoxStream> {
             }
             r = &mut write_loop => {
                 if let Err(e) = r { logging::warn("vmess", format!("{} 写失败 {}", label, e)); }
-                if let Err(e) = read_loop.await { logging::warn("vmess", format!("{} 读失败 {}", label, e)); }
+                match tokio::time::timeout(Duration::from_secs(10), read_loop).await {
+                    Ok(Err(e)) => logging::warn("vmess", format!("{} 读失败 {}", label, e)),
+                    Err(_) => logging::warn("vmess", format!("{} 读关闭超时，回收会话", label)),
+                    Ok(Ok(())) => {}
+                }
             }
         }
     });

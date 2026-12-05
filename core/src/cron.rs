@@ -308,7 +308,9 @@ pub struct CronSpec {
 
 fn parse_field(raw: &str, min: u32, max: u32, wildcard: bool) -> Option<(Vec<u32>, bool)> {
     let mut out = Vec::new();
-    let mut any_wildcard = wildcard;
+    // 只有整个字段就是 `*` 才算「未限定」；`*/2` 是步长集合，不能当通配，
+    // 否则 DOM/DOW 组合会退化成每天触发。
+    let any_wildcard = wildcard && raw.trim() == "*";
     for part in raw.split(',') {
         let part = part.trim();
         if part.is_empty() {
@@ -325,7 +327,6 @@ fn parse_field(raw: &str, min: u32, max: u32, wildcard: bool) -> Option<(Vec<u32
             None => (part, 1),
         };
         let (start, end) = if range == "*" {
-            any_wildcard = true;
             (min, max)
         } else if let Some((a, b)) = range.split_once('-') {
             (a.parse().ok()?, b.parse().ok()?)
@@ -524,5 +525,28 @@ mod tests {
         assert_eq!(spec.next_after(due - 60), Some(due));
         // 到期后再算下一次必须跨到 2032，而不是因为一年内无解就丢掉闰日任务。
         assert_eq!(spec.next_after(due), Some(local_epoch(2032, 2, 29, 0, 0)));
+    }
+
+    #[test]
+    fn day_of_month_step_is_not_treated_as_wildcard() {
+        let spec = CronSpec::parse("0 9 */2 * *").unwrap();
+        assert!(spec.matches_local(local_epoch(2026, 12, 1, 9, 0)));
+        assert!(!spec.matches_local(local_epoch(2026, 12, 2, 9, 0)));
+        assert!(spec.matches_local(local_epoch(2026, 12, 3, 9, 0)));
+        assert_eq!(
+            spec.next_after(local_epoch(2026, 12, 2, 9, 0)),
+            Some(local_epoch(2026, 12, 3, 9, 0))
+        );
+    }
+
+    #[test]
+    fn dom_and_dow_both_restricted_use_union() {
+        // Vixie cron：DOM/DOW 都限定时取并集；2026-12-01 是周二。
+        let spec = CronSpec::parse("0 9 1 * 1").unwrap();
+        assert!(spec.matches_local(local_epoch(2026, 12, 1, 9, 0)));
+        // 12-07 是周一，但日期不是 1 号。
+        assert!(spec.matches_local(local_epoch(2026, 12, 7, 9, 0)));
+        // 12-08 周二且不是 1 号。
+        assert!(!spec.matches_local(local_epoch(2026, 12, 8, 9, 0)));
     }
 }

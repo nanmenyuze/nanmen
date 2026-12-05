@@ -191,13 +191,14 @@ fun RoutingScreen(
                 onClick = { showFinal = true },
             )
         }
+        val localMitm = global.localMitm
         SectionHeader("重写与脚本")
         GroupCard {
             SettingsRow("Hosts", value = "${cfg.mitm.hostMappings.size}", chevron = true, onClick = { onOpenSection(ConfigSection.Hosts, activeName) })
-            SettingsRow("URL 重写", value = "${cfg.mitm.urlRewrites.size}", chevron = true, onClick = { onOpenSection(ConfigSection.UrlRewrite, activeName) })
-            SettingsRow("头部重写", value = "${cfg.mitm.headerRewrites.size}", chevron = true, onClick = { onOpenSection(ConfigSection.HeaderRewrite, activeName) })
-            SettingsRow("正文重写", value = "${cfg.mitm.bodyRewrites.size}", chevron = true, onClick = { onOpenSection(ConfigSection.BodyRewrite, activeName) })
-            SettingsRow("脚本", value = "${cfg.mitm.scripts.size}", chevron = true, showDivider = false, onClick = { onOpenSection(ConfigSection.Scripts, activeName) })
+            SettingsRow("URL 重写", value = "${localMitm.urlRewrites.size}", chevron = true, onClick = { onOpenSection(ConfigSection.UrlRewrite, activeName) })
+            SettingsRow("头部重写", value = "${localMitm.headerRewrites.size}", chevron = true, onClick = { onOpenSection(ConfigSection.HeaderRewrite, activeName) })
+            SettingsRow("正文重写", value = "${localMitm.bodyRewrites.size}", chevron = true, onClick = { onOpenSection(ConfigSection.BodyRewrite, activeName) })
+            SettingsRow("脚本", value = "${localMitm.scripts.size}", chevron = true, showDivider = false, onClick = { onOpenSection(ConfigSection.Scripts, activeName) })
         }
         SectionHeader("配置管理")
         GroupCard {

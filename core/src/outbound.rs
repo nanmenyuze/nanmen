@@ -376,10 +376,73 @@ async fn direct(target: &Target, dns: Option<&Arc<DnsEngine>>) -> io::Result<Box
             connect_any_with_pref(&addrs, prefer).await?
         }
     } else {
-        // 已有真实 IP 就直接连该地址，不再重复解析（避免连到 CDN 的另一个节点）
-        connect_any(&[SocketAddr::new(target.ip, target.port)]).await?
+        // 已有真实 IP 时优先只拨这一个地址，避免 CDN 节点漂移。但移动网络
+        // 对单个边缘 IP 的 SYN 丢包很常见（诊断里多次 2s 超时），失败后
+        // 允许在同域名的其他解析结果里补拨一次；正常路径仍保持单 IP。
+        let first = SocketAddr::new(target.ip, target.port);
+        let started = std::time::Instant::now();
+        match connect_one(first).await {
+            Ok(sock) => sock,
+            Err(first_err) => {
+                let (Some(domain), Some(d)) = (target.domain.as_deref(), dns) else {
+                    return Err(first_err);
+                };
+                let remaining = DIAL_TOTAL_BUDGET.saturating_sub(started.elapsed());
+                if remaining.is_zero() {
+                    return Err(first_err);
+                }
+                let resolved = tokio::time::timeout(
+                    remaining,
+                    d.resolve_real_for_dial(domain, target.port),
+                )
+                .await
+                .ok()
+                .flatten()
+                .map(|(addrs, _)| addrs)
+                .unwrap_or_default();
+                let candidates = fallback_candidates(&resolved, first.ip());
+                if candidates.is_empty() {
+                    return Err(first_err);
+                }
+                let remaining = DIAL_TOTAL_BUDGET.saturating_sub(started.elapsed());
+                if remaining.is_zero() {
+                    return Err(first_err);
+                }
+                match tokio::time::timeout(
+                    remaining,
+                    connect_any_with_pref(&candidates, d.prefer_ipv6()),
+                )
+                .await
+                {
+                    Ok(Ok(sock)) => {
+                        logging::info(
+                            "outbound",
+                            format!(
+                                "直连 {} 首地址 {} 失败（{}），同域名备用地址补拨成功",
+                                domain, first, first_err
+                            ),
+                        );
+                        sock
+                    }
+                    Ok(Err(e)) => return Err(e),
+                    Err(_) => return Err(first_err),
+                }
+            }
+        }
     };
     Ok(Box::new(MeteredStream::new(sock)))
+}
+
+/// 同域名补拨候选：排除刚失败的 IP、不可路由地址和重复项。
+fn fallback_candidates(addrs: &[SocketAddr], failed: IpAddr) -> Vec<SocketAddr> {
+    let mut out = Vec::new();
+    for addr in addrs {
+        if addr.ip() == failed || is_unroutable(addr.ip()) || out.contains(addr) {
+            continue;
+        }
+        out.push(*addr);
+    }
+    out
 }
 
 pub async fn tcp_connect(host: &str, port: u16) -> io::Result<BoxStream> {
@@ -1832,5 +1895,18 @@ mod tests {
         // 只有一族时退化为原序。
         let got = order_candidates(&[v4a, v4b], false);
         assert_eq!(got, vec![v4a, v4b]);
+    }
+
+    #[test]
+    fn fallback_candidates_skip_failed_and_unroutable() {
+        let failed: IpAddr = "221.231.92.65".parse().unwrap();
+        let good: SocketAddr = "221.231.92.66:443".parse().unwrap();
+        let addrs = vec![
+            SocketAddr::new(failed, 443),
+            good,
+            "0.0.0.1:443".parse().unwrap(),
+            good,
+        ];
+        assert_eq!(fallback_candidates(&addrs, failed), vec![good]);
     }
 }

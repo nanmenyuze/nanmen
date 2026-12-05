@@ -118,7 +118,7 @@ fn padding_md5() -> String {
 async fn reader_loop(
     mut tls: TlsRead,
     mut app: AppWrite,
-    heart: tokio::sync::mpsc::UnboundedSender<u32>,
+    heart: tokio::sync::mpsc::Sender<u32>,
 ) -> io::Result<()> {
     loop {
         let (command, stream_id, data) = read_frame(&mut tls).await?;
@@ -142,7 +142,7 @@ async fn reader_loop(
             }
             CMD_HEART_REQUEST => {
                 // 协议要求收到 HeartRequest 必须回 HeartResponse，否则服务端会断会话。
-                let _ = heart.send(stream_id);
+                let _ = heart.try_send(stream_id);
             }
             CMD_SYNACK if stream_id == 1 && !data.is_empty() => {
                 crate::logging::warn(
@@ -162,7 +162,7 @@ async fn reader_loop(
 async fn writer_loop(
     mut tls: TlsWrite,
     mut app: AppRead,
-    mut heart: tokio::sync::mpsc::UnboundedReceiver<u32>,
+    mut heart: tokio::sync::mpsc::Receiver<u32>,
 ) -> io::Result<()> {
     let mut buf = vec![0u8; 64 * 1024];
     loop {
@@ -226,13 +226,13 @@ pub async fn connect(node: &Node, target: Target) -> io::Result<BoxStream> {
     let (app, worker) = duplex(64 * 1024);
     let (app_read, app_write) = tokio::io::split(worker);
     let (tls_read, tls_write) = tokio::io::split(tls);
-    let (heart_tx, heart_rx) = tokio::sync::mpsc::unbounded_channel();
-    tokio::spawn(async move {
+    let (heart_tx, heart_rx) = tokio::sync::mpsc::channel(64);
+    let reader_task = tokio::spawn(async move {
         if let Err(e) = reader_loop(tls_read, app_write, heart_tx).await {
             crate::logging::warn("anytls", format!("会话读循环结束: {}", e));
         }
     });
-    tokio::spawn(async move {
+    let writer_task = tokio::spawn(async move {
         if let Err(e) = writer_loop(tls_write, app_read, heart_rx).await {
             crate::logging::warn("anytls", format!("会话写循环结束: {}", e));
         }
@@ -241,7 +241,52 @@ pub async fn connect(node: &Node, target: Target) -> io::Result<BoxStream> {
         "anytls",
         format!("TCP 出站已建立: {}:{}", node.server, node.port),
     );
-    Ok(Box::new(app))
+    struct AnyTlsStream {
+        inner: tokio::io::DuplexStream,
+        reader: tokio::task::JoinHandle<()>,
+        writer: tokio::task::JoinHandle<()>,
+    }
+    impl Drop for AnyTlsStream {
+        fn drop(&mut self) {
+            self.reader.abort();
+            self.writer.abort();
+        }
+    }
+    impl AsyncRead for AnyTlsStream {
+        fn poll_read(
+            self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<io::Result<()>> {
+            std::pin::Pin::new(&mut self.get_mut().inner).poll_read(cx, buf)
+        }
+    }
+    impl AsyncWrite for AnyTlsStream {
+        fn poll_write(
+            self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> std::task::Poll<io::Result<usize>> {
+            std::pin::Pin::new(&mut self.get_mut().inner).poll_write(cx, buf)
+        }
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<io::Result<()>> {
+            std::pin::Pin::new(&mut self.get_mut().inner).poll_flush(cx)
+        }
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<io::Result<()>> {
+            std::pin::Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
+        }
+    }
+    Ok(Box::new(AnyTlsStream {
+        inner: app,
+        reader: reader_task,
+        writer: writer_task,
+    }))
 }
 
 #[cfg(test)]

@@ -2468,15 +2468,19 @@ object Actions {
                     // 提交失败/被更新的模块状态取代时，结果里还带着本次下载的新
                     // ETag/lastModified。若同批其他模块成功，合并会把这份新校验字段
                     // 写回；下次 304 就会用旧正文冒充新版本。恢复当前旧值或移除。
-                    val current = currentModules.firstOrNull { it.id == id }
-                    if (current != null) {
-                        results[id] = current.copy(
-                            lastAttemptAt = System.currentTimeMillis(),
-                            error = if (id in failedCommit) "模块提交失败" else "同步已被更新的模块状态取代",
-                            stale = true,
-                        )
-                    } else {
+                    if (id in abortedCommit) {
                         results.remove(id)
+                    } else {
+                        val current = currentModules.firstOrNull { it.id == id }
+                        if (current != null) {
+                            results[id] = current.copy(
+                                lastAttemptAt = System.currentTimeMillis(),
+                                error = "模块提交失败",
+                                stale = true,
+                            )
+                        } else {
+                            results.remove(id)
+                        }
                     }
                     updated = (updated - 1).coerceAtLeast(0)
                 }
@@ -2979,13 +2983,13 @@ object Actions {
             }
         }
         val file = ConfigStore.globalRuleSetFile(App.context, target)
+        val hadPrev = file.exists()
+        val prevBackup = if (hadPrev) java.io.File(file.parentFile, "${file.name}.txbak").also { b ->
+            runCatching { file.copyTo(b, overwrite = true) }
+        } else null
         ConfigStore.writeAtomicPublic(file, text)
         check(file.readText() == text) { "规则缓存写入失败" }
-        // 4.0.7：拦截动作是一整个家族（block/reject/reject-*/deny，且可能大写）。
-        // 只认小写 "block" 会把订阅里的 REJECT 规则集误判成分流源，生成引用行、
-        // 不进 ads_files，DNS 拦截静默失效。
-        val a = action.trim().lowercase()
-        val routing = !(a == "block" || a == "deny" || a.startsWith("reject"))
+        val routing = !isBlockAction(action)
         withContext(Dispatchers.Main) {
             // 3.8.9：一个 URL 只保留一条源（id 是 URL 哈希，同 URL 异策略复用并切换 routingOnly）。
             val rulesBefore = GlobalRuleStore.state
@@ -3011,8 +3015,17 @@ object Actions {
                 cfg.copy(rules = RuleSetImport.syncReference(cfg.rules, kind, target, action, routing))
             }
             if (!rebuildModulesOrRestore(rulesBefore, cfgBefore, "模块规则写入失败，本次规则集导入未生效")) {
+                withContext(Dispatchers.IO) {
+                    if (prevBackup != null && prevBackup.exists()) {
+                        runCatching { prevBackup.copyTo(file, overwrite = true) }
+                    } else if (!hadPrev) {
+                        runCatching { file.delete() }
+                    }
+                    runCatching { prevBackup?.delete() }
+                }
                 throw IllegalStateException("模块规则写入失败，本次规则集导入未生效")
             }
+            withContext(Dispatchers.IO) { runCatching { prevBackup?.delete() } }
             if (runtime.current().connected) ApplyCoordinator.requestApply(App.context, "规则集导入")
         }
         text.lines().size
@@ -3025,6 +3038,11 @@ object Actions {
      * 失败时原样保留上一版。旧实现在下载前就把引用改到新 URL，新地址超时/404
      * 时旧源还在列表里但引用已指向没有缓存的新地址，下次重载这条分流规则直接失效。
      */
+    private fun isBlockAction(action: String): Boolean {
+        val a = action.trim().lowercase()
+        return a == "block" || a == "deny" || a.startsWith("reject")
+    }
+
     suspend fun replaceRuleSetUrl(id: String, newUrl: String): Int = withContext(Dispatchers.IO) {
         val old = GlobalRuleStore.state.ruleSets.firstOrNull { it.id == id }
             ?: throw RuntimeException("规则集不存在")
@@ -3046,16 +3064,20 @@ object Actions {
         val guardKind = if (detectRuleSourceFormat(text, old.format) == "domain") "DOMAIN-SET" else "RULE-SET"
         check(RuleContentGuard.count(text, guardKind) > 0) { "规则集解析不出任何规则（可能是错误页或不受支持的格式）" }
         // 换到 DNS 过滤源时同样要求有可用域名规则，否则原源退出生效列表、广告重新放行。
-        val willBeDns = if (ref != null) ref.action == "block" else !old.routingOnly
+        val willBeDns = if (ref != null) isBlockAction(ref.action) else !old.routingOnly
         if (willBeDns) {
             check(countDnsUsable(text) > 0) {
                 "新来源只含 IP-CIDR/GEOIP/端口等分流规则，DNS 拦截层用不了；换源已取消，原来源保持不变"
             }
         }
         val file = ConfigStore.globalRuleSetFile(App.context, target)
+        val hadPrev = file.exists()
+        val prevBackup = if (hadPrev) java.io.File(file.parentFile, "${file.name}.txbak").also { b ->
+            runCatching { file.copyTo(b, overwrite = true) }
+        } else null
         ConfigStore.writeAtomicPublic(file, text)
         check(file.readText() == text) { "规则缓存写入失败" }
-        val routing = if (ref != null) ref.action != "block" else old.routingOnly
+        val routing = if (ref != null) !isBlockAction(ref.action) else old.routingOnly
         // 新地址若已存在另一条源，换源后要合并掉重复项，引用统一迁到稳定 ID。
         val duplicate = GlobalRuleStore.state.ruleSets.firstOrNull { it.id != old.id && it.url == target }
         withContext(Dispatchers.Main) {
@@ -3095,8 +3117,17 @@ object Actions {
                 )
             }
             if (!rebuildModulesOrRestore(rulesBefore, cfgBefore, "模块规则写入失败，本次换源未生效")) {
+                withContext(Dispatchers.IO) {
+                    if (prevBackup != null && prevBackup.exists()) {
+                        runCatching { prevBackup.copyTo(file, overwrite = true) }
+                    } else if (!hadPrev) {
+                        runCatching { file.delete() }
+                    }
+                    runCatching { prevBackup?.delete() }
+                }
                 throw IllegalStateException("模块规则写入失败，本次换源未生效")
             }
+            withContext(Dispatchers.IO) { runCatching { prevBackup?.delete() } }
             // 所有配置方案一起迁移：只改当前方案会让切回旧方案时引用悬空。
             rewireAllConfigReferences(oldValues, stableId)
             if (runtime.current().connected) ApplyCoordinator.requestApply(App.context, "规则集换源")

@@ -206,9 +206,11 @@ object M7Backup {
                 List(arr.length()) { i -> arr.optJSONObject(i)?.let { ModuleSource.fromJson(it) } }
                     .filterNotNull()
             } ?: cfg.moduleSources,
-            ruleState = root.optJSONObject("ruleState")?.let {
-                runCatching { GlobalRuleStore.State.fromJson(it) }.getOrNull()
-            },
+            ruleState = if (root.has("ruleState") && !root.isNull("ruleState")) {
+                val rsObj = root.optJSONObject("ruleState")
+                    ?: throw IllegalArgumentException("备份中的 ruleState 格式无效")
+                GlobalRuleStore.State.fromJson(rsObj)
+            } else null,
             presets = presetsArr?.let { arr ->
                 List(arr.length()) { i -> arr.optJSONObject(i)?.let { PresetStore.Preset.fromJson(it) } }
                     .filterNotNull()

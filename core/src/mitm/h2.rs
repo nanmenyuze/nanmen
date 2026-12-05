@@ -22,6 +22,11 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_rustls::server::TlsStream;
 
 const H2_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// 同批建连失败结果共享窗口：避免首页并发请求逐个重拨同一坏地址。
+const H2_CONNECT_FAILURE_COOLDOWN: Duration = Duration::from_millis(500);
+/// 响应正文预读截止时间：源站发一半停住时不能无限占着改写额度和内核缓冲。
+/// 超时后按原编码转发已读前缀 + 剩余流，并立刻释放额度。
+const H2_BODY_PREREAD_TIMEOUT: Duration = Duration::from_secs(3);
 /// 请求正文预读窗口：双向流客户端发一段就等回包，不能等正文收齐。
 const H2_REQUEST_PREVIEW_WAIT: Duration = Duration::from_millis(250);
 /// 给已在收尾的改写流一个短暂释放缓冲的机会，超时后继续透传。
@@ -238,10 +243,20 @@ struct UpstreamSlot {
     entry: Option<(Arc<super::pool::H2Entry>, u64)>,
     generation: u64,
     key: Option<String>,
+    /// 同一 key 的建连单飞：后来流共享同一个 watch 结果，不再各自拿锁重拨。
+    connecting: Option<tokio::sync::watch::Receiver<Option<Arc<ConnectOutcome>>>>,
+    /// 短期失败缓存：同批请求在冷却期内直接拿到同一个失败，不再逐个重拨。
+    failure: Option<(std::time::Instant, String)>,
+}
+
+#[derive(Clone)]
+struct ConnectOutcome {
+    entry: Result<Arc<super::pool::H2Entry>, String>,
+    generation: u64,
 }
 
 /// 每条下游 h2 连接共享的上游连接槽：首个非拒绝流惰性建连，
-/// 失败重试一次；连接断开时仅清掉同代连接，避免误伤其他流新建的连接。
+/// 同批流共享一次建连结果（含短期失败），等待有总时限。
 struct UpstreamHandle {
     slot: tokio::sync::Mutex<UpstreamSlot>,
     target: Target,
@@ -259,6 +274,8 @@ impl UpstreamHandle {
                 entry: None,
                 generation: 0,
                 key: None,
+                connecting: None,
+                failure: None,
             }),
             target,
             route,
@@ -272,7 +289,6 @@ impl UpstreamHandle {
         state: &Arc<MitmState>,
         conn_id: u64,
     ) -> Result<(super::pool::H2Lease, u64), String> {
-        let mut slot = self.slot.lock().await;
         let route = ctx.mitm_route_snapshot(&self.route);
         let key = super::pool::h2_key(
             host,
@@ -281,65 +297,171 @@ impl UpstreamHandle {
             state.engine.upstream_insecure,
             route.generation,
         );
-        if slot.key.as_deref() != Some(key.as_str()) {
-            // 已持有租约的流继续完成。新流从当前出口重新取连接。
-            slot.entry = None;
-            slot.key = Some(key.clone());
+        enum Step {
+            Leader(tokio::sync::watch::Sender<Option<Arc<ConnectOutcome>>>),
+            Wait(tokio::sync::watch::Receiver<Option<Arc<ConnectOutcome>>>),
         }
-        if let Some((entry, generation)) = slot.entry.as_ref() {
-            if let Some(lease) = entry.reserve() {
-                ctx.stats
-                    .mitm_pool_h2_local_hit
-                    .fetch_add(1, Ordering::Relaxed);
-                return Ok((lease, *generation));
-            }
-            // 当前连接流配额已满：池化模式允许再建一条，旧连接继续服务已有流。
-            if !state.pool.enabled() {
-                // 非池化保持既有行为：由 h2 客户端内部排队/报错，不主动拆连接。
-                if let Some(lease) = entry.reserve_unbounded() {
-                    ctx.stats
-                        .mitm_pool_h2_local_hit
-                        .fetch_add(1, Ordering::Relaxed);
-                    return Ok((lease, *generation));
+        loop {
+            let step = {
+                let mut slot = self.slot.lock().await;
+                if slot.key.as_deref() != Some(key.as_str()) {
+                    // 已持有租约的流继续完成。新流从当前出口重新取连接。
+                    slot.entry = None;
+                    slot.key = Some(key.clone());
+                    slot.connecting = None;
+                    slot.failure = None;
+                }
+                if let Some((entry, generation)) = slot.entry.as_ref() {
+                    if let Some(lease) = entry.reserve() {
+                        ctx.stats
+                            .mitm_pool_h2_local_hit
+                            .fetch_add(1, Ordering::Relaxed);
+                        return Ok((lease, *generation));
+                    }
+                    // 当前连接流配额已满：池化模式允许再建一条，旧连接继续服务已有流。
+                    if !state.pool.enabled() {
+                        // 非池化保持既有行为：由 h2 客户端内部排队/报错，不主动拆连接。
+                        if let Some(lease) = entry.reserve_unbounded() {
+                            ctx.stats
+                                .mitm_pool_h2_local_hit
+                                .fetch_add(1, Ordering::Relaxed);
+                            return Ok((lease, *generation));
+                        }
+                    }
+                }
+                if let Some((at, message)) = slot.failure.as_ref() {
+                    if at.elapsed() < H2_CONNECT_FAILURE_COOLDOWN {
+                        return Err(message.clone());
+                    }
+                    slot.failure = None;
+                }
+                if state.pool.enabled() {
+                    if let Some(lease) = state.pool.take_h2(&key) {
+                        let generation = slot.generation.wrapping_add(1);
+                        slot.generation = generation;
+                        slot.entry = Some((lease.entry.clone(), generation));
+                        return Ok((lease, generation));
+                    }
+                }
+                if let Some(rx) = slot.connecting.as_ref() {
+                    Step::Wait(rx.clone())
+                } else {
+                    let (tx, rx) = tokio::sync::watch::channel::<Option<Arc<ConnectOutcome>>>(None);
+                    slot.connecting = Some(rx);
+                    Step::Leader(tx)
+                }
+            };
+            match step {
+                Step::Wait(mut rx) => {
+                    // 总时限必须盖住 leader 的两次拨号 + TLS + 150ms 退避；
+                    // 超时后不再无限等一个可能已经卡死的建连结果。
+                    let wait = H2_CONNECT_TIMEOUT + Duration::from_secs(1);
+                    if tokio::time::timeout(wait, rx.changed()).await.is_err() {
+                        return Err("h2 等待同批建连结果超时".into());
+                    }
+                    let outcome = rx.borrow().clone();
+                    let Some(outcome) = outcome else {
+                        continue;
+                    };
+                    match &outcome.entry {
+                        Ok(entry) => {
+                            // 同批请求共享这次建连结果；新连接初始配额按 1 保守入池，
+                            // 等 SETTINGS 写回前允许并发流排队，不因配额占位再拨一条。
+                            if let Some(lease) = entry
+                                .reserve()
+                                .or_else(|| entry.reserve_unbounded())
+                            {
+                                ctx.stats
+                                    .mitm_pool_h2_local_hit
+                                    .fetch_add(1, Ordering::Relaxed);
+                                return Ok((lease, outcome.generation));
+                            }
+                            return Err("h2 新连接无可用流配额".into());
+                        }
+                        Err(message) => return Err(message.clone()),
+                    }
+                }
+                Step::Leader(tx) => {
+                    return self
+                        .connect_leader(host, ctx, state, conn_id, key, route, tx)
+                        .await;
                 }
             }
         }
-        if state.pool.enabled() {
-            if let Some(lease) = state.pool.take_h2(&key) {
-                let generation = slot.generation.wrapping_add(1);
-                slot.generation = generation;
-                slot.entry = Some((lease.entry.clone(), generation));
-                return Ok((lease, generation));
-            }
-        }
+    }
+
+    async fn connect_leader(
+        &self,
+        host: &str,
+        ctx: &Arc<Ctx>,
+        state: &Arc<MitmState>,
+        conn_id: u64,
+        key: String,
+        route: crate::netstack::MitmRouteSnapshot,
+        tx: tokio::sync::watch::Sender<Option<Arc<ConnectOutcome>>>,
+    ) -> Result<(super::pool::H2Lease, u64), String> {
+        let started = std::time::Instant::now();
         let mut last_error = String::new();
+        let mut success: Option<Arc<super::pool::H2Entry>> = None;
         for attempt in 0..2 {
+            let remaining = H2_CONNECT_TIMEOUT.saturating_sub(started.elapsed());
+            if remaining.is_zero() {
+                last_error = "连接总时限已到".to_string();
+                break;
+            }
             let result = tokio::time::timeout(
-                H2_CONNECT_TIMEOUT,
+                remaining,
                 connect_upstream(host, &self.target, ctx, &route, state, conn_id),
             )
             .await;
             match result {
                 Ok(Ok(entry)) => {
-                    slot.generation = slot.generation.wrapping_add(1);
-                    let generation = slot.generation;
-                    let lease = entry
-                        .reserve()
-                        .ok_or_else(|| "h2 新连接无可用流配额".to_string())?;
-                    if state.pool.enabled() {
-                        state.pool.offer_h2(key.clone(), entry.clone());
-                    }
-                    slot.entry = Some((entry, generation));
-                    return Ok((lease, generation));
+                    success = Some(entry);
+                    break;
                 }
                 Ok(Err(e)) => last_error = e.to_string(),
                 Err(_) => last_error = "连接超时".to_string(),
             }
             if attempt == 0 {
-                tokio::time::sleep(Duration::from_millis(150)).await;
+                let remaining = H2_CONNECT_TIMEOUT.saturating_sub(started.elapsed());
+                if remaining > Duration::from_millis(150) {
+                    tokio::time::sleep(Duration::from_millis(150)).await;
+                }
             }
         }
-        Err(format!("h2 上游连接失败（已重试 1 次）: {}", last_error))
+        let Some(entry) = success else {
+            let message = format!("h2 上游连接失败（已重试 1 次）: {}", last_error);
+            {
+                let mut slot = self.slot.lock().await;
+                slot.connecting = None;
+                slot.failure = Some((std::time::Instant::now(), message.clone()));
+            }
+            let _ = tx.send(Some(Arc::new(ConnectOutcome {
+                entry: Err(message.clone()),
+                generation: 0,
+            })));
+            return Err(message);
+        };
+        let outcome = {
+            let mut slot = self.slot.lock().await;
+            slot.generation = slot.generation.wrapping_add(1);
+            let generation = slot.generation;
+            slot.entry = Some((entry.clone(), generation));
+            slot.connecting = None;
+            slot.failure = None;
+            if state.pool.enabled() {
+                state.pool.offer_h2(key, entry.clone());
+            }
+            Arc::new(ConnectOutcome {
+                entry: Ok(entry.clone()),
+                generation,
+            })
+        };
+        let _ = tx.send(Some(outcome.clone()));
+        let Some(lease) = entry.reserve() else {
+            return Err("h2 新连接无可用流配额".into());
+        };
+        Ok((lease, outcome.generation))
     }
 
     async fn invalidate(&self, generation: u64) {
@@ -375,6 +497,38 @@ impl Responder {
 
     fn reset(&mut self, reason: ::h2::Reason) {
         self.inner.send_reset(reason);
+    }
+
+    /// 等下游客户端重置本条流。只在 `send_response` 之前有效；
+    /// 客户端退出/连续刷新时用它停止继续等上游，释放上游流配额与改写内存。
+    async fn wait_reset(&mut self) -> Result<::h2::Reason, String> {
+        std::future::poll_fn(|cx| self.inner.poll_reset(cx))
+            .await
+            .map_err(|e| format!("h2 下游连接已断开: {}", e))
+    }
+}
+
+fn log_downstream_cancel(
+    conn_id: u64,
+    host: &str,
+    stage: &str,
+    result: Result<::h2::Reason, String>,
+) {
+    match result {
+        Ok(reason) => logging::info(
+            "mitm",
+            format!(
+                "#{} {} 客户端取消 h2 流，停止等待上游（{}，reason={:?}）",
+                conn_id, host, stage, reason
+            ),
+        ),
+        Err(e) => logging::info(
+            "mitm",
+            format!(
+                "#{} {} 客户端断开 h2 连接，停止等待上游（{}）: {}",
+                conn_id, host, stage, e
+            ),
+        ),
     }
 }
 
@@ -757,11 +911,14 @@ async fn handle_stream(
     let plan_url = super::match_url(&plan.host, plan.target.port, &rh.path);
     body_rules = super::surge_body_rules(&state.engine, &plan_url);
     let script_url = plan_url.clone();
+    // 第 4 参不能传「存在正文规则」：规则进了 hits 只说明 URL 命中，正文条件
+    // 可能明确为假。预先禁用会把纯头脚本一起挡掉（H2 二进制/压缩响应尤其明显）。
+    // 真正的互斥放到正文阶段按本次是否真的改了正文决定。
     let (script_disabled_req, script_disabled_resp) = super::script_disable_flags(
         plan.terminal.is_some(),
         plan.request_mock.is_some(),
         !plan.request_body_ops.is_empty(),
-        plan.has_response_body_rules() || !body_rules.is_empty(),
+        false,
     );
     let request_scripts = !script_disabled_req
         && state
@@ -1206,9 +1363,12 @@ async fn handle_stream(
     // 直接收尾；其余一律交给流式转发任务读到真正的 EOF。
     let wire_end = false;
 
-    // URL 改写后必须以 plan.host + 改写后的 path 为准；不能继续复用
+    // URL 改写后必须以 plan.host + 最终端口 + 改写后的 path 为准；不能继续复用
     // 客户端原始 :scheme/:authority，否则跨域改写只改了本地变量、线上仍打旧域名。
-    let uri: http::Uri = format!("https://{}{}", plan.host, rh.path)
+    // 同域改端口时 URL 匹配仍按协议约定不带端口，但真正发出去的 :authority
+    // 必须带端口，否则源站按 443 解释，和拨号目标不一致。
+    let authority = super::host_authority(&plan.host, plan.target.port);
+    let uri: http::Uri = format!("https://{}{}", authority, rh.path)
         .parse()
         .map_err(|e| format!("h2 请求 URI 构造失败: {}", e))?;
     let method = http::Method::from_bytes(rh.method.as_bytes())
@@ -1380,36 +1540,45 @@ async fn handle_stream(
     let pre_body = pre_body.map(Bytes::from);
     // 已完整缓冲的请求正文：响应脚本的 $request.body 和 Loon 响应条件共用。
     let request_script_body = pre_body.clone();
-    // 请求体已完整读完时才能顺序先发再读响应；流式上传必须与响应并发。
-    let mut upload_done = pre_body.is_some();
-    let mut upload_task = if let Some(body) = pre_body {
-        if !body.is_empty() {
-            send_chunked(&mut upstream_body, body).await?;
+    // 已完整缓冲的请求正文也不能在等待响应前顺序写完：源站可能提前回 413
+    // 并停止读正文，顺序写会卡在流控上。统一放进 upload task，与 response 并发。
+    let body_known = request_body_known;
+    let mut upload_done = false;
+    let mut upload_task = Some(tokio::spawn(async move {
+        if let Some(body) = pre_body {
+            if !body.is_empty() {
+                send_chunked_upload(&mut upstream_body, body).await?;
+            }
+            if let Some(trailers) = request_trailers {
+                upstream_body
+                    .send_trailers(trailers)
+                    .map_err(|e| {
+                        classify_upload_error(e, "h2 请求 trailers 发送失败")
+                    })?;
+            } else if !wire_end {
+                upstream_body
+                    .send_data(Bytes::new(), true)
+                    .map_err(|e| classify_upload_error(e, "h2 请求体结束失败"))?;
+            }
+            Ok(())
+        } else {
+            // 即使 `end` 为 true 也必须转发：END_STREAM 可能和 DATA 同帧到达，
+            // 正文还留在 RecvStream 里；由转发任务读到 EOF 后再结束上游流。
+            forward_request_body(request_body, upstream_body, prefetched_upload).await
         }
-        if let Some(trailers) = request_trailers {
-            upstream_body
-                .send_trailers(trailers)
-                .map_err(|e| format!("{}h2 请求 trailers 发送失败: {}", UPSTREAM_ERROR, e))?;
-        } else if !wire_end {
-            upstream_body
-                .send_data(Bytes::new(), true)
-                .map_err(|e| format!("{}h2 请求体结束失败: {}", UPSTREAM_ERROR, e))?;
-        }
-        None
-    } else {
-        // 即使 `end` 为 true 也必须转发：END_STREAM 可能和 DATA 同帧到达，
-        // 正文还留在 RecvStream 里；由转发任务读到 EOF 后再结束上游流。
-        Some(tokio::spawn(forward_request_body(
-            request_body,
-            upstream_body,
-            prefetched_upload,
-        )))
-    };
+    }));
     let response = {
         tokio::pin!(response_future);
         loop {
             if upload_done {
-                break match tokio::time::timeout(H2_STREAM_TIMEOUT, &mut response_future).await {
+                let waited = tokio::select! {
+                    reset = responder.wait_reset() => {
+                        log_downstream_cancel(conn_id, host, "等上游响应头", reset);
+                        return Ok(());
+                    }
+                    waited = tokio::time::timeout(H2_STREAM_TIMEOUT, &mut response_future) => waited,
+                };
+                break match waited {
                     Ok(Ok(response)) => response,
                     Ok(Err(e)) => return Err(format!("{}h2 上游响应失败: {}", UPSTREAM_ERROR, e)),
                     Err(_) => return Err(format!("{}h2 上游响应超时", UPSTREAM_ERROR)),
@@ -1419,6 +1588,13 @@ async fn handle_stream(
                 .as_mut()
                 .ok_or_else(|| "h2 请求体转发任务丢失".to_string())?;
             tokio::select! {
+                reset = responder.wait_reset() => {
+                    if let Some(t) = upload_task.take() {
+                        t.abort();
+                    }
+                    log_downstream_cancel(conn_id, host, "等上游响应头", reset);
+                    return Ok(());
+                }
                 result = &mut response_future => {
                     match result {
                         Ok(response) => break response,
@@ -1440,6 +1616,20 @@ async fn handle_stream(
                                 format!("#{} {} 客户端取消上传，保留共享上游连接", conn_id, host),
                             );
                             return Ok(());
+                        }
+                        Ok(Err(ForwardBodyError::Stream(e))) => {
+                            // 单个上传流被对端 RESET：只结束当前流，保留共享连接。
+                            // 继续等 response_future，让下游拿到该流的真实响应/错误；
+                            // 这里若 invalidate，会把同连接上其他首页请求一起掐断。
+                            logging::info(
+                                "mitm",
+                                format!(
+                                    "#{} {} 上传流被上游结束，保留共享连接: {}",
+                                    conn_id, host, e
+                                ),
+                            );
+                            upload_done = true;
+                            continue;
                         }
                         Ok(Err(ForwardBodyError::Fatal(e))) => {
                             effective_handle.invalidate(upstream_generation).await;
@@ -1470,13 +1660,13 @@ async fn handle_stream(
         host,
         &path_for_log,
         &script_url,
+        !script_disabled_resp,
         conn_id,
         ctx,
         &trace,
-        // 「还在上传」只能用实际完成状态：任务对象在 join 后仍留在 Option 里，
-        // 用 is_some() 会把「源站已收齐上传才响应」的普通 POST 误判成双向流，
-        // 二进制响应脚本因此被跳过。
-        !upload_done,
+        // 「还在上传」= 正文未知且 upload task 尚未完成；已完整缓冲的正文
+        // 即使 task 还在写也不能误判成双向流。
+        !body_known && !upload_done,
         body_encoding_skip,
         has_body_rewrite,
     )
@@ -1492,7 +1682,52 @@ async fn handle_stream(
 #[derive(Debug)]
 enum ForwardBodyError {
     Canceled,
+    /// 当前流被对端 RESET/关闭：只结束这一条流，共享上游连接继续服务其他请求。
+    Stream(String),
+    /// 连接级错误：必须淘汰整条共享连接。
     Fatal(String),
+}
+
+fn classify_upload_error(e: ::h2::Error, what: &str) -> ForwardBodyError {
+    if e.is_reset()
+        || matches!(
+            e.reason(),
+            Some(::h2::Reason::CANCEL)
+                | Some(::h2::Reason::NO_ERROR)
+                | Some(::h2::Reason::REFUSED_STREAM)
+        )
+    {
+        ForwardBodyError::Stream(format!("{what}: {e}"))
+    } else {
+        ForwardBodyError::Fatal(format!("{what}: {e}"))
+    }
+}
+
+/// 上传专用发送循环：保留 `h2::Error` 的协议类型，流级错误不升级成连接级。
+async fn send_chunked_upload(
+    send: &mut SendStream<Bytes>,
+    data: Bytes,
+) -> Result<(), ForwardBodyError> {
+    let mut remaining = data;
+    while !remaining.is_empty() {
+        let capacity = send.capacity();
+        if capacity == 0 {
+            let want = remaining.len().min(H2_SEND_CHUNK);
+            send.reserve_capacity(want);
+            match std::future::poll_fn(|cx| send.poll_capacity(cx)).await {
+                Some(Ok(_)) => continue,
+                Some(Err(e)) => {
+                    return Err(classify_upload_error(e, "h2 上传流控失败"));
+                }
+                None => return Err(ForwardBodyError::Stream("h2 上传流已关闭".into())),
+            }
+        }
+        let n = capacity.min(remaining.len());
+        send.send_data(remaining.slice(..n), false)
+            .map_err(|e| classify_upload_error(e, "h2 上传 DATA 发送失败"))?;
+        remaining = remaining.slice(n..);
+    }
+    Ok(())
 }
 
 fn forward_body_read_error(e: ::h2::Error) -> ForwardBodyError {
@@ -1509,27 +1744,22 @@ async fn forward_request_body(
     prefetched: Vec<Bytes>,
 ) -> Result<(), ForwardBodyError> {
     for chunk in prefetched {
-        send_chunked(&mut send, chunk)
-            .await
-            .map_err(ForwardBodyError::Fatal)?;
+        send_chunked_upload(&mut send, chunk).await?;
     }
     while let Some(chunk) = body.data().await {
         let chunk = chunk.map_err(forward_body_read_error)?;
         let len = chunk.len();
-        send_chunked(&mut send, chunk)
-            .await
-            .map_err(ForwardBodyError::Fatal)?;
+        send_chunked_upload(&mut send, chunk).await?;
         body.flow_control()
             .release_capacity(len)
             .map_err(|e| ForwardBodyError::Fatal(format!("h2 请求体流控失败: {}", e)))?;
     }
     if let Some(trailers) = body.trailers().await.map_err(forward_body_read_error)? {
         send.send_trailers(trailers)
-            .map_err(|e| ForwardBodyError::Fatal(format!("h2 请求 trailers 发送失败: {}", e)))?;
+            .map_err(|e| classify_upload_error(e, "h2 请求 trailers 发送失败"))?;
     } else {
-        send.send_data(Bytes::new(), true).map_err(|e| {
-            ForwardBodyError::Fatal(format!("{}h2 请求体结束失败: {}", UPSTREAM_ERROR, e))
-        })?;
+        send.send_data(Bytes::new(), true)
+            .map_err(|e| classify_upload_error(e, "h2 请求体结束失败"))?;
     }
     Ok(())
 }
@@ -1550,6 +1780,9 @@ async fn copy_response(
     host: &str,
     path: &str,
     script_url: &str,
+    // 请求阶段被 Mock/终端响应禁用响应脚本时，这里必须为 false；
+    // 旧实现只在统计命中时用了 script_disable_flags，实际处理仍按 URL 执行。
+    response_scripts_enabled: bool,
     conn_id: u64,
     ctx: &Arc<Ctx>,
     trace: &Arc<ConnTrace>,
@@ -1687,10 +1920,11 @@ async fn copy_response(
     // 头脚本只看「这个 URL 有没有响应脚本」；能不能读正文是另一回事：
     // gRPC 只有 binary-body-mode 脚本能读二进制帧，文本脚本读不了。
     // 头脚本不读正文：压缩协商回退只关正文处理，头脚本继续走无正文路径。
-    let scripts_for_url = state
-        .engine
-        .scripts
-        .has_phase(script_url, ScriptPhase::Response);
+    let scripts_for_url = response_scripts_enabled
+        && state
+            .engine
+            .scripts
+            .has_phase(script_url, ScriptPhase::Response);
     let script_can_read_body = if grpc_body {
         binary_response_scripts
     } else {
@@ -1699,22 +1933,27 @@ async fn copy_response(
     // 发响应头之前就能用状态码/方法/请求头排除确定不命中的脚本：
     // 只在 404 命中的脚本遇到源站 200 时，不能因为 URL 上有脚本就
     // 把响应头压到正文收完才发。只有仍可能命中的脚本才值得等正文。
-    let response_scripts_need_body = state.engine.scripts.response_body_possible_status(
-        script_url,
-        &req.method,
-        &req.headers,
-        request_body_for_rules.unwrap_or(&[]),
-        request_body_known,
-        Some(parts.status.as_u16()),
-    );
-    let response_scripts_possible = state.engine.scripts.response_scripts_possible_status(
-        script_url,
-        &req.method,
-        &req.headers,
-        request_body_for_rules.unwrap_or(&[]),
-        request_body_known,
-        Some(parts.status.as_u16()),
-    );
+    let response_header_values = header_values(&parts.headers);
+    let response_scripts_need_body = scripts_for_url
+        && state.engine.scripts.response_body_possible_head(
+            script_url,
+            &req.method,
+            &req.headers,
+            request_body_for_rules.unwrap_or(&[]),
+            request_body_known,
+            parts.status.as_u16(),
+            &response_header_values,
+        );
+    let response_scripts_possible = scripts_for_url
+        && state.engine.scripts.response_scripts_possible_head(
+            script_url,
+            &req.method,
+            &req.headers,
+            request_body_for_rules.unwrap_or(&[]),
+            request_body_known,
+            parts.status.as_u16(),
+            &response_header_values,
+        );
     let response_scripts = !body_encoding_skip
         && !grpc_outer_encoding
         && !response_body_rewrite
@@ -1730,7 +1969,7 @@ async fn copy_response(
     // 否则客户端发完首帧等返回、MITM 等响应结束，双边互等直到上传结束。
     // 这类连接先放行响应头与首帧，依赖完整正文的脚本退化为只改头。
     let grpc_bidi = grpc_body && request_still_uploading;
-    let wants_rewrite = (response_body_rewrite || response_scripts || defer_until_body)
+    let wants_rewrite = (response_body_rewrite || response_scripts_need_body || defer_until_body)
         && !streaming
         && !is_head
         && !partial_content
@@ -1917,8 +2156,27 @@ async fn copy_response(
     // 回退为「已收原始字节 + 剩余流式转发」，不把正文读进无界内存。
     let mut raw = Vec::new();
     let mut overflow = false;
-    while let Some(chunk) = body.data().await {
-        let chunk = chunk.map_err(|e| format!("{}h2 响应体读取失败: {}", UPSTREAM_ERROR, e))?;
+    let mut stalled = false;
+    let preread_deadline = tokio::time::Instant::now() + H2_BODY_PREREAD_TIMEOUT;
+    loop {
+        let read = tokio::select! {
+            reset = responder.wait_reset() => {
+                log_downstream_cancel(conn_id, host, "收上游正文", reset);
+                return Ok(());
+            }
+            read = tokio::time::timeout_at(preread_deadline, body.data()) => read,
+        };
+        let chunk = match read {
+            Err(_) => {
+                stalled = true;
+                break;
+            }
+            Ok(None) => break,
+            Ok(Some(Ok(chunk))) => chunk,
+            Ok(Some(Err(e))) => {
+                return Err(format!("{}h2 响应体读取失败: {}", UPSTREAM_ERROR, e));
+            }
+        };
         let len = chunk.len();
         let next = raw.len().saturating_add(len);
         raw.extend_from_slice(&chunk);
@@ -1930,10 +2188,14 @@ async fn copy_response(
             break;
         }
     }
-    if overflow {
+    if overflow || stalled {
         // 已决定回退流式透传，立即释放改写额度，别让长响应占着预算。
         drop(rewrite_permit);
-        bypass("原始正文超限");
+        bypass(if overflow {
+            "原始正文超限"
+        } else {
+            "正文预读超时"
+        });
         let mut headers = parts.headers.clone();
         let mut status = parts.status;
         if scripts_for_url {
@@ -1972,9 +2234,14 @@ async fn copy_response(
         return Ok(());
     }
 
-    let mut trailers = body
-        .trailers()
-        .await
+    let trailers = tokio::select! {
+        reset = responder.wait_reset() => {
+            log_downstream_cancel(conn_id, host, "收上游正文尾", reset);
+            return Ok(());
+        }
+        trailers = body.trailers() => trailers,
+    };
+    let mut trailers = trailers
         .map_err(|e| format!("{}h2 响应 trailers 读取失败: {}", UPSTREAM_ERROR, e))?;
     let (mut new_body, mut changed, grpc_rewrite) = if grpc_body {
         // gRPC：帧头 + protobuf wire format 递归改写字符串字段；压缩帧不碰。
@@ -2167,9 +2434,11 @@ async fn copy_response(
             logging::warn(
                 "mitm",
                 format!(
-                    "#{} h2 响应脚本 {} 条，问题: {}",
+                    "#{} h2 响应脚本命中 {} / 进入 {} / 执行 {} 条，问题: {}",
                     conn_id,
                     batch.matched,
+                    batch.entered,
+                    batch.executed,
                     batch.errors.join("; ")
                 ),
             );
@@ -2186,7 +2455,7 @@ async fn copy_response(
             );
             return Ok(());
         }
-        if batch.matched > 0 && batch.message.body_len() <= limit {
+        if batch.executed > 0 && batch.message.body_len() <= limit {
             let body_bytes = batch.message.body_bytes().to_vec();
             let body_same = body_bytes == new_body;
             if !body_same {
@@ -2230,18 +2499,37 @@ async fn copy_response(
                 logging::info(
                     "mitm",
                     format!(
-                        "#{} {} 响应脚本已执行但内容未变: {}",
-                        conn_id, host, logged_path
+                        "#{} {} 响应脚本已执行但最终内容未变（命中 {} / 进入 {} / 执行 {}，正文变化={}）: {}",
+                        conn_id,
+                        host,
+                        batch.matched,
+                        batch.entered,
+                        batch.executed,
+                        batch.body_changed,
+                        logged_path
                     ),
                 );
             }
-        } else if batch.matched > 0 {
+        } else if batch.executed > 0 {
             logging::warn(
                 "mitm",
                 format!(
                     "#{} 响应脚本输出 {} 字节超过上限，丢弃脚本结果",
                     conn_id,
                     batch.message.body_len()
+                ),
+            );
+        } else if batch.matched > 0 {
+            // 条件命中但排队超时/输入超限，脚本从未进入工作线程；不能记成
+            // 「已执行但内容未变」，否则会把跳过误判成执行确认。
+            logging::info(
+                "mitm",
+                format!(
+                    "#{} 响应脚本命中 {} 条但未执行（进入工作线程 {} 条），未改写: {}",
+                    conn_id,
+                    batch.matched,
+                    batch.entered,
+                    http1_redact(path)
                 ),
             );
         } else {
@@ -3231,6 +3519,19 @@ mod tests {
             HeaderValue::from_static("application/grpc"),
         );
         h
+    }
+
+    #[test]
+    fn upload_reset_is_stream_scoped_not_fatal() {
+        let stream_error = ::h2::Error::from(::h2::Reason::CANCEL);
+        assert!(
+            matches!(
+                classify_upload_error(stream_error, "test"),
+                ForwardBodyError::Stream(_)
+            ),
+            "RST_STREAM/CANCEL 只能结束当前流，不能淘汰共享连接"
+        );
+        // 连接级 io 错误没有公开构造器；分类分支本身保持 reset 之外的错误为 Fatal。
     }
 
     #[test]

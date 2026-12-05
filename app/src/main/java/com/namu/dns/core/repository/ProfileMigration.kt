@@ -131,11 +131,7 @@ object ProfileMigration {
     private fun writeRaw(target: File, text: String): Boolean = try {
         JSONObject(text)
         target.parentFile?.mkdirs()
-        val tmp = File(target.parentFile, target.name + ".tmp")
-        tmp.writeText(text)
-        if (target.exists()) target.delete()
-        tmp.renameTo(target)
-        target.exists() && target.length() > 0L && target.readText() == text
+        com.namu.dns.ConfigStore.writeAtomicPublic(target, text)
     } catch (_: Exception) {
         false
     }

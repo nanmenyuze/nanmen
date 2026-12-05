@@ -41,14 +41,14 @@ fn cipher_new(method: &str, key: &[u8]) -> io::Result<AeadCipher> {
 }
 
 impl AeadCipher {
-    fn encrypt(&self, nonce: &[u8; 12], plain: &[u8]) -> Vec<u8> {
+    fn encrypt(&self, nonce: &[u8; 12], plain: &[u8]) -> io::Result<Vec<u8>> {
         let n = aes_gcm::Nonce::from_slice(nonce);
         let r = match self {
             AeadCipher::Aes128(c) => c.encrypt(n, plain),
             AeadCipher::Aes256(c) => c.encrypt(n, plain),
             AeadCipher::ChaCha(c) => c.encrypt(n, plain),
         };
-        r.unwrap_or_default()
+        r.map_err(|_| io_err("AEAD 加密失败"))
     }
     fn decrypt(&self, nonce: &[u8; 12], ct: &[u8]) -> Option<Vec<u8>> {
         let n = aes_gcm::Nonce::from_slice(nonce);
@@ -101,9 +101,9 @@ async fn write_chunk<W: AsyncWriteExt + Unpin>(
 ) -> io::Result<()> {
     let mut len_plain = [0u8; 2];
     len_plain.copy_from_slice(&(data.len() as u16).to_be_bytes());
-    let enc_len = cipher.encrypt(nonce, &len_plain);
+    let enc_len = cipher.encrypt(nonce, &len_plain)?;
     inc_nonce(nonce);
-    let enc_data = cipher.encrypt(nonce, data);
+    let enc_data = cipher.encrypt(nonce, data)?;
     inc_nonce(nonce);
     w.write_all(&enc_len).await?;
     w.write_all(&enc_data).await?;
@@ -241,10 +241,7 @@ impl SsUdpCipher {
         encode_socks_addr(&mut plain, target)?;
         plain.extend_from_slice(payload);
         let nonce = [0u8; 12];
-        let encrypted = cipher.encrypt(&nonce, &plain);
-        if encrypted.is_empty() {
-            return Err(io_err("SS UDP 加密失败"));
-        }
+        let encrypted = cipher.encrypt(&nonce, &plain)?;
         let mut out = salt;
         out.extend_from_slice(&encrypted);
         Ok(out)

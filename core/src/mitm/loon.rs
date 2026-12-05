@@ -318,8 +318,25 @@ impl LoonCond {
         request_body_known: bool,
         status_known: bool,
     ) -> Option<bool> {
+        self.matches_before_response_context(ctx, request_body_known, status_known, false)
+    }
+
+    /// 响应头已到达时的三值求值：`$response.header[...]` 条件也按实际值判定，
+    /// 让「只处理 application/json」的脚本在 HTML 响应上不必先缓冲整包正文。
+    pub(crate) fn matches_before_response_context(
+        &self,
+        ctx: &LoonMatch<'_>,
+        request_body_known: bool,
+        status_known: bool,
+        response_headers_known: bool,
+    ) -> Option<bool> {
         match self {
             Self::StatusEq(_) | Self::StatusNe(_) if status_known => Some(self.matches_ctx(ctx)),
+            Self::ResponseHeaderEq { .. } | Self::ResponseHeaderRegex { .. }
+                if response_headers_known =>
+            {
+                Some(self.matches_ctx(ctx))
+            }
             Self::StatusEq(_)
             | Self::StatusNe(_)
             | Self::ResponseHeaderEq { .. }
@@ -336,10 +353,11 @@ impl LoonCond {
             Self::And(children) => {
                 let mut unknown = false;
                 for child in children {
-                    match child.matches_before_response_status(
+                    match child.matches_before_response_context(
                         ctx,
                         request_body_known,
                         status_known,
+                        response_headers_known,
                     ) {
                         Some(false) => return Some(false),
                         None => unknown = true,
@@ -355,10 +373,11 @@ impl LoonCond {
             Self::Or(children) => {
                 let mut unknown = false;
                 for child in children {
-                    match child.matches_before_response_status(
+                    match child.matches_before_response_context(
                         ctx,
                         request_body_known,
                         status_known,
+                        response_headers_known,
                     ) {
                         Some(true) => return Some(true),
                         None => unknown = true,
@@ -372,7 +391,12 @@ impl LoonCond {
                 }
             }
             Self::Not(child) => child
-                .matches_before_response_status(ctx, request_body_known, status_known)
+                .matches_before_response_context(
+                    ctx,
+                    request_body_known,
+                    status_known,
+                    response_headers_known,
+                )
                 .map(|value| !value),
             _ => Some(self.matches_ctx(ctx)),
         }
@@ -1345,19 +1369,28 @@ fn parse_bool_literal(s: &str) -> Option<bool> {
 }
 
 /// 解析新版条件表达式；不支持的形式返回 None，由调用方整条报 unsupported。
+const MAX_COND_DEPTH: usize = 64;
+
 pub fn parse_condition(s: &str) -> Option<LoonCond> {
+    parse_condition_depth(s, 0)
+}
+
+fn parse_condition_depth(s: &str, depth: usize) -> Option<LoonCond> {
+    if depth >= MAX_COND_DEPTH {
+        return None;
+    }
     let t = strip_outer_parens(s.trim());
     if t.is_empty() {
         return None;
     }
     if t != s.trim() {
-        return parse_condition(t);
+        return parse_condition_depth(t, depth + 1);
     }
     let ors = split_top(t, "||");
     if ors.len() > 1 {
         let mut v = Vec::new();
         for p in ors {
-            v.push(parse_condition(p)?);
+            v.push(parse_condition_depth(p, depth + 1)?);
         }
         return Some(LoonCond::Or(v));
     }
@@ -1365,7 +1398,7 @@ pub fn parse_condition(s: &str) -> Option<LoonCond> {
     if ands.len() > 1 {
         let mut v = Vec::new();
         for p in ands {
-            v.push(parse_condition(p)?);
+            v.push(parse_condition_depth(p, depth + 1)?);
         }
         return Some(LoonCond::And(v));
     }
