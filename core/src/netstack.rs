@@ -1623,6 +1623,8 @@ struct UdpClient {
     mode: UdpMode,
     task: tokio::task::JoinHandle<()>,
     generation: u64,
+    /// 配置代次：热重载后旧会话必须重新选路，普通轮询不能逐包改出口。
+    route_generation: u64,
     last: Instant,
 }
 
@@ -2118,6 +2120,8 @@ fn spawn_udp_client(
     mode: UdpMode,
     resp_tx: mpsc::Sender<UdpReply>,
     dns: Arc<DnsEngine>,
+    route_generation: u64,
+    health: Option<crate::udp::UdpHealth>,
 ) -> UdpClient {
     let (tx, rx) = mpsc::channel::<(Target, Vec<u8>)>(64);
     let generation = UDP_SESSION_GEN.fetch_add(1, Ordering::Relaxed);
@@ -2125,7 +2129,14 @@ fn spawn_udp_client(
         generation,
         tx: resp_tx,
     };
-    let task = tokio::spawn(crate::udp::run(client, mode.clone(), rx, reply, dns));
+    let task = tokio::spawn(crate::udp::run(
+        client,
+        mode.clone(),
+        rx,
+        reply,
+        dns,
+        health,
+    ));
     UdpClient {
         quic_path: None,
         quic: false,
@@ -2133,6 +2144,7 @@ fn spawn_udp_client(
         mode,
         task,
         generation,
+        route_generation,
         last: Instant::now(),
     }
 }
@@ -2710,8 +2722,30 @@ fn flush_udp_dns_replies(
 
 /// TUN 协议栈是否已进入读循环：nativeStart 用它做「启动成功」确认。
 pub static STACK_READY: AtomicBool = AtomicBool::new(false);
+/// 协议栈在非停机状态下退出：壳层必须据此重建 TUN，不能继续显示已连接。
+pub static STACK_FAILED: AtomicBool = AtomicBool::new(false);
 
 pub async fn run(fd: RawFd, ctx: Arc<Ctx>) -> io::Result<()> {
+    STACK_FAILED.store(false, Ordering::Release);
+    STACK_READY.store(false, Ordering::Release);
+    let result = run_inner(fd, ctx.clone()).await;
+    STACK_READY.store(false, Ordering::Release);
+    if result.is_err() || !ctx.shutdown.load(Ordering::Relaxed) {
+        STACK_FAILED.store(true, Ordering::Release);
+        // 失效会话立即冻结 uptime：界面不能继续显示「运行时长增长中的已连接」。
+        ctx.stats
+            .stopped_at
+            .store(crate::stats::now_ms() as i64, Ordering::Relaxed);
+        if let Err(e) = &result {
+            crate::logging::error("tun", format!("协议栈退出，需要重建 TUN：{}", e));
+        } else {
+            crate::logging::error("tun", "协议栈非停机状态退出，需要重建 TUN");
+        }
+    }
+    result
+}
+
+async fn run_inner(fd: RawFd, ctx: Arc<Ctx>) -> io::Result<()> {
     let dup_fd = unsafe { libc::dup(fd) };
     if dup_fd < 0 {
         return Err(io::Error::last_os_error());
@@ -3755,6 +3789,11 @@ pub async fn run(fd: RawFd, ctx: Arc<Ctx>) -> io::Result<()> {
                         let health = ctx.health.clone();
                         let health_action = action2.clone();
                         let health_started = Instant::now();
+                        // 真实连接必须按所属组自己的失败/恢复阈值记账。
+                        let (health_fail_threshold, health_recover_threshold) = group
+                            .as_ref()
+                            .and_then(|(name, strategy)| strategy.group_thresholds(name))
+                            .unwrap_or((3, 2));
                         // 唤醒句柄必须在外层 clone 后 move 进 spawn 块，
                         // 否则 Arc 被 move 走，主循环这一轮之后就拿不到它了。
                         let relay_wake2 = relay_wake.clone();
@@ -3762,11 +3801,26 @@ pub async fn run(fd: RawFd, ctx: Arc<Ctx>) -> io::Result<()> {
                         let read_wake2 = read_wake.clone();
                         let dial_fails2 = dial_fails.clone();
                         let breaker_key = dial_key(route_domain.as_deref(), local_ip, port);
+                        let ctx_for_dial = ctx.clone();
+                        // 快照必须在 spawn 之前建好：拨号任务成功后会按实际出口修正它。
+                        let (snap, meter) =
+                            ctx.conns.write().unwrap_or_else(|p| p.into_inner()).insert(
+                                client_uid,
+                                route_domain.clone(),
+                                local_ip.to_string(),
+                                port,
+                                action_label.clone(),
+                                rule_detail.split('\n').next().unwrap_or("").to_string(),
+                                route_node.clone(),
+                                route_chain.clone(),
+                                route_note.clone(),
+                                false,
+                            );
                         tokio::spawn(async move {
                             // 分段计时：排队（accept→任务首次执行）与拨号分开，
                             // 否则「耗时 7914ms」分不清是 2s 拨号超时还是任务被调度挂住。
                             let dial_start = Instant::now();
-                            let result = outbound::connect(
+                            let result = outbound::connect_routed(
                                 &action2,
                                 &nodes,
                                 selected.as_deref(),
@@ -3775,24 +3829,48 @@ pub async fn run(fd: RawFd, ctx: Arc<Ctx>) -> io::Result<()> {
                             )
                             .await;
                             let dial_ms = dial_start.elapsed().as_millis();
-                            if let Action::Node(name) = &health_action {
+                            if let Action::Node(preferred) = &health_action {
+                                // 失败记首选节点；成功记实际节点（自动选中可能回退到 B），
+                                // 否则 B 的连续成功永远不增长，恢复阈值永远达不到。
                                 // 用真实连接结果更新 TCP 健康；UDP 状态绝不从这里推导。
+                                let (health_node, ok) = match &result {
+                                    Ok(route) => (
+                                        route.node.clone().unwrap_or_else(|| preferred.clone()),
+                                        true,
+                                    ),
+                                    Err(_) => (preferred.clone(), false),
+                                };
                                 health.record(
-                                    name,
+                                    &health_node,
                                     Transport::Tcp,
-                                    result.is_ok(),
-                                    if result.is_ok() {
+                                    ok,
+                                    if ok {
                                         Some(health_started.elapsed().as_millis() as u64)
                                     } else {
                                         None
                                     },
-                                    3,
-                                    2,
+                                    health_fail_threshold,
+                                    health_recover_threshold,
                                     crate::stats::now_ms(),
                                 );
                             }
                             match result {
-                                Ok(stream) => {
+                                Ok(route) => {
+                                    // 实际出口可能与决策不同（自动选中回退）；成功即修正
+                                    // 实时连接，界面同时保留 preferred 供对比。
+                                    if let Some(actual) = route.node.as_deref() {
+                                        let actual_label = format!("节点 {}", actual);
+                                        let mut table = ctx_for_dial
+                                            .conns
+                                            .write()
+                                            .unwrap_or_else(|p| p.into_inner());
+                                        table.update_route(
+                                            snap,
+                                            actual_label,
+                                            actual.to_string(),
+                                            route.fallback_note.clone(),
+                                        );
+                                    }
                                     // 直连成功即清除冷却计数：路径恢复后不该继续被熔断。
                                     if matches!(health_action, Action::Direct) {
                                         let mut br =
@@ -3800,7 +3878,7 @@ pub async fn run(fd: RawFd, ctx: Arc<Ctx>) -> io::Result<()> {
                                         dial_breaker_clear(&mut br, &breaker_key);
                                         ip_breaker_clear(&mut br, local_ip, port);
                                     }
-                                    relay_stream(stream, rx, stx, relay_wake2, read_wake2).await
+                                    relay_stream(route.stream, rx, stx, relay_wake2, read_wake2).await
                                 }
                                 Err(e) => {
                                     // 直连失败记入冷却表：连续失败升级冷却，阻断无限重试。
@@ -3880,19 +3958,6 @@ pub async fn run(fd: RawFd, ctx: Arc<Ctx>) -> io::Result<()> {
                                 }
                             }
                         });
-                        let (snap, meter) =
-                            ctx.conns.write().unwrap_or_else(|p| p.into_inner()).insert(
-                                client_uid,
-                                route_domain.clone(),
-                                local_ip.to_string(),
-                                port,
-                                action_label.clone(),
-                                rule_detail.split('\n').next().unwrap_or("").to_string(),
-                                route_node.clone(),
-                                route_chain.clone(),
-                                route_note.clone(),
-                                false,
-                            );
                         conns.push(TcpConn {
                             handle,
                             snap: Some(snap),
@@ -4466,19 +4531,28 @@ pub async fn run(fd: RawFd, ctx: Arc<Ctx>) -> io::Result<()> {
                 if sniffed.is_some() {
                     ctx.stats.udp_sniff_routed.fetch_add(1, Ordering::Relaxed);
                 }
-                let action = decide_detail_for(
-                    &ctx,
-                    route_domain,
-                    ip,
-                    dst.port,
-                    Some(client.port),
-                    ConnKind::Udp,
-                    uid,
-                    sniffed.is_some(),
-                    domain.as_deref(),
-                )
-                .0;
-                let mode = udp_mode(&ctx, &action);
+                let route_generation = ctx.mitm_route_generation.load(Ordering::Relaxed);
+                // 轮询只给新流分配出口：同一五元组已有存活会话时不再逐包
+                // 重新解析策略组，否则 round-robin 会让 A→B→A→B 反复拆会话。
+                let reusable = udp_clients.get(&key).filter(|sess| {
+                    !sess.tx.is_closed() && sess.route_generation == route_generation
+                });
+                let (mode, action_group) = if let Some(sess) = reusable {
+                    (sess.mode.clone(), None)
+                } else {
+                    let (action, _, group) = decide_detail_for(
+                        &ctx,
+                        route_domain,
+                        ip,
+                        dst.port,
+                        Some(client.port),
+                        ConnKind::Udp,
+                        uid,
+                        sniffed.is_some(),
+                        domain.as_deref(),
+                    );
+                    (udp_mode(&ctx, &action), group)
+                };
                 if matches!(mode, UdpMode::Unsupported(_)) {
                     udp_clients.remove(&key);
                     continue;
@@ -4524,6 +4598,7 @@ pub async fn run(fd: RawFd, ctx: Arc<Ctx>) -> io::Result<()> {
                 if udp_clients.get(&key).is_some_and(|sess| {
                     sess.mode != mode
                         || sess.tx.is_closed()
+                        || sess.route_generation != route_generation
                         || sess
                             .quic_path
                             .as_ref()
@@ -4541,9 +4616,29 @@ pub async fn run(fd: RawFd, ctx: Arc<Ctx>) -> io::Result<()> {
                         udp_clients.remove(&oldest);
                     }
                 }
-                let sess = udp_clients
-                    .entry(key)
-                    .or_insert_with(|| spawn_udp_client(client, mode, udp_resp_tx.clone(), dns));
+                let sess = udp_clients.entry(key).or_insert_with(|| {
+                    let health = action_group.as_deref().and_then(|group| {
+                        let node = mode.node()?;
+                        let (failure, recovery) = ctx
+                            .strategy_snapshot()
+                            .group_thresholds(group)
+                            .unwrap_or((3, 2));
+                        Some(crate::udp::UdpHealth::new(
+                            ctx.health.clone(),
+                            node.label(),
+                            failure,
+                            recovery,
+                        ))
+                    });
+                    spawn_udp_client(
+                        client,
+                        mode,
+                        udp_resp_tx.clone(),
+                        dns,
+                        route_generation,
+                        health,
+                    )
+                });
                 sess.last = Instant::now();
                 if quic_like {
                     sess.quic = true;
@@ -5950,6 +6045,7 @@ mod tests {
             quic: false,
             tx: mpsc::channel(1).0,
             mode: UdpMode::Direct,
+            route_generation: 0,
             task: tokio::spawn(std::future::pending()),
             generation: 1,
             last,

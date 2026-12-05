@@ -274,7 +274,12 @@ object ConfigStore {
         settings.setAssetStamp(BuildConfig.VERSION_CODE)
     }
 
-    fun buildNative(context: Context, cfg: AppConfig, profileName: String = ConfigFileStore.activeName(context)): String {
+    fun buildNative(
+        context: Context,
+        cfg: AppConfig,
+        profileName: String = ConfigFileStore.activeName(context),
+        network: android.net.Network? = null,
+    ): String {
         val dir = context.filesDir
         // 一次构建固定使用同一个模块版本：不能用当前指针逐个文件取路径，
         // 否则构建中途发布新版本会拼出「新聚合 + 旧依赖」的混合配置。
@@ -372,7 +377,7 @@ object ConfigStore {
         root.put("lanDirect", cfg.lanDirect)
         root.put("block_dot", true)
         // 「system」表示手机当前底层网络的 DNS；下发前转成内核可用的 UDP 地址。
-        val sysDns = SystemDns.selection(context)
+        val sysDns = SystemDns.selection(context, network)
         fun resolveDnsList(raw: String, systemValue: String?): String = raw.split(',', '\n')
             .map { it.trim() }.filter { it.isNotBlank() }
             .joinToString(",") { value ->

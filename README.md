@@ -1,9 +1,27 @@
-# 南门 DNS 4.7.1（内核 1.20.10，versionCode 271）
+# 南门 DNS 4.7.2（内核 1.20.11，versionCode 272）
 
-> **最新版下载**：[APK](https://github.com/nanmenyuze/nanmen/releases/download/v4.7.0/NanmenDNS-4.7.0-official.apk) · [完整源码](https://github.com/nanmenyuze/nanmen/releases/download/v4.7.0/NanmenDNS-4.7.0-source.zip) · [mapping](https://github.com/nanmenyuze/nanmen/releases/download/v4.7.0/NanmenDNS-4.7.0-mapping.zip) · [Release 说明](https://github.com/nanmenyuze/nanmen/releases/tag/v4.7.0)
+> **最新版下载**：[APK](https://github.com/nanmenyuze/nanmen/releases/download/v4.7.2/NanmenDNS-4.7.2-official.apk) · [完整源码](https://github.com/nanmenyuze/nanmen/releases/download/v4.7.2/NanmenDNS-4.7.2-source.zip) · [mapping](https://github.com/nanmenyuze/nanmen/releases/download/v4.7.2/NanmenDNS-4.7.2-mapping.zip) · [Release 说明](https://github.com/nanmenyuze/nanmen/releases/tag/v4.7.2)
 > **历史版本**：[4.6.9](https://github.com/nanmenyuze/nanmen/releases/tag/v4.6.9) · [4.6.8](https://github.com/nanmenyuze/nanmen/releases/tag/v4.6.8) · [4.6.7](https://github.com/nanmenyuze/nanmen/releases/tag/v4.6.7) · [4.6.5](https://github.com/nanmenyuze/nanmen/releases/tag/v4.6.5) · [4.6.4](https://github.com/nanmenyuze/nanmen/releases/tag/v4.6.4) · [4.6.3](https://github.com/nanmenyuze/nanmen/releases/tag/v4.6.3) · [4.6.2](https://github.com/nanmenyuze/nanmen/releases/tag/v4.6.2) · [4.6.1](https://github.com/nanmenyuze/nanmen/releases/tag/v4.6.1) · [4.6](https://github.com/nanmenyuze/nanmen/releases/tag/v4.6) · [全部 Release](https://github.com/nanmenyuze/nanmen/releases)
 >
 
+> 2026-12-05 4.7.2 正式版。UDP 选路/健康、测速合并、嵌套组、真实连接阈值、切网与 TUN 生命周期共 16 项：
+> ① **UDP 轮询按包换节点**（`netstack.rs`）：同一五元组已有存活会话时复用其出口，只有新流才解析策略组；热重载代次变化强制重选。
+> ② **UDP 故障切换一直选坏节点**（`udp.rs`、`netstack.rs`）：SOCKS5/SS/Trojan/VLESS UDP 建链失败与成功写入独立的 UDP 健康表，按组阈值判死/恢复。
+> ③ **节点换端口后复用旧测速结果**（`outbound.rs`、`config.rs`）：测速合并键改为稳定 ID + 完整连接指纹 + URL；每个等待者使用自己的超时预算。
+> ④ **父组忽略子组测速结果**（`strategy.rs`）：嵌套组解析出最终叶子后，用父组测速 scope 与阈值重新评价延迟/健康。
+> ⑤ **真实连接失败阈值失效**（`strategy.rs`、`netstack.rs`）：真实拨号按所属组阈值记账；健康判定按当前组阈值重算连续失败/成功。
+> ⑥ **改测速 URL 后仍等旧周期**（`strategy.rs`）：健康调度键加入 URL 与叶子成员，变化即视为新任务立即执行。
+> ⑦ **TCP 回退 B 仍显示 A**（`outbound.rs`、`conns.rs`、`netstack.rs`）：拨号返回实际节点与回退说明，实时连接保留「首选/实际」两栏。
+> ⑧ **策略组页面漏 UDP 出口**（`Models.kt`、`Dialogs.kt`）：读取 `currentTcp/currentUdp`，两者不同时分开展示。
+> ⑨ **TUN 失效后假连接**（`netstack.rs`、`lib.rs`、`NamuVpnService.kt`）：协议栈非停机退出发布 `stackFailed/needsRebuild` 并冻结 uptime；服务看门狗重建 TUN 并更新界面。
+> ⑩ **切回 A 仍拆隧道去 B**（`NamuVpnService.kt`）：拆旧隧道前重新读取系统当前网络；纯切网任务已回到可用 A 时撤销。
+> ⑪ **上一网络失败吃掉下一网络重试**（`NamuVpnService.kt`）：重试预算绑定目标网络，目标换代自动重置。
+> ⑫ **旧重建失败清掉新配置**（`NamuVpnService.kt`）：失败结果返回是否被当前 revision 接受；过期失败优先执行排队的新配置，不停机。
+> ⑬ **跟随系统 DNS 与目标网络不一致**（`SystemDns.kt`、`ConfigStore.kt`、`NamuVpnService.kt`）：建 TUN/重建按目标底层网络读取系统 DNS，主用或备用任一跟随都在实际地址变化时重载。
+> ⑭ **切网脚本误跑/漏跑**（`NamuVpnService.kt`）：只在新底层网络成功提交后触发，按实际出口去重；`onLost` 回切也走同一路径。
+> ⑮ **开机延迟自连越过手动停止**（`AutoConnect.kt`）：广播到达即固定 `issuedAt` 与意图代次；停止时取消延迟任务，服务端继续按停止时刻拒绝旧请求。
+> ⑯ **无节点直连分流被拦截**（`Models.kt`、`AutoConnect.kt`）：`FINAL=DIRECT` 的零节点配置与手动启动共用 `canRunWithoutNodes()`，允许自动连接。
+> 构建验证：Rust 612、MITM 116、Android 420 全过；内核 1.20.11，JNI 36 符号 × 2 ABI；lintVital/assembleRelease/M0 通过。
 > 2026-12-05 4.7.0 正式版。配置详情页统一入口、MITM 编码/gRPC 流、热重载 DNS 与脚本参数复用 13 项：
 > ① **详情页改写/脚本参数保存后不生效**（`ProfileEditor.kt`、`Actions.kt`）：配置详情页原来把 URL/头部/正文重写和脚本参数写进 `AppConfig.mitm` 副本，内核组装只读全局本地重写；现统一走 `Actions.updateLocalMitm` / `setMitmScriptArguments`，与全局入口共用同一份保存、应用与热更新链路。
 > ② **旧位置编辑一次性迁移**（`GlobalRuleStore.kt`、`ConfigStore.kt`）：启动时把方案 `mitm` 里已保存的改写、脚本与参数合并进 `localMitm` / `scriptArguments`，按字段与脚本键去重，成功后写 `profile_mitm_migrated_470` 标记；失败不写标记，下次启动重试。

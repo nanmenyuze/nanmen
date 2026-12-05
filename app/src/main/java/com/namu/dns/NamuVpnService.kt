@@ -207,7 +207,9 @@ class NamuVpnService : VpnService() {
     @Volatile private var vpnGen = 0
     @Volatile private var rebuilding = false
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
-    /** 网络稳定后再触发脚本，3–5 秒去抖；与 cron 共用内核串行闸。 */
+    /** 网络稳定后再触发脚本，3–5 秒去抖；与 cron 共用内核串行闸。
+     *  只有新底层网络成功提交后才调度，按实际出口去重，onAvailable 抖动不再误跑。 */
+    private var lastScriptedNetwork: Network? = null
     private val networkTriggerRunnable = Runnable {
         if (running && !stopping) {
             // -1 = JNI/运行时上下文失败；不能静默吞掉，否则切网脚本永远不跑也无从诊断。
@@ -217,7 +219,15 @@ class NamuVpnService : VpnService() {
             }
         }
     }
+
+    private fun scheduleNetworkScript(network: Network?) {
+        if (network == null || network == lastScriptedNetwork) return
+        lastScriptedNetwork = network
+        mainHandler.removeCallbacks(networkTriggerRunnable)
+        mainHandler.postDelayed(networkTriggerRunnable, 4000)
+    }
     @Volatile private var currentNetwork: Network? = null
+    @Volatile private var lastLinkDnsSignature: String? = null
 
     /** 已决定切换、但尚未被某次重建真正承接的网络。
      *  重建中途再次切网时不能提前改写 currentNetwork：否则第一次重建完成后
@@ -240,11 +250,41 @@ class NamuVpnService : VpnService() {
         if (running && !stopping) reloadConfig()
     }
     private val rebuildRunnable = Runnable { rebuildTunnel() }
+    /** 协议栈非停机退出检测：TUN 已失效时界面不能继续显示「已连接」。 */
+    @Volatile private var lastStackRecoveryAt = 0L
+    private val stackWatch = object : Runnable {
+        override fun run() {
+            if (!running || stopping) return
+            if (NativeCore.available &&
+                runCatching { NativeCore.nativeStackFailed() }.getOrDefault(false)
+            ) {
+                runtime.markStartFailed()
+                val now = android.os.SystemClock.elapsedRealtime()
+                if (now - lastStackRecoveryAt >= 5_000L) {
+                    lastStackRecoveryAt = now
+                    messages.show("协议栈已退出，正在重建 TUN…")
+                    rebuildTunnel()
+                }
+            }
+            mainHandler.postDelayed(this, 1000)
+        }
+    }
+
+    private fun startStackWatch() {
+        mainHandler.removeCallbacks(stackWatch)
+        if (running && !stopping) mainHandler.postDelayed(stackWatch, 1000)
+    }
+
+    private fun stopStackWatch() {
+        mainHandler.removeCallbacks(stackWatch)
+    }
     private val confirmSwitchRunnable = Runnable { confirmNetworkSwitch(confirmSwitchGen) }
     /** 投递确认回调时的会话代际：停止后重启，旧回调不能去改新会话的网络选择。 */
     @Volatile private var confirmSwitchGen = -1
     /** 重建失败已自动重试过一次：再失败就干净停止，不留半死状态。 */
     @Volatile private var rebuildRetried = false
+    /** 重试预算绑定的目标网络：目标换代后必须重新拥有一次重试机会。 */
+    @Volatile private var rebuildRetryTarget: Network? = null
     private fun isCurrent(gen: Int): Boolean = owner === this && gen == vpnGen && !stopping
 
     private fun publishIfLive(gen: Int, block: () -> Unit): Boolean =
@@ -260,8 +300,13 @@ class NamuVpnService : VpnService() {
         return ConfigAttempt(revision, name, cfg)
     }
 
-    private fun reportApplyFailure(gen: Int, revision: Long, reason: String) = publishIfLive(gen) {
-        if (ApplyCoordinator.onServiceResult(revision, false, reason, null)) messages.show(reason)
+    private fun reportApplyFailure(gen: Int, revision: Long, reason: String): Boolean {
+        var accepted = false
+        publishIfLive(gen) {
+            accepted = ApplyCoordinator.onServiceResult(revision, false, reason, null)
+            if (accepted) messages.show(reason)
+        }
+        return accepted
     }
 
     /** 只在 nativeLock 内调用。先结束旧实例的引擎，再移交所有权。 */
@@ -645,7 +690,7 @@ class NamuVpnService : VpnService() {
                 // 候选配置生成失败也要走下面的「上次成功快照」分支；不能在这里直接
                 // startFailed 返回，否则一份写坏的当前配置会把可用回滚点一起跳过。
                 val candidate = runCatching {
-                    ConfigStore.buildNative(this, cfg, attempt.profileName)
+                    ConfigStore.buildNative(this, cfg, attempt.profileName, applied.network)
                 }.getOrNull()
                 val json = candidate?.let {
                     if (applied.spec.mtu == tunnelSpec(cfg).mtu) it
@@ -700,6 +745,8 @@ class NamuVpnService : VpnService() {
                         lastGoodJson = commitJson
                         running = true
                         starting = false
+                        currentNetwork = applied.network ?: currentNetwork
+                        lastLinkDnsSignature = currentDnsSignature()
                         if (rolledBackAtBoot) {
                             messages.show("当前配置无法启动，已回退到上次成功配置")
                         }
@@ -717,6 +764,8 @@ class NamuVpnService : VpnService() {
                         App.container.refreshRuntime()
                         startNetworkMonitor()
                         startNotifUpdates()
+                        startStackWatch()
+                        scheduleNetworkScript(applied.network)
                         UidTablePublisher.setVpnRunning(true)
                         UidTablePublisher.setServiceDemand(needsUidMap(cfg))
                         true
@@ -795,7 +844,7 @@ class NamuVpnService : VpnService() {
         val cfg = attempt.config
         Thread {
             try {
-                val json = ConfigStore.buildNative(this, cfg, attempt.profileName)
+                val json = ConfigStore.buildNative(this, cfg, attempt.profileName, currentNetwork)
                 val rollbackJson = ConfigStore.freezeRollbackRules(this, json)
                 if (rollbackJson == null) {
                     reportApplyFailure(gen, attempt.revision, "规则快照写入失败，仍在使用上一版配置（请检查存储空间）")
@@ -1005,16 +1054,26 @@ class NamuVpnService : VpnService() {
             .build()
         val callback = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) {
+                // 脚本不在回调里排队：必须等新底层网络真正提交到 TUN 后再触发，
+                // 否则同一出口的能力抖动会重复跑 network-changed。
                 evaluateNetworks()
-                mainHandler.removeCallbacks(networkTriggerRunnable)
-                mainHandler.postDelayed(networkTriggerRunnable, 4000)
             }
             override fun onLost(network: Network) = evaluateNetworks()
             override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) = evaluateNetworks()
             override fun onLinkPropertiesChanged(network: Network, linkProperties: android.net.LinkProperties) {
-                if (running && !stopping && network == currentNetwork &&
-                    SystemDns.isFollow(settings.current().dnsUpstream)
-                ) {
+                if (!running || stopping) return
+                val cfg = settings.current()
+                val follows = SystemDns.isFollow(cfg.dnsUpstream) ||
+                    SystemDns.isFollow(cfg.dnsFallback)
+                if (!follows) return
+                // 主用或备用任一跟随系统都要复核。按当前隧道实际使用的底层网络
+                // 重新组装，只有实际 DNS 地址变化才重载；不能只看 primary 且
+                // 不能按回调网络过滤，否则备用跟随变化永远不触发。
+                val selection = SystemDns.selection(this@NamuVpnService, currentNetwork)
+                val signature = listOf(selection.primary, selection.secondary)
+                    .joinToString(",") { it.orEmpty() }
+                if (signature != lastLinkDnsSignature) {
+                    lastLinkDnsSignature = signature
                     reloadConfig()
                 }
             }
@@ -1091,11 +1150,23 @@ class NamuVpnService : VpnService() {
 
     /** 仅在 lifecycleLock 内调用。同一已排队目标不延后已有的重建。 */
     private fun requestNetworkRebuild(picked: Network) {
+        if (targetNetwork != picked) {
+            // 目标网络变了就是一次新的重建请求：不能沿用上一张网络失败后的
+            // rebuildRetried，否则新网络首次失败会被直接判死并停 VPN。
+            rebuildRetried = false
+            rebuildRetryTarget = null
+        }
         if (targetNetwork == picked && mainHandler.hasCallbacks(rebuildRunnable)) return
         // 旧网络上的 QUIC 假活结论随链路切换作废。
         if (NativeCore.available) runCatching { NativeCore.nativeClearQuicBlackhole() }
         targetNetwork = picked
         scheduleRebuild()
+    }
+
+    private fun currentDnsSignature(): String {
+        val selection = SystemDns.selection(this, currentNetwork)
+        return listOf(selection.primary, selection.secondary)
+            .joinToString(",") { it.orEmpty() }
     }
 
     private fun isNetworkUsable(network: Network?): Boolean {
@@ -1115,9 +1186,9 @@ class NamuVpnService : VpnService() {
         mainHandler.postDelayed(rebuildRunnable, 500)
     }
 
-    private fun rejectInvalidConfig(gen: Int, revision: Long) {
+    private fun rejectInvalidConfig(gen: Int, revision: Long): Boolean {
         App.container.logs.poll()
-        reportApplyFailure(gen, revision, "新配置校验失败，仍在使用上一版配置")
+        return reportApplyFailure(gen, revision, "新配置校验失败，仍在使用上一版配置")
     }
 
     /** Wi-Fi/蜂窝切换后重建 TUN，避免旧会话被内核挂死。 */
@@ -1142,23 +1213,28 @@ class NamuVpnService : VpnService() {
                 synchronized(nativeLock) {
                     if (!isCurrent(gen) || !running) return@synchronized
                     val cfg = attempt.config
-                    val candidate = try {
-                        ConfigStore.buildNative(this, cfg, attempt.profileName)
-                    } catch (e: Exception) {
-                        android.util.Log.w("NamuVpn", "无法生成重建配置", e)
-                        configRejected = true
-                        return@synchronized
+                    // 配置里的「跟随系统 DNS」必须来自本次确定的目标底层网络；
+                    // 先构建再复核网络会把旧网络的 DNS 写进新隧道。
+                    // 目标网络复核见下，候选配置在 target 确定后再生成。
+                    // 拆旧隧道前重新读取系统当前选择：排队 500ms 里网络可能
+                    // 已经切回 A。若当前网络仍是 A 且可用，这次只是迟到的
+                    // B 重建请求，直接撤销，不能把 A 的正常隧道拆去连 B。
+                    if (prepared == null) {
+                        val livePick = pickUnderlyingNetwork()
+                        // 只有「曾经排队过别的目标网络」才是可撤销的迟到切网；
+                        // tun==null 的恢复重建没有目标，必须允许按当前网络重建。
+                        if (requestedNetwork != null && livePick != null &&
+                            livePick == currentNetwork && isNetworkUsable(currentNetwork)
+                        ) {
+                            noNetworkAbort = true
+                            targetNetwork = null
+                            return@synchronized
+                        }
+                        if (livePick != null && livePick != target) {
+                            target = livePick
+                            targetNetwork = livePick
+                        }
                     }
-                    val frozenJson = ConfigStore.freezeRollbackRules(this, candidate)
-                    if (frozenJson == null) {
-                        abortMessage = "规则快照写入失败，已中止重建（请检查存储空间）"
-                        return@synchronized
-                    }
-                    if (!NativeCore.nativeValidateConfig(frozenJson)) {
-                        configRejected = true
-                        return@synchronized
-                    }
-                    if (!isCurrent(gen) || !running) return@synchronized
                     // 拆旧隧道前再核对一次目标网络：500ms 排队窗口里 Wi-Fi 可能已经掉线。
                     // 目标失效就改用当前可用网络；一个都没有则放弃本次重建，
                     // 绝不能先拆掉还能用的旧隧道。
@@ -1174,12 +1250,29 @@ class NamuVpnService : VpnService() {
                     // 纯切网任务：重新选中的就是当前仍在用的网络（例如 Wi-Fi 消失后
                     // 回到蜂窝），说明没有切换必要，直接取消，别白拆一次正常隧道。
                     // MTU/路由范围变化（prepared != null）仍按需重建。
-                    if (prepared == null && tun != null && target == currentNetwork &&
-                        isNetworkUsable(currentNetwork)
+                    if (prepared == null && requestedNetwork != null && tun != null &&
+                        target == currentNetwork && isNetworkUsable(currentNetwork)
                     ) {
                         noNetworkAbort = true
                         return@synchronized
                     }
+                    val candidate = try {
+                        ConfigStore.buildNative(this, cfg, attempt.profileName, target)
+                    } catch (e: Exception) {
+                        android.util.Log.w("NamuVpn", "无法生成重建配置", e)
+                        configRejected = true
+                        return@synchronized
+                    }
+                    val frozenJson = ConfigStore.freezeRollbackRules(this, candidate)
+                    if (frozenJson == null) {
+                        abortMessage = "规则快照写入失败，已中止重建（请检查存储空间）"
+                        return@synchronized
+                    }
+                    if (!NativeCore.nativeValidateConfig(frozenJson)) {
+                        configRejected = true
+                        return@synchronized
+                    }
+                    if (!isCurrent(gen) || !running) return@synchronized
                     try {
                         stopNativeIfOwned()
                     } catch (_: Throwable) {
@@ -1216,6 +1309,8 @@ class NamuVpnService : VpnService() {
                             ConfigStore.commitRollback(this, rollbackJson, attempt.profileName)
                             lastGoodJson = rollbackJson
                             currentNetwork = applied.network
+                            lastLinkDnsSignature = currentDnsSignature()
+                            scheduleNetworkScript(applied.network)
                             if (targetNetwork != null && targetNetwork != applied.network) {
                                 pendingNetworkRebuild = true
                             } else {
@@ -1235,31 +1330,53 @@ class NamuVpnService : VpnService() {
             }
             val rejectedMessage = abortMessage
             if (rejectedMessage != null) {
-                if (reportApplyFailure(gen, attempt.revision, rejectedMessage) && tun == null) stopVpn()
+                val accepted = reportApplyFailure(gen, attempt.revision, rejectedMessage)
+                if (!accepted) {
+                    // 结果属于过期版本：新配置请求已经排队，不能因旧失败停机。
+                    synchronized(lifecycleLock) { pendingReload = true }
+                    schedulePendingReload(gen)
+                } else if (tun == null) {
+                    stopVpn()
+                }
             } else if (configRejected) {
-                rejectInvalidConfig(gen, attempt.revision)
-                // 拆掉旧 TUN 后才发现配置不可用：没有任何可用 TUN 时不能保持
-                // running=true 的「已连接」外观，走停止流程。
-                if (tun == null && isCurrent(gen)) stopVpn()
+                val accepted = rejectInvalidConfig(gen, attempt.revision)
+                if (!accepted) {
+                    synchronized(lifecycleLock) { pendingReload = true }
+                    schedulePendingReload(gen)
+                } else if (tun == null && isCurrent(gen)) {
+                    // 拆掉旧 TUN 后才发现配置不可用：没有任何可用 TUN 时不能保持
+                    // running=true 的「已连接」外观，走停止流程。
+                    stopVpn()
+                }
             } else if (success) {
                 if (!publishIfLive(gen) {
                         rebuildRetried = false
+                        rebuildRetryTarget = null
                         runtime.markConnected(0L)
                         App.container.refreshRuntime()
+                        startStackWatch()
                     }
                 ) {
                     // 重建成功但期间已经停止：只保留内核状态，不再发布「已连接」。
                     android.util.Log.i("NamuVpn", "重建完成前已停止，跳过状态发布")
                 }
             } else if (!noNetworkAbort && running && isCurrent(gen)) {
-                if (!rebuildRetried) {
+                val newerConfigPending = attempt.revision != ApplyCoordinator.currentRevision()
+                if (newerConfigPending) {
+                    // 旧重建失败时已经有更新版本：优先让新配置跑，不能拿旧失败
+                    // 去停机，更不能清掉刚排队的 pendingReload。
+                    synchronized(lifecycleLock) { pendingReload = true }
+                    schedulePendingReload(gen)
+                } else if (!rebuildRetried || rebuildRetryTarget != requestedNetwork) {
                     // 自动重试一次：切网瞬间 establish 偶发失败，第二次通常即成。
+                    // 重试预算绑定目标网络，换网必须重新拥有一次机会。
                     rebuildRetried = true
+                    rebuildRetryTarget = requestedNetwork
                     mainHandler.removeCallbacks(rebuildRunnable)
                     mainHandler.postDelayed(rebuildRunnable, REBUILD_RETRY_DELAY_MS)
                 } else {
-                    // 连续两次失败：干净停止。旧逻辑留 running=true/tun=null 的半死态，
-                    // 界面显示失败但服务自认在跑，后续重载/切网全部静默失效。
+                    // 同一目标网络连续两次失败：干净停止。旧逻辑留 running=true/tun=null
+                    // 的半死态，界面显示失败但服务自认在跑，后续重载/切网全部静默失效。
                     if (reportApplyFailure(gen, attempt.revision, "网络已切换，但隧道重建连续失败，已自动停止，请重新连接")) {
                         stopVpn()
                     }
@@ -1314,10 +1431,14 @@ class NamuVpnService : VpnService() {
             pendingNetworkRebuild = false
             rebuilding = false
             rebuildRetried = false
+            rebuildRetryTarget = null
+            lastScriptedNetwork = null
+            lastLinkDnsSignature = null
             rebuildAfterReload = false
             confirmSwitchGen = -1
             stopNetworkMonitor()
             stopNotifUpdates()
+            stopStackWatch()
             mainHandler.removeCallbacks(rebuildRunnable)
             if (owner === this) {
                 UidTablePublisher.setVpnRunning(false)
@@ -1362,6 +1483,7 @@ class NamuVpnService : VpnService() {
 
     override fun onDestroy() {
         mainHandler.removeCallbacks(packageReload)
+        stopStackWatch()
         packageReceiver?.let {
             runCatching { unregisterReceiver(it) }
             packageReceiver = null

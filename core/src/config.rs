@@ -491,6 +491,15 @@ impl Default for Node {
 }
 
 impl Node {
+    /// 实际连接参数指纹：用于测速在途合并，不能只看显示名。
+    /// 名称/分组/UDP 开关不影响「同一端口、同一凭据」的拨号结果，故排除。
+    pub fn connection_fingerprint(&self) -> String {
+        let mut copy = self.clone();
+        copy.name.clear();
+        copy.udp = None;
+        serde_json::to_string(&copy).unwrap_or_default()
+    }
+
     pub fn label(&self) -> String {
         if self.name.is_empty() {
             format!("{}:{}", self.server, self.port)

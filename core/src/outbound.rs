@@ -215,6 +215,16 @@ impl AsyncWrite for MeteredStream {
     }
 }
 
+/// 拨号成功的实际出口。策略组/自动选中可能带多节点回退，调用方不能继续用
+/// 「决策时的首选节点」写实时连接，否则会出现实际已走 B、界面仍显示 A。
+pub struct ConnectRoute {
+    pub stream: BoxStream,
+    /// 实际连上的叶子节点名；DIRECT 等非代理路径为 None。
+    pub node: Option<String>,
+    /// 非空表示发生了回退：首选 X 失败，已回落到 Y。
+    pub fallback_note: Option<String>,
+}
+
 pub async fn connect(
     action: &Action,
     nodes: &[Node],
@@ -222,9 +232,26 @@ pub async fn connect(
     target: Target,
     dns: Option<&Arc<DnsEngine>>,
 ) -> io::Result<BoxStream> {
+    Ok(connect_routed(action, nodes, selected, target, dns)
+        .await?
+        .stream)
+}
+
+/// 与 [`connect`] 相同，但把实际连上的节点一并返回，供实时连接更新归因。
+pub async fn connect_routed(
+    action: &Action,
+    nodes: &[Node],
+    selected: Option<&str>,
+    target: Target,
+    dns: Option<&Arc<DnsEngine>>,
+) -> io::Result<ConnectRoute> {
     match action {
         Action::Block => Err(io_err("被规则拦截")),
-        Action::Direct => direct(&target, dns).await,
+        Action::Direct => direct(&target, dns).await.map(|stream| ConnectRoute {
+            stream,
+            node: None,
+            fallback_note: None,
+        }),
         Action::Proxy => {
             if nodes.is_empty() {
                 return Err(io_err("没有可用节点，请先导入订阅"));
@@ -245,16 +272,22 @@ pub async fn connect(
                 ordered.push(n);
             }
             let mut last_err = io_err("没有可用节点，请先导入订阅");
+            let preferred = ordered.first().map(|n| n.label()).unwrap_or_default();
             for (idx, node) in ordered.iter().enumerate() {
                 match proxy(node, target.clone()).await {
-                    Ok(s) => {
-                        if idx > 0 {
-                            logging::warn(
-                                "proxy",
-                                format!("首选节点失败，已回落到 {}", node.label()),
-                            );
-                        }
-                        return Ok(s);
+                    Ok(stream) => {
+                        let fallback_note = if idx > 0 {
+                            let note = format!("首选 {} 失败，已回落到 {}", preferred, node.label());
+                            logging::warn("proxy", note.clone());
+                            Some(note)
+                        } else {
+                            None
+                        };
+                        return Ok(ConnectRoute {
+                            stream,
+                            node: Some(node.label()),
+                            fallback_note,
+                        });
                     }
                     Err(e) => {
                         last_err = e;
@@ -269,7 +302,11 @@ pub async fn connect(
                 .iter()
                 .find(|n| &n.name == name)
                 .ok_or_else(|| io_err(format!("节点不存在: {}（引用已失效）", name)))?;
-            proxy(node, target).await
+            proxy(node, target).await.map(|stream| ConnectRoute {
+                stream,
+                node: Some(node.label()),
+                fallback_note: None,
+            })
         }
         Action::Group(name) => Err(io_err(format!("策略组未解析: {}", name))),
         Action::Missing(name) => Err(io_err(format!("策略引用不存在: {}", name))),
@@ -840,23 +877,50 @@ pub async fn probe_node_shared(
     url: &str,
     timeout: Duration,
 ) -> Result<u16, ProbeError> {
-    let key = format!("{}\u{1}{}", node.name, url);
+    // 键必须绑定稳定 ID + 实际连接参数 + 测速 URL：只按显示名合并时，
+    // 用户把节点换端口/密码后，新端口会直接复用旧端口的成功结果。
+    let stable_id = if node.node_id.is_empty() {
+        node.name.as_str()
+    } else {
+        node.node_id.as_str()
+    };
+    let key = format!(
+        "{}\u{1}{}\u{1}{}",
+        stable_id,
+        node.connection_fingerprint(),
+        url
+    );
     let cell = {
         let mut map = probe_shared().lock().await;
         map.entry(key.clone())
             .or_insert_with(|| std::sync::Arc::new(tokio::sync::OnceCell::new()))
             .clone()
     };
-    // 所有调用者都等同一个 OnceCell：先到者初始化，后到者等结果而不是各自
-    // 再拨一次。初始化 future 被取消（领跑任务 abort）时 OnceCell 会回到
-    // 未初始化状态，恰好由一个仍在等待的调用者接手重试。
-    let result = cell
-        .get_or_init(|| async { probe_node(node, url, timeout).await })
-        .await
-        .clone();
-    let mut map = probe_shared().lock().await;
-    if map.get(&key).map_or(false, |c| std::sync::Arc::ptr_eq(c, &cell)) {
-        map.remove(&key);
+    // 共享的是「实际拨号」，不是「第一个等待者的超时」。领跑者用宽上限
+    // 让拨号可以继续；每个等待者各自套 timeout，50ms 的调用方不会被迫
+    // 等另一个 3s 调用方，也不会拿到超过自己预算的成功结果。
+    const SHARED_PROBE_MAX: Duration = Duration::from_secs(30);
+    let result = match tokio::time::timeout(
+        timeout,
+        cell.get_or_init(|| async { probe_node(node, url, SHARED_PROBE_MAX).await }),
+    )
+    .await
+    {
+        Ok(result) => result.clone(),
+        Err(_) => {
+            return Err(ProbeError::new(ProbeFail::Timeout, "健康检查超时"));
+        }
+    };
+    // 只在结果已落地时移除；仍在初始化说明还有别的等待者，不能把
+    // 共享 cell 从表里摘掉，否则它们会各自重新拨号。
+    if cell.get().is_some() {
+        let mut map = probe_shared().lock().await;
+        if map
+            .get(&key)
+            .map_or(false, |c| std::sync::Arc::ptr_eq(c, &cell))
+        {
+            map.remove(&key);
+        }
     }
     result
 }

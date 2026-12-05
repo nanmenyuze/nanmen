@@ -30,12 +30,22 @@ object SystemDns {
     fun isFollow(value: String?): Boolean = value?.trim()?.equals(FOLLOW, true) == true
 
     @Suppress("DEPRECATION")
-    fun selection(context: Context): Selection {
+    fun selection(context: Context, preferredNetwork: android.net.Network? = null): Selection {
         val cm = context.getSystemService(ConnectivityManager::class.java)
         val active = cm?.activeNetwork
         val activeCaps = active?.let { cm?.getNetworkCapabilities(it) }
+        // 重建时必须以本次确定的底层网络为准：activeNetwork 可能仍是 VPN，
+        // 先读到的「系统 DNS」会属于上一张网络。
+        val preferred = preferredNetwork?.let { network ->
+            val caps = cm?.getNetworkCapabilities(network) ?: return@let null
+            if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) return@let null
+            if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) return@let null
+            network
+        }
         // VPN 正在运行时 activeNetwork 是 VPN 本身；此时才回退到所有非 VPN 底层网络。
-        val networks = if (active != null && activeCaps != null &&
+        val networks = if (preferred != null) {
+            listOf(preferred)
+        } else if (active != null && activeCaps != null &&
             !activeCaps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
         ) {
             listOf(active)

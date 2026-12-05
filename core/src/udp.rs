@@ -4,6 +4,7 @@ use crate::outbound;
 use crate::outbound::io_err;
 use crate::proto::ss::SsUdpCipher;
 use crate::proto::{hysteria2, socks, trojan, tuic, vless};
+use crate::strategy::{HealthRegistry, Transport};
 use smoltcp::wire::{IpAddress, IpEndpoint};
 use std::collections::HashMap;
 use std::io;
@@ -27,6 +28,58 @@ pub enum UdpMode {
     /// Hysteria2 UDP relay：QUIC DATAGRAM 承载 UDPMessage。
     Hysteria2(Node),
     Unsupported(String),
+}
+
+impl UdpMode {
+    pub fn node(&self) -> Option<&Node> {
+        match self {
+            Self::Ss(n)
+            | Self::Socks5(n)
+            | Self::Trojan(n)
+            | Self::Vless(n)
+            | Self::Tuic(n)
+            | Self::Hysteria2(n) => Some(n),
+            Self::Direct | Self::Unsupported(_) => None,
+        }
+    }
+}
+
+/// UDP 建链/会话失败回报。真实连接失败必须写入节点 UDP 健康，
+/// 否则故障节点的 UDP 状态永远「未知」，新流会一直选中它。
+#[derive(Clone)]
+pub struct UdpHealth {
+    registry: Arc<HealthRegistry>,
+    node: String,
+    failure_threshold: u32,
+    recovery_threshold: u32,
+}
+
+impl UdpHealth {
+    pub fn new(
+        registry: Arc<HealthRegistry>,
+        node: String,
+        failure_threshold: u32,
+        recovery_threshold: u32,
+    ) -> Self {
+        Self {
+            registry,
+            node,
+            failure_threshold,
+            recovery_threshold,
+        }
+    }
+
+    fn record(&self, ok: bool) {
+        self.registry.record(
+            &self.node,
+            Transport::Udp,
+            ok,
+            None,
+            self.failure_threshold,
+            self.recovery_threshold,
+            crate::stats::now_ms(),
+        );
+    }
 }
 
 pub type UdpReply = (u64, IpEndpoint, IpEndpoint, Vec<u8>);
@@ -101,13 +154,14 @@ pub async fn run(
     rx: mpsc::Receiver<(Target, Vec<u8>)>,
     resp: ReplySender,
     dns: Arc<DnsEngine>,
+    health: Option<UdpHealth>,
 ) {
     match mode {
         UdpMode::Direct => direct(client, rx, resp, dns).await,
-        UdpMode::Ss(node) => ss_udp(client, node, rx, resp).await,
-        UdpMode::Socks5(node) => socks_udp(client, node, rx, resp).await,
-        UdpMode::Trojan(node) => trojan_udp(client, node, rx, resp).await,
-        UdpMode::Vless(node) => vless_udp(client, node, rx, resp).await,
+        UdpMode::Ss(node) => ss_udp(client, node, rx, resp, health).await,
+        UdpMode::Socks5(node) => socks_udp(client, node, rx, resp, health).await,
+        UdpMode::Trojan(node) => trojan_udp(client, node, rx, resp, health).await,
+        UdpMode::Vless(node) => vless_udp(client, node, rx, resp, health).await,
         UdpMode::Tuic(node) => tuic_udp(client, node, rx, resp).await,
         UdpMode::Hysteria2(node) => hysteria2_udp(client, node, rx, resp).await,
         UdpMode::Unsupported(reason) => {
@@ -268,10 +322,12 @@ async fn ss_udp(
     node: Node,
     mut rx: mpsc::Receiver<(Target, Vec<u8>)>,
     resp: ReplySender,
+    health: Option<UdpHealth>,
 ) {
     let cipher = match SsUdpCipher::new(&node) {
         Ok(c) => c,
         Err(e) => {
+            if let Some(h) = &health { h.record(false); }
             crate::logging::warn("udp", format!("SS UDP 初始化失败: {}", e));
             return;
         }
@@ -279,17 +335,23 @@ async fn ss_udp(
     let server = match outbound::resolve(&node.server, node.port).await {
         Ok(s) => s,
         Err(e) => {
+            if let Some(h) = &health { h.record(false); }
             crate::logging::warn("udp", format!("SS UDP 解析服务器失败: {}", e));
             return;
         }
     };
     let socket = match UdpSocket::bind(unspecified(IpAddress::from(server.ip()))).await {
         Ok(s) => s,
-        Err(_) => return,
+        Err(_) => {
+            if let Some(h) = &health { h.record(false); }
+            return;
+        }
     };
     if socket.connect(server).await.is_err() {
+        if let Some(h) = &health { h.record(false); }
         return;
     }
+    if let Some(h) = &health { h.record(true); }
     crate::logging::info("udp", format!("SS UDP 已启用: {}", node.label()));
     let mut buf = vec![0u8; 65535];
     let mut last_target: Option<IpEndpoint> = None;
@@ -336,10 +398,15 @@ async fn socks_udp(
     node: Node,
     mut rx: mpsc::Receiver<(Target, Vec<u8>)>,
     resp: ReplySender,
+    health: Option<UdpHealth>,
 ) {
     let mut s = match socks::udp_associate(&node).await {
-        Ok(s) => s,
+        Ok(s) => {
+            if let Some(h) = &health { h.record(true); }
+            s
+        }
         Err(e) => {
+            if let Some(h) = &health { h.record(false); }
             crate::logging::warn("udp", format!("SOCKS5 UDP 初始化失败: {}", e));
             return;
         }
@@ -502,6 +569,7 @@ async fn trojan_udp(
     node: Node,
     mut rx: mpsc::Receiver<(Target, Vec<u8>)>,
     resp: ReplySender,
+    health: Option<UdpHealth>,
 ) {
     // 会话按「源端口 + 目标」建键，所以第一条包就确定了唯一出口目标；
     // 用它填 UDP ASSOCIATE 请求里的地址（服务器忽略该字段时也完全兼容）。
@@ -510,8 +578,12 @@ async fn trojan_udp(
     };
     let original = IpEndpoint::new(IpAddress::from(first_target.ip), first_target.port);
     let mut stream = match trojan::udp_associate(&node, &first_target).await {
-        Ok(s) => s,
+        Ok(s) => {
+            if let Some(h) = &health { h.record(true); }
+            s
+        }
         Err(e) => {
+            if let Some(h) = &health { h.record(false); }
             crate::logging::warn("udp", format!("Trojan UDP 初始化失败: {}", e));
             return;
         }
@@ -579,14 +651,19 @@ async fn vless_udp(
     node: Node,
     mut rx: mpsc::Receiver<(Target, Vec<u8>)>,
     resp: ReplySender,
+    health: Option<UdpHealth>,
 ) {
     let Some((first_target, first_data)) = rx.recv().await else {
         return;
     };
     let original = IpEndpoint::new(IpAddress::from(first_target.ip), first_target.port);
     let mut stream = match vless::udp_associate(&node, &first_target).await {
-        Ok(s) => s,
+        Ok(s) => {
+            if let Some(h) = &health { h.record(true); }
+            s
+        }
         Err(e) => {
+            if let Some(h) = &health { h.record(false); }
             crate::logging::warn("udp", format!("VLESS UDP 初始化失败: {}", e));
             return;
         }
@@ -851,7 +928,7 @@ mod udp_proto_tests {
         let (resp_tx, mut resp_rx) = mpsc::channel::<UdpReply>(8);
         let client = IpEndpoint::new(IpAddress::v4(10, 0, 0, 1), 5555);
         let reply = ReplySender { generation: 1, tx: resp_tx };
-        let task = tokio::spawn(trojan_udp(client, node, rx, reply));
+        let task = tokio::spawn(trojan_udp(client, node, rx, reply, None));
         tx.send((target(), b"ping".to_vec())).await.unwrap();
         let got = tokio::time::timeout(std::time::Duration::from_secs(5), resp_rx.recv())
             .await
@@ -892,7 +969,7 @@ mod udp_proto_tests {
         let (resp_tx, mut resp_rx) = mpsc::channel::<UdpReply>(8);
         let client = IpEndpoint::new(IpAddress::v4(10, 0, 0, 1), 5556);
         let reply = ReplySender { generation: 2, tx: resp_tx };
-        let task = tokio::spawn(vless_udp(client, node, rx, reply));
+        let task = tokio::spawn(vless_udp(client, node, rx, reply, None));
         tx.send((target(), b"ping".to_vec())).await.unwrap();
         let got = tokio::time::timeout(std::time::Duration::from_secs(5), resp_rx.recv())
             .await

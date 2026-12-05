@@ -32,6 +32,8 @@ pub struct ConnInfo {
     pub rule: String,
     /// 实际选中的出口节点（策略组已展开）；DIRECT/BLOCK 等也写最终动作。
     pub node: String,
+    /// 决策时的首选节点；真正拨号发生回退时与 node 不同。
+    pub preferred_node: String,
     /// 策略组解析链，例如 Proxy → HK。
     pub chain: String,
     /// 选路说明：解析成功、无可用节点回落、引用失效等。
@@ -61,6 +63,8 @@ pub struct ConnOut {
     pub rule: String,
     /// 实际选中的出口节点（策略组已展开）；DIRECT/BLOCK 等也写最终动作。
     pub node: String,
+    /// 决策时的首选节点；真正拨号发生回退时与 node 不同。
+    pub preferred_node: String,
     /// 策略组解析链，例如 Proxy → HK。
     pub chain: String,
     /// 选路说明：解析成功、无可用节点回落、引用失效等。
@@ -158,6 +162,7 @@ impl ConnTable {
                 dst_port,
                 action,
                 rule,
+                preferred_node: node.clone(),
                 node,
                 chain,
                 note,
@@ -173,6 +178,31 @@ impl ConnTable {
             },
         );
         (id, meter)
+    }
+
+    /// 拨号成功且实际出口与决策不一致时修正归因。
+    /// `preferred_node` 保留决策时的首选，界面才能同时展示首选/实际。
+    pub fn update_route(
+        &mut self,
+        id: u64,
+        action: String,
+        node: String,
+        note: Option<String>,
+    ) {
+        if let Some(c) = self.items.get_mut(&id) {
+            if c.node != node {
+                c.action = action;
+                c.node = node;
+            }
+            if let Some(note) = note.filter(|n| !n.is_empty()) {
+                if c.note.is_empty() {
+                    c.note = note;
+                } else {
+                    c.note.push_str("；");
+                    c.note.push_str(&note);
+                }
+            }
+        }
     }
 
     /// 写入内核采样出的每连接速率（10s 一次，主循环持有写锁时调用）。
@@ -214,6 +244,7 @@ impl ConnTable {
                 action: c.action.clone(),
                 rule: c.rule.clone(),
                 node: c.node.clone(),
+                preferred_node: c.preferred_node.clone(),
                 chain: c.chain.clone(),
                 note: c.note.clone(),
                 mitm: c.mitm,
@@ -260,6 +291,7 @@ impl ConnTable {
                 action: c.action.clone(),
                 rule: c.rule.clone(),
                 node: c.node.clone(),
+                preferred_node: c.preferred_node.clone(),
                 chain: c.chain.clone(),
                 note: c.note.clone(),
                 mitm: c.mitm,
@@ -328,7 +360,7 @@ impl ConnOut {
             None => "null".to_string(),
         };
         format!(
-            "{{\"id\":{},\"uid\":{},\"domain\":{},\"ip\":\"{}\",\"port\":{},\"action\":\"{}\",\"rule\":\"{}\",\"node\":\"{}\",\"chain\":\"{}\",\"note\":\"{}\",\"mitm\":{},\"ageMs\":{},\"up\":{},\"down\":{},\"upBps\":{},\"downBps\":{}}}",
+            "{{\"id\":{},\"uid\":{},\"domain\":{},\"ip\":\"{}\",\"port\":{},\"action\":\"{}\",\"rule\":\"{}\",\"node\":\"{}\",\"preferred\":\"{}\",\"chain\":\"{}\",\"note\":\"{}\",\"mitm\":{},\"ageMs\":{},\"up\":{},\"down\":{},\"upBps\":{},\"downBps\":{}}}",
             self.id,
             uid,
             domain,
@@ -337,6 +369,7 @@ impl ConnOut {
             escape(&self.action),
             escape(&self.rule),
             escape(&self.node),
+            escape(&self.preferred_node),
             escape(&self.chain),
             escape(&self.note),
             self.mitm,

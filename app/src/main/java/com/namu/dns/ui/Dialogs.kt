@@ -1501,6 +1501,8 @@ fun ProxyGroupsDialog(
                 val selected = selections[g.name]
                 val health = liveStats?.groupHealth?.firstOrNull { it.name == g.name }
                 val current = health?.current ?: selected
+                val currentTcp = health?.currentTcp ?: current
+                val currentUdp = health?.currentUdp ?: current
                 val issues = ProxyGroupValidation.validate(groups, nodes, selections)
                     .count { it.level == ConfigIssueLevel.ERROR && it.path.contains(g.name) }
                 SettingsRow(
@@ -1515,7 +1517,14 @@ fun ProxyGroupsDialog(
                             },
                         )
                         append(" · ${g.members.size} 个成员")
-                        if (!current.isNullOrBlank()) append(" · 当前 $current")
+                        if (!currentTcp.isNullOrBlank() || !currentUdp.isNullOrBlank()) {
+                            append(" · 当前 ")
+                            if (currentTcp == currentUdp) {
+                                append(currentTcp.orEmpty())
+                            } else {
+                                append("TCP ${currentTcp ?: "—"} / UDP ${currentUdp ?: "—"}")
+                            }
+                        }
                         if (issues > 0) append(" · $issues 个错误")
                     },
                     value = if (g.type == "select") "选择" else "自动",

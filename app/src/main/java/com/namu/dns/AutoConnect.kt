@@ -41,7 +41,10 @@ object AutoConnect {
     private var installed = false
     private var pending: Job? = null
     private var retry: Job? = null
+    private var bootJob: Job? = null
     private var lastAttemptAt = 0L
+    /** 广播/延迟启动意图代次：手动停止后旧协程不得再发出启动请求。 */
+    private var intentGeneration = 0L
 
     fun install(context: Context) {
         val app = context.applicationContext
@@ -69,10 +72,16 @@ object AutoConnect {
      */
     fun onBootAsync(context: Context, result: BroadcastReceiver.PendingResult) {
         val app = context.applicationContext
-        scope.launch {
+        // 广播到达时就固定「启动意图」时刻与代次：延迟期间用户手动停止后，
+        // 不能把停止之后才生成的时刻当成新请求再拉起。
+        val issuedAt = System.currentTimeMillis()
+        val generation = intentGeneration
+        bootJob?.cancel()
+        bootJob = scope.launch {
             try {
                 delay(BOOT_DECISION_DELAY_MS)
-                attempt(app)
+                if (generation != intentGeneration) return@launch
+                attempt(app, issuedAt)
             } finally {
                 runCatching { result.finish() }
             }
@@ -81,10 +90,13 @@ object AutoConnect {
 
     /** 用户手动停止：已排队的自动连接与冷却补试全部作废。 */
     fun cancelPending() {
+        intentGeneration++
         pending?.cancel()
         pending = null
         retry?.cancel()
         retry = null
+        bootJob?.cancel()
+        bootJob = null
     }
 
     private fun schedule(context: Context, delayMs: Long) {
@@ -100,7 +112,7 @@ object AutoConnect {
     }
 
     /** 满足条件才启动；任何异常都降级为通知，不让广播接收器崩溃。 */
-    fun attempt(context: Context) {
+    fun attempt(context: Context, issuedAt: Long = System.currentTimeMillis()) {
         val app = context.applicationContext
         val cfg = runCatching { App.container.settings.current() }.getOrNull() ?: return
         if (!cfg.autoConnect && !cfg.ssidTriggerEnabled) return
@@ -136,12 +148,13 @@ object AutoConnect {
             )
             return
         }
-        // 纯过滤与仅 DNS 都不需要节点：没有节点时也应该能自动连接。
-        if (cfg.nodes.isEmpty() && cfg.mode != "dns_only" && cfg.mode != "filter_only") {
+        // 与手动启动共用同一配置判定：纯过滤、仅 DNS、以及 FINAL=DIRECT
+        // 的零节点直连分流都应允许自动连接，不能只按模式和节点数量拒绝。
+        if (!cfg.canRunWithoutNodes()) {
             notify(
                 app,
                 "自动连接暂不可用",
-                "当前配置没有可用节点；请先导入节点，或切换为仅 DNS 过滤模式。",
+                "当前配置没有可用节点；请先导入节点，或切换为仅 DNS/直连分流。",
             )
             return
         }
@@ -150,7 +163,7 @@ object AutoConnect {
                 app,
                 Intent(app, NamuVpnService::class.java)
                     .setAction(NamuVpnService.ACTION_START)
-                    .putExtra(EXTRA_AUTO_ISSUED_AT, System.currentTimeMillis()),
+                    .putExtra(EXTRA_AUTO_ISSUED_AT, issuedAt),
             )
         } catch (t: Throwable) {
             notify(app, "自动连接失败", t.message ?: "系统限制了后台启动，请手动打开 App 连接。")

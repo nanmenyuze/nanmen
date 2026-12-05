@@ -18,6 +18,8 @@ data class LiveConn(
     val downBytes: Long,
     /** 实际选中的出口节点与解析链；规则测试的「拟选节点」以此为准。 */
     val node: String = "",
+    /** 拨号前策略组选中的首选；与 node 不同表示发生过回退。 */
+    val preferredNode: String = "",
     val chain: String = "",
     val note: String = "",
 ) {
@@ -129,6 +131,7 @@ internal class LiveConnStore {
                     upBytes = c.optLong("up"),
                     downBytes = c.optLong("down"),
                     node = c.optString("node"),
+                    preferredNode = c.optString("preferred"),
                     chain = c.optString("chain"),
                     note = c.optString("note"),
                 ).also {

@@ -1015,14 +1015,42 @@ impl StrategySet {
         recovery_threshold: u32,
     ) -> Result<Resolved, ResolveFailure> {
         if let Some(idx) = self.by_name.get(member).copied() {
-            return self.resolve_group_inner(
+            let mut resolved = self.resolve_group_inner(
                 &self.groups[idx].name,
                 transport,
                 health,
                 target,
                 chain,
                 visiting,
+            )?;
+            // 子组先按自己的规则选出最终叶子；父组不能直接沿用子组命中的
+            // 延迟/健康，否则父组明明测到该叶子更快也会被忽略。
+            let scope = self.group_health_scope(group);
+            if let Some(latency) = health.latency_scoped(&scope, &resolved.node, transport) {
+                resolved.latency_ms = Some(latency);
+            }
+            let availability = health.availability_scoped(
+                &scope,
+                &resolved.node,
+                transport,
+                failure_threshold,
+                recovery_threshold,
             );
+            let availability = if availability == Availability::Unknown {
+                health.availability(
+                    &resolved.node,
+                    transport,
+                    failure_threshold,
+                    recovery_threshold,
+                )
+            } else {
+                availability
+            };
+            // 父组已有明确结果时以父组为准；完全没测过则沿用子组可用性。
+            if availability != Availability::Unknown {
+                resolved.leaf_available = availability != Availability::Unhealthy;
+            }
+            return Ok(resolved);
         }
         let Some(kind) = self.node_types.get(member) else {
             return Err(ResolveFailure::new(
@@ -1054,13 +1082,16 @@ impl StrategySet {
             recovery_threshold,
         );
         let mut latency_ms = health.latency_scoped(&health_scope, member, transport);
-        if availability == Availability::Unknown && latency_ms.is_none() {
+        if availability == Availability::Unknown {
+            // 主动测速可能只留下延迟值、没有最终健康判定；这时不能因为
+            // latency_ms.is_some() 就跳过真实连接结果，否则真实失败永远不参与切换。
             let connected =
                 health.availability(member, transport, failure_threshold, recovery_threshold);
-            let connected_latency = health.latency(member, transport);
-            if connected != Availability::Unknown || connected_latency.is_some() {
+            if connected != Availability::Unknown {
                 availability = connected;
-                latency_ms = connected_latency;
+            }
+            if latency_ms.is_none() {
+                latency_ms = health.latency(member, transport);
             }
         }
         chain.push(member.to_string());
@@ -1137,6 +1168,16 @@ impl StrategySet {
             })
             .collect();
         serde_json::Value::Array(groups)
+    }
+
+    /// 组自己的真实连接失败/恢复阈值。实时连接记录必须使用它，不能写死 3/2。
+    pub fn group_thresholds(&self, group: &str) -> Option<(u32, u32)> {
+        self.by_name
+            .get(group)
+            .map(|idx| {
+                let g = &self.groups[*idx];
+                (g.failure_threshold.max(1), g.recovery_threshold.max(1))
+            })
     }
 
     /// 健康检查目标：url-test / fallback / load-balance 需要主动探测；
@@ -1425,16 +1466,32 @@ impl HealthRegistry {
             Transport::Tcp => &h.tcp,
             Transport::Udp => &h.udp,
         };
+        // 计数与最终健康分开：记录时使用的阈值可能来自别的组/旧配置，
+        // 这里必须按当前组自己的阈值重新判定，不能只信历史 healthy 快照。
+        let fail_need = failure_threshold.max(1);
+        let recover_need = recovery_threshold.max(1);
         match s.healthy {
-            Some(true) => Availability::Healthy,
+            Some(true) => {
+                if s.consecutive_failures >= fail_need {
+                    Availability::Unhealthy
+                } else {
+                    Availability::Healthy
+                }
+            }
             Some(false) => {
-                // 已达到恢复阈值后 health 会变 true；这里保持 false。
-                let _ = recovery_threshold;
-                Availability::Unhealthy
+                if s.consecutive_successes >= recover_need {
+                    Availability::Healthy
+                } else {
+                    // 已明确判死：只有连续成功达到恢复阈值才恢复。失败次数已在
+                    // record 时按所属组阈值计入，这里不能再用旧快照放宽。
+                    Availability::Unhealthy
+                }
             }
             None => {
-                if s.consecutive_failures >= failure_threshold.max(1) {
+                if s.consecutive_failures >= fail_need {
                     Availability::Unhealthy
+                } else if s.consecutive_successes >= recover_need {
+                    Availability::Healthy
                 } else {
                     Availability::Unknown
                 }
@@ -1527,30 +1584,39 @@ pub async fn run_health_loop(
         // 用户改端口/密码，旧结果会把新配置标成健康。
         let nodes_lock = Arc::clone(&nodes);
         for target in set.health_targets() {
+            let leaves = set.leaf_nodes(&target.group);
+            if leaves.is_empty() {
+                continue;
+            }
+            // 调度身份必须包含测速 URL 与参与测速的成员：只按组名记 last_run
+            // 时，改了 URL/成员后仍会等完旧周期，新配置迟迟不测。
+            let schedule_key = format!(
+                "{}|{}|{}",
+                target.group,
+                target.test_url,
+                leaves.join("\u{1f}")
+            );
             let due = last_run
-                .get(&target.group)
+                .get(&schedule_key)
                 .map(|t| t.elapsed() >= target.interval)
                 .unwrap_or(true);
             if !due {
                 continue;
             }
-            let leaves = set.leaf_nodes(&target.group);
-            if leaves.is_empty() {
-                continue;
-            }
             {
                 let mut running = running.lock().unwrap_or_else(|p| p.into_inner());
-                if running.contains(&target.group) {
-                    // 上一轮还在探测：本轮直接跳过，等它结束后再按间隔调度。
+                if running.contains(&schedule_key) {
+                    // 同一份组+测速配置上一轮还在探测：本轮跳过。
                     continue;
                 }
-                running.insert(target.group.clone());
+                running.insert(schedule_key.clone());
             }
-            last_run.insert(target.group.clone(), Instant::now());
+            last_run.insert(schedule_key.clone(), Instant::now());
             let nodes_for_group = node_list.clone();
             let nodes_for_write = Arc::clone(&nodes_lock);
             let health_for_group = health.clone();
             let target_for_group = target.clone();
+            let schedule_key_for_group = schedule_key.clone();
             let running_for_group = Arc::clone(&running);
             tokio::spawn(async move {
                 struct RunningGuard {
@@ -1566,7 +1632,7 @@ pub async fn run_health_loop(
                 }
                 let _running_guard = RunningGuard {
                     set: Arc::clone(&running_for_group),
-                    group: target_for_group.group.clone(),
+                    group: schedule_key_for_group.clone(),
                 };
                 for name in leaves {
                     let Some(node) = nodes_for_group.iter().find(|n| n.name == name).cloned()
@@ -1655,7 +1721,7 @@ pub async fn run_health_loop(
                 running_for_group
                     .lock()
                     .unwrap_or_else(|p| p.into_inner())
-                    .remove(&target_for_group.group);
+                    .remove(&schedule_key_for_group);
             });
         }
         // 后台省电：没有测速目标时挂起等配置变化/停机；有目标时睡到最近到期。
@@ -1670,7 +1736,9 @@ pub async fn run_health_loop(
         }
         let mut wait = Duration::from_secs(30);
         for t in &targets {
-            let due_in = match last_run.get(&t.group) {
+            let leaves = set.leaf_nodes(&t.group);
+            let key = format!("{}|{}|{}", t.group, t.test_url, leaves.join("\u{1f}"));
+            let due_in = match last_run.get(&key) {
                 Some(at) => t.interval.saturating_sub(at.elapsed()),
                 None => Duration::from_millis(0),
             };
@@ -2162,5 +2230,49 @@ mod tests {
             None,
             "成员顺序变化属于配置变更，必须重置自动选路状态"
         );
+    }
+
+    #[test]
+    fn availability_uses_current_group_threshold_not_recorded_snapshot() {
+        let h = HealthRegistry::new();
+        let scope = probe_scope("T", "http://probe");
+        h.record_scoped(&scope, "n1", Transport::Tcp, true, Some(10), 1, 1, 1);
+        // 记录时组阈值是 5，只失败 1 次仍是 healthy=true。
+        h.record_scoped(&scope, "n1", Transport::Tcp, false, None, 5, 2, 2);
+        assert_eq!(
+            h.availability_scoped(&scope, "n1", Transport::Tcp, 1, 2),
+            Availability::Unhealthy,
+            "读取方当前阈值更严时，已有失败计数必须立即参与判定"
+        );
+        assert_eq!(
+            h.availability_scoped(&scope, "n1", Transport::Tcp, 2, 2),
+            Availability::Healthy,
+            "失败计数未达当前阈值时不能误判为死节点"
+        );
+    }
+
+    #[test]
+    fn nested_group_leaf_uses_parent_scope_latency_and_health() {
+        let mut inner = group("inner", "url-test", &["n1", "n2"]);
+        inner.test_url = "http://inner".into();
+        let mut outer = group("outer", "url-test", &["inner"]);
+        outer.test_url = "http://outer".into();
+        let cfg = config(
+            vec![node("n1", "ss"), node("n2", "ss")],
+            vec![inner.clone(), outer.clone()],
+            &[],
+        );
+        let set = StrategySet::from_config(&cfg);
+        let h = HealthRegistry::new();
+        let inner_scope = probe_scope("inner", &inner.test_url);
+        let outer_scope = probe_scope("outer", &outer.test_url);
+        h.record_scoped(&inner_scope, "n1", Transport::Tcp, true, Some(100), 1, 1, 1);
+        h.record_scoped(&inner_scope, "n2", Transport::Tcp, true, Some(80), 1, 1, 1);
+        // 子组选 n2；父组实际测到 n2 更快，必须覆盖子组延迟而不是沿用 80。
+        h.record_scoped(&outer_scope, "n2", Transport::Tcp, true, Some(10), 1, 1, 1);
+        let r = set.resolve_group("outer", Transport::Tcp, &h).unwrap();
+        assert_eq!(r.node, "n2");
+        assert_eq!(r.latency_ms, Some(10));
+        assert!(r.leaf_available, "父组明确健康时应覆盖子组可用性");
     }
 }

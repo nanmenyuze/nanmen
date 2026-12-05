@@ -79,6 +79,8 @@ object NativeCore {
     /** 生成/加载 MITM CA 并导出 PEM+DER，返回 JSON（ok/pem/der/system_name/error）。 */
     @JvmStatic external fun nativeMitmExportCa(caFilePath: String, outDir: String): String
     @JvmStatic external fun nativeVersion(): String
+    /** 协议栈在非停机状态下退出：必须重建 TUN，不能继续显示已连接。 */
+    @JvmStatic external fun nativeStackFailed(): Boolean
 
     /** 脚本通知队列：与内核写端共用一把锁，取出期间禁止追加。 */
     @JvmStatic external fun nativeLockScriptNotifications()

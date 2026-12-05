@@ -442,8 +442,14 @@ private fun LiveConnRow(ctx: android.content.Context, c: LiveConn) {
         if (c.node.isNotBlank() || c.chain.isNotBlank()) {
             Text(
                 buildString {
-                    append("实际出站：")
-                    append(c.node.ifBlank { c.action })
+                    val actual = c.node.ifBlank { c.action }
+                    val preferred = c.preferredNode.ifBlank { actual }
+                    if (preferred != actual) {
+                        append("出站：首选 ").append(preferred)
+                        append(" → 实际 ").append(actual)
+                    } else {
+                        append("实际出站：").append(actual)
+                    }
                     if (c.chain.isNotBlank()) append("　策略链：").append(c.chain)
                 },
                 fontSize = 10.sp,

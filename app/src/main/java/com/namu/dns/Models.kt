@@ -484,8 +484,18 @@ data class GroupHealth(
     val lbMode: String = "consistent-hash",
     val switchInterval: Int = 30,
     val current: String? = null,
+    /** 分协议出口：内核同时返回 currentTcp/currentUdp，旧 current 只对应 TCP。 */
+    val currentTcp: String? = null,
+    val currentUdp: String? = null,
     val members: List<GroupMemberHealth> = emptyList(),
 )
+
+/** 当前配置是否允许零节点运行：仅 DNS/纯过滤，或 FINAL=DIRECT 的直连分流。 */
+fun AppConfig.canRunWithoutNodes(): Boolean {
+    if (nodes.isNotEmpty()) return true
+    if (mode == "dns_only" || mode == "filter_only") return true
+    return mode != "global" && finalPolicy.equals("direct", true)
+}
 
 data class MitmHostRow(
     val host: String = "",
@@ -541,6 +551,9 @@ data class StatsData(
     val ruleSources: Map<String, Long> = emptyMap(),
     val adsSources: Map<String, Long> = emptyMap(),
     val uptime: Long = 0,
+    /** 协议栈在非停机状态下退出；壳层应重建 TUN。 */
+    val stackFailed: Boolean = false,
+    val needsRebuild: Boolean = false,
     // MITM（内核 1.11）：解密连接 / 拒绝请求 / 响应改写 / 握手失败放行 / QUIC 拦截
     val mitmConns: Long = 0,
     val mitmRejected: Long = 0,
@@ -626,6 +639,8 @@ data class StatsData(
                         jo.keys().asSequence().associateWith { jo.optLong(it) }
                     } ?: emptyMap(),
                     uptime = o.optLong("uptime"),
+                    stackFailed = o.optBoolean("stackFailed", false),
+                    needsRebuild = o.optBoolean("needsRebuild", false),
                     mitmConns = o.optLong("mitmConns"),
                     mitmRejected = o.optLong("mitmRejected"),
                     mitmRewritten = o.optLong("mitmRewritten"),
@@ -681,6 +696,12 @@ data class StatsData(
                                         lbMode = g.optString("lbMode", "consistent-hash"),
                                         switchInterval = g.optInt("switchInterval", 30),
                                         current = g.optString("current", "").takeIf { it.isNotBlank() },
+                                        currentTcp = g.optString("currentTcp", "")
+                                            .takeIf { it.isNotBlank() }
+                                            ?: g.optString("current", "").takeIf { it.isNotBlank() },
+                                        currentUdp = g.optString("currentUdp", "")
+                                            .takeIf { it.isNotBlank() }
+                                            ?: g.optString("current", "").takeIf { it.isNotBlank() },
                                         members = members,
                                     ),
                                 )
