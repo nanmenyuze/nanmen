@@ -97,8 +97,8 @@ android {
         applicationId = "com.namu.dns"
         minSdk = 31
         targetSdk = 36
-        versionCode = 267
-        versionName = "4.6.7"
+        versionCode = 268
+        versionName = "4.6.8"
         ndk {
             abiFilters += listOf("arm64-v8a", "armeabi-v7a")
         }

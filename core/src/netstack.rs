@@ -4302,11 +4302,27 @@ pub async fn run(fd: RawFd, ctx: Arc<Ctx>) -> io::Result<()> {
                         continue;
                     }
                 }
-                // 同一流已有暂存：新包排在队尾，绝不越过旧包先走。
+                // 同一流已有暂存：新包追加到队尾，沿用首包的截止时间。
+                // 不能把队首旧包提前放出去——那会让第二个包绕过 UID 等待，
+                // 首包反而在约 47ms 就被转发。
                 if let Some(mut st) = udp_uid_stash.remove(&key) {
-                    while let Some((d, c, p)) = st.packets.pop_front() {
-                        ready.push((d, c, p, uid));
+                    st.packets.push_back((dst, client, data));
+                    let release = uid.is_some()
+                        || now_udp >= st.deadline
+                        || dns_local
+                        || !ctx.uid_needed();
+                    if release {
+                        while let Some((d, c, p)) = st.packets.pop_front() {
+                            ready.push((d, c, p, uid));
+                        }
+                        if uid.is_none() {
+                            udp_uid_unknown.insert(key, now_udp + UID_UNKNOWN_TTL);
+                        }
+                    } else {
+                        // 保留原 deadline：不能因为新包到达就重新计时或提前放行。
+                        udp_uid_stash.insert(key, st);
                     }
+                    continue;
                 }
                 if uid.is_some() || dns_local || !ctx.uid_needed() {
                     ready.push((dst, client, data, uid));

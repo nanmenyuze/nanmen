@@ -1142,6 +1142,11 @@ object Actions {
     private suspend fun syncSelectedRuleSources(sources: List<RuleSource>?): RuleSyncResult {
         val selected = sources ?: GlobalRuleStore.state.ruleSets
         val currentRoutingSources = GlobalRuleStore.state.ruleSets.filter { it.routingOnly }.associateBy { it.id }
+        // 同步开始时的来源快照：提交时用它区分「更新已有源」和「注册新源」。
+        // 已存在但同步期间被删除的 ID 不能再从 results 里复活。
+        val startedById = GlobalRuleStore.state.ruleSets.associateBy { it.id }
+        val selectedIds = selected.mapTo(HashSet()) { it.id }
+        val baseUpdatedAt = selected.associate { it.id to it.updatedAt }
         var updated = 0
         var totalLines = 0
         val errors = mutableListOf<String>()
@@ -1261,12 +1266,15 @@ object Actions {
         }
         withContext(Dispatchers.IO) {
             GlobalRuleStore.update(App.context) { st ->
-                // 按 id 合并，而不是 id+URL 双匹配：远端配置换规则 URL 时 id 不变，
-                // 只更新已存在条目的 URL 与内容，文件才会进入内核加载列表。
-                // results 只来自本次选中的来源，不会复活用户刚删除/停用的条目。
-                val known = st.ruleSets.mapTo(HashSet()) { it.id }
-                val merged = st.ruleSets.map { source ->
-                    val r = results[source.id] ?: return@map source
+                val currentById = st.ruleSets.associateBy { it.id }
+                // 只更新提交时仍存在、且 ID/URL/版本都没变的来源：
+                // 同步期间被删除的源不复活，换过地址的源不吃旧请求结果。
+                val merged = st.ruleSets.mapNotNull { source ->
+                    val r = results[source.id] ?: return@mapNotNull source
+                    val base = baseUpdatedAt[source.id] ?: source.updatedAt
+                    if (r.url != source.url || source.updatedAt > base) {
+                        return@mapNotNull source
+                    }
                     r.copy(
                         enabled = source.enabled,
                         origin = source.origin,
@@ -1274,10 +1282,13 @@ object Actions {
                         routingOnly = source.routingOnly,
                     )
                 }
-                // 远端配置新登记的来源：先落盘校验成功（或有旧缓存）才注册，
-                // 否则内核会去加载一个不存在的文件。
+                // 新来源只允许「同步开始时不存在、仍在本次选中集合里、提交时也没被加回」
+                // 的 ID；已删除的旧 ID 即使结果成功也不能重新注册。
                 val additions = results.values.filter {
-                    it.id !in known && (it.error.isBlank() || it.cacheBytes > 0L)
+                    it.id !in startedById &&
+                        it.id in selectedIds &&
+                        it.id !in currentById &&
+                        (it.error.isBlank() || it.cacheBytes > 0L)
                 }
                 st.copy(ruleSets = merged + additions)
             }
@@ -2460,36 +2471,61 @@ object Actions {
         ConfigStore.writeAtomicPublic(file, text)
         check(file.readText() == text) { "规则缓存写入失败" }
         val routing = if (ref != null) ref.action != "block" else old.routingOnly
+        // 新地址若已存在另一条源，换源后要合并掉重复项，引用统一迁到稳定 ID。
+        val duplicate = GlobalRuleStore.state.ruleSets.firstOrNull { it.id != old.id && it.url == target }
         withContext(Dispatchers.Main) {
             val rulesBefore = GlobalRuleStore.state
             val cfgBefore = settings.current()
+            val stableId = old.id
+            val oldValues: Set<String> = setOfNotNull(old.url, old.id, duplicate?.url, duplicate?.id)
+            // 稳定 ID 引用：URL 只作为来源属性原位更新，引用行不再跟着地址漂移。
             settings.update { cfg ->
-                // 3.8.9：引用行写 url 或旧 id 都一并改写，避免留下悬空引用。
-                cfg.copy(rules = RuleSetImport.rewireReference(cfg.rules, old.url, old.id, target))
+                cfg.copy(rules = RuleSetImport.rewireReferences(cfg.rules, oldValues, stableId))
             }
+            val now = System.currentTimeMillis()
+            val newSource = old.copy(
+                url = target,
+                format = detectRuleSourceFormat(text, old.format),
+                updatedAt = now,
+                lastAttemptAt = now,
+                lines = text.lines().size,
+                cacheBytes = file.length(),
+                error = "",
+                stale = false,
+                notModified = false,
+                etag = "",
+                lastModified = "",
+                name = RuleSetImport.resolvedName(text, old.name, target),
+                routingOnly = routing,
+            )
             GlobalRuleStore.update(App.context) { st ->
                 st.copy(
-                    ruleSets = RuleSetImport.mergeSource(
-                        st.ruleSets,
-                        RuleSetImport.SourceUpdate(
-                            url = target,
-                            routingOnly = routing,
-                            updatedAt = System.currentTimeMillis(),
-                            lines = text.lines().size,
-                            cacheBytes = file.length(),
-                            format = detectRuleSourceFormat(text, old.format),
-                            declaredName = RuleSetImport.declaredName(text),
-                        ),
-                        ::moduleId,
-                    ).filterNot { it.id == id },
+                    ruleSets = st.ruleSets.mapNotNull {
+                        when {
+                            it.id == stableId -> newSource
+                            it.id == duplicate?.id || it.url == target -> null
+                            else -> it
+                        }
+                    },
                 )
             }
             if (!rebuildModulesOrRestore(rulesBefore, cfgBefore, "模块规则写入失败，本次换源未生效")) {
                 throw IllegalStateException("模块规则写入失败，本次换源未生效")
             }
+            // 所有配置方案一起迁移：只改当前方案会让切回旧方案时引用悬空。
+            rewireAllConfigReferences(oldValues, stableId)
             if (runtime.current().connected) ApplyCoordinator.requestApply(App.context, "规则集换源")
         }
         text.lines().size
+    }
+
+    /** 把 configs 目录下各 .conf 中指向旧 URL/旧 ID 的规则引用统一迁到稳定来源 ID。 */
+    private fun rewireAllConfigReferences(oldValues: Set<String>, stableId: String) {
+        ConfigFileStore.list(App.context).forEach { info ->
+            val text = ConfigFileStore.exportText(App.context, info.name) ?: return@forEach
+            val updated = RuleSetImport.rewireConfigText(text, oldValues, stableId) ?: return@forEach
+            ConfigFileStore.writeRaw(App.context, info.name, updated)
+        }
     }
 
     suspend fun setRuleSetEnabled(id: String, on: Boolean) {

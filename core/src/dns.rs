@@ -285,9 +285,47 @@ impl ReverseMap {
         // 运行时最短保留 5 秒，避免短 TTL 域名在连接建立前就丢失映射。
         self.insert_with_floor(ip, domain, ttl, 5);
     }
+    /// 真实 DNS 应答专用：按地址记录与 CNAME 链的最短 TTL 精确过期，
+    /// 不再把 1 秒 TTL 抬到 60 秒，否则 DNS 已过期的新 UDP 流仍套旧域名规则。
+    pub fn insert_exact(&mut self, ip: IpAddr, domain: &str, ttl: u32) {
+        if ttl == 0 {
+            return;
+        }
+        self.insert_with_floor(ip, domain, ttl, 1);
+    }
     /// 缓存恢复专用：沿用条目剩余有效期，不套运行时 5 秒下限。
     pub fn insert_restored(&mut self, ip: IpAddr, domain: &str, ttl: u32) {
         self.insert_with_floor(ip, domain, ttl, 1);
+    }
+    /// 热重载：把旧引擎里尚未过期的 IP→域名映射带入新引擎。
+    /// 映射独立于 DNS 应答缓存：即使旧应答因新规则被丢弃，连接层仍需靠它
+    /// 把已缓存的 IP 重新送回新规则判定，不能直接落默认策略。
+    pub fn inherit_unexpired(&mut self, other: &ReverseMap) {
+        let now = Instant::now();
+        for (ip, e) in &other.map {
+            if e.expires <= now {
+                continue;
+            }
+            if let Some(existing) = self.map.get_mut(ip) {
+                if existing.expires > now {
+                    if !existing.domain.eq_ignore_ascii_case(&e.domain) {
+                        existing.ambiguous = true;
+                    }
+                    if e.expires > existing.expires {
+                        existing.expires = e.expires;
+                    }
+                    continue;
+                }
+            }
+            self.map.insert(
+                *ip,
+                ReverseEntry {
+                    domain: e.domain.clone(),
+                    expires: e.expires,
+                    ambiguous: e.ambiguous,
+                },
+            );
+        }
     }
     fn insert_with_floor(&mut self, ip: IpAddr, domain: &str, ttl: u32, floor: u32) {
         let now = Instant::now();
@@ -838,6 +876,18 @@ impl DnsEngine {
         }
     }
 
+    /// 热重载继承：旧引擎未过期的 IP→域名映射直接并入新引擎。
+    /// 后续连接拿到的域名会按新 FilterEngine 重新判定，旧映射不会被当成放行结论。
+    pub fn inherit_reverse_from(&self, old: &DnsEngine) {
+        let old = old
+            .reverse
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if let Ok(mut rev) = self.reverse.lock() {
+            rev.inherit_unexpired(&old);
+        }
+    }
+
     /// `[Host]` 配置热替换：和 swap_filter 一样清掉旧结论，避免改映射后仍回旧 IP。
     /// 当前外壳走整颗 DNS 引擎热重载；保留这个方法给后续原地刷新复用。
     pub fn swap_hosts(&self, cfg: &DnsConfig) {
@@ -1153,8 +1203,9 @@ impl DnsEngine {
             .read()
             .map(|f| f.clone())
             .unwrap_or_else(|p| p.into_inner().clone());
-        // A / AAAA 并发：任一族的可用地址先通过 rebind/CNAME 校验就立即拨号，
-        // 不再让 AAAA 的 5 秒超时拖住已经可用的 A。
+        // A / AAAA 并发，但不再「先回先走」：首连时 IPv4 可能很快返回一个连不上的
+        // 地址，可用的 IPv6 晚 300ms 才回来；只拿先到的一族会让第一次拨号必失败。
+        // 这里给两族一个共同的总预算，收集完再交给同一次 connect_any 依次尝试。
         let mut handles = Vec::new();
         for qt in qtypes {
             handles.push(tokio::spawn(self.clone().query_real_family(
@@ -1167,8 +1218,10 @@ impl DnsEngine {
         use std::future::Future;
         let mut done = vec![false; handles.len()];
         let mut remaining = handles.len();
+        let deadline = Instant::now() + Duration::from_millis(900);
+        let mut out: Vec<IpAddr> = Vec::new();
         while remaining > 0 {
-            let (idx, res) = std::future::poll_fn(|cx| {
+            let next = std::future::poll_fn(|cx| {
                 for (i, h) in handles.iter_mut().enumerate() {
                     if done[i] {
                         continue;
@@ -1178,19 +1231,33 @@ impl DnsEngine {
                     }
                 }
                 std::task::Poll::Pending
-            })
-            .await;
+            });
+            let picked = tokio::select! {
+                r = next => Some(r),
+                _ = tokio::time::sleep_until(deadline.into()) => None,
+            };
+            let Some((idx, res)) = picked else {
+                break;
+            };
             done[idx] = true;
             remaining -= 1;
             if let Ok(Some((ips, _ttl))) = res {
-                return Some(
-                    ips.into_iter()
-                        .map(|ip| SocketAddr::new(ip, port))
-                        .collect(),
-                );
+                for ip in ips {
+                    if !out.contains(&ip) {
+                        out.push(ip);
+                    }
+                }
             }
         }
-        None
+        if out.is_empty() {
+            None
+        } else {
+            Some(
+                out.into_iter()
+                    .map(|ip| SocketAddr::new(ip, port))
+                    .collect(),
+            )
+        }
     }
 
     /// 单族真实解析：校验、收集地址并按族写缓存。
@@ -1758,18 +1825,23 @@ impl DnsEngine {
             .as_ref()
             .map(|m| m.response_code() == ResponseCode::NoError)
             .unwrap_or(false);
-        let ok_b = mb
-            .as_ref()
-            .map(|m| m.response_code() == ResponseCode::NoError)
-            .unwrap_or(false);
+        // AAAA 被配置主动关闭时，内部子查询返回的空 NOERROR 不是「成功」，
+        // 否则 A 已经 SERVFAIL 的 ANY 会被这块空应答洗成 NoError。
+        let aaaa_enabled = !self.block_aaaa;
+        let ok_b = aaaa_enabled
+            && mb
+                .as_ref()
+                .map(|m| m.response_code() == ResponseCode::NoError)
+                .unwrap_or(false);
         let nx_a = ma
             .as_ref()
             .map(|m| m.response_code() == ResponseCode::NXDomain)
             .unwrap_or(false);
-        let nx_b = mb
-            .as_ref()
-            .map(|m| m.response_code() == ResponseCode::NXDomain)
-            .unwrap_or(false);
+        let nx_b = aaaa_enabled
+            && mb
+                .as_ref()
+                .map(|m| m.response_code() == ResponseCode::NXDomain)
+                .unwrap_or(false);
         let mut out = Message::new();
         out.set_id(id);
         out.set_message_type(MessageType::Response);
@@ -2007,6 +2079,34 @@ impl DnsEngine {
         }
     }
 
+    /// 把真实应答里的 A/AAAA 登记到 IP→域名反查表。
+    /// 有效期取「地址记录自身 TTL」与「CNAME 链最短 TTL」的较小值：
+    /// 短 TTL 地址过期后，新 UDP 流必须重新解析，不能继续套旧域名规则。
+    fn remember_reverse_answers(&self, qname: &str, msg: &Message) {
+        let cname_ttl = msg
+            .answers()
+            .iter()
+            .filter(|a| matches!(a.data(), Some(RData::CNAME(_))))
+            .map(|a| a.ttl())
+            .min();
+        for ans in msg.answers() {
+            let ip = match ans.data() {
+                Some(RData::A(a)) => std::net::IpAddr::V4(a.0),
+                Some(RData::AAAA(a)) => std::net::IpAddr::V6(a.0),
+                _ => continue,
+            };
+            if crate::outbound::is_fake_ip(ip) && !self.fake_enabled {
+                continue;
+            }
+            let ttl = cname_ttl
+                .map(|c| c.min(ans.ttl()))
+                .unwrap_or_else(|| ans.ttl());
+            if let Ok(mut rev) = self.reverse.lock() {
+                rev.insert_exact(ip, qname, ttl);
+            }
+        }
+    }
+
     /// 主/备并发竞速（dnsproxy parallel / sing-box race 同款）：先回先用，输家取消。
     /// 写缓存并建立 Fake-IP 反向映射；NXDOMAIN/空 NOERROR 走负缓存（sing-box 同款）。
     fn cache_and_reverse(&self, key: &str, qname: &str, resp: &[u8]) {
@@ -2045,18 +2145,7 @@ impl DnsEngine {
         }
         // 真实 IP 也要记反向映射：Fake-IP 关闭时，UDP 只有目的 IP、没有域名，
         // 不记就匹配不到域名规则（只能落 FINAL）。
-        for ans in msg.answers() {
-            let ip = match ans.data() {
-                Some(RData::A(a)) => std::net::IpAddr::V4(a.0),
-                Some(RData::AAAA(a)) => std::net::IpAddr::V6(a.0),
-                _ => continue,
-            };
-            if !crate::outbound::is_fake_ip(ip) || self.fake_enabled {
-                if let Ok(mut rev) = self.reverse.lock() {
-                    rev.insert(ip, qname, ttl.unwrap_or(300).clamp(60, 600));
-                }
-            }
-        }
+        self.remember_reverse_answers(qname, &msg);
     }
 
     async fn race_query(&self, fwd: &[u8], req: &Message) -> (Option<Vec<u8>>, &'static str) {
@@ -2325,7 +2414,7 @@ impl DnsEngine {
         &self,
         req: &Message,
         qtype: RecordType,
-        _qname: &str,
+        qname: &str,
         ips: &[IpAddr],
     ) -> Vec<u8> {
         let mut resp = Message::new();
@@ -2351,6 +2440,12 @@ impl DnsEngine {
                         HOST_TTL,
                         RData::A(A(*v4)),
                     ));
+                    // 实际回给客户端的 Host 静态地址也要进反查表：
+                    // 否则同域名同 IP，走上游解析的 UDP 能命中域名规则，
+                    // 走本地 Host 映射的连接却因为拿不到域名落到默认策略。
+                    if let Ok(mut rev) = self.reverse.lock() {
+                        rev.insert_exact(IpAddr::V4(*v4), qname, HOST_TTL);
+                    }
                 }
                 IpAddr::V6(v6) if want_v6 => {
                     resp.add_answer(Record::from_rdata(
@@ -2358,6 +2453,9 @@ impl DnsEngine {
                         HOST_TTL,
                         RData::AAAA(AAAA(*v6)),
                     ));
+                    if let Ok(mut rev) = self.reverse.lock() {
+                        rev.insert_exact(IpAddr::V6(*v6), qname, HOST_TTL);
+                    }
                 }
                 _ => {}
             }
@@ -2365,8 +2463,8 @@ impl DnsEngine {
         resp.to_vec().unwrap_or_default()
     }
 
-    /// Host 别名模式：只把 qname 换成别名查上游，不改缓存/Fake-IP 池；
-    /// 应答补一条 original -> alias 的 CNAME，客户端能拿到完整链。
+    /// Host 别名模式：先递归应用目标名自己的 `[Host]` 配置，最后才查上游。
+    /// 多级别名检测循环并限制深度；应答补完整 CNAME 链，客户端能拿到原始名到最终地址。
     async fn host_alias_response(
         &self,
         req: &Message,
@@ -2374,12 +2472,106 @@ impl DnsEngine {
         qname: &str,
         alias: &str,
     ) -> Vec<u8> {
-        let Ok(alias_name) = Name::from_ascii(alias) else {
+        let Some(original) = req.queries().first().map(|q| q.name().clone()) else {
+            return self.servfail_response(req);
+        };
+        let mut current = alias.trim_end_matches('.').to_ascii_lowercase();
+        let mut chain: Vec<(Name, String)> = vec![(original.clone(), current.clone())];
+        let mut visited = HashSet::new();
+        visited.insert(qname.trim_end_matches('.').to_ascii_lowercase());
+        let mut target_ips: Option<Vec<IpAddr>> = None;
+        let mut depth = 0usize;
+        loop {
+            if depth > 8 {
+                logging::warn("dns", format!("Host 别名链超过 8 层，拒绝解析：{}", qname));
+                return self.servfail_response(req);
+            }
+            if !visited.insert(current.clone()) {
+                logging::warn(
+                    "dns",
+                    format!("Host 别名循环：{} -> {}", qname, current),
+                );
+                return self.servfail_response(req);
+            }
+            let Some(owner) = Name::from_ascii(&current).ok() else {
+                return self.servfail_response(req);
+            };
+            match self.host_entry(&current) {
+                Some((HostEntry::Ip(ips), _)) => {
+                    target_ips = Some(ips);
+                    break;
+                }
+                Some((HostEntry::Alias(next), _)) => {
+                    let next = next.trim_end_matches('.').to_ascii_lowercase();
+                    chain.push((owner, next.clone()));
+                    current = next;
+                    depth += 1;
+                }
+                // server 由 query_upstream 按最终域名选择；无 Host 条目直接查上游。
+                _ => break,
+            }
+        }
+
+        if let Some(ips) = target_ips {
+            let mut resp = Message::new();
+            resp.set_id(req.id())
+                .set_message_type(MessageType::Response)
+                .set_op_code(req.op_code())
+                .set_recursion_desired(req.recursion_desired())
+                .set_recursion_available(true)
+                .set_response_code(ResponseCode::NoError);
+            for q in req.queries() {
+                resp.add_query(q.clone());
+            }
+            for (owner, target) in &chain {
+                if let Ok(name) = Name::from_ascii(target) {
+                    resp.add_answer(Record::from_rdata(
+                        owner.clone(),
+                        HOST_TTL,
+                        RData::CNAME(CNAME(name)),
+                    ));
+                }
+            }
+            let Some(owner) = Name::from_ascii(&current).ok() else {
+                return self.servfail_response(req);
+            };
+            let want_v4 = qtype == RecordType::A || qtype == RecordType::ANY;
+            let want_v6 =
+                (qtype == RecordType::AAAA || qtype == RecordType::ANY) && !self.block_aaaa;
+            for ip in ips {
+                match ip {
+                    IpAddr::V4(v4) if want_v4 => {
+                        resp.add_answer(Record::from_rdata(
+                            owner.clone(),
+                            HOST_TTL,
+                            RData::A(A(v4)),
+                        ));
+                        if let Ok(mut rev) = self.reverse.lock() {
+                            rev.insert_exact(IpAddr::V4(v4), qname, HOST_TTL);
+                        }
+                    }
+                    IpAddr::V6(v6) if want_v6 => {
+                        resp.add_answer(Record::from_rdata(
+                            owner.clone(),
+                            HOST_TTL,
+                            RData::AAAA(AAAA(v6)),
+                        ));
+                        if let Ok(mut rev) = self.reverse.lock() {
+                            rev.insert_exact(IpAddr::V6(v6), qname, HOST_TTL);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            return resp.to_vec().unwrap_or_else(|_| self.servfail_response(req));
+        }
+
+        let Ok(final_name) = Name::from_ascii(&current) else {
             return self.servfail_response(req);
         };
         let mut alias_req = req.clone();
         if let Some(q) = alias_req.queries_mut().first_mut() {
-            q.set_name(alias_name.clone());
+            q.set_name(final_name);
         }
         let fwd = prepare_forward(&alias_req);
         let Ok(bytes) = fwd.to_vec() else {
@@ -2392,26 +2584,39 @@ impl DnsEngine {
             return self.servfail_response(req);
         };
         // 别名不能成为绕过过滤的另一条路径：原查询名没有明确放行时，
-        // 别名链上的每一个名字（别名本身 + 上游应答里的 CNAME 目标）都要过规则。
+        // 整条别名链上的每一个名字都要过规则，最后再查上游 CNAME 目标。
         let filter = self.filter_snapshot();
         if !filter.is_explicit_allow(qname) {
-            let alias_hit = filter.match_detail(alias);
-            if alias_hit.is_block() && (self.block_enabled || alias_hit.route) {
+            let mut blocked: Option<crate::hits::RuleIdentity> = None;
+            for (_, target) in &chain {
+                let hit = filter.match_detail(target);
+                if hit.is_block() && (self.block_enabled || hit.route) {
+                    blocked = Some(hit.meta);
+                    break;
+                }
+            }
+            if blocked.is_none() {
+                let hit = filter.match_detail(&current);
+                if hit.is_block() && (self.block_enabled || hit.route) {
+                    blocked = Some(hit.meta);
+                }
+            }
+            if let Some(meta) = blocked {
                 self.stats.dns_blocked.fetch_add(1, Ordering::Relaxed);
                 self.stats.hits.record_blocked();
                 self.stats
                     .hits
-                    .record_hit(&alias_hit.meta.identity(), alias, "block");
+                    .record_hit(&meta, qname, "block");
                 logging::info(
                     "dns",
-                    format!("Host 别名拦截 {} -> {}（别名命中规则）", qname, alias),
+                    format!("Host 别名拦截 {} -> {}（别名链命中规则）", qname, current),
                 );
                 if self.query_log {
                     dns_log::add(
                         qname,
                         "A/AAAA",
                         "拦截",
-                        &format!("Host·别名 · {}", block_source_label(&alias_hit.meta)),
+                        &format!("Host·别名 · {}", block_source_label(&meta)),
                         0,
                     );
                 }
@@ -2440,9 +2645,6 @@ impl DnsEngine {
                 return self.blocked_response(req, qtype);
             }
         }
-        let Some(original) = req.queries().first().map(|q| q.name().clone()) else {
-            return self.servfail_response(req);
-        };
         let mut out = Message::new();
         out.set_id(req.id())
             .set_message_type(MessageType::Response)
@@ -2453,13 +2655,19 @@ impl DnsEngine {
         for q in req.queries() {
             out.add_query(q.clone());
         }
-        out.add_answer(Record::from_rdata(
-            original,
-            HOST_TTL,
-            RData::CNAME(CNAME(alias_name)),
-        ));
+        for (owner, target) in &chain {
+            if let Ok(name) = Name::from_ascii(target) {
+                out.add_answer(Record::from_rdata(
+                    owner.clone(),
+                    HOST_TTL,
+                    RData::CNAME(CNAME(name)),
+                ));
+            }
+        }
         out.add_answers(msg.answers().iter().cloned());
         out.add_name_servers(msg.name_servers().iter().cloned());
+        // 别名查上游拿到的真实地址也要登记反查，否则后续 UDP 流只看到 IP。
+        self.remember_reverse_answers(qname, &msg);
         out.to_vec().unwrap_or_else(|_| self.servfail_response(req))
     }
 
@@ -3359,6 +3567,16 @@ mod tests {
         assert!(
             matches!(msg.answers()[0].data(), Some(RData::A(a)) if a.0 == Ipv4Addr::new(1, 2, 3, 4))
         );
+        // Host 静态 IP 必须登记反查，后续 UDP 只有目的 IP 时才能重新套域名规则。
+        assert_eq!(
+            engine
+                .reverse
+                .lock()
+                .unwrap()
+                .lookup(IpAddr::V4(Ipv4Addr::new(1, 2, 3, 4)))
+                .as_deref(),
+            Some("ip.example")
+        );
         // 关闭 AAAA 时，即使 Host 有 v6 也不返回。
         let engine_blocked = DnsEngine::new(
             &DnsConfig {
@@ -4159,6 +4377,147 @@ mod tests {
         e_geo.set_cn_ips(vec![(0x0100_0000, 0x01FF_FFFF)]);
         assert!(e_geo.should_use_fallback(&foreign.to_vec().unwrap()));
         assert!(!has_usable_answer(&bogus.to_vec().unwrap()));
+    }
+
+    #[test]
+    fn reverse_map_inherits_unexpired_entries_and_ambiguity() {
+        use super::*;
+        let mut old = ReverseMap::new();
+        let ip = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 11));
+        old.insert(ip, "a.example.com", 60);
+        old.insert(ip, "b.example.com", 60);
+        let mut fresh = ReverseMap::new();
+        fresh.inherit_unexpired(&old);
+        assert_eq!(fresh.lookup(ip).as_deref(), Some("b.example.com"));
+        assert!(
+            fresh.lookup_confident(ip).is_none(),
+            "共享 IP 的歧义标记必须跨热重载保留"
+        );
+    }
+
+    #[test]
+    fn reverse_ttl_uses_shortest_cname_chain() {
+        use super::*;
+        use std::str::FromStr;
+        use crate::config::DnsConfig;
+        use crate::engine::FilterEngine;
+        use crate::stats::Stats;
+        let engine = DnsEngine::new(
+            &DnsConfig::default(),
+            Arc::new(FilterEngine::new()),
+            Arc::new(Stats::new()),
+            "nxdomain",
+            true,
+            false,
+            false,
+        );
+        let ip = Ipv4Addr::new(203, 0, 113, 12);
+        let mut msg = Message::new();
+        msg.add_answer(Record::from_rdata(
+            Name::from_str("short.example.com").unwrap(),
+            2,
+            RData::CNAME(CNAME(Name::from_str("target.example.com").unwrap())),
+        ));
+        msg.add_answer(Record::from_rdata(
+            Name::from_str("target.example.com").unwrap(),
+            30,
+            RData::A(A(ip)),
+        ));
+        engine.remember_reverse_answers("short.example.com", &msg);
+        let rev = engine.reverse.lock().unwrap();
+        let entry = rev.map.get(&IpAddr::V4(ip)).expect("reverse entry");
+        assert!(
+            entry.expires <= Instant::now() + Duration::from_secs(2),
+            "反查有效期必须取 CNAME 链最短 TTL，不能抬到 60 秒"
+        );
+    }
+
+    #[tokio::test]
+    async fn host_alias_applies_target_host_and_multi_level_chain() {
+        use super::*;
+        use crate::config::DnsConfig;
+        use crate::engine::FilterEngine;
+        use crate::stats::Stats;
+        let mut cfg = DnsConfig::default();
+        cfg.hosts
+            .insert("alias.example".into(), "target.example".into());
+        cfg.hosts
+            .insert("target.example".into(), "5.6.7.8".into());
+        cfg.hosts
+            .insert("multi.example".into(), "mid.example".into());
+        cfg.hosts
+            .insert("mid.example".into(), "target.example".into());
+        let engine = DnsEngine::new(
+            &cfg,
+            Arc::new(FilterEngine::new()),
+            Arc::new(Stats::new()),
+            "nxdomain",
+            true,
+            true,
+            false,
+        );
+        let mut req = query(31, "alias.example");
+        req.queries_mut()[0].set_query_type(RecordType::A);
+        let bytes = engine
+            .host_alias_response(&req, RecordType::A, "alias.example", "target.example")
+            .await;
+        let msg = Message::from_vec(&bytes).unwrap();
+        assert_eq!(msg.response_code(), ResponseCode::NoError);
+        assert_eq!(msg.answers().len(), 2, "CNAME + A");
+        assert!(matches!(msg.answers()[0].data(), Some(RData::CNAME(_))));
+        assert!(
+            matches!(msg.answers()[1].data(), Some(RData::A(a)) if a.0 == Ipv4Addr::new(5, 6, 7, 8))
+        );
+        assert_eq!(
+            engine
+                .reverse
+                .lock()
+                .unwrap()
+                .lookup(IpAddr::V4(Ipv4Addr::new(5, 6, 7, 8)))
+                .as_deref(),
+            Some("alias.example")
+        );
+
+        let mut req = query(32, "multi.example");
+        req.queries_mut()[0].set_query_type(RecordType::A);
+        let bytes = engine
+            .host_alias_response(&req, RecordType::A, "multi.example", "mid.example")
+            .await;
+        let msg = Message::from_vec(&bytes).unwrap();
+        assert_eq!(msg.response_code(), ResponseCode::NoError);
+        let cnames = msg
+            .answers()
+            .iter()
+            .filter(|a| matches!(a.data(), Some(RData::CNAME(_))))
+            .count();
+        assert_eq!(cnames, 2, "多级别名必须补齐完整 CNAME 链");
+    }
+
+    #[tokio::test]
+    async fn host_alias_cycle_returns_servfail_not_loop() {
+        use super::*;
+        use crate::config::DnsConfig;
+        use crate::engine::FilterEngine;
+        use crate::stats::Stats;
+        let mut cfg = DnsConfig::default();
+        cfg.hosts.insert("x.example".into(), "y.example".into());
+        cfg.hosts.insert("y.example".into(), "x.example".into());
+        let engine = DnsEngine::new(
+            &cfg,
+            Arc::new(FilterEngine::new()),
+            Arc::new(Stats::new()),
+            "nxdomain",
+            true,
+            true,
+            false,
+        );
+        let mut req = query(33, "x.example");
+        req.queries_mut()[0].set_query_type(RecordType::A);
+        let bytes = engine
+            .host_alias_response(&req, RecordType::A, "x.example", "y.example")
+            .await;
+        let msg = Message::from_vec(&bytes).unwrap();
+        assert_eq!(msg.response_code(), ResponseCode::ServFail);
     }
 
     #[test]

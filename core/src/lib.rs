@@ -1424,7 +1424,18 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeReloadRules<'local>(
         };
         let filter = Arc::new(build_filter(&cfg));
         let rules = Arc::new(RuleEngine::from_config(&cfg));
-        let strategy = Arc::new(strategy::StrategySet::from_config(&cfg));
+        let old_strategy = engine
+            .ctx
+            .strategy
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        // 只改过滤规则时策略组定义/成员没变：继承当前成员、切换时间与轮询状态，
+        // 不能因为整颗策略快照重建就把自动选路冷却清零、立刻换节点。
+        let strategy = Arc::new(strategy::StrategySet::from_config_inheriting(
+            &cfg,
+            Some(old_strategy.as_ref()),
+        ));
         if strategy.has_errors() {
             for issue in strategy.issues() {
                 logging::warn(
@@ -1434,12 +1445,13 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeReloadRules<'local>(
             }
         }
         // 旧引擎状态先落盘，新引擎从盘加载，Fake-IP 与缓存都不丢
-        engine
+        let old_dns = engine
             .ctx
             .dns
             .read()
             .unwrap_or_else(|p| p.into_inner())
-            .save_state();
+            .clone();
+        old_dns.save_state();
         outbound::set_bootstrap(cfg.dns.bootstrap.clone());
         let mut new_dns_cfg = cfg.dns.clone();
         new_dns_cfg.block_aaaa = cfg.dns.block_aaaa || !cfg.ipv6;
@@ -1463,6 +1475,9 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeReloadRules<'local>(
         } else {
             Some(cfg.dns.cache_file.clone())
         });
+        // 反查映射独立于应答缓存：必须从旧引擎继承，否则新规则已拦截的域名
+        // 仍可通过App缓存里的旧 IP 新建 UDP 流绕过判定。
+        new_dns.inherit_reverse_from(&old_dns);
         new_dns.set_cn_ips(cn_ips_for(&cfg));
         // 与 netstack 的新连接决策读锁配对：新连接要么看到旧快照，要么看到新快照。
         // 已有连接不参与该锁，热更新不会中断它们。
@@ -1929,13 +1944,13 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeVersion<'local>(
     mut env: JNIEnv<'local>,
     _class: JClass<'local>,
 ) -> jstring {
-    to_jstring(&mut env, "1.20.6".into())
+    to_jstring(&mut env, "1.20.7".into())
 }
 
 /// 给发布产物做独立校验用：即使 JNI 入口被裁剪，`llvm-strings` 仍能在
 /// libnanmen_core.so 里读到 `nanmen_core-1.18.2`，不必只信清单文件。
 #[no_mangle]
-pub static NAMU_CORE_VERSION: [u8; 18] = *b"nanmen_core-1.20.6";
+pub static NAMU_CORE_VERSION: [u8; 18] = *b"nanmen_core-1.20.7";
 
 #[cfg(test)]
 mod rule_test_transport_tests {

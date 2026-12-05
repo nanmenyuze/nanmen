@@ -6,6 +6,15 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
+/// 连接结果健康状态的作用域（全局，不属于某个测速组）。
+const CONN_SCOPE: &str = "conn";
+
+/// 探测结果按「组 + 测速地址」隔离：共用节点在 A/B 两组用不同测速地址，
+/// B 组失败不能删掉 A 组的健康结论。
+fn probe_scope(group: &str, test_url: &str) -> String {
+    format!("probe|{}|{}", group, test_url)
+}
+
 /// 策略组解析的传输层。TCP 与 UDP 必须分开判断：TCP 探测成功不代表节点的 UDP 可用。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Transport {
@@ -99,7 +108,7 @@ impl LbMode {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 struct GroupDef {
     name: String,
     kind: GroupType,
@@ -114,6 +123,16 @@ struct GroupDef {
     lb_mode: LbMode,
     /// 自动切换最短间隔；当前节点不可用时不受此限。
     switch_interval: Duration,
+}
+
+impl GroupDef {
+    /// select 不做主动探测，只参考真实连接结果；其余组按自己的测速地址隔离。
+    fn health_scope(&self) -> String {
+        match self.kind {
+            GroupType::Select => CONN_SCOPE.to_string(),
+            _ => probe_scope(&self.name, &self.test_url),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -140,12 +159,19 @@ fn default_clock() -> Clock {
     Arc::new(Instant::now)
 }
 
+/// 每传输层独立的自动选路状态：UDP 流命中一个更快的节点，不能把 TCP 的
+/// 当前成员和切换冷却一起改掉。TCP/UDP 各自维护 current 与 last_switch。
+struct TransportState {
+    last_switch: RwLock<Instant>,
+    current: RwLock<Option<String>>,
+}
+
 /// 策略组的可变运行时状态。快照本身保持不可变，这里只放会随解析变化的小状态：
 /// 上次切换时间、当前自动命中、load-balance 轮询计数。
 struct GroupState {
     clock: Clock,
-    last_switch: RwLock<Instant>,
-    current: RwLock<Option<String>>,
+    tcp: TransportState,
+    udp: TransportState,
     rr: AtomicUsize,
 }
 
@@ -153,10 +179,14 @@ impl GroupState {
     fn new(clock: Clock) -> Self {
         let now = clock();
         let last_switch = now.checked_sub(Duration::from_secs(3_600)).unwrap_or(now);
-        Self {
-            clock,
+        let make = || TransportState {
             last_switch: RwLock::new(last_switch),
             current: RwLock::new(None),
+        };
+        Self {
+            clock,
+            tcp: make(),
+            udp: make(),
             rr: AtomicUsize::new(0),
         }
     }
@@ -165,25 +195,42 @@ impl GroupState {
         (self.clock)()
     }
 
-    fn current(&self) -> Option<String> {
-        self.current
+    fn transport(&self, transport: Transport) -> &TransportState {
+        match transport {
+            Transport::Tcp => &self.tcp,
+            Transport::Udp => &self.udp,
+        }
+    }
+
+    fn current(&self, transport: Transport) -> Option<String> {
+        self.transport(transport)
+            .current
             .read()
             .unwrap_or_else(|p| p.into_inner())
             .clone()
     }
 
-    fn switch_allowed(&self, interval: Duration) -> bool {
-        let last = *self.last_switch.read().unwrap_or_else(|p| p.into_inner());
+    fn switch_allowed(&self, transport: Transport, interval: Duration) -> bool {
+        let last = *self
+            .transport(transport)
+            .last_switch
+            .read()
+            .unwrap_or_else(|p| p.into_inner());
         self.now().duration_since(last) >= interval
     }
 
-    fn set_current(&self, member: &str) {
-        *self.current.write().unwrap_or_else(|p| p.into_inner()) = Some(member.to_string());
+    fn set_current(&self, transport: Transport, member: &str) {
+        *self
+            .transport(transport)
+            .current
+            .write()
+            .unwrap_or_else(|p| p.into_inner()) = Some(member.to_string());
     }
 
-    fn mark_switch(&self, member: &str) {
-        *self.last_switch.write().unwrap_or_else(|p| p.into_inner()) = self.now();
-        *self.current.write().unwrap_or_else(|p| p.into_inner()) = Some(member.to_string());
+    fn mark_switch(&self, transport: Transport, member: &str) {
+        let ts = self.transport(transport);
+        *ts.last_switch.write().unwrap_or_else(|p| p.into_inner()) = self.now();
+        *ts.current.write().unwrap_or_else(|p| p.into_inner()) = Some(member.to_string());
     }
 
     fn next_rr(&self, len: usize) -> usize {
@@ -192,6 +239,18 @@ impl GroupState {
         } else {
             self.rr.fetch_add(1, Ordering::Relaxed) % len
         }
+    }
+
+    /// 热重载继承：仅当组定义与成员完全兼容时复制两套传输状态与轮询计数。
+    fn inherit_from(&self, old: &GroupState) {
+        for (dst, src) in [(&self.tcp, &old.tcp), (&self.udp, &old.udp)] {
+            *dst.last_switch.write().unwrap_or_else(|p| p.into_inner()) =
+                *src.last_switch.read().unwrap_or_else(|p| p.into_inner());
+            *dst.current.write().unwrap_or_else(|p| p.into_inner()) =
+                src.current.read().unwrap_or_else(|p| p.into_inner()).clone();
+        }
+        self.rr
+            .store(old.rr.load(Ordering::Relaxed), Ordering::Relaxed);
     }
 }
 
@@ -247,8 +306,21 @@ impl StrategySet {
         Self::from_config_with_clock(cfg, default_clock())
     }
 
+    /// 热重载专用：组定义与成员未变的组继承运行时选路状态。
+    pub fn from_config_inheriting(cfg: &Config, old: Option<&StrategySet>) -> Self {
+        Self::from_config_with_clock_inheriting(cfg, default_clock(), old)
+    }
+
     /// 测试可注入时钟；生产走 [`from_config`]。
     pub fn from_config_with_clock(cfg: &Config, clock: Clock) -> Self {
+        Self::from_config_with_clock_inheriting(cfg, clock, None)
+    }
+
+    fn from_config_with_clock_inheriting(
+        cfg: &Config,
+        clock: Clock,
+        old: Option<&StrategySet>,
+    ) -> Self {
         let mut issues = Vec::new();
         let mut node_types = HashMap::new();
         let mut node_names_by_id = HashMap::new();
@@ -522,9 +594,20 @@ impl StrategySet {
 
         let mut states: HashMap<String, Arc<GroupState>> = HashMap::new();
         for g in &groups {
-            states
-                .entry(g.name.clone())
-                .or_insert_with(|| Arc::new(GroupState::new(clock.clone())));
+            let state = Arc::new(GroupState::new(clock.clone()));
+            if let Some(old) = old {
+                if let Some(old_idx) = old.by_name.get(&g.name).copied() {
+                    let old_def = &old.groups[old_idx];
+                    // 只有定义、成员、测速参数完全一致才继承；过滤器/规则变更
+                    // 不改变 GroupDef，因此不会重置自动选路冷却。
+                    if old_def == g {
+                        if let Some(old_state) = old.states.get(&g.name) {
+                            state.inherit_from(old_state);
+                        }
+                    }
+                }
+            }
+            states.insert(g.name.clone(), state);
         }
 
         Self {
@@ -750,7 +833,7 @@ impl StrategySet {
                 Ok(resolved) => {
                     if resolved.leaf_available {
                         if let Some(st) = self.states.get(&group.name) {
-                            st.mark_switch(member);
+                            st.mark_switch(transport, member);
                         }
                         return Ok(resolved);
                     }
@@ -819,7 +902,7 @@ impl StrategySet {
         let state = self.states.get(&group.name);
         // 首次解析可以沿用旧的 groupSelections 作为起点；之后以运行时 current 为准。
         let current = state
-            .and_then(|s| s.current())
+            .and_then(|s| s.current(transport))
             .or_else(|| self.selections.get(&group.name).cloned());
         if let Some(current) = current {
             if let Some(cur) = candidates.iter().find(|c| {
@@ -832,11 +915,11 @@ impl StrategySet {
                 }
                 // 更优且超过容差：只有距上次切换满 switch_interval 才允许自动切。
                 let allowed = state
-                    .map(|s| s.switch_allowed(group.switch_interval))
+                    .map(|s| s.switch_allowed(transport, group.switch_interval))
                     .unwrap_or(true);
                 if allowed {
                     if let Some(st) = state {
-                        st.mark_switch(&best.node);
+                        st.mark_switch(transport, &best.node);
                     }
                     return Ok(best);
                 }
@@ -845,7 +928,7 @@ impl StrategySet {
             // 当前节点已不可用：立即切换，不受切换闸限制。
         }
         if let Some(st) = state {
-            st.mark_switch(&best.node);
+            st.mark_switch(transport, &best.node);
         }
         Ok(best)
     }
@@ -906,9 +989,16 @@ impl StrategySet {
         let chosen = candidates[index].clone();
         // 只记录「最近命中」，不刷新 last_switch：load-balance 每条连接都可能换节点。
         if let Some(st) = state {
-            st.set_current(&chosen.node);
+            st.set_current(transport, &chosen.node);
         }
         Ok(chosen)
+    }
+
+    fn group_health_scope(&self, group: &str) -> String {
+        self.by_name
+            .get(group)
+            .map(|idx| self.groups[*idx].health_scope())
+            .unwrap_or_else(|| CONN_SCOPE.to_string())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -953,11 +1043,27 @@ impl StrategySet {
                 NoNodePolicy::Global,
             ));
         }
-        // 阈值来自当前组配置；TCP 与 UDP 各自维护健康状态，互不背书。
-        let availability =
-            health.availability(member, transport, failure_threshold, recovery_threshold);
+        // 阈值来自当前组配置；健康结果优先取「组 + 测速地址」隔离结果，
+        // 该组还没跑过主动探测时回退到真实连接结果（conn scope）。
+        let health_scope = self.group_health_scope(group);
+        let mut availability = health.availability_scoped(
+            &health_scope,
+            member,
+            transport,
+            failure_threshold,
+            recovery_threshold,
+        );
+        let mut latency_ms = health.latency_scoped(&health_scope, member, transport);
+        if availability == Availability::Unknown && latency_ms.is_none() {
+            let connected =
+                health.availability(member, transport, failure_threshold, recovery_threshold);
+            let connected_latency = health.latency(member, transport);
+            if connected != Availability::Unknown || connected_latency.is_some() {
+                availability = connected;
+                latency_ms = connected_latency;
+            }
+        }
         chain.push(member.to_string());
-        let latency_ms = health.latency(member, transport);
         Ok(Resolved {
             node: member.to_string(),
             chain: chain.clone(),
@@ -978,17 +1084,23 @@ impl StrategySet {
 
     /// 策略组健康快照，供统计接口的 groups 字段导出。只读，不建立常驻通道。
     pub fn health_json(&self, health: &HealthRegistry) -> serde_json::Value {
-        let snapshot = health.snapshot();
         let groups: Vec<serde_json::Value> = self
             .groups
             .iter()
             .filter(|g| !self.disabled.contains(&g.name))
             .map(|g| {
-                let current = self
-                    .states
-                    .get(&g.name)
-                    .and_then(|s| s.current())
+                let state = self.states.get(&g.name);
+                let current_tcp = state
+                    .and_then(|s| s.current(Transport::Tcp))
                     .or_else(|| self.selections.get(&g.name).cloned());
+                let current_udp = state
+                    .and_then(|s| s.current(Transport::Udp))
+                    .or_else(|| self.selections.get(&g.name).cloned());
+                let mut snapshot = health.snapshot_scoped(&g.health_scope());
+                if snapshot.is_empty() {
+                    // 该组还没跑过主动探测：回退到真实连接结果，避免诊断页全空。
+                    snapshot = health.snapshot();
+                }
                 let members: Vec<serde_json::Value> = g
                     .members
                     .iter()
@@ -1016,7 +1128,10 @@ impl StrategySet {
                     "type": g.kind.as_str(),
                     "lbMode": g.lb_mode.as_str(),
                     "switchInterval": g.switch_interval.as_secs(),
-                    "current": current,
+                    // current 保留给旧 UI；TCP/UDP 分开展示避免误读。
+                    "current": current_tcp,
+                    "currentTcp": current_tcp,
+                    "currentUdp": current_udp,
                     "members": members,
                 })
             })
@@ -1043,6 +1158,7 @@ impl StrategySet {
                 timeout: g.timeout,
                 failure_threshold: g.failure_threshold,
                 recovery_threshold: g.recovery_threshold,
+                scope: g.health_scope(),
             })
             .collect()
     }
@@ -1189,7 +1305,8 @@ pub struct TransportHealth {
 
 #[derive(Default)]
 pub struct HealthRegistry {
-    inner: RwLock<HashMap<String, NodeHealth>>,
+    /// scope → node → health。scope 为 `conn` 或 `probe|组|测速地址`。
+    inner: RwLock<HashMap<String, HashMap<String, NodeHealth>>>,
 }
 
 impl HealthRegistry {
@@ -1207,8 +1324,36 @@ impl HealthRegistry {
         recovery_threshold: u32,
         now_ms: u64,
     ) {
+        self.record_scoped(
+            CONN_SCOPE,
+            node,
+            transport,
+            ok,
+            latency_ms,
+            failure_threshold,
+            recovery_threshold,
+            now_ms,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_scoped(
+        &self,
+        scope: &str,
+        node: &str,
+        transport: Transport,
+        ok: bool,
+        latency_ms: Option<u64>,
+        failure_threshold: u32,
+        recovery_threshold: u32,
+        now_ms: u64,
+    ) {
         let mut guard = self.inner.write().unwrap_or_else(|p| p.into_inner());
-        let entry = guard.entry(node.to_string()).or_default();
+        let entry = guard
+            .entry(scope.to_string())
+            .or_default()
+            .entry(node.to_string())
+            .or_default();
         let state = match transport {
             Transport::Tcp => &mut entry.tcp,
             Transport::Udp => &mut entry.udp,
@@ -1238,10 +1383,10 @@ impl HealthRegistry {
 
     /// 节点连接参数变了：旧健康状态作废，避免「新端口没测过却被标健康」。
     pub fn forget(&self, node: &str) {
-        self.inner
-            .write()
-            .unwrap_or_else(|p| p.into_inner())
-            .remove(node);
+        let mut guard = self.inner.write().unwrap_or_else(|p| p.into_inner());
+        for nodes in guard.values_mut() {
+            nodes.remove(node);
+        }
     }
 
     pub fn availability_with_defaults(&self, node: &str, transport: Transport) -> Availability {
@@ -1255,8 +1400,25 @@ impl HealthRegistry {
         failure_threshold: u32,
         recovery_threshold: u32,
     ) -> Availability {
+        self.availability_scoped(
+            CONN_SCOPE,
+            node,
+            transport,
+            failure_threshold,
+            recovery_threshold,
+        )
+    }
+
+    pub fn availability_scoped(
+        &self,
+        scope: &str,
+        node: &str,
+        transport: Transport,
+        failure_threshold: u32,
+        recovery_threshold: u32,
+    ) -> Availability {
         let guard = self.inner.read().unwrap_or_else(|p| p.into_inner());
-        let Some(h) = guard.get(node) else {
+        let Some(h) = guard.get(scope).and_then(|nodes| nodes.get(node)) else {
             return Availability::Unknown;
         };
         let s = match transport {
@@ -1281,8 +1443,12 @@ impl HealthRegistry {
     }
 
     pub fn latency(&self, node: &str, transport: Transport) -> Option<u64> {
+        self.latency_scoped(CONN_SCOPE, node, transport)
+    }
+
+    pub fn latency_scoped(&self, scope: &str, node: &str, transport: Transport) -> Option<u64> {
         let guard = self.inner.read().unwrap_or_else(|p| p.into_inner());
-        let h = guard.get(node)?;
+        let h = guard.get(scope)?.get(node)?;
         match transport {
             Transport::Tcp => h.tcp.latency_ms,
             Transport::Udp => h.udp.latency_ms,
@@ -1290,7 +1456,16 @@ impl HealthRegistry {
     }
 
     pub fn snapshot(&self) -> HashMap<String, NodeHealth> {
-        self.inner.read().unwrap_or_else(|p| p.into_inner()).clone()
+        self.snapshot_scoped(CONN_SCOPE)
+    }
+
+    pub fn snapshot_scoped(&self, scope: &str) -> HashMap<String, NodeHealth> {
+        self.inner
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(scope)
+            .cloned()
+            .unwrap_or_default()
     }
 }
 
@@ -1321,6 +1496,8 @@ pub struct HealthTarget {
     pub timeout: Duration,
     pub failure_threshold: u32,
     pub recovery_threshold: u32,
+    /// 组 + 测速地址：健康结果按它隔离，不同组共用节点也不会互相覆盖。
+    pub scope: String,
 }
 
 /// 后台健康检查。仅探测 url-test / fallback 的叶子节点；select 不做自动切换。
@@ -1454,7 +1631,8 @@ pub async fn run_health_loop(
                     } else {
                         None
                     };
-                    health_for_group.record(
+                    health_for_group.record_scoped(
+                        &target_for_group.scope,
                         &name,
                         Transport::Tcp,
                         ok,
@@ -1913,6 +2091,76 @@ mod tests {
         assert_eq!(
             set.resolve_group("组B", Transport::Tcp, &h).unwrap().node,
             "n2"
+        );
+    }
+
+    #[test]
+    fn tcp_and_udp_current_members_are_independent() {
+        let state = GroupState::new(default_clock());
+        state.mark_switch(Transport::Tcp, "n1");
+        state.mark_switch(Transport::Udp, "n2");
+        assert_eq!(state.current(Transport::Tcp).as_deref(), Some("n1"));
+        assert_eq!(state.current(Transport::Udp).as_deref(), Some("n2"));
+        // 一条 UDP 流切换不能改 TCP 当前成员。
+        state.mark_switch(Transport::Udp, "n3");
+        assert_eq!(state.current(Transport::Tcp).as_deref(), Some("n1"));
+        assert_eq!(state.current(Transport::Udp).as_deref(), Some("n3"));
+    }
+
+    #[test]
+    fn health_results_are_isolated_by_group_and_probe_scope() {
+        let health = HealthRegistry::new();
+        health.record_scoped("probe|A|https://a", "n1", Transport::Tcp, false, None, 1, 1, 1);
+        health.record_scoped("probe|B|https://b", "n1", Transport::Tcp, true, Some(8), 1, 1, 2);
+        assert_eq!(
+            health.availability_scoped("probe|A|https://a", "n1", Transport::Tcp, 1, 1),
+            Availability::Unhealthy
+        );
+        assert_eq!(
+            health.availability_scoped("probe|B|https://b", "n1", Transport::Tcp, 1, 1),
+            Availability::Healthy
+        );
+        assert_eq!(
+            health.availability_scoped("probe|A|https://a", "n1", Transport::Tcp, 1, 1),
+            Availability::Unhealthy,
+            "B 组成功不能把 A 组的失败洗掉"
+        );
+    }
+
+    #[test]
+    fn reload_inherits_switch_state_only_when_group_definition_is_unchanged() {
+        let mut cfg = config(
+            vec![node("n1", "ss"), node("n2", "ss")],
+            vec![group("G", "url-test", &["n1", "n2"])],
+            &[],
+        );
+        let old = StrategySet::from_config(&cfg);
+        old.states
+            .get("G")
+            .unwrap()
+            .mark_switch(Transport::Tcp, "n2");
+        old.states
+            .get("G")
+            .unwrap()
+            .mark_switch(Transport::Udp, "n1");
+
+        let same = StrategySet::from_config_inheriting(&cfg, Some(&old));
+        assert_eq!(
+            same.states.get("G").unwrap().current(Transport::Tcp).as_deref(),
+            Some("n2"),
+            "只改过滤规则/策略快照重建时不能重置当前成员"
+        );
+        assert_eq!(
+            same.states.get("G").unwrap().current(Transport::Udp).as_deref(),
+            Some("n1")
+        );
+
+        cfg.proxy_groups[0].members = vec!["n2".into(), "n1".into()];
+        let changed = StrategySet::from_config_inheriting(&cfg, Some(&old));
+        assert_eq!(
+            changed.states.get("G").unwrap().current(Transport::Tcp),
+            None,
+            "成员顺序变化属于配置变更，必须重置自动选路状态"
         );
     }
 }

@@ -121,13 +121,42 @@ object RuleSetImport {
         }
     }
 
-    /** 换源：把指向 [oldUrl] 或 [oldId] 的引用行改指向 [newUrl]。 */
-    fun rewireReference(rules: List<RuleItem>, oldUrl: String, oldId: String, newUrl: String): List<RuleItem> =
+    /** 换源：把指向 [oldUrl] 或 [oldId] 的引用行改指向 [newValue]。 */
+    fun rewireReference(rules: List<RuleItem>, oldUrl: String, oldId: String, newValue: String): List<RuleItem> =
+        rewireReferences(rules, setOf(oldUrl, oldId), newValue)
+
+    /** 一组旧 ID/URL 同时迁移到稳定引用值。 */
+    fun rewireReferences(rules: List<RuleItem>, oldValues: Set<String>, newValue: String): List<RuleItem> =
         rules.map { rule ->
-            if (rule.source == REMOTE_RULE_SOURCE && (rule.value == oldUrl || rule.value == oldId)) {
-                rule.copy(value = newUrl)
+            if (rule.source == REMOTE_RULE_SOURCE && rule.value in oldValues) {
+                rule.copy(value = newValue)
             } else {
                 rule
             }
         }
+
+    /**
+     * 配置文件级引用迁移：保留未知字段，只改 rules[] 里指向旧 URL/旧 ID 的 value。
+     * 用于换源时同步其他方案，避免只改当前配置、切回旧方案时引用被过滤。
+     * 返回 null 表示没有改动/不是可解析配置。
+     */
+    fun rewireConfigText(text: String, oldValues: Set<String>, newValue: String): String? = try {
+        val root = org.json.JSONObject(text)
+        val rules = root.optJSONArray("rules")
+        var changed = false
+        if (rules != null) {
+            for (i in 0 until rules.length()) {
+                val rule = rules.optJSONObject(i) ?: continue
+                if (rule.optString("source") == REMOTE_RULE_SOURCE &&
+                    rule.optString("value") in oldValues
+                ) {
+                    rule.put("value", newValue)
+                    changed = true
+                }
+            }
+        }
+        if (changed) root.toString(2) else null
+    } catch (_: Exception) {
+        null
+    }
 }
