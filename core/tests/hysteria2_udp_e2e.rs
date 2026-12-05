@@ -225,7 +225,11 @@ async fn hysteria2_quic_session_survives_port_hop() -> io::Result<()> {
         ..Default::default()
     };
     let mut session = hysteria2::connect_udp(&node).await?;
-    let target = Target { ip: "192.0.2.1".parse().unwrap(), port: 5353, domain: None };
+    let target = Target {
+        ip: "192.0.2.1".parse().unwrap(),
+        port: 5353,
+        domain: None,
+    };
     session.send_packet(&target, b"before-hop")?;
     let (_, before) = timeout(Duration::from_secs(5), session.recv_packet()).await??;
     assert_eq!(before, b"before-hop");
@@ -234,12 +238,15 @@ async fn hysteria2_quic_session_survives_port_hop() -> io::Result<()> {
         while !seen.iter().all(|port| port.load(Ordering::Relaxed)) {
             sleep(Duration::from_millis(250)).await;
         }
-    }).await?;
+    })
+    .await?;
     session.send_packet(&target, b"after-hop")?;
     let (_, after) = timeout(Duration::from_secs(5), session.recv_packet()).await??;
     assert_eq!(after, b"after-hop");
     drop(session);
-    for task in tasks { task.abort(); }
+    for task in tasks {
+        task.abort();
+    }
     server_task.abort();
     Ok(())
 }
@@ -394,11 +401,14 @@ async fn hysteria2_gecko_obfs_udp_round_trip() -> io::Result<()> {
     Ok(())
 }
 
-
 #[tokio::test]
 async fn hysteria2_pins_self_signed_leaf_and_keeps_default_chain_validation() -> io::Result<()> {
     let auth = "user:pass".to_owned();
-    for (matched, insecure, expected) in [(true, true, true), (false, true, false), (true, false, false)] {
+    for (matched, insecure, expected) in [
+        (true, true, true),
+        (false, true, false),
+        (true, false, false),
+    ] {
         let (addr, pin, server) = start_hysteria_udp_server(auth.clone()).await?;
         let uri = format!(
             "hy2://{auth}@127.0.0.1:{}/?sni=localhost&insecure={}&pinSHA256={}",
@@ -408,9 +418,10 @@ async fn hysteria2_pins_self_signed_leaf_and_keeps_default_chain_validation() ->
         );
         let nodes = nanmen_core::subscribe::parse_subscription(&uri).nodes;
         assert_eq!(nodes.len(), 1);
-        let result = tokio::time::timeout(Duration::from_secs(3), hysteria2::connect_udp(&nodes[0]))
-            .await
-            .expect("本机 QUIC TLS 握手应在时限内结束");
+        let result =
+            tokio::time::timeout(Duration::from_secs(3), hysteria2::connect_udp(&nodes[0]))
+                .await
+                .expect("本机 QUIC TLS 握手应在时限内结束");
         assert_eq!(result.is_ok(), expected);
         drop(result);
         server.abort();

@@ -209,7 +209,13 @@ class NamuVpnService : VpnService() {
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
     /** 网络稳定后再触发脚本，3–5 秒去抖；与 cron 共用内核串行闸。 */
     private val networkTriggerRunnable = Runnable {
-        if (running && !stopping) NativeCore.nativeTriggerScripts("network-changed")
+        if (running && !stopping) {
+            // -1 = JNI/运行时上下文失败；不能静默吞掉，否则切网脚本永远不跑也无从诊断。
+            val started = NativeCore.nativeTriggerScripts("network-changed")
+            if (started < 0) {
+                android.util.Log.w("NamuVpn", "network-changed 脚本触发失败（native 返回 -1）")
+            }
+        }
     }
     @Volatile private var currentNetwork: Network? = null
 
@@ -701,7 +707,9 @@ class NamuVpnService : VpnService() {
                             attempt.revision,
                             true,
                             if (rolledBackAtBoot) "已回退到上次成功配置" else "连接成功",
-                            json ?: commitJson,
+                            // 诊断必须显示内核实际启动成功的配置；回滚后仍是候选 JSON
+                            // 会把失败配置里的 DNS 当成生效值，误导排障。
+                            commitJson,
                         )
                         alive = true
                         rebuildRetried = false
@@ -825,7 +833,9 @@ class NamuVpnService : VpnService() {
                         ConfigStore.commitRollback(this, rollbackJson, attempt.profileName)
                         lastGoodJson = rollbackJson
                         UidTablePublisher.setServiceDemand(needsUidMap(cfg))
-                        ApplyCoordinator.onServiceResult(attempt.revision, true, "应用成功", json)
+                        // 热重载实际提交的是 rollbackJson（含规则快照后的路径），
+                        // 诊断不能用未提交的候选 json。
+                        ApplyCoordinator.onServiceResult(attempt.revision, true, "应用成功", rollbackJson)
                         App.container.stats.resetSession()
                         runtime.markConnected(0L)
                         App.container.refreshRuntime()

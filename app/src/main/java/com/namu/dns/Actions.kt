@@ -208,13 +208,15 @@ object Actions {
         maxBytes: Int = 16 * 1024 * 1024,
         headers: Map<String, String> = emptyMap(),
         userAgent: String = UA_DEFAULT,
-    ): String = fetchTextResult(url, maxBytes, headers, userAgent).text
+        strictUtf8: Boolean = false,
+    ): String = fetchTextResult(url, maxBytes, headers, userAgent, strictUtf8).text
 
     suspend fun fetchTextResult(
         url: String,
         maxBytes: Int = 16 * 1024 * 1024,
         headers: Map<String, String> = emptyMap(),
         userAgent: String = UA_DEFAULT,
+        strictUtf8: Boolean = false,
     ): FetchResult = withContext(Dispatchers.IO) {
         var current = url.trim()
         var redirects = 0
@@ -284,7 +286,7 @@ object Actions {
                     .mapKeys { (key, _) -> key.lowercase() }
                     .mapValues { (_, values) -> values.firstOrNull().orEmpty() }
                 return@withContext FetchResult(
-                    text = out.toString(Charsets.UTF_8.name()),
+                    text = decodeUtf8(out.toByteArray(), strictUtf8),
                     headers = responseHeaders,
                     status = code,
                 )
@@ -294,6 +296,21 @@ object Actions {
         }
         @Suppress("UNREACHABLE_CODE")
         throw RuntimeException("下载失败")
+    }
+
+    /** 规则内容必须严格 UTF-8：Java 默认解码会把坏字节替换成 U+FFFD，
+     *  坏文件于是能通过「非空/行数」预检，写进缓存后内核只装入 0 条。 */
+    private fun decodeUtf8(bytes: ByteArray, strict: Boolean): String {
+        if (!strict) return String(bytes, Charsets.UTF_8)
+        return try {
+            Charsets.UTF_8.newDecoder()
+                .onMalformedInput(java.nio.charset.CodingErrorAction.REPORT)
+                .onUnmappableCharacter(java.nio.charset.CodingErrorAction.REPORT)
+                .decode(java.nio.ByteBuffer.wrap(bytes))
+                .toString()
+        } catch (_: java.nio.charset.CharacterCodingException) {
+            throw RuntimeException("规则内容不是有效 UTF-8（文件可能已损坏）")
+        }
     }
 
     private fun validatePublicRemoteHost(urlStr: String) {
@@ -1162,7 +1179,12 @@ object Actions {
                     if (file.length() > 0L && src.lastModified.isNotBlank()) put("If-Modified-Since", src.lastModified)
                 }
                 val headers = headerMapFor(settings.current(), src.url) + conditional
-                val fetched = fetchTextResult(src.url, maxBytes = 8 * 1024 * 1024, headers = headers)
+                val fetched = fetchTextResult(
+                    src.url,
+                    maxBytes = 8 * 1024 * 1024,
+                    headers = headers,
+                    strictUtf8 = true,
+                )
                 if (fetched.status == 304) {
                     check(file.length() > 0L) { "304 但没有本地规则缓存" }
                     val cachedLines = cachedEffectiveLines(file, src)
@@ -2378,7 +2400,7 @@ object Actions {
     suspend fun importRuleSetTyped(kind: String, url: String, action: String): Int = withContext(Dispatchers.IO) {
         val target = url.trim()
         if (target.isBlank()) throw RuntimeException("规则集来源为空")
-        val text = fetchText(target, maxBytes = 8 * 1024 * 1024, headers = headerMapFor(settings.current(), target))
+        val text = fetchText(target, maxBytes = 8 * 1024 * 1024, headers = headerMapFor(settings.current(), target), strictUtf8 = true)
         validateRules(text)
         // 导入同样要过「真伪」判定：HTTP 200 的错误正文能过 validateRules，
         // 写进缓存后内核一条规则都读不出来，等于把这条源清空了。
@@ -2456,7 +2478,7 @@ object Actions {
             val fallbackAction = if (old.routingOnly) "proxy" else "block"
             return@withContext importRuleSetTyped(ref?.type ?: fallbackType, target, ref?.action ?: fallbackAction)
         }
-        val text = fetchText(target, maxBytes = 8 * 1024 * 1024, headers = headerMapFor(settings.current(), target))
+        val text = fetchText(target, maxBytes = 8 * 1024 * 1024, headers = headerMapFor(settings.current(), target), strictUtf8 = true)
         validateRules(text)
         val guardKind = if (detectRuleSourceFormat(text, old.format) == "domain") "DOMAIN-SET" else "RULE-SET"
         check(RuleContentGuard.count(text, guardKind) > 0) { "规则集解析不出任何规则（可能是错误页或不受支持的格式）" }

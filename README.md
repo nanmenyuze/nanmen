@@ -1,32 +1,22 @@
-# 南门 DNS 4.6.8（内核 1.20.7，versionCode 268）
+# 南门 DNS 4.6.9（内核 1.20.8，versionCode 269）
 
-> **最新版下载**：[APK](https://github.com/nanmenyuze/nanmen/releases/download/v4.6.8/NanmenDNS-4.6.8-official.apk) · [完整源码](https://github.com/nanmenyuze/nanmen/releases/download/v4.6.8/NanmenDNS-4.6.8-source.zip) · [mapping](https://github.com/nanmenyuze/nanmen/releases/download/v4.6.8/NanmenDNS-4.6.8-mapping.zip) · [Release 说明](https://github.com/nanmenyuze/nanmen/releases/tag/v4.6.8)
-> **历史版本**：[4.6.7](https://github.com/nanmenyuze/nanmen/releases/tag/v4.6.7) · [4.6.6](https://github.com/nanmenyuze/nanmen/releases/tag/v4.6.6) · [4.6.5](https://github.com/nanmenyuze/nanmen/releases/tag/v4.6.5) · [4.6.4](https://github.com/nanmenyuze/nanmen/releases/tag/v4.6.4) · [4.6.3](https://github.com/nanmenyuze/nanmen/releases/tag/v4.6.3) · [4.6.2](https://github.com/nanmenyuze/nanmen/releases/tag/v4.6.2) · [4.6.1](https://github.com/nanmenyuze/nanmen/releases/tag/v4.6.1) · [4.6](https://github.com/nanmenyuze/nanmen/releases/tag/v4.6) · [4.5.9](https://github.com/nanmenyuze/nanmen/releases/tag/v4.5.9) · [全部 Release](https://github.com/nanmenyuze/nanmen/releases)
+> **最新版下载**：[APK](https://github.com/nanmenyuze/nanmen/releases/download/v4.6.9/NanmenDNS-4.6.9-official.apk) · [完整源码](https://github.com/nanmenyuze/nanmen/releases/download/v4.6.9/NanmenDNS-4.6.9-source.zip) · [mapping](https://github.com/nanmenyuze/nanmen/releases/download/v4.6.9/NanmenDNS-4.6.9-mapping.zip) · [Release 说明](https://github.com/nanmenyuze/nanmen/releases/tag/v4.6.9)
+> **历史版本**：[4.6.8](https://github.com/nanmenyuze/nanmen/releases/tag/v4.6.8) · [4.6.7](https://github.com/nanmenyuze/nanmen/releases/tag/v4.6.7) · [4.6.5](https://github.com/nanmenyuze/nanmen/releases/tag/v4.6.5) · [4.6.4](https://github.com/nanmenyuze/nanmen/releases/tag/v4.6.4) · [4.6.3](https://github.com/nanmenyuze/nanmen/releases/tag/v4.6.3) · [4.6.2](https://github.com/nanmenyuze/nanmen/releases/tag/v4.6.2) · [4.6.1](https://github.com/nanmenyuze/nanmen/releases/tag/v4.6.1) · [4.6](https://github.com/nanmenyuze/nanmen/releases/tag/v4.6) · [4.5.9](https://github.com/nanmenyuze/nanmen/releases/tag/v4.5.9) · [4.5.8](https://github.com/nanmenyuze/nanmen/releases/tag/v4.5.8) · [4.5.7](https://github.com/nanmenyuze/nanmen/releases/tag/v4.5.7) · [4.5.6](https://github.com/nanmenyuze/nanmen/releases/tag/v4.5.6) · [全部 Release](https://github.com/nanmenyuze/nanmen/releases)
 >
 
-> 2026-12-05 4.6.8 正式版。DNS 反查/Host、策略组状态隔离、规则源换址与 UDP/Fake-IP 首连 13 项：
-> ① **热重载后旧 IP 绕过新域名规则**（`dns.rs`、`lib.rs`）：DNS 应答缓存与 IP→域名反查分开，热重载继承未过期映射，旧 App 缓存 IP 新建 UDP 流仍按新规则重判，共享 IP 歧义标记保留。
-> ② **同步中删除的规则源重新出现**（`Actions.kt`）：提交时核对同步开始快照的 ID、URL、版本，已删除来源不再从成功结果里复活；新来源仅限本次选中且提交时不存在者。
-> ③ **规则源换地址让其他方案引用失效**（`Actions.kt`、`RuleSetImport.kt`）：换源保留稳定来源 ID，原位更新 URL，同目标重复源合并，所有已保存配置方案的 URL/旧 ID 引用一起迁移。
-> ④ **[Host] 静态 IP 应答没有登记域名映射**（`dns.rs`）：实际回给客户端的 A/AAAA 逐条写反查表，按地址族与 Host TTL 处理，后续 UDP 流能命中域名规则。
-> ⑤ **[Host] 别名忽略目标名本地 Host**（`dns.rs`）：解析别名时递归应用目标名自己的 Host 条目，多级别名补完整 CNAME 链，循环/超过 8 层返回 SERVFAIL，最后才查上游。
-> ⑥ **TTL 1 秒地址反查至少保留 60 秒**（`dns.rs`）：反查有效期按实际地址记录与 CNAME 链最短 TTL 取小，不再抬到 60 秒；已有连接归属不受影响。
-> ⑦ **策略组一条 UDP 流把 TCP 拉到更慢节点**（`strategy.rs`）：策略组按 TCP/UDP 分别维护当前成员、切换时间与切换闸，UDP 命中不再改写 TCP 选路。
-> ⑧ **共用节点策略组互相覆盖测速结果**（`strategy.rs`）：健康状态按「组 + 测速地址」作用域隔离，拨号可复用同条件结果，各组独立维护失败/恢复计数。
-> ⑨ **只改过滤规则也重置自动选路冷却**（`strategy.rs`）：热重载仅对定义、成员、测速参数完全一致的组继承当前成员、切换时间与轮询状态；受配置变更影响的组重置。
-> ⑩ **关闭 AAAA 后 ANY 把 A 失败变空成功**（`dns.rs`）：ANY 合并时排除被配置主动禁用的地址族；A SERVFAIL 且 AAAA 被禁时保留 SERVFAIL。
-> ⑪ **同一 UDP 流第二个包提前放出首包**（`netstack.rs`）：同流新包追加到队尾并沿用首包截止时间，等 UID 返回或到期后按序处理，不再 47ms 提前转发。
-> ⑫ **Fake-IP 双栈首连仍失败**（`dns.rs`）：A/AAAA 共用一个 900ms 预算收集候选，再交给同一次拨号依次尝试；可用 IPv6 晚到也能参与首连。
-> ⑬ **原包 MITM 集成测试编译失败**：`Ctx` 缺 `uid_wake`，4.6.7 已补 `Arc::new(tokio::sync::Notify::new())`，本轮复核 114 项 MITM 全过，无需再改。
-> 内核 1.20.7；Rust 596 项、MITM 114 项、Android 单测 418 项全过。
-
-> 2026-12-04 4.6.7 正式版。只吸收 4.6.6 增量包里的纯优化，有副作用的行为保持不变：
-> ① **安全/输入边界**：MITM mock 路径穿越校验、HTTP/1 头 CRLF/NUL 清理、H2 authority 端口校验、WS/HTTPUpgrade 握手参数校验、SOCKS5 认证长度、HTTP CONNECT 域名校验与 SNI、Kotlin/Rust 下载侧 SSRF、DoH 64 KiB / 脚本 1 MiB 流式上限；回环地址放行，避免本地订阅/单测被误杀。
-> ② **并发/生命周期**：JNI 入口 `catch_unwind`、启动失败先 `shutdown+notify_waiters+rt.shutdown_timeout`、`stop_engine` 唤醒全部等待者、`GlobalRuleStore` 锁与原子写、DataStore 缓存锁、`ProcessRunner` 强杀、`PeriodicWorkers` 保留取消、测速 RunningGuard、probe/DNS inflight 清理、TUN fd 失效退出、TCP relay `try_reserve`。
-> ③ **协议/DNS/UI**：DoT 池按 `host:port` 复用、bootstrap A/AAAA 并发、SS UDP 重放 FIFO、Vision 关闭先 flush、gRPC IPv6 authority、WS 帧长度检查、jq/Loon 索引上限、配置错误 UTF-8 边界、ConfigFile 补 DNS/IPv6 字段、ConfigFileStore 路径 sanitize、HomeScreen 按 `nodeId` 选删、Compose 读文件移 IO、VPN 前台服务时序与 IPv6 `::/0` 防泄漏。
-> **未吸收**：启动等待 30 秒、MITM 请求体 15 秒超时、脚本队列 256 丢任务、HTTP/1 CL+TE 严格拒绝、重载清空 MITM 池、M7 备份坏 `ruleState` 直接报错、配置导入 16 MB 上限、明文 HTTP 全禁、release 强制 keystore、`AutoConnectReceiver` 不导出、`addDisallowedApplication` 失败即拒绝启动。
-> 内核 1.20.6；Rust 589 项、MITM 114 项、Android 单测 415 项全过。
-
+> 2026-12-05 4.6.9 正式版。DNS 应答/缓存/热重载、UID 覆盖层、规则集预检、脚本与热切、诊断回滚 11 项：
+> ① **SERVFAIL 被当成成功应答**（`dns.rs`）：响应校验拒绝 SERVFAIL/REFUSED/FORMERR/NOTIMP，同组竞速不再由失败应答抢先，串行主备会转备用，熔断计数正常累计；NXDOMAIN 与空 NOERROR 仍是正常结果。
+> ② **DNS 缓存写盘失败不再重试**（`dns.rs`）：缓存增加变更序号，临时文件与 rename 都成功且期间无新变更才清 dirty；目录恢复后下一次保存会重试，保存期间的新增记录不会被误清。
+> ③ **热重载后旧 DNS 引擎仍写反查映射**（`dns.rs`、`netstack.rs`、`lib.rs`）：新旧引擎共享同一张未过期反查表；DNS 回包按引擎代次校验，换代后用当前引擎在 20 秒总预算内重查，旧 App 缓存 IP 的新连接按新规则判定。
+> ④ **UID 覆盖层过期项长期占内存**（`uidmap.rs`）：每次提交先清过期项，插入时跳过已过期时间戳，TCP+UDP 总量裁到 `MAX_FLOWS`；不再只靠单次提交上限。
+> ⑤ **TCP 整表纠正误丢同五元组 UDP 结果**（`uidmap.rs`）：覆盖层下限键加入传输协议，TCP 纠正只作废 TCP，稍后到达的合法 UDP 归属仍生效。
+> ⑥ **IPv4 映射地址端口兜底漏命中**（`uidmap.rs`）：端口索引使用归一化后的目标地址，`::ffff:a.b.c.d` 与普通 IPv4 一致。
+> ⑦ **损坏规则集预检通过、重载假成功**（`Actions.kt`、`engine.rs`）：规则同步/导入/换源/URL 导入启用严格 UTF-8，坏字节不再被替换成 U+FFFD；内核启动与热重载前逐个检查本地 RULE-SET/DOMAIN-SET 可读、非空、有效 UTF-8、非二进制、JSON 可解析且至少 1 条可用规则，失败保留旧配置运行。
+> ⑧ **切网脚本报 no reactor**（`lib.rs`、`NamuVpnService.kt`）：JNI 进入内核 Tokio runtime Handle 后再触发脚本；壳层检查返回值，失败写日志，不再静默。
+> ⑨ **热切节点后 2 秒内重载同配置假成功**（`lib.rs`）：运行状态、去重判断与提交放在同一把引擎锁；切换节点成功后清空重载去重记录，随后重载一定真正生效。
+> ⑩ **休眠后第一个定时脚本不唤醒调度器**（`lib.rs`）：脚本参数热更新成功后主动唤醒调度循环，空任务表不再一直挂起。
+> ⑪ **冷启动回滚后诊断显示失败配置的 DNS**（`NamuVpnService.kt`）：成功分支只提交实际生效的 `commitJson` / `rollbackJson`，不再把候选配置当作运行配置。
+> 另复核 4.6.8 三项：同一 UDP 流后续包不提前放行、Fake-IP 双栈首连、MITM 集成测试 `uid_wake` 均通过。构建验证：Rust 604、MITM 114、Android 418 全过。
 > 2026-12-04 4.6.6 正式版。UID 等待/会话、UDP 暂存、DNS 熔断与 Fake-IP 双栈、规则顺序与外部库版本 12 项：
 > ① **TCP UID 超时后反复重等**（`netstack.rs`）：UID 查询改为「未开始/等待中/已完成」三态，超时只转一次「已完成」并启动一次 60ms 嗅探窗口，重新入队保留阶段与计时，不再同一连接记 3 次超时。
 > ② **未知 UDP 流拖住整个 TUN 循环**（`netstack.rs`）：待查报文按流暂存，UID 返回或到期后按序处理；等待移出主循环，已知流与本地 DNS 继续收发；新增 UID 唤醒，到期后做 3 秒负缓存，避免每 200ms 重新登记。

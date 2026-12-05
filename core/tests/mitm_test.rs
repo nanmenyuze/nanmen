@@ -96,6 +96,7 @@ fn test_ctx(state: Arc<MitmState>, stats: Arc<nanmen_core::stats::Stats>) -> Arc
         uid_map: Arc::new(RwLock::new(nanmen_core::uidmap::UidMap::default())),
         uid_pending: Arc::new(Mutex::new(std::collections::VecDeque::new())),
         uid_waits: Arc::new(Mutex::new(std::collections::HashMap::new())),
+        uid_wake: Arc::new(tokio::sync::Notify::new()),
         conns: Arc::new(RwLock::new(nanmen_core::conns::ConnTable::new())),
         quic_clear: Arc::new(AtomicBool::new(false)),
     })

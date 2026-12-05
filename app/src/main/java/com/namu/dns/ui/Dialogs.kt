@@ -1386,7 +1386,7 @@ fun ConfigImportDialog(
                         reading = true
                         error = null
                         try {
-                            val content = Actions.fetchText(url.trim(), maxBytes = 2 * 1024 * 1024)
+                            val content = Actions.fetchText(url.trim(), maxBytes = 2 * 1024 * 1024, strictUtf8 = true)
                             text = content.removePrefix("\uFEFF")
                         } catch (e: Exception) {
                             error = e.message ?: "下载失败"

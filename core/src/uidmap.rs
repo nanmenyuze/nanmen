@@ -144,8 +144,9 @@ pub struct UidMap {
     overlay_tcp: HashMap<FlowKey, (u32, Instant, u64)>,
     overlay_udp: HashMap<FlowKey, (u32, Instant, u64)>,
     /// 整表已纠正、但覆盖层还可能回写旧值的流：记录作废下限（epoch ms）。
+    /// 键必须带传输协议：同一五元组 TCP 被纠正，不能顺带拒收另一条合法的 UDP 结果。
     /// 覆盖层条目的采集时间不晚于下限一律拒收，避免旧查询结果把整表纠正盖回去。
-    overlay_floor: HashMap<FlowKey, u64>,
+    overlay_floor: HashMap<(FlowKey, UidProto), u64>,
 }
 
 impl UidMap {
@@ -164,7 +165,8 @@ impl UidMap {
                 if *old != uid {
                     overlay.remove(&key);
                     // 旧覆盖层是整表之前采集的：从现在起只接受更晚的查询结果。
-                    self.overlay_floor.insert(key, epoch_ms());
+                    // 只作废同一协议，TCP 的纠正不能误伤稍后到达的 UDP 结果。
+                    self.overlay_floor.insert((key, proto), epoch_ms());
                 }
             }
             self.index_mut(proto).insert(key, uid);
@@ -177,21 +179,70 @@ impl UidMap {
     pub fn replace_overlay(&mut self, entries: Vec<(FlowKey, UidProto, u32, u64)>) {
         let now = Instant::now();
         let wall = epoch_ms();
+        // 先真正删掉过期条目：查询路径只忽略它们，若不在这里清理，
+        // 壳层每次只提交新增项时，过期记录会无限累积占内存。
+        self.prune_overlays(wall);
         // 下限表只保留最近 5 分钟，避免长期积累；覆盖层本身 120s 过期。
         self.overlay_floor
             .retain(|_, at| wall.saturating_sub(*at) < 300_000);
         for (key, proto, uid, captured_ms) in entries.into_iter().take(MAX_FLOWS) {
+            // 已是过期时间戳的条目直接丢弃，不能等下一次提交才清理。
+            if !Self::overlay_fresh(captured_ms, now, wall) {
+                continue;
+            }
             let key = normalize_key(key);
-            if let Some(floor) = self.overlay_floor.get(&key).copied() {
+            if let Some(floor) = self.overlay_floor.get(&(key, proto)).copied() {
                 if captured_ms <= floor {
                     continue;
                 }
-                self.overlay_floor.remove(&key);
-            }
-            match proto {
+                self.overlay_floor.remove(&(key, proto));
+            }            match proto {
                 UidProto::Tcp => self.overlay_tcp.insert(key, (uid, now, captured_ms)),
                 UidProto::Udp => self.overlay_udp.insert(key, (uid, now, captured_ms)),
             };
+        }
+        // 单次提交有上限，累计表也必须封顶：持续提交不同五元组不能把内存顶穿。
+        self.trim_overlays();
+    }
+
+    /// 覆盖层条目是否仍在有效期内。captured_ms=0 是旧壳层，按本地到达时间算。
+    fn overlay_fresh(captured_ms: u64, at: Instant, wall: u64) -> bool {
+        if captured_ms > 0 {
+            wall.saturating_sub(captured_ms) < OVERLAY_TTL.as_millis() as u64
+        } else {
+            at.elapsed() < OVERLAY_TTL
+        }
+    }
+
+    fn prune_overlays(&mut self, wall: u64) {
+        self.overlay_tcp
+            .retain(|_, (_, at, captured)| Self::overlay_fresh(*captured, *at, wall));
+        self.overlay_udp
+            .retain(|_, (_, at, captured)| Self::overlay_fresh(*captured, *at, wall));
+    }
+
+    /// 累计覆盖层超过 MAX_FLOWS 时，按本地到达时间淘汰最旧条目。
+    fn trim_overlays(&mut self) {
+        let total = self.overlay_tcp.len() + self.overlay_udp.len();
+        if total <= MAX_FLOWS {
+            return;
+        }
+        let excess = total - MAX_FLOWS;
+        let mut oldest: Vec<(Instant, bool, FlowKey)> =
+            Vec::with_capacity(self.overlay_tcp.len() + self.overlay_udp.len());
+        for (key, (_, at, _)) in &self.overlay_tcp {
+            oldest.push((*at, true, *key));
+        }
+        for (key, (_, at, _)) in &self.overlay_udp {
+            oldest.push((*at, false, *key));
+        }
+        oldest.sort_by_key(|(at, _, _)| *at);
+        for (_, tcp, key) in oldest.into_iter().take(excess) {
+            if tcp {
+                self.overlay_tcp.remove(&key);
+            } else {
+                self.overlay_udp.remove(&key);
+            }
         }
     }
 
@@ -254,7 +305,9 @@ impl UidMap {
             Some(None) => return None,
             None => {}
         }
-        index.port_uid(&(client_port, server_ip, server_port))
+        // 端口退化索引必须用归一化后的目标地址：调用方可能传 `::ffff:1.2.3.4`，
+        // 而建表时已归一成 IPv4；直接用 raw server_ip 会漏掉整张端口兜底。
+        index.port_uid(&(client_port, key.2, server_port))
     }
 
     pub fn len(&self) -> usize {
@@ -733,6 +786,101 @@ mod tests {
         let newer = epoch_ms().saturating_add(1);
         m.replace_overlay(vec![(k, UidProto::Tcp, 10300, newer)]);
         assert_eq!(m.lookup_flow(UidProto::Tcp, k.0, k.1, k.2, k.3), Some(10300));
+    }
+
+    #[test]
+    fn overlay_floor_is_scoped_to_transport() {
+        let mut m = UidMap::default();
+        let k = key("10.10.10.1", 5001, "1.1.1.1", 443);
+        let old = epoch_ms().saturating_sub(10_000);
+        m.replace_overlay(vec![(k, UidProto::Tcp, 10100, old)]);
+        // TCP 整表纠正，写入 TCP 作废下限。
+        m.replace(vec![(k, UidProto::Tcp, 10200)]);
+        // 同五元组的 UDP 结果更晚到达：不能被 TCP 的下限误拒。
+        let newer = epoch_ms().saturating_add(1_000);
+        m.replace_overlay(vec![(k, UidProto::Udp, 10300, newer)]);
+        assert_eq!(
+            m.lookup_flow(UidProto::Udp, k.0, k.1, k.2, k.3),
+            Some(10300)
+        );
+        assert_eq!(
+            m.lookup_flow(UidProto::Tcp, k.0, k.1, k.2, k.3),
+            Some(10200)
+        );
+    }
+
+    #[test]
+    fn port_fallback_normalizes_ipv4_mapped_target() {
+        let mut m = UidMap::default();
+        m.replace(vec![(
+            key("192.168.1.20", 5000, "1.2.3.4", 443),
+            UidProto::Udp,
+            10200,
+        )]);
+        // 源地址故意不同（TUN 的 VPN 地址），只能走端口兜底；
+        // 目标写成 IPv4-mapped 也必须与建表时的普通 IPv4 命中同一条。
+        assert_eq!(
+            m.lookup_flow(
+                UidProto::Udp,
+                "10.10.10.1".parse().unwrap(),
+                5000,
+                "::ffff:1.2.3.4".parse().unwrap(),
+                443
+            ),
+            Some(10200)
+        );
+    }
+
+    #[test]
+    fn overlay_prunes_expired_before_append() {
+        let mut m = UidMap::default();
+        let expired: Vec<(FlowKey, UidProto, u32, u64)> = (0..4096)
+            .map(|i| {
+                (
+                    key("10.10.10.1", 1000 + i as u16, "1.1.1.1", 443),
+                    UidProto::Tcp,
+                    i as u32,
+                    1, // epoch 1ms：早已超过 120s
+                )
+            })
+            .collect();
+        m.replace_overlay(expired);
+        assert_eq!(m.overlay_tcp.len(), 0, "过期条目必须实际删除");
+        m.replace_overlay(vec![(
+            key("10.10.10.1", 9000, "1.1.1.1", 443),
+            UidProto::Tcp,
+            999,
+            epoch_ms(),
+        )]);
+        assert_eq!(m.overlay_tcp.len(), 1, "追加一条后不能把过期条目留着");
+    }
+
+    #[test]
+    fn overlay_total_is_capped_across_batches() {
+        let mut m = UidMap::default();
+        for batch in 0..2u16 {
+            let entries: Vec<(FlowKey, UidProto, u32, u64)> = (0..MAX_FLOWS)
+                .map(|i| {
+                    (
+                        key(
+                            "10.10.10.1",
+                            batch * MAX_FLOWS as u16 + i as u16,
+                            "1.1.1.1",
+                            443,
+                        ),
+                        UidProto::Tcp,
+                        i as u32,
+                        epoch_ms(),
+                    )
+                })
+                .collect();
+            m.replace_overlay(entries);
+        }
+        assert!(
+            m.overlay_tcp.len() <= MAX_FLOWS,
+            "累计覆盖层必须封顶，实际 {}",
+            m.overlay_tcp.len()
+        );
     }
 
     #[test]

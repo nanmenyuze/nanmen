@@ -113,6 +113,8 @@ struct Cache {
     refreshing: HashSet<String>,
     /// 有变化才落盘，避免每 60s 无条件写几 MB。
     dirty: bool,
+    /// 变更序号：落盘期间新增的变更不能被本次成功的写盘误清 dirty。
+    dirty_seq: u64,
 }
 
 impl Cache {
@@ -125,12 +127,14 @@ impl Cache {
             stale_window: Duration::from_secs(3600),
             refreshing: HashSet::new(),
             dirty: false,
+            dirty_seq: 0,
         }
     }
     /// 作废单条缓存（规则变更后旧答案不再可信时使用）。
     fn remove(&mut self, key: &str) {
         if self.map.remove(key).is_some() {
             self.dirty = true;
+            self.dirty_seq = self.dirty_seq.wrapping_add(1);
         }
     }
 
@@ -225,6 +229,7 @@ impl Cache {
         }
         bytes[0..2].copy_from_slice(&0u16.to_be_bytes());
         self.dirty = true;
+        self.dirty_seq = self.dirty_seq.wrapping_add(1);
         let ttl = ttl.min(self.max_ttl.max(30));
         let created = Instant::now();
         let expire = created + Duration::from_secs(ttl as u64);
@@ -676,9 +681,14 @@ fn parse_host_value(
 }
 
 pub struct DnsEngine {
+    /// 引擎代次：热重载换实例时递增。回包路径用它识别「查询发起后已换代」，
+    /// 避免旧规则引擎的应答和反查映射继续影响新会话。
+    generation: u64,
     filter: std::sync::RwLock<Arc<FilterEngine>>,
     pub stats: Arc<Stats>,
-    pub reverse: Mutex<ReverseMap>,
+    /// IP→域名映射跨引擎共享：它记录的是已观测到的 DNS 事实，不是策略结论。
+    /// 热重载后旧查询晚到的映射仍应被新连接看到，再由新规则重新判定。
+    pub reverse: Arc<Mutex<ReverseMap>>,
     cache: Mutex<Cache>,
     primary: Vec<UpstreamKind>,
     /// [DNS] 按域名策略：(后缀, ".后缀", 上游列表)，按后缀长度降序，最长命中优先。
@@ -761,6 +771,9 @@ struct Breaker {
     open_until: Option<Instant>,
 }
 
+/// DNS 引擎代次分配器。只在构造时递增，热重载不会复用旧代次。
+static DNS_ENGINE_GENERATION: AtomicU64 = AtomicU64::new(0);
+
 impl DnsEngine {
     pub fn new(
         cfg: &DnsConfig,
@@ -816,9 +829,10 @@ impl DnsEngine {
             logging::warn("dns", format!("Host 配置未生效：{}", issue));
         }
         Self {
+            generation: DNS_ENGINE_GENERATION.fetch_add(1, Ordering::Relaxed),
             filter: std::sync::RwLock::new(filter),
             stats,
-            reverse: Mutex::new(ReverseMap::new()),
+            reverse: Arc::new(Mutex::new(ReverseMap::new())),
             cache: Mutex::new(Cache::new(cfg.cache_size, cfg.cache_ttl)),
             primary,
             policies,
@@ -865,6 +879,17 @@ impl DnsEngine {
             .clone()
     }
 
+    /// 当前引擎代次。回包路径比较它判断查询是否跨越了热重载。
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// 热重载：新引擎直接接续旧引擎的 IP→域名映射（同一个 Arc），
+    /// 旧查询晚到的写入不会再落进一颗已被换下的孤立表里。
+    pub fn adopt_reverse_from(&mut self, old: &DnsEngine) {
+        self.reverse = old.reverse.clone();
+    }
+
     /// 规则热重载（sing-box serviceReload 同款）：换过滤引擎，不重启 TUN。
     pub fn swap_filter(&self, filter: Arc<FilterEngine>) {
         if let Ok(mut f) = self.filter.write() {
@@ -879,6 +904,10 @@ impl DnsEngine {
     /// 热重载继承：旧引擎未过期的 IP→域名映射直接并入新引擎。
     /// 后续连接拿到的域名会按新 FilterEngine 重新判定，旧映射不会被当成放行结论。
     pub fn inherit_reverse_from(&self, old: &DnsEngine) {
+        // 已经共享同一张表时无需（也不能）再次加锁拷贝。
+        if Arc::ptr_eq(&self.reverse, &old.reverse) {
+            return;
+        }
         let old = old
             .reverse
             .lock()
@@ -1081,22 +1110,19 @@ impl DnsEngine {
 
     pub fn save_cache(&self) {
         let Some(p) = &self.cache_path else { return };
-        {
-            let Ok(mut c) = self.cache.lock() else { return };
+        let now = Instant::now();
+        let now_unix = crate::stats::now_ms() / 1000;
+        let (seq, entries): (u64, Vec<serde_json::Value>) = {
+            let Ok(c) = self.cache.lock() else { return };
             if !c.dirty {
                 return;
             }
-            c.dirty = false;
-        }
-        let now = Instant::now();
-        let now_unix = crate::stats::now_ms() / 1000;
-        let entries: Vec<serde_json::Value> = {
-            let Ok(c) = self.cache.lock() else { return };
             // 按最近使用排序取前 4096：落盘保热域，而不是 HashMap 遍历序的随机子集。
             let mut hot: Vec<(&String, &CacheEntry)> =
                 c.map.iter().filter(|(_, e)| e.expire > now).collect();
             hot.sort_by(|a, b| b.1.last_use.cmp(&a.1.last_use));
-            hot.into_iter()
+            let entries = hot
+                .into_iter()
                 .take(4096)
                 .map(|(k, e)| {
                     serde_json::json!({
@@ -1105,16 +1131,41 @@ impl DnsEngine {
                         "e": now_unix + e.expire.duration_since(now).as_secs(),
                     })
                 })
-                .collect()
+                .collect();
+            (c.dirty_seq, entries)
         };
         if entries.is_empty() {
+            // 没有可落盘的热条目：本次快照已处理完，但没有新变更才清 dirty。
+            if let Ok(mut c) = self.cache.lock() {
+                if c.dirty_seq == seq {
+                    c.dirty = false;
+                }
+            }
             return;
         }
         let body =
             serde_json::json!({"v": 2, "scope": self.cache_scope, "entries": entries}).to_string();
         let tmp = format!("{}.tmp", p);
-        if std::fs::write(&tmp, body).is_ok() {
-            let _ = std::fs::rename(&tmp, p);
+        let saved = std::fs::write(&tmp, body).and_then(|_| std::fs::rename(&tmp, p));
+        match saved {
+            Ok(()) => {
+                if let Ok(mut c) = self.cache.lock() {
+                    // 写盘期间又有 put/remove：序号变了，dirty 必须留到下一轮。
+                    if c.dirty_seq == seq {
+                        c.dirty = false;
+                    }
+                }
+            }
+            Err(e) => {
+                // 目录暂不可写/磁盘满：保留 dirty，目录恢复后的下一次保存必须重试。
+                if let Ok(mut c) = self.cache.lock() {
+                    c.dirty = true;
+                }
+                logging::warn(
+                    "dns",
+                    format!("DNS 缓存落盘失败，保留待保存状态 {}：{}", p, e),
+                );
+            }
         }
     }
 
@@ -1344,6 +1395,12 @@ impl DnsEngine {
 
     pub async fn resolve(self: &Arc<Self>, req_bytes: &[u8]) -> Option<Vec<u8>> {
         self.resolve_impl(req_bytes, true).await
+    }
+
+    /// 热重载跨越查询时，用当前引擎重新处理同一请求。
+    /// 不重复记 DNS 查询数：客户端只发了一次查询，统计仍按一次算。
+    pub(crate) async fn resolve_requery(self: &Arc<Self>, req_bytes: &[u8]) -> Option<Vec<u8>> {
+        self.resolve_impl(req_bytes, false).await
     }
 
     /// count_query=false 供 ANY 拆分的内部子查询使用：查询计数只在顶层记一次，
@@ -2793,6 +2850,18 @@ fn validate_response(bytes: &[u8], req: &Message) -> Option<Vec<u8>> {
     if msg.id() != req.id() || msg.op_code() != req.op_code() {
         return None;
     }
+    // SERVFAIL/REFUSED 等是上游明确失败，不是「查到了空结果」。若当成普通应答：
+    // 同组竞速会由它先赢、主备串行不会去查备用、熔断计数也永远归零。
+    // NXDOMAIN 与空 NOERROR 是合法 DNS 结论，必须保留原语义。
+    if matches!(
+        msg.response_code(),
+        ResponseCode::ServFail
+            | ResponseCode::Refused
+            | ResponseCode::FormErr
+            | ResponseCode::NotImp
+    ) {
+        return None;
+    }
     if msg.queries().len() != req.queries().len() {
         return None;
     }
@@ -3727,6 +3796,104 @@ mod tests {
     }
 
     #[test]
+    fn cache_save_retries_after_directory_returns() {
+        let dir = std::env::temp_dir().join(format!(
+            "namu-cache-retry-{}-{}",
+            std::process::id(),
+            crate::stats::now_ms()
+        ));
+        let missing = dir.join("missing");
+        let path = missing.join("c.json").to_string_lossy().to_string();
+        let cfg = DnsConfig::default();
+        let mut e = DnsEngine::new(
+            &cfg,
+            Arc::new(FilterEngine::new()),
+            Arc::new(Stats::new()),
+            "nxdomain",
+            true,
+            false,
+            false,
+        );
+        e.set_cache_path(Some(path.clone()));
+        let bytes = response_of(&query(1, "retry.example.com")).to_vec().unwrap();
+        e.cache
+            .lock()
+            .unwrap()
+            .put("retry.example.com|1".into(), bytes, 600);
+        // 目录不存在：首次写盘失败，但不能把 dirty 清掉。
+        e.save_cache();
+        assert!(e.cache.lock().unwrap().dirty, "写盘失败必须保留待保存状态");
+        std::fs::create_dir_all(&missing).unwrap();
+        e.save_cache();
+        assert!(!e.cache.lock().unwrap().dirty, "恢复目录后重试成功应清 dirty");
+        let saved = std::fs::read_to_string(&path).expect("目录恢复后必须重新落盘");
+        assert!(saved.contains("retry.example.com"));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn late_reverse_write_is_visible_after_engine_adoption() {
+        let cfg = DnsConfig::default();
+        let old = DnsEngine::new(
+            &cfg,
+            Arc::new(FilterEngine::new()),
+            Arc::new(Stats::new()),
+            "nxdomain",
+            true,
+            false,
+            false,
+        );
+        old.reverse
+            .lock()
+            .unwrap()
+            .insert("1.2.3.4".parse().unwrap(), "early.example", 60);
+        let mut new = DnsEngine::new(
+            &cfg,
+            Arc::new(FilterEngine::new()),
+            Arc::new(Stats::new()),
+            "nxdomain",
+            true,
+            false,
+            false,
+        );
+        new.adopt_reverse_from(&old);
+        assert_ne!(new.generation(), old.generation());
+        // 查询在旧引擎上发起、热重载后才完成：写入仍必须被新引擎看到。
+        old.reverse
+            .lock()
+            .unwrap()
+            .insert("5.6.7.8".parse().unwrap(), "late.example", 60);
+        assert_eq!(
+            new.reverse
+                .lock()
+                .unwrap()
+                .lookup("5.6.7.8".parse().unwrap())
+                .as_deref(),
+            Some("late.example")
+        );
+    }
+
+    #[test]
+    fn servfail_is_retryable_error_but_nxdomain_is_result() {
+        let req = query(7, "rcode.example.com");
+        let mut resp = response_of(&req);
+        resp.set_response_code(ResponseCode::ServFail);
+        assert!(
+            validate_response(&resp.to_vec().unwrap(), &req).is_none(),
+            "SERVFAIL 不能当成成功应答"
+        );
+        resp.set_response_code(ResponseCode::Refused);
+        assert!(validate_response(&resp.to_vec().unwrap(), &req).is_none());
+        resp.set_response_code(ResponseCode::NXDomain);
+        assert!(
+            validate_response(&resp.to_vec().unwrap(), &req).is_some(),
+            "NXDOMAIN 是正常 DNS 结论，不能按失败重试"
+        );
+        resp.set_response_code(ResponseCode::NoError);
+        assert!(validate_response(&resp.to_vec().unwrap(), &req).is_some());
+    }
+
+    #[test]
     fn oversized_udp_response_truncated() {
         let req = query(3, "big.example.com");
         let mut resp = response_of(&req);
@@ -3863,6 +4030,7 @@ mod tests {
             stale_window: Duration::from_secs(3600),
             refreshing: HashSet::new(),
             dirty: false,
+            dirty_seq: 0,
         };
         let bytes = query(1, "a.com").to_vec().unwrap();
         c.put("a.com|1".into(), bytes.clone(), 600);

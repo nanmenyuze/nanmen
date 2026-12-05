@@ -2522,10 +2522,12 @@ async fn dns_tcp_server(ctx: Arc<Ctx>, pipe: DuplexStream, slots: Arc<Semaphore>
             let query = buf[2..2 + len].to_vec();
             buf.drain(..2 + len);
             let dns = ctx.dns();
+            let dns_slot = ctx.dns.clone();
             let pw = pw.clone();
             tokio::spawn(async move {
                 let _conn_slot = conn_slot;
-                let response = dns.resolve(&query).await;
+                let started = Instant::now();
+                let response = resolve_with_current(dns, dns_slot, &query, started).await;
                 drop(resolve_slot);
                 if let Some(resp) = response {
                     if resp.len() > 0xFFFF {
@@ -2557,6 +2559,37 @@ fn reap_udp_targets(
     });
 }
 
+/// 单次 DNS 回复的总预算。热重载跨越查询时，旧引擎结果作废，
+/// 新引擎必须在原请求剩余的预算内重查，不能重新获得一整套上游超时。
+const DNS_REPLY_BUDGET: Duration = Duration::from_secs(20);
+
+/// 查询发起后热重载换过 DNS 引擎：旧应答不能直接回给客户端
+/// （新过滤规则可能已拦截该域名），改用当前引擎重查，沿用原请求预算。
+async fn resolve_with_current(
+    dns: Arc<DnsEngine>,
+    slot: Arc<std::sync::RwLock<Arc<DnsEngine>>>,
+    query: &[u8],
+    started: Instant,
+) -> Option<Vec<u8>> {
+    let generation = dns.generation();
+    let first = dns.resolve(query).await;
+    let current = slot
+        .read()
+        .unwrap_or_else(|p| p.into_inner())
+        .clone();
+    if current.generation() == generation {
+        return first;
+    }
+    let remaining = DNS_REPLY_BUDGET.saturating_sub(started.elapsed());
+    if remaining.is_zero() {
+        return None;
+    }
+    tokio::time::timeout(remaining, current.resolve_requery(query))
+        .await
+        .ok()
+        .flatten()
+}
+
 fn dispatch_udp_dns(
     sockets: &mut SocketSet<'_>,
     fixed: [SocketHandle; 2],
@@ -2566,6 +2599,7 @@ fn dispatch_udp_dns(
     tx: &mpsc::Sender<DnsUdpPacket>,
 ) {
     let dns = ctx.dns();
+    let dns_slot = ctx.dns.clone();
     let mut dispatch = |handle, binding| {
         let socket = sockets.get_mut::<udp::Socket>(handle);
         let mut received = false;
@@ -2580,10 +2614,12 @@ fn dispatch_udp_dns(
             let query = payload.to_vec();
             let endpoint = meta.endpoint;
             let dns = dns.clone();
+            let dns_slot = dns_slot.clone();
             let tx = tx.clone();
             tokio::spawn(async move {
                 let _slot = slot;
-                if let Some(response) = dns.resolve(&query).await {
+                let started = Instant::now();
+                if let Some(response) = resolve_with_current(dns, dns_slot, &query, started).await {
                     let response = crate::dns::fit_udp_response(&query, response);
                     let _ = tx.send((binding, endpoint, response)).await;
                 }

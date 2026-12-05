@@ -77,9 +77,14 @@ async fn vless_half_close_reaches_h2_end_stream() {
             upload
         );
         let mut download = response
-            .send_response(http::Response::builder().status(200).body(()).unwrap(), false)
+            .send_response(
+                http::Response::builder().status(200).body(()).unwrap(),
+                false,
+            )
             .unwrap();
-        download.send_data(Bytes::from_static(b"\0\0WORLD"), true).unwrap();
+        download
+            .send_data(Bytes::from_static(b"\0\0WORLD"), true)
+            .unwrap();
         drop(download);
         // 必须继续驱动连接，响应才会真的写出；直接返回会让 TLS 来不及收尾。
         while conn.accept().await.is_some() {}
@@ -122,7 +127,10 @@ async fn vless_keeps_upload_after_downstream_eof() {
             }
             uploaded += n;
         }
-        assert!(uploaded > 32 * 1024, "服务端应能继续收到上行数据: {uploaded}");
+        assert!(
+            uploaded > 32 * 1024,
+            "服务端应能继续收到上行数据: {uploaded}"
+        );
     });
 
     timeout(Duration::from_secs(5), async {

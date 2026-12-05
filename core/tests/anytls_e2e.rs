@@ -150,14 +150,16 @@ async fn anytls_tls_auth_settings_syn_and_tcp_echo() -> io::Result<()> {
         port: 8080,
         domain: Some("example.com".into()),
     };
-    let mut stream = match tokio::time::timeout(Duration::from_secs(10), anytls::connect(&node, target)).await {
-        Ok(Ok(s)) => s,
-        Ok(Err(e)) => {
-            let srv = tokio::time::timeout(Duration::from_secs(2), server_task.take().unwrap()).await;
-            return Err(io_err(format!("AnyTLS 建连失败: {e}；服务端: {srv:?}")));
-        }
-        Err(_) => return Err(io_err("AnyTLS 建连超时")),
-    };
+    let mut stream =
+        match tokio::time::timeout(Duration::from_secs(10), anytls::connect(&node, target)).await {
+            Ok(Ok(s)) => s,
+            Ok(Err(e)) => {
+                let srv =
+                    tokio::time::timeout(Duration::from_secs(2), server_task.take().unwrap()).await;
+                return Err(io_err(format!("AnyTLS 建连失败: {e}；服务端: {srv:?}")));
+            }
+            Err(_) => return Err(io_err("AnyTLS 建连超时")),
+        };
     if let Err(e) = stream.write_all(b"hello-anytls").await {
         let srv = tokio::time::timeout(Duration::from_secs(2), server_task.take().unwrap()).await;
         return Err(io_err(format!("AnyTLS 写入失败: {e}；服务端: {srv:?}")));
@@ -166,10 +168,14 @@ async fn anytls_tls_auth_settings_syn_and_tcp_echo() -> io::Result<()> {
     let result = tokio::time::timeout(Duration::from_secs(5), stream.read_exact(&mut echo)).await;
     if !matches!(result, Ok(Ok(_))) {
         let srv = tokio::time::timeout(Duration::from_secs(2), server_task.take().unwrap()).await;
-        return Err(io_err(format!("AnyTLS 回显失败: {result:?}；服务端: {srv:?}")));
+        return Err(io_err(format!(
+            "AnyTLS 回显失败: {result:?}；服务端: {srv:?}"
+        )));
     }
     assert_eq!(echo, b"hello-anytls");
     let _ = stream.shutdown().await;
-    if let Some(t) = server_task.take() { t.abort(); }
+    if let Some(t) = server_task.take() {
+        t.abort();
+    }
     Ok(())
 }

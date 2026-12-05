@@ -2991,6 +2991,47 @@ pub fn count_route_rules(text: &str, domain_set: bool) -> i32 {
     rules.len() as i32
 }
 
+/// 启动/热重载前校验配置引用的本地 RULE-SET/DOMAIN-SET。
+/// `load_file_labeled` 过去把读取失败、坏 UTF-8、坏 JSON 都降级成「0 条」，
+/// 外层仍返回成功；这里在提交前显式拒绝，并保留具体来源路径。
+pub fn validate_referenced_rule_sets(cfg: &Config) -> Result<(), String> {
+    for rc in &cfg.rules {
+        let kind = rc.kind.to_ascii_uppercase();
+        if (kind != "RULE-SET" && kind != "DOMAIN-SET") || !rc.value.starts_with('/') {
+            continue;
+        }
+        let path = rc.value.as_str();
+        let bytes = std::fs::read(path)
+            .map_err(|e| format!("规则集 {} 读取失败：{}", path, e))?;
+        if bytes.is_empty() {
+            return Err(format!("规则集 {} 为空", path));
+        }
+        if std::str::from_utf8(&bytes).is_err() {
+            return Err(format!("规则集 {} 不是有效 UTF-8（文件可能已损坏）", path));
+        }
+        let report = crate::ruleset::load_shared(
+            path,
+            kind == "DOMAIN-SET",
+            &rc.action,
+            rc.source.clone(),
+            rc.meta.as_ref(),
+            rc.meta.as_ref().map(|m| m.order).unwrap_or(0),
+            rc.no_resolve,
+        );
+        match report.format {
+            "missing" => return Err(format!("规则集 {} 读取失败（文件缺失或无权限）", path)),
+            "empty" => return Err(format!("规则集 {} 为空", path)),
+            "binary" => return Err(format!("规则集 {} 是二进制格式，不能按文本规则加载", path)),
+            "json-invalid" => return Err(format!("规则集 {} JSON 格式错误", path)),
+            _ => {}
+        }
+        if report.rules.is_empty() {
+            return Err(format!("规则集 {} 解析不出可用规则", path));
+        }
+    }
+    Ok(())
+}
+
 pub fn build_filter(cfg: &Config) -> FilterEngine {
     let mut filter = FilterEngine::new();
     filter.set_line_meta(cfg.rule_meta.clone());
@@ -3103,6 +3144,30 @@ pub fn build_filter(cfg: &Config) -> FilterEngine {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn corrupt_rule_set_is_rejected_before_reload() {
+        let dir = std::env::temp_dir().join(format!(
+            "namu-bad-ruleset-{}-{}",
+            std::process::id(),
+            crate::stats::now_ms()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("bad.txt");
+        std::fs::write(&path, [0xff, 0xfe, 0x00, 0x41]).unwrap();
+        let mut cfg = crate::config::Config::default();
+        cfg.rules.push(crate::config::RuleConf {
+            kind: "RULE-SET".into(),
+            value: path.to_string_lossy().to_string(),
+            action: "REJECT".into(),
+            source: None,
+            meta: None,
+            no_resolve: false,
+        });
+        let err = validate_referenced_rule_sets(&cfg).unwrap_err();
+        assert!(err.contains("UTF-8"), "错误必须指出编码损坏: {err}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     #[test]
     fn singbox_empty_values_are_not_counted_or_loaded() {
         let mut f = FilterEngine::new();

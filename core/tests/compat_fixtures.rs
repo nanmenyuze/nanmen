@@ -86,7 +86,10 @@ fn ssr_is_diagnosed_and_wireguard_is_imported() {
     assert_eq!(wg["nodes"][0]["type"], "wireguard");
     assert_eq!(wg["nodes"][0]["server"], "wg.example.com");
     assert_eq!(wg["nodes"][0]["mtu"], 1280);
-    assert_eq!(wg["nodes"][0]["udp"], false, "IP 隧道只跑 TCP，UDP 显式关闭");
+    assert_eq!(
+        wg["nodes"][0]["udp"], false,
+        "IP 隧道只跑 TCP，UDP 显式关闭"
+    );
     assert!(wg["nodes"][0]["preshared_key"].is_string());
     assert_eq!(wg["nodes"][0]["allowed_ips"], "0.0.0.0/0");
 }

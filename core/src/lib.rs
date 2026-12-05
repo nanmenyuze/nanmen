@@ -259,6 +259,13 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeStart<'local>(
             set_start_error(e);
             return false;
         }
+        // 规则集读取/UTF-8/格式在停旧内核之前校验：坏文件不能以「启动成功」
+        // 的姿态把整组规则加载成 0 条，更不能先停掉仍在工作的旧引擎。
+        if let Err(e) = crate::engine::validate_referenced_rule_sets(&cfg) {
+            logging::error("core", format!("规则集预检失败: {e}"));
+            set_start_error(e);
+            return false;
+        }
         if fd <= 0 {
             logging::error("core", "无效的 TUN fd");
             return false;
@@ -1247,6 +1254,8 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeSelectNode<'local>(
                 .write()
                 .unwrap_or_else(|p| p.into_inner())
                 .selected = Some(node_id);
+            // 运行状态已变：下一次同配置热重载必须重新提交，不能命中旧去重记录。
+            invalidate_reload_dedupe();
             return true;
         }
         let current = engine
@@ -1270,6 +1279,7 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeSelectNode<'local>(
             .unwrap_or_else(|p| p.into_inner())
             .group_selections
             .insert(group, node_id);
+        invalidate_reload_dedupe();
         true
     }));
     matches!(result, Ok(true)) as jboolean
@@ -1338,6 +1348,14 @@ static LAST_RELOAD: std::sync::Mutex<Option<(u64, std::time::Instant, u64)>> =
 /// 会命中上一会话的记录，返回成功但内核仍跑 B。
 static ENGINE_SESSION: AtomicU64 = AtomicU64::new(0);
 
+/// 热切节点等运行状态变更后作废去重记录：下一次同配置热重载必须真正提交，
+/// 不能拿「上一次配置已应用」的记录冒充当前状态。
+fn invalidate_reload_dedupe() {
+    if let Ok(mut last) = LAST_RELOAD.lock() {
+        *last = None;
+    }
+}
+
 #[no_mangle]
 pub extern "system" fn Java_com_namu_dns_NativeCore_nativeReloadRules<'local>(
     mut env: JNIEnv<'local>,
@@ -1369,6 +1387,13 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeReloadRules<'local>(
             set_start_error(e);
             return -2;
         }
+        // 规则集损坏必须在换引擎前拒绝：否则 reload 会返回成功，
+        // 但该规则集实际装入 0 条，整组域名从拦截列表里静默消失。
+        if let Err(e) = crate::engine::validate_referenced_rule_sets(&cfg) {
+            logging::error("core", format!("热重载规则集预检失败: {e}"));
+            set_start_error(e);
+            return -2;
+        }
         // 去重同时绑定配置 JSON 与外部规则文件版本：CNIP/GEOIP 等替换后
         // 即便 2 秒内提交同一份 JSON，也必须真正重编译，不能直接返回成功。
         let digest = {
@@ -1379,26 +1404,9 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeReloadRules<'local>(
             h.finish()
         };
         let session = ENGINE_SESSION.load(Ordering::Relaxed);
-        let running = ENGINE
-            .lock()
-            .map(|g| g.is_some())
-            .unwrap_or_else(|p| p.into_inner().is_some());
-        if running {
-            if let Ok(last) = LAST_RELOAD.lock() {
-                if let Some((d, at, s)) = last.as_ref() {
-                    if *d == digest
-                        && *s == session
-                        && at.elapsed() < std::time::Duration::from_millis(2000)
-                    {
-                        logging::info(
-                            "core",
-                            "热重载合并：同一会话、同一配置与外部库版本在 2 秒内重复提交，复用上次应用结果",
-                        );
-                        return 1;
-                    }
-                }
-            }
-        }
+        // 运行状态检查、去重判断和后续提交必须共用 ENGINE 锁：
+        // 否则热切节点可以插在「去重命中」与「返回成功」之间，导致
+        // 明明重放了旧配置却仍选着刚热切的节点。
         let guard = match ENGINE.lock() {
             Ok(g) => g,
             Err(p) => p.into_inner(),
@@ -1406,6 +1414,20 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeReloadRules<'local>(
         let Some(engine) = guard.as_ref() else {
             return 0;
         };
+        if let Ok(last) = LAST_RELOAD.lock() {
+            if let Some((d, at, s)) = last.as_ref() {
+                if *d == digest
+                    && *s == session
+                    && at.elapsed() < std::time::Duration::from_millis(2000)
+                {
+                    logging::info(
+                        "core",
+                        "热重载合并：同一会话、同一配置与外部库版本在 2 秒内重复提交，复用上次应用结果",
+                    );
+                    return 1;
+                }
+            }
+        }
         let old_mitm = engine.ctx.mitm();
         let reuse_mitm = {
             let previous = engine.ctx.cfg.read().unwrap_or_else(|p| p.into_inner());
@@ -1470,14 +1492,14 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeReloadRules<'local>(
         } else {
             None
         });
+        // 反查映射独立于应答缓存：新引擎直接接续旧引擎的同一张表，
+        // 旧查询晚到的写入也不会落进已换下的孤立引擎。
+        new_dns.adopt_reverse_from(&old_dns);
         new_dns.set_cache_path(if cfg.dns.cache_file.trim().is_empty() {
             None
         } else {
             Some(cfg.dns.cache_file.clone())
         });
-        // 反查映射独立于应答缓存：必须从旧引擎继承，否则新规则已拦截的域名
-        // 仍可通过App缓存里的旧 IP 新建 UDP 流绕过判定。
-        new_dns.inherit_reverse_from(&old_dns);
         new_dns.set_cn_ips(cn_ips_for(&cfg));
         // 与 netstack 的新连接决策读锁配对：新连接要么看到旧快照，要么看到新快照。
         // 已有连接不参与该锁，热更新不会中断它们。
@@ -1603,6 +1625,9 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeSetScriptArguments<'lo
         };
         let mitm = engine.ctx.mitm();
         mitm.engine.scripts.set_argument_values(key, map);
+        // 参数更新可能刚启用/改写定时脚本；空任务表的调度器正挂起等信号，
+        // 这里必须主动唤醒它重算时间表，否则第一个定时脚本永远不会被调度。
+        crate::cron::wake_scheduler();
         logging::info("script", format!("脚本参数已热更新: {}", key));
         true
     }));
@@ -1636,6 +1661,11 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeTriggerScripts<'local>
         let Some(engine) = guard.as_ref() else {
             return -1;
         };
+        // JNI 可能从 Android ConnectivityManager 回调线程进入，那里没有
+        // Tokio 运行时上下文；直接 tokio::spawn 会 panic「no reactor running」。
+        // 显式进入内核自己的 Handle，脚本任务仍落在随 VPN 生命周期存活的 runtime 上。
+        let handle = engine.rt.handle().clone();
+        let _enter = handle.enter();
         let started =
             cron::trigger_scripts(&kind, &engine.ctx.mitm, &engine.ctx.shutdown, debounce);
         logging::info("cron", format!("触发 {}：启动 {} 条脚本", kind, started));
@@ -1944,13 +1974,13 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeVersion<'local>(
     mut env: JNIEnv<'local>,
     _class: JClass<'local>,
 ) -> jstring {
-    to_jstring(&mut env, "1.20.7".into())
+    to_jstring(&mut env, "1.20.8".into())
 }
 
 /// 给发布产物做独立校验用：即使 JNI 入口被裁剪，`llvm-strings` 仍能在
 /// libnanmen_core.so 里读到 `nanmen_core-1.18.2`，不必只信清单文件。
 #[no_mangle]
-pub static NAMU_CORE_VERSION: [u8; 18] = *b"nanmen_core-1.20.7";
+pub static NAMU_CORE_VERSION: [u8; 18] = *b"nanmen_core-1.20.8";
 
 #[cfg(test)]
 mod rule_test_transport_tests {

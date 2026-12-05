@@ -823,7 +823,7 @@ private fun RuleImportDialog(
                         reading = true
                         error = null
                         try {
-                            text = Actions.fetchText(url.trim(), maxBytes = 2 * 1024 * 1024).removePrefix("\uFEFF")
+                            text = Actions.fetchText(url.trim(), maxBytes = 2 * 1024 * 1024, strictUtf8 = true).removePrefix("\uFEFF")
                         } catch (e: Exception) {
                             error = e.message ?: "下载失败"
                         } finally {
