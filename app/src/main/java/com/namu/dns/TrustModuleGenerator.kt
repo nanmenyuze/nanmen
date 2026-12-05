@@ -45,45 +45,88 @@ object TrustModuleGenerator {
         }
     }
 
-    /** 模块 zip 名带 CA 指纹前 8 位，避免不同 CA 的模块互相覆盖。 */
-    internal fun moduleZipFileName(systemName: String): String {
-        val prefix = systemName.substringBefore('.').lowercase(Locale.US)
+    /** 模块 zip 名带证书 DER 的 SHA-256 前 8 位，避免不同 CA 的模块互相覆盖。 */
+    internal fun moduleZipFileName(fingerprint: String): String {
+        val prefix = fingerprint.lowercase(Locale.US)
             .filter { it in '0'..'9' || it in 'a'..'f' }
+            .take(8)
         return "namu_mitm_ca_${prefix.ifBlank { "unknown" }}.zip"
     }
 
     /** 生成模块 zip 到公共下载目录；minSdk 31 使用 MediaStore，无需存储权限。 */
     suspend fun generate(context: Context, pemPath: String, systemName: String): Result =
         withContext(Dispatchers.IO) {
+            var createdUri: android.net.Uri? = null
+            fun fail(message: String): Result {
+                createdUri?.let { uri ->
+                    runCatching { context.contentResolver.delete(uri, null, null) }
+                }
+                createdUri = null
+                return Result(false, error = message)
+            }
             try {
                 if (!SYSTEM_NAME.matches(systemName)) {
                     return@withContext Result(false, error = "证书文件名非法: $systemName")
                 }
                 val pem = File(pemPath).readText()
-                if (certificateOnlyPem(pem) == null) {
-                    return@withContext Result(false, error = "PEM 证书无效，请重新导出")
-                }
+                val certificate = certificateOnlyPem(pem)
+                    ?: return@withContext Result(false, error = "PEM 证书无效，请重新导出")
+                val der = certificateDer(certificate)
+                    ?: return@withContext Result(false, error = "PEM 证书 Base64 无效")
+                val fingerprint = sha256Hex(der)
                 val bytes = buildModuleBytes(pem.toByteArray(), systemName)
-                val fileName = moduleZipFileName(systemName)
-                deleteExistingDownload(context, fileName)
+                val fileName = moduleZipFileName(fingerprint)
+                // 先记下旧同名文件的 ID：等新文件写成并改名后再按 ID 删除，
+                // 不能在新文件已占用正式名时按名字查询，否则会把新文件一起删掉。
+                val oldIds = existingDownloadIds(context, fileName)
+                // 先把新文件写成临时名；旧 ZIP 在改名成功之前绝不删除。
+                val tempName = ".$fileName.${System.nanoTime()}.tmp"
                 val values = ContentValues().apply {
-                    put(MediaStore.MediaColumns.DISPLAY_NAME, fileName)
+                    put(MediaStore.MediaColumns.DISPLAY_NAME, tempName)
                     put(MediaStore.MediaColumns.MIME_TYPE, "application/zip")
                     put(MediaStore.MediaColumns.RELATIVE_PATH, "Download/NamuDNS")
                 }
                 val uri = context.contentResolver.insert(
                     MediaStore.Downloads.EXTERNAL_CONTENT_URI, values,
                 ) ?: return@withContext Result(false, error = "无法在下载目录创建文件")
+                createdUri = uri
                 context.contentResolver.openOutputStream(uri)?.use { out ->
                     out.write(bytes)
-                } ?: return@withContext Result(false, error = "写入下载目录失败")
+                    out.flush()
+                } ?: return@withContext fail("写入下载目录失败")
+                // 临时文件写完后先删旧同名 ZIP，再把临时名改成正式名。
+                // MediaStore 遇到重名可能自动加 “(1)”，所以发布后还要核对实际
+                // DISPLAY_NAME，不能只看 update() 的返回值。
+                deleteDownloads(context, oldIds)
+                val renamed = ContentValues().apply {
+                    put(MediaStore.MediaColumns.DISPLAY_NAME, fileName)
+                }
+                if (context.contentResolver.update(uri, renamed, null, null) <= 0) {
+                    return@withContext fail("发布模块 ZIP 失败")
+                }
+                val actualName = runCatching {
+                    context.contentResolver.query(
+                        uri,
+                        arrayOf(MediaStore.MediaColumns.DISPLAY_NAME),
+                        null,
+                        null,
+                        null,
+                    )?.use { c -> if (c.moveToFirst()) c.getString(0) else null }
+                }.getOrNull()
+                if (actualName != fileName) {
+                    return@withContext fail("模块 ZIP 命名冲突: ${actualName ?: "未知"}")
+                }
+                createdUri = null
                 Result(
                     true,
                     path = "下载/NamuDNS/$fileName",
                     fileName = fileName,
-                    fingerprint = systemName.substring(0, 8),
+                    fingerprint = fingerprint.substring(0, 8),
                 )
             } catch (e: Exception) {
+                createdUri?.let { uri ->
+                    runCatching { context.contentResolver.delete(uri, null, null) }
+                }
                 Result(false, error = e.message ?: "生成失败")
             }
         }
@@ -107,27 +150,51 @@ object TrustModuleGenerator {
         return pem.substring(start, end + CERT_END.length).trimEnd() + "\n"
     }
 
-    private fun deleteExistingDownload(context: Context, fileName: String) {
-        runCatching {
-            val collection = MediaStore.Downloads.EXTERNAL_CONTENT_URI
-            val projection = arrayOf(MediaStore.MediaColumns._ID)
-            context.contentResolver.query(
-                collection,
-                projection,
-                "${MediaStore.MediaColumns.DISPLAY_NAME}=?",
-                arrayOf(fileName),
-                null,
-            )?.use { c ->
-                val idCol = c.getColumnIndexOrThrow(MediaStore.MediaColumns._ID)
-                while (c.moveToNext()) {
-                    context.contentResolver.delete(
-                        ContentUris.withAppendedId(collection, c.getLong(idCol)),
-                        null,
-                        null,
-                    )
-                }
+    /** 查出当前下载目录里同名的旧文件 ID；查询失败按空处理。 */
+    private fun existingDownloadIds(context: Context, fileName: String): List<Long> = runCatching {
+        val collection = MediaStore.Downloads.EXTERNAL_CONTENT_URI
+        val projection = arrayOf(MediaStore.MediaColumns._ID)
+        val ids = ArrayList<Long>()
+        context.contentResolver.query(
+            collection,
+            projection,
+            "${MediaStore.MediaColumns.DISPLAY_NAME}=?",
+            arrayOf(fileName),
+            null,
+        )?.use { c ->
+            val idCol = c.getColumnIndexOrThrow(MediaStore.MediaColumns._ID)
+            while (c.moveToNext()) ids.add(c.getLong(idCol))
+        }
+        ids
+    }.getOrDefault(emptyList())
+
+    private fun deleteDownloads(context: Context, ids: List<Long>) {
+        if (ids.isEmpty()) return
+        val collection = MediaStore.Downloads.EXTERNAL_CONTENT_URI
+        for (id in ids) {
+            runCatching {
+                context.contentResolver.delete(
+                    ContentUris.withAppendedId(collection, id),
+                    null,
+                    null,
+                )
             }
         }
+    }
+
+    /** 证书 PEM 解出 DER；解不出来返回 null。 */
+    internal fun certificateDer(certificatePem: String): ByteArray? = runCatching {
+        val body = certificatePem
+            .substringAfter(CERT_BEGIN)
+            .substringBefore(CERT_END)
+            .replace(Regex("\\s"), "")
+        java.util.Base64.getDecoder().decode(body)
+    }.getOrNull()
+
+    /** 证书 DER 的 SHA-256（小写十六进制）。 */
+    internal fun sha256Hex(der: ByteArray): String {
+        val digest = java.security.MessageDigest.getInstance("SHA-256").digest(der)
+        return digest.joinToString("") { String.format(Locale.US, "%02x", it) }
     }
 
     private fun renderScript(script: String): String =

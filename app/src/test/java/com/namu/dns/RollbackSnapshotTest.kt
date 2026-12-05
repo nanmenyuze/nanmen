@@ -77,6 +77,36 @@ class RollbackSnapshotTest {
     }
 
     @Test
+    fun loadedSnapshotRulesStillProtectFilesAfterMarkerRemoved() {
+        val dir = File(tmp.root, "rollback").apply { mkdirs() }
+        val files = (0 until 60).map { i ->
+            File(dir, "snap-$i.rule").apply {
+                writeText("rule-$i")
+                setLastModified(1_000_000L + i)
+            }
+        }
+        val protected = files.first()
+        val active = JSONObject().apply {
+            put("nodes", JSONArray())
+            put(
+                "rules",
+                JSONArray().put(
+                    JSONObject().apply {
+                        put("type", "RULE-SET")
+                        put("value", protected.absolutePath)
+                    },
+                ),
+            )
+            put("_frozen_rule_sets", JSONArray().put(protected.absolutePath))
+        }
+        ConfigStore.commitRollback(dir, active.toString())
+        // 冷启动读回会移除 `_frozen_rule_sets`；清理必须仍能从 rules[].value 找到引用。
+        val loaded = ConfigStore.loadRollbackSnapshot(dir, "")!!
+        ConfigStore.commitRollback(dir, loaded.toString())
+        assertTrue("rules[] 仍引用的快照被清理了", protected.isFile)
+    }
+
+    @Test
     fun previousRulesSurviveFullSnapshotBudgetAndDuplicateCommit() {
         val dir = File(tmp.root, "rollback").apply { mkdirs() }
         val previous = File(dir, "previous.rule").apply { writeText("previous") }

@@ -35,11 +35,15 @@ internal object UidTablePublisher {
     private const val PENDING_TICK_MS = 200L
     /** 只有连接页在看归属、内核并不等待 UID 时，退到 1s 一次，省掉息屏空转。 */
     private const val IDLE_TICK_MS = 1000L
+    /** 整表线程的检查节拍；真正的阻塞在 su 自己的超时里。 */
+    private const val FULL_TICK_MS = 200L
     /** 覆盖层条目有效期：连接结束/端口复用后旧归属必须自己消失，宁可短暂未知。 */
     private const val OVERLAY_TTL_MS = 120_000L
     private const val OVERLAY_CAP = 256
 
     @Volatile private var thread: Thread? = null
+    /** 整表读取独立线程：su 最长 3 秒，不能把 200ms 的快车道一起卡住。 */
+    @Volatile private var fullThread: Thread? = null
     @Volatile private var running = false
     @Volatile private var generation = 0
     @Volatile private var vpnRunning = false
@@ -106,11 +110,12 @@ internal object UidTablePublisher {
      */
     fun restartSession() = synchronized(this) {
         if (!vpnRunning || (!serviceNeeded && !uiNeeded)) return
-        val old = thread
         running = false
         generation++
-        old?.interrupt()
+        thread?.interrupt()
+        fullThread?.interrupt()
         thread = null
+        fullThread = null
         startLocked()
     }
 
@@ -125,99 +130,139 @@ internal object UidTablePublisher {
     }
 
     private fun startLocked() {
-        if (running && thread?.isAlive == true) return
+        if (running) return
         running = true
         staleSession = false
         lastOverlayJson = null
         lastPendingSeen = 0
         pushDemand(serviceNeeded || uiNeeded)
         val token = ++generation
-        val t = Thread({
-            var failures = 0
-            var pushedEmpty = false
-            var lastFullAt = 0L
-            var fullEvery = INTERVAL_MS
-            // 覆盖层：key → (uid, 采集时间)。只把本轮新增/更新的条目下发给内核，
-            // 整表纠正过的旧归属不会再被下一次全量推送写回来。
-            val overlay = LinkedHashMap<String, Pair<Int, Long>>()
-            val dirty = LinkedHashSet<String>()
-            // 会话号在启动时取一次；每轮下发都带上，内核换代后返回 -2 就退出。
-            val session = if (NativeCore.available) {
-                runCatching { NativeCore.nativeUidSession() }.getOrDefault(0L)
-            } else {
-                0L
+        val fast = Thread({ fastLoop(token) }, "namu-uid-fast")
+        fast.isDaemon = true
+        val full = Thread({ fullLoop(token) }, "namu-uid-full")
+        full.isDaemon = true
+        thread = fast
+        fullThread = full
+        fast.start()
+        full.start()
+    }
+
+    /**
+     * 快车道：只处理内核排队的新连接，查到就立刻回传，不等整表 su。
+     * 整表读取放在 [fullLoop]，两条线程各有自己的失败计数与退避。
+     */
+    private fun fastLoop(token: Int) {
+        // 覆盖层：key → (uid, 采集时间)。只把本轮新增/更新的条目下发给内核，
+        // 整表纠正过的旧归属不会再被下一次全量推送写回来。
+        val overlay = LinkedHashMap<String, Pair<Int, Long>>()
+        val dirty = LinkedHashSet<String>()
+        val session = uidSession()
+        while (running && generation == token) {
+            try {
+                // 快车道：内核把「查不到归属的新流」排进队列，这里逐条反查。
+                // 无 root 时这是唯一的归属来源，必须一直跑，不能因为 su 不可用就退出。
+                val resolved = resolvePending(overlay, dirty, session)
+                if (resolved > 0) {
+                    lastError = null
+                }
+                // 过期淘汰每轮都做：不能等下一次查询成功才顺带清理，
+                // 否则旧归属会一直压住新表。
+                pruneOverlay(overlay)
+                // 覆盖层只有内容变化才下发：空队列时不再每 200ms 跨一次 JNI。
+                pushOverlay(overlay, dirty, session, token)
+            } catch (t: Throwable) {
+                // 这里任何异常都不能让线程死掉：一旦死掉，按 App 分流会静默失效。
+                lastError = t.message
+                Log.w(TAG, "UID 快车道异常", t)
             }
-            // token 防止 stop/start 竞态：旧线程看到 generation 变了就退出，
-            // 不会和重启后的新线程一起跑两份 su。
-            while (running && generation == token) {
-                try {
-                    // 快车道：内核把「查不到归属的新流」排进队列，这里逐条反查。
-                    // 无 root 时这是唯一的归属来源，必须一直跑，不能因为 su 不可用就退出。
-                    val resolved = resolvePending(overlay, dirty, session)
-                    if (resolved > 0) {
-                        failures = 0
-                        lastError = null
-                    }
-                    // 过期淘汰每轮都做：不能等下一次查询成功才顺带清理，
-                    // 否则旧归属会一直压住新表。
-                    pruneOverlay(overlay)
-                    // 覆盖层只有内容变化才下发：空队列时不再每 200ms 跨一次 JNI。
-                    pushOverlay(overlay, dirty, session)
-                    // 慢车道：按间隔读整表（root）。退避只影响整表，不影响上面的快车道。
-                    val now = android.os.SystemClock.elapsedRealtime()
-                    if (now - lastFullAt >= fullEvery) {
-                        lastFullAt = now
-                        val entries = UidResolver.readAll()
-                        if (entries == null) {
-                            failures++
-                            lastError = if (UidResolver.suUnavailable) {
-                                "无 Root：按新连接反查归属（系统接口）"
-                            } else {
-                                "读取系统 socket 归属表失败"
-                            }
-                            if (failures >= 3) fullEvery = BACKOFF_MS
-                            if (failures >= 3 && !pushedEmpty) {
-                                pushFull("[]", session)
-                                pushedEmpty = true
-                                lastCount = 0
-                            }
+            // 内核确实在等 UID（有 UID 规则/按 App MITM）时保持 200ms；
+            // 只有连接页在看归属时退到 1s，避免息屏后台固定 5Hz 空转。
+            val tick = if (serviceNeeded || lastPendingSeen > 0) PENDING_TICK_MS else IDLE_TICK_MS
+            try {
+                Thread.sleep(tick)
+            } catch (_: InterruptedException) {
+                break
+            }
+        }
+        requestRestartIfStale(token)
+    }
+
+    /**
+     * 慢车道：按间隔读整表（root）。超时和退避只影响这里，
+     * 快车道在此期间仍能按连接反查，不会被 3 秒的 su 卡住。
+     */
+    private fun fullLoop(token: Int) {
+        var failures = 0
+        var pushedEmpty = false
+        var lastFullAt = 0L
+        var fullEvery = INTERVAL_MS
+        val session = uidSession()
+        while (running && generation == token) {
+            try {
+                val now = android.os.SystemClock.elapsedRealtime()
+                if (now - lastFullAt >= fullEvery) {
+                    lastFullAt = now
+                    val entries = UidResolver.readAll()
+                    if (entries == null) {
+                        failures++
+                        lastError = if (UidResolver.suUnavailable) {
+                            "无 Root：按新连接反查归属（系统接口）"
                         } else {
-                            failures = 0
-                            pushedEmpty = false
-                            lastError = null
-                            fullEvery = INTERVAL_MS
-                            val json = UidResolver.toJson(entries)
-                            if (pushFull(json, session)) lastCount = entries.size
+                            "读取系统 socket 归属表失败"
                         }
+                        if (failures >= 3) fullEvery = BACKOFF_MS
+                        if (failures >= 3 && !pushedEmpty) {
+                            pushFull("[]", session, token)
+                            pushedEmpty = true
+                            lastCount = 0
+                        }
+                    } else {
+                        failures = 0
+                        pushedEmpty = false
+                        lastError = null
+                        fullEvery = INTERVAL_MS
+                        val json = UidResolver.toJson(entries)
+                        if (pushFull(json, session, token)) lastCount = entries.size
                     }
-                } catch (t: Throwable) {
-                    // 这里任何异常都不能让线程死掉：一旦死掉，按 App 分流会静默失效。
-                    // 但异常同样要计入失败并退避，否则异常路径会绕过失败计数、每 2 秒重试。
-                    lastError = t.message
-                    failures++
-                    if (failures >= 3) fullEvery = BACKOFF_MS
-                    Log.w(TAG, "UID 表下发异常", t)
                 }
-                // 内核确实在等 UID（有 UID 规则/按 App MITM）时保持 200ms；
-                // 只有连接页在看归属时退到 1s，避免息屏后台固定 5Hz 空转。
-                val tick = if (serviceNeeded || lastPendingSeen > 0) PENDING_TICK_MS else IDLE_TICK_MS
-                try {
-                    Thread.sleep(tick)
-                } catch (_: InterruptedException) {
-                    break
-                }
+            } catch (t: Throwable) {
+                lastError = t.message
+                failures++
+                if (failures >= 3) fullEvery = BACKOFF_MS
+                Log.w(TAG, "UID 整表读取异常", t)
             }
-            // 整表被 -2 拒收：会话已换代，换一条线程重新取号继续采集。
-            synchronized(this) {
-                if (staleSession && generation == token && vpnRunning && (serviceNeeded || uiNeeded)) {
-                    running = false
-                    startLocked()
-                }
+            // 只等一个短节拍，保证 2s 到期能及时执行；阻塞发生在 su 自己身上。
+            try {
+                Thread.sleep(FULL_TICK_MS)
+            } catch (_: InterruptedException) {
+                break
             }
-        }, "namu-uid-table")
-        t.isDaemon = true
-        thread = t
-        t.start()
+        }
+        requestRestartIfStale(token)
+    }
+
+    private fun uidSession(): Long = if (NativeCore.available) {
+        runCatching { NativeCore.nativeUidSession() }.getOrDefault(0L)
+    } else {
+        0L
+    }
+
+    /**
+     * 任一线程收到 -2 都说明内核会话已换代：只允许当前代次的那一条线程
+     * 发起重启，另一条线程的退出不会把刚起来的新线程再拆一次。
+     */
+    private fun requestRestartIfStale(token: Int) = synchronized(this) {
+        if (!staleSession || generation != token || !vpnRunning || (!serviceNeeded && !uiNeeded)) {
+            return
+        }
+        staleSession = false
+        running = false
+        generation++
+        thread?.interrupt()
+        fullThread?.interrupt()
+        thread = null
+        fullThread = null
+        startLocked()
     }
 
     private fun stopLocked() {
@@ -225,7 +270,9 @@ internal object UidTablePublisher {
         running = false
         generation++
         thread?.interrupt()
+        fullThread?.interrupt()
         thread = null
+        fullThread = null
         lastCount = -1
         lastOverlayCount = 0
         lastOverlayJson = null
@@ -288,6 +335,7 @@ internal object UidTablePublisher {
         overlay: LinkedHashMap<String, Pair<Int, Long>>,
         dirty: MutableSet<String>,
         session: Long,
+        token: Int,
     ) {
         if (!NativeCore.available) return
         lastOverlayCount = overlay.size
@@ -317,6 +365,8 @@ internal object UidTablePublisher {
         val json = sb.toString()
         runCatching { NativeCore.nativeSetUidOverlay(json, session) }
             .onSuccess { r ->
+                // 旧线程的迟到结果不能把新一代线程停掉。
+                if (generation != token) return@onSuccess
                 if (r == SESSION_STALE) {
                     Log.i(TAG, "UID 覆盖层会话已换代，换线程重新采集")
                     staleSession = true
@@ -329,12 +379,12 @@ internal object UidTablePublisher {
             .onFailure { Log.w(TAG, "nativeSetUidOverlay 失败", it) }
     }
 
-    private fun pushFull(json: String, session: Long): Boolean {
+    private fun pushFull(json: String, session: Long, token: Int): Boolean {
         if (!NativeCore.available) return false
         return runCatching {
             val r = NativeCore.nativeSetUidMap(json, session)
             // -2：内核已换代。旧线程立即退出，由新一轮会话重新拉起。
-            if (r == SESSION_STALE) {
+            if (generation == token && r == SESSION_STALE) {
                 Log.i(TAG, "UID 表会话已换代，换线程重新采集")
                 staleSession = true
                 running = false

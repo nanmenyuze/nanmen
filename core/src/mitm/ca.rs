@@ -118,12 +118,30 @@ fn der_to_pem(der: &[u8]) -> String {
     out
 }
 
+fn der_fingerprint(der: &[u8]) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(der).into()
+}
+
+/// 读取候选 CA 文件并返回证书 DER 指纹；不修改磁盘、不生成新 CA。
+/// 热重载复用判断和去重都调用它，确保比较的是实际证书内容而不是元数据。
+pub fn fingerprint_from_pem_file(path: &str) -> io::Result<[u8; 32]> {
+    let pem = fs::read_to_string(path)?;
+    let cert_pem =
+        pem_section(&pem, CERT_MARK, CERT_END).ok_or_else(|| io_err("CA 文件缺少证书段"))?;
+    let der = pem_to_der(&cert_pem)?;
+    Ok(der_fingerprint(&der))
+}
+
 pub struct MitmCa {
     key: KeyPair,
     /// 用落盘 CA 参数重建的签发者对象（仅用于 signed_by 的 subject/key）。
     issuer: rcgen::Certificate,
     /// 磁盘上的原始 CA DER：进证书链、导出安装都用它。
     ca_der: CertificateDer<'static>,
+    /// 实际加载的 CA DER SHA-256。指纹与 issuer 必须来自同一份读取结果，
+    /// 不能热重载时再去比文件时间/长度——等长且保留时间戳的替换会漏掉。
+    fingerprint: [u8; 32],
     cache: Mutex<LeafCache>,
     /// host -> 正在签发的通知；等待者不持锁、不阻塞 runtime worker。
     inflight: Mutex<HashMap<String, Arc<Flight>>>,
@@ -194,6 +212,7 @@ impl MitmCa {
         let key =
             KeyPair::from_pem(&key_pem).map_err(|e| io_err(format!("CA 私钥解析失败: {}", e)))?;
         let ca_der = CertificateDer::from(pem_to_der(&cert_pem)?);
+        let fingerprint = der_fingerprint(ca_der.as_ref());
         let (_, parsed) = x509_parser::parse_x509_certificate(ca_der.as_ref())
             .map_err(|e| io_err(format!("CA 证书解析失败: {}", e)))?;
         if parsed.public_key().raw != key.public_key_der().as_slice() {
@@ -211,6 +230,7 @@ impl MitmCa {
             key,
             issuer,
             ca_der,
+            fingerprint,
             cache: Mutex::new(LeafCache::new()),
             inflight: Mutex::new(HashMap::new()),
             pending_waiters: AtomicUsize::new(0),
@@ -239,6 +259,7 @@ impl MitmCa {
             .self_signed(&key)
             .map_err(|e| io_err(format!("自签 CA 失败: {}", e)))?;
         let ca_der = cert.der().clone();
+        let fingerprint = der_fingerprint(ca_der.as_ref());
         let mut blob = cert.pem();
         blob.push_str(&key.serialize_pem());
         if let Err(e) = publish_ca(path, blob.as_bytes()) {
@@ -251,6 +272,7 @@ impl MitmCa {
             key,
             issuer: cert,
             ca_der,
+            fingerprint,
             cache: Mutex::new(LeafCache::new()),
             inflight: Mutex::new(HashMap::new()),
             pending_waiters: AtomicUsize::new(0),
@@ -260,6 +282,10 @@ impl MitmCa {
 
     pub fn ca_der(&self) -> &[u8] {
         &self.ca_der
+    }
+
+    pub fn fingerprint(&self) -> [u8; 32] {
+        self.fingerprint
     }
 
     pub fn ca_pem(&self) -> String {

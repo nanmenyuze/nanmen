@@ -1622,6 +1622,9 @@ struct UdpClient {
     /// 这条流已被识别为 QUIC（首包像 Initial，或后续包属于已知 QUIC 流）。
     /// 普通 UDP:443 不能被 QUIC 黑洞判定误杀。
     quic: bool,
+    /// 上次选路实际使用的归属。首包可能因 UID 晚到先按未知转发；
+    /// 一旦补齐就必须用真实 UID 重判，不能沿用旧出口或旧拦截结论。
+    decision_uid: Option<u32>,
     tx: mpsc::Sender<(Target, Vec<u8>)>,
     mode: UdpMode,
     task: tokio::task::JoinHandle<()>,
@@ -2125,6 +2128,7 @@ fn spawn_udp_client(
     dns: Arc<DnsEngine>,
     route_generation: u64,
     health: Option<crate::udp::UdpHealth>,
+    decision_uid: Option<u32>,
 ) -> UdpClient {
     let (tx, rx) = mpsc::channel::<(Target, Vec<u8>)>(64);
     let generation = UDP_SESSION_GEN.fetch_add(1, Ordering::Relaxed);
@@ -2143,6 +2147,7 @@ fn spawn_udp_client(
     UdpClient {
         quic_path: None,
         quic: false,
+        decision_uid,
         tx,
         mode,
         task,
@@ -3367,18 +3372,23 @@ async fn run_inner(fd: RawFd, ctx: Arc<Ctx>) -> io::Result<()> {
                     let dns_conn = port == 53 && ctx.dns().hijack_enabled();
                     let mut sni: Option<String> = None;
                     let mut sniff_attempted = false;
-                    // 443 不能只信 DNS 反向映射：CDN 共用 IP 时反向域名可能属于
-                    // 另一个站点。优先从本次 ClientHello 读取 SNI；读不到就不 MITM，
-                    // 由上层透明转发，避免签出与 SNI 不匹配的叶子证书。
-                    if ctx.sniff() && !dns_conn {
-                        sniff_attempted = true;
-                        let mitm = ctx.mitm();
-                        // 443 的 DNS 反查可能来自共享 CDN 上的其他主机，只用于分流提示。
-                        let https_could_intercept = port == 443
-                            && mitm.active()
-                            && !mitm.engine.hosts.is_empty()
-                            && mitm.app_allows(client_uid)
-                            && mitm.engine.finance_bypass(client_uid, None).is_none();
+                    let mitm = ctx.mitm();
+                    // 443 的 MITM 需要真实 SNI 才能签出匹配的叶子证书。这个提取
+                    // 与「域名嗅探」分流开关是两件事：关闭嗅探只应停止用 SNI
+                    // 参与选路，不能把 MITM 一起关掉，否则 QUIC 被迫降后 TCP
+                    // 回落却没人接管，表现为整条连接断掉。
+                    let https_could_intercept = port == 443
+                        && mitm.active()
+                        && !mitm.engine.hosts.is_empty()
+                        && mitm.app_allows(client_uid)
+                        && mitm.engine.finance_bypass(client_uid, None).is_none();
+                    let routing_sniff = ctx.sniff() && !dns_conn;
+                    let mitm_sni_peek = https_could_intercept && !dns_conn;
+                    if routing_sniff || mitm_sni_peek {
+                        sniff_attempted = routing_sniff;
+                        // 443 不能只信 DNS 反向映射：CDN 共用 IP 时反向域名可能属于
+                        // 另一个站点。优先从本次 ClientHello 读取 SNI；读不到就不 MITM，
+                        // 由上层透明转发，避免签出与 SNI 不匹配的叶子证书。
                         let peek_limit = if https_could_intercept {
                             TLS_SNI_PEEK_MAX
                         } else {
@@ -3390,7 +3400,9 @@ async fn run_inner(fd: RawFd, ctx: Arc<Ctx>) -> io::Result<()> {
                             .unwrap_or(0);
                         if n > 0 {
                             sni = crate::sniff::sniff_domain(&sniff_buffer[..n]);
-                            if domain.is_none() {
+                            // 只有分流嗅探才把 SNI 写回路由域名；MITM 专用提取
+                            // 不能改变关闭嗅探后的选路结果。
+                            if routing_sniff && domain.is_none() {
                                 domain = sni.clone();
                             }
                         }
@@ -3498,7 +3510,12 @@ async fn run_inner(fd: RawFd, ctx: Arc<Ctx>) -> io::Result<()> {
                             continue;
                         }
                     }
-                    let route_domain = sni.clone().or_else(|| domain.clone());
+                    // 分流嗅探关闭时，SNI 只允许用于 MITM 判定，不得写回选路域名。
+                    let route_domain = if routing_sniff {
+                        sni.clone().or_else(|| domain.clone())
+                    } else {
+                        domain.clone()
+                    };
                     let mitm_host = if port == 443 {
                         sni.clone()
                     } else {
@@ -3653,7 +3670,10 @@ async fn run_inner(fd: RawFd, ctx: Arc<Ctx>) -> io::Result<()> {
                     // 必须逐条可见，否则诊断只能看到改写数不涨却找不到原因。
                     if !dns_conn && port == 443 {
                         if let Some(d) = mitm_host.as_deref() {
-                            if let Some(left) = mitm_state.engine.bypass_remaining(d) {
+                            if let Some(left) = mitm_state
+                                .engine
+                                .bypass_remaining(d, client_uid)
+                            {
                                 ctx.stats.mitm_bypassed.fetch_add(1, Ordering::Relaxed);
                                 logging::info(
                                     "mitm",
@@ -3693,7 +3713,10 @@ async fn run_inner(fd: RawFd, ctx: Arc<Ctx>) -> io::Result<()> {
                         };
                         let target2 = target.clone();
                         tokio::spawn(async move {
-                            crate::mitm::handle(a, host, target2, route, ctx2, ms, conn_id).await;
+                            crate::mitm::handle(
+                                a, host, target2, route, ctx2, ms, client_uid, conn_id,
+                            )
+                            .await;
                         });
                         let read_wake = Arc::new(Notify::new());
                         tokio::spawn(relay_stream(
@@ -4522,14 +4545,22 @@ async fn run_inner(fd: RawFd, ctx: Arc<Ctx>) -> io::Result<()> {
                 if quic_host.as_ref().is_some_and(|entry| entry.fresh) {
                     ctx.stats.udp_sniff_hits.fetch_add(1, Ordering::Relaxed);
                 }
-                let sniffed = quic_host.map(|entry| entry.host);
-                let route_domain = sniffed.or(domain.as_deref());
+                let quic_host_sni = quic_host.map(|entry| entry.host);
+                let sniffed = if ctx.sniff() {
+                    quic_host_sni.clone()
+                } else {
+                    None
+                };
+                // MITM 的 QUIC 迫降也独立取 SNI：关闭分流嗅探只停用「按 SNI 选路」，
+                // 不能连「这条 QUIC 是否属于要解密的域名」一起放弃。
+                let mitm_domain = quic_host_sni.as_deref().or(domain.as_deref());
+                let route_domain = sniffed.as_deref().or(domain.as_deref());
 
                 // 迫降必须与 TCP MITM 的接管范围完全一致：TCP 只在 443 上做 TLS 终止，
                 // 非 443 的 QUIC Initial 一旦丢弃，客户端回落 TCP 也没人接管，等于整条断掉。
                 // 同时必须确认是 QUIC：普通 UDP 在 443 上仅凭 DNS 反查命中域名就会被误杀。
                 let mitm_host = if dst.port == 443 && quic_like {
-                    route_domain
+                    mitm_domain
                 } else {
                     None
                 };
@@ -4544,8 +4575,15 @@ async fn run_inner(fd: RawFd, ctx: Arc<Ctx>) -> io::Result<()> {
                 let route_generation = ctx.udp_route_generation.load(Ordering::Relaxed);
                 // 轮询只给新流分配出口：同一五元组已有存活会话时不再逐包
                 // 重新解析策略组，否则 round-robin 会让 A→B→A→B 反复拆会话。
+                // 但 UID 晚到必须重判一次：首包以未知归属转发后，同一会话不能
+                // 一直沿用旧出口，更不能绕过后来才命中的 BLOCK。
+                let uid_changed = udp_clients
+                    .get(&key)
+                    .is_some_and(|sess| uid.is_some() && sess.decision_uid != uid);
                 let reusable = udp_clients.get(&key).filter(|sess| {
-                    !sess.tx.is_closed() && sess.route_generation == route_generation
+                    !sess.tx.is_closed()
+                        && sess.route_generation == route_generation
+                        && !uid_changed
                 });
                 let (mode, action_group) = if let Some(sess) = reusable {
                     (sess.mode.clone(), None)
@@ -4647,9 +4685,15 @@ async fn run_inner(fd: RawFd, ctx: Arc<Ctx>) -> io::Result<()> {
                         dns,
                         route_generation,
                         health,
+                        uid,
                     )
                 });
                 sess.last = Instant::now();
+                // 归属从「未知」补齐到真实 UID，或 UID 发生变化：即使出口相同，
+                // 也要把本次决策的归属记下来，后续包不再按未知归属反复重判。
+                if uid.is_some() {
+                    sess.decision_uid = uid;
+                }
                 if quic_like {
                     sess.quic = true;
                 }
@@ -6058,6 +6102,7 @@ mod tests {
         UdpClient {
             quic_path: None,
             quic: false,
+            decision_uid: None,
             tx: mpsc::channel(1).0,
             mode: UdpMode::Direct,
             route_generation: 0,

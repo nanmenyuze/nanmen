@@ -58,6 +58,15 @@ object ApplyCoordinator {
         lastAppliedJson = null
     }
 
+    /**
+     * 离线时保存了需要重建 TUN 的变更：请求没有失败，只是没有底层网络。
+     * 保持版本号不变，等网络恢复后服务补跑；界面明确显示「等待网络」。
+     */
+    internal fun onWaitingForNetwork() = synchronized(lock) {
+        applying = false
+        lastResult = ApplyResult(false, "等待网络", System.currentTimeMillis())
+    }
+
     /** 诊断摘要：内核实际生效的 DNS 配置 / 已加载模块与规则数 / 最近应用结果。 */
     fun kernelStateSummary(context: Context): List<String> {
         val out = mutableListOf<String>()

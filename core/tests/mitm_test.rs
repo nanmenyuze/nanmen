@@ -986,6 +986,7 @@ async fn connect_h2_mitm_with_action(
             action,
             ctx2,
             st2,
+            None,
             47,
         )
         .await;
@@ -1208,6 +1209,7 @@ async fn mitm_reject_rewrite_passthrough_keepalive() {
             Action::Direct,
             ctx2,
             st2,
+            None,
             1,
         )
         .await;
@@ -1314,6 +1316,7 @@ async fn mitm_scripts_mutate_request_response_and_short_circuit() {
             Action::Direct,
             ctx2,
             st2,
+            None,
             2,
         )
         .await;
@@ -1389,6 +1392,7 @@ async fn mitm_handshake_failure_marks_bypass() {
                 Action::Direct,
                 ctx2,
                 st2,
+                Some(10001),
                 i,
             )
             .await;
@@ -1398,7 +1402,7 @@ async fn mitm_handshake_failure_marks_bypass() {
         assert!(result.is_err());
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         assert!(
-            state.should_mitm("pinned.test.local"),
+            state.should_mitm_uid("pinned.test.local", Some(10001)),
             "第 {} 次失败不应封域名",
             i
         );
@@ -1418,6 +1422,7 @@ async fn mitm_handshake_failure_marks_bypass() {
             Action::Direct,
             ctx2,
             st2,
+            Some(10001),
             3,
         )
         .await;
@@ -1425,7 +1430,8 @@ async fn mitm_handshake_failure_marks_bypass() {
     let result = connector.connect(name.clone(), client_side).await;
     assert!(result.is_err());
     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-    assert!(!state.should_mitm("pinned.test.local"));
+    assert!(!state.should_mitm_uid("pinned.test.local", Some(10001)));
+    assert!(state.should_mitm_uid("pinned.test.local", Some(10002)));
     assert_eq!(stats.mitm_failed.load(Ordering::Relaxed), 3);
     let _ = std::fs::remove_file(&ca_path);
 }
@@ -1463,6 +1469,7 @@ async fn mitm_h2_grpc_reject_uses_trailers() {
             Action::Direct,
             ctx2,
             st2,
+            None,
             42,
         )
         .await;
@@ -1879,6 +1886,7 @@ async fn mitm_h2_passthrough_streams_body() {
             Action::Direct,
             ctx2,
             st2,
+            None,
             43,
         )
         .await;
@@ -1955,6 +1963,7 @@ async fn mitm_h2_response_body_rewrite_decodes_gzip() {
             Action::Direct,
             ctx2,
             st2,
+            None,
             44,
         )
         .await;
@@ -2030,6 +2039,7 @@ async fn mitm_h2_reuses_one_upstream_connection_for_concurrent_streams() {
             Action::Direct,
             ctx2,
             st2,
+            None,
             45,
         )
         .await;
@@ -2107,6 +2117,7 @@ async fn mitm_h2_upstream_connect_retries_transient_failure() {
             Action::Direct,
             ctx2,
             st2,
+            None,
             47,
         )
         .await;
@@ -2176,6 +2187,7 @@ async fn mitm_h2_body_overflow_falls_back_to_raw_stream() {
             Action::Direct,
             ctx2,
             st2,
+            None,
             46,
         )
         .await;
@@ -2248,6 +2260,7 @@ async fn mitm_body_limit_passthrough() {
             Action::Direct,
             ctx2,
             st2,
+            None,
             3,
         )
         .await;
@@ -3064,6 +3077,7 @@ async fn start_h1_mitm(
             Action::Direct,
             ctx2,
             st2,
+            None,
             48,
         )
         .await;

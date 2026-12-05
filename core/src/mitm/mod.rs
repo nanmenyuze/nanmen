@@ -237,7 +237,7 @@ impl Drop for RewritePermit {
 pub struct MitmState {
     pub engine: Arc<MitmEngine>,
     pub ca: Option<Arc<MitmCa>>,
-    ca_revision: Option<(std::time::SystemTime, u64)>,
+    ca_fingerprint: Option<[u8; 32]>,
     pub rewrite_budget: Arc<RewriteBudget>,
     /// 限制并发脚本数：拿不到许可时排队等待（有上限），不跳过脚本。
     /// 并发是内部实现细节，不能改变模块应得的改写结果。
@@ -272,11 +272,6 @@ impl HeaderScriptOutcome {
 }
 
 impl MitmState {
-    fn ca_revision(path: &str) -> Option<(std::time::SystemTime, u64)> {
-        let metadata = std::fs::metadata(path).ok()?;
-        Some((metadata.modified().ok()?, metadata.len()))
-    }
-
     pub fn ca_unavailable(&self) -> bool {
         self.engine.enabled && !self.engine.hosts.is_empty() && self.ca.is_none()
     }
@@ -284,8 +279,9 @@ impl MitmState {
     pub fn can_reuse(&self, cfg: &MitmConfig, previous: &MitmConfig) -> bool {
         !self.ca_unavailable()
             && (self.ca.is_none()
-                || (self.ca_revision.is_some()
-                    && self.ca_revision == Self::ca_revision(&cfg.ca_file)))
+                || (self.ca_fingerprint.is_some()
+                    && self.ca_fingerprint
+                        == ca::fingerprint_from_pem_file(&cfg.ca_file).ok()))
             && serde_json::to_value(cfg).expect("MITM configuration is serializable")
                 == serde_json::to_value(previous).expect("MITM configuration is serializable")
     }
@@ -389,11 +385,11 @@ impl MitmState {
         } else {
             4
         };
-        let ca_revision = ca.as_ref().and_then(|_| Self::ca_revision(&cfg.ca_file));
+        let ca_fingerprint = ca.as_ref().map(|c| c.fingerprint());
         Self {
             engine,
             ca,
-            ca_revision,
+            ca_fingerprint,
             rewrite_budget,
             script_slots: Arc::new(tokio::sync::Semaphore::new(4)),
             ws_slots: Arc::new(tokio::sync::Semaphore::new(8)),
@@ -1723,10 +1719,13 @@ fn is_client_tls_abort(err: &io::Error) -> bool {
 /// 「连续」必须靠成功握手清零来保证：一旦该域名有一次握手成功，说明它本来就能
 /// 解密，之前那几次失败只能是偶发参数不兼容，累计计数立刻作废，否则零散的失败
 /// 会在窗口内攒到阈值，反而比单次封禁更容易误封。
-fn should_bypass_host(host: &str) -> bool {
+fn should_bypass_host(uid: Option<u32>, host: &str) -> bool {
     const WINDOW: Duration = Duration::from_secs(120);
     const THRESHOLD: u32 = 3;
 
+    // 归属未知时只跳过当前连接，不累计域名级失败：否则一个 App 的证书拒绝
+    // 会把同域名的其他 App 一起拉进 fail-open。
+    let Some(uid) = uid else { return false };
     let table = STREAK.get_or_init(|| Mutex::new(HashMap::new()));
     let mut g = match table.lock() {
         Ok(g) => g,
@@ -1734,14 +1733,16 @@ fn should_bypass_host(host: &str) -> bool {
     };
     let now = Instant::now();
     g.retain(|_, (_, t)| now.saturating_duration_since(*t) < WINDOW);
-    let e = g.entry(host.to_ascii_lowercase()).or_insert((0, now));
+    let key = (uid, host.to_ascii_lowercase());
+    let e = g.entry(key).or_insert((0, now));
     e.0 = e.0.saturating_add(1);
     e.1 = now;
     e.0 >= THRESHOLD
 }
 
-/// 握手成功即清零该域名的失败计数：连续的判定只能由「中间没成功过」保证。
-fn clear_host_streak(host: &str) {
+/// 握手成功即清零该 (UID, 域名) 的失败计数：连续的判定只能由「中间没成功过」保证。
+fn clear_host_streak(uid: Option<u32>, host: &str) {
+    let Some(uid) = uid else { return };
     let Some(table) = STREAK.get() else {
         return;
     };
@@ -1749,10 +1750,10 @@ fn clear_host_streak(host: &str) {
         Ok(g) => g,
         Err(p) => p.into_inner(),
     };
-    g.remove(&host.to_ascii_lowercase());
+    g.remove(&(uid, host.to_ascii_lowercase()));
 }
 
-static STREAK: OnceLock<Mutex<HashMap<String, (u32, Instant)>>> = OnceLock::new();
+static STREAK: OnceLock<Mutex<HashMap<(u32, String), (u32, Instant)>>> = OnceLock::new();
 
 fn log_conn_summary(conn_id: u64, host: &str, trace: &ConnTrace, t0: Instant) {
     let reqs = trace.reqs.load(Ordering::Relaxed);
@@ -1781,6 +1782,7 @@ pub async fn handle<S>(
     route: impl Into<MitmRoute> + Send,
     ctx: Arc<Ctx>,
     state: Arc<MitmState>,
+    client_uid: Option<u32>,
     conn_id: u64,
 ) where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -1820,7 +1822,7 @@ pub async fn handle<S>(
             // （CertificateUnknown），一次失败就放行 300s，会让其后 41 个连接全部不解密，
             // 表现为「改写一阵失效、过一阵又好了」。只有短时间连续失败才认定该域名
             // 确实无法解密。
-            if !should_bypass_host(&host) {
+            if !should_bypass_host(client_uid, &host) {
                 logging::info(
                     "mitm",
                     format!(
@@ -1830,7 +1832,7 @@ pub async fn handle<S>(
                 );
                 return;
             }
-            state.engine.mark_bypass(&host);
+            state.engine.mark_bypass(client_uid, &host);
             logging::warn(
                 "mitm",
                 format!(
@@ -1854,8 +1856,8 @@ pub async fn handle<S>(
     };
     ctx.stats.mitm_conns.fetch_add(1, Ordering::Relaxed);
     host_stats::record(&host, host_stats::Metric::Conn);
-    // 握手成功说明该域名本来就能解密，之前零散的失败计数立即作废。
-    clear_host_streak(&host);
+    // 握手成功说明该 (UID, 域名) 本来就能解密，之前零散的失败计数立即作废。
+    clear_host_streak(client_uid, &host);
     let t0 = Instant::now();
     let trace = Arc::new(ConnTrace::default());
     // ALPN 协商到 h2 时走 HTTP/2 分流；HTTP/1.1 继续走原有解析/改写路径。
@@ -3894,11 +3896,12 @@ mod tls_abort_tests {
 #[test]
 fn bypass_needs_three_consecutive_failures() {
     let host = "streak-consecutive.test";
-    clear_host_streak(host);
-    assert!(!should_bypass_host(host), "第 1 次失败不应封域名");
-    assert!(!should_bypass_host(host), "第 2 次失败不应封域名");
-    assert!(should_bypass_host(host), "第 3 次连续失败应封域名");
-    clear_host_streak(host);
+    let uid = Some(10001);
+    clear_host_streak(uid, host);
+    assert!(!should_bypass_host(uid, host), "第 1 次失败不应封域名");
+    assert!(!should_bypass_host(uid, host), "第 2 次失败不应封域名");
+    assert!(should_bypass_host(uid, host), "第 3 次连续失败应封域名");
+    clear_host_streak(uid, host);
 }
 
 /// 中间成功过一次就说明该域名本来能解密，累计计数必须作废；
@@ -3906,15 +3909,35 @@ fn bypass_needs_three_consecutive_failures() {
 #[test]
 fn success_resets_failure_streak() {
     let host = "streak-reset.test";
-    clear_host_streak(host);
-    assert!(!should_bypass_host(host));
-    assert!(!should_bypass_host(host));
+    let uid = Some(10001);
+    clear_host_streak(uid, host);
+    assert!(!should_bypass_host(uid, host));
+    assert!(!should_bypass_host(uid, host));
     // 握手成功
-    clear_host_streak(host);
-    assert!(!should_bypass_host(host), "成功清零后重新计数");
-    assert!(!should_bypass_host(host));
-    assert!(should_bypass_host(host), "清零后要重新攒满 3 次");
-    clear_host_streak(host);
+    clear_host_streak(uid, host);
+    assert!(!should_bypass_host(uid, host), "成功清零后重新计数");
+    assert!(!should_bypass_host(uid, host));
+    assert!(should_bypass_host(uid, host), "清零后要重新攒满 3 次");
+    clear_host_streak(uid, host);
+}
+
+/// 同域名不同 App 的失败不能互串：A 被证书拒绝，B 仍应正常解密。
+#[test]
+fn bypass_streak_is_isolated_per_uid() {
+    let host = "streak-isolation.test";
+    let a = Some(10001);
+    let b = Some(10002);
+    clear_host_streak(a, host);
+    clear_host_streak(b, host);
+    for i in 0..3 {
+        assert_eq!(should_bypass_host(a, host), i == 2, "A 第 {} 次", i + 1);
+    }
+    assert!(should_bypass_host(a, host), "A 连续失败应只封 A");
+    assert!(!should_bypass_host(b, host), "B 不应继承 A 的失败");
+    clear_host_streak(a, host);
+    clear_host_streak(b, host);
+    // UID 未知时只看当前连接：不查、不写共享放行状态。
+    assert!(!should_bypass_host(None, host));
 }
 
 #[cfg(test)]

@@ -274,6 +274,26 @@ object ConfigStore {
         settings.setAssetStamp(BuildConfig.VERSION_CODE)
     }
 
+    /**
+     * 内核实际生效的 IPv6 开关：显式配置优先，否则取启用模块的 generalOptions.ipv6。
+     * 建 TUN、下发 IPv6 DNS、判断是否需要重建必须共用这一个值，不能一处按
+     * 「未设置=开启」、另一处按模块的 false 处理。
+     */
+    fun effectiveIpv6(context: Context, cfg: AppConfig): Boolean {
+        val moduleMitm = if (GlobalRuleStore.enabledModules().isNotEmpty()) {
+            runCatching {
+                JSONObject(moduleMitmFile(context, moduleVersionDir(context)).readText())
+            }.getOrNull()
+        } else null
+        return effectiveIpv6(cfg, moduleMitm)
+    }
+
+    private fun effectiveIpv6(cfg: AppConfig, moduleMitm: JSONObject?): Boolean =
+        cfg.ipv6
+            ?: moduleMitm?.optJSONObject("generalOptions")?.takeIf { it.has("ipv6") }
+                ?.let { it.optString("ipv6").equals("true", true) || it.optString("ipv6") == "1" }
+            ?: true
+
     fun buildNative(
         context: Context,
         cfg: AppConfig,
@@ -356,10 +376,7 @@ object ConfigStore {
         root.put("sniff", cfg.sniff)
         root.put(
             "ipv6",
-            cfg.ipv6
-                ?: moduleMitm?.optJSONObject("generalOptions")?.takeIf { it.has("ipv6") }
-                    ?.let { it.optString("ipv6").equals("true", true) || it.optString("ipv6") == "1" }
-                ?: true,
+            effectiveIpv6(cfg, moduleMitm),
         )
         root.put(
             "prefer_ipv6",
@@ -460,6 +477,13 @@ object ConfigStore {
                 put("cache_file", File(context.filesDir, "namu_cache.json").absolutePath)
             },
         )
+        // 回滚/冷启动重放时要按新网络重新解析「跟随系统」的 DNS。内核配置里
+        // 只有解析后的地址，必须额外保存原始表达式，不能拿旧网络地址硬套。
+        if (SystemDns.isFollow(cfg.dnsUpstream) || SystemDns.isFollow(cfg.dnsFallback)) {
+            root.put("_raw_dns_upstream", cfg.dnsUpstream)
+            root.put("_raw_dns_fallback", cfg.dnsFallback)
+            root.put("_raw_allow_dns_fallback", cfg.allowDnsFallback)
+        }
         root.put("nodes", JSONArray().apply {
             if (!nodelessMode) cfg.nodes.forEach { put(it.toJson(includeSource = false)) }
         })
@@ -938,6 +962,37 @@ object ConfigStore {
         return root
     }
 
+    /**
+     * 把配置里「跟随系统」的 DNS 重新解析到指定底层网络。
+     * 只改内核实际使用的 dns.upstream/fallback，原始表达式保留在隐藏字段里，
+     * 这样冷启动回滚和切网重建都不会沿用上一张网络的地址。
+     */
+    fun refreshFollowedDns(context: Context, json: String, network: android.net.Network?): String {
+        return runCatching {
+            val root = JSONObject(json)
+            if (!root.has("_raw_dns_upstream") && !root.has("_raw_dns_fallback")) return json
+            val rawUp = root.optString("_raw_dns_upstream", "")
+            val rawFallback = root.optString("_raw_dns_fallback", "")
+            val allowFallback = root.optBoolean("_raw_allow_dns_fallback", true)
+            val sys = SystemDns.selection(context, network)
+            fun resolve(raw: String, systemValue: String?): String = raw.split(',', '\n')
+                .map { it.trim() }.filter { it.isNotBlank() }
+                .joinToString(",") { value ->
+                    if (SystemDns.isFollow(value)) systemValue.orEmpty() else value
+                }
+            val upstream = resolve(
+                rawUp,
+                sys.primaryUpstream ?: SystemDns.FAIL_CLOSED,
+            ).ifBlank { sys.primaryUpstream ?: SystemDns.FAIL_CLOSED }
+            val fallback = resolve(rawFallback, sys.secondaryUpstream)
+            root.optJSONObject("dns")?.apply {
+                put("upstream", upstream)
+                put("fallback", if (allowFallback) fallback else "")
+            }
+            root.toString()
+        }.getOrDefault(json)
+    }
+
     /** 规范化：对象键排序，数组保持原序；内部标记键不参与比较。 */
     private fun canonicalConfig(value: Any?): String = when (value) {
         is JSONObject -> value.keys().asSequence().sorted()
@@ -966,6 +1021,17 @@ object ConfigStore {
         json.optJSONArray("_frozen_rule_sets")?.let { arr ->
             for (i in 0 until arr.length()) {
                 arr.optString(i, "").takeIf { it.isNotEmpty() }?.let { out.add(it) }
+            }
+        }
+        // 冷启动读回 active.json 时会移除 `_frozen_rule_sets`，不能只靠标记保护。
+        // 直接扫描 rules[] 的绝对路径，旧备份缺标记也能保住实际加载的文件。
+        json.optJSONArray("rules")?.let { rules ->
+            for (i in 0 until rules.length()) {
+                val rule = rules.optJSONObject(i) ?: continue
+                val type = rule.optString("type", "").uppercase()
+                if (type != "RULE-SET" && type != "DOMAIN-SET") continue
+                val value = rule.optString("value", "")
+                if (value.startsWith("/")) out.add(value)
             }
         }
         return out

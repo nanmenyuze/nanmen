@@ -41,14 +41,22 @@ internal data class TunnelSpec(
     val ipv6: Boolean = true,
 )
 
-internal fun tunnelSpec(cfg: AppConfig, appliedMtu: Int = cfg.mtu.coerceIn(1280, 9000)) =
+internal fun tunnelSpec(
+    cfg: AppConfig,
+    appliedMtu: Int = cfg.mtu.coerceIn(1280, 9000),
+    ipv6: Boolean = cfg.ipv6 ?: true,
+) =
     TunnelSpec(
         mode = cfg.mode,
         mtu = appliedMtu,
-        ipv6 = cfg.ipv6 ?: true,
+        ipv6 = ipv6,
         // MITM 需要 HTTPS 连接进 TUN；仅扩展隧道路由，仍按当前模式决定如何转发。
         fullRoute = cfg.mode != "dns_only" || cfg.dnsOnlyFullRoute || GlobalRuleStore.state.scope.enabled,
     )
+
+/** 服务内版本：IPv6 取配置与启用模块合并后的实际值，与 buildNative 下发值一致。 */
+internal fun tunnelSpec(context: Context, cfg: AppConfig, appliedMtu: Int = cfg.mtu.coerceIn(1280, 9000)) =
+    tunnelSpec(cfg, appliedMtu, ConfigStore.effectiveIpv6(context, cfg))
 
 private data class ConfigAttempt(
     val revision: Long,
@@ -227,7 +235,10 @@ class NamuVpnService : VpnService() {
         mainHandler.postDelayed(networkTriggerRunnable, 4000)
     }
     @Volatile private var currentNetwork: Network? = null
-    @Volatile private var lastLinkDnsSignature: String? = null
+    /** 最近一次从系统观察到的 DNS（可能尚未应用成功）。 */
+    @Volatile private var lastObservedDnsSignature: String? = null
+    /** 内核实际已应用的 DNS。只有提交成功才推进，失败保持待应用。 */
+    @Volatile private var lastAppliedDnsSignature: String? = null
 
     /** 已决定切换、但尚未被某次重建真正承接的网络。
      *  重建中途再次切网时不能提前改写 currentNetwork：否则第一次重建完成后
@@ -238,6 +249,11 @@ class NamuVpnService : VpnService() {
     @Volatile private var activeTunnel: TunnelSpec? = null
     /** 最后一次成功下发给内核的 JSON，用于重载失败回滚。 */
     @Volatile private var lastGoodJson: String? = null
+    /** 与 lastGoodJson 对应的用户配置；恢复时可重新解析跟随系统的 DNS/重建 TUN。 */
+    @Volatile private var lastGoodConfig: AppConfig? = null
+    @Volatile private var lastGoodProfile: String? = null
+    /** 离线时保存的 MTU/接管范围变更：网络恢复后必须补跑，不能停在「应用中」。 */
+    @Volatile private var pendingApplyAttempt: ConfigAttempt? = null
     @Volatile private var reloading = false
     /** 重载进行中又来了新请求：结束后要再跑一遍，否则「保存了但内核还用旧设置」。 */
     @Volatile private var pendingReload = false
@@ -693,7 +709,7 @@ class NamuVpnService : VpnService() {
                     ConfigStore.buildNative(this, cfg, attempt.profileName, applied.network)
                 }.getOrNull()
                 val json = candidate?.let {
-                    if (applied.spec.mtu == tunnelSpec(cfg).mtu) it
+                    if (applied.spec.mtu == tunnelSpec(this, cfg).mtu) it
                     else JSONObject(it).put("mtu", applied.spec.mtu).toString()
                 }
                 // 回滚必须绑定「当时的规则内容」：只存路径时，规则文件被新版覆盖后
@@ -720,9 +736,13 @@ class NamuVpnService : VpnService() {
                         if (recoverable != null) {
                             // MTU 用本次 TUN 的实际值：快照里的 mtu 属于上一次连接，
                             // 与已建好的 TUN 不一致会让内核按错的报文体切分。
-                            val recovered = JSONObject(recoverable.toString())
-                                .put("mtu", applied.spec.mtu)
-                                .toString()
+                            val recovered = ConfigStore.refreshFollowedDns(
+                                this@NamuVpnService,
+                                JSONObject(recoverable.toString())
+                                    .put("mtu", applied.spec.mtu)
+                                    .toString(),
+                                applied.network,
+                            )
                             if (startNative(pfd, recovered)) {
                                 started = true
                                 liveJson = recovered
@@ -743,10 +763,15 @@ class NamuVpnService : VpnService() {
                         activeTunnel = applied.spec
                         ConfigStore.commitRollback(this, commitJson, attempt.profileName)
                         lastGoodJson = commitJson
+                        // 冷启动回退到的是快照 JSON，不是当前 cfg；这里保留 null
+                        // 让下次切网优先走“上一份成功 JSON + 重新解析 DNS”的分支。
+                        lastGoodConfig = if (rolledBackAtBoot) null else cfg
+                        lastGoodProfile = attempt.profileName
                         running = true
                         starting = false
                         currentNetwork = applied.network ?: currentNetwork
-                        lastLinkDnsSignature = currentDnsSignature()
+                        lastAppliedDnsSignature = currentDnsSignature()
+                        lastObservedDnsSignature = lastAppliedDnsSignature
                         if (rolledBackAtBoot) {
                             messages.show("当前配置无法启动，已回退到上次成功配置")
                         }
@@ -829,11 +854,12 @@ class NamuVpnService : VpnService() {
             if (descriptor == null) {
                 // 重建失败过、或 TUN 被系统回收：此时静默 return 会让服务永远停在
                 // 「running=true 但没有 TUN」的假连接态，之后保存任何配置都不生效。
-                rebuildTunnel()
+                // 带上本次候选，离线时才能把它记为「等待网络」而不是反复丢请求。
+                rebuildTunnel(configAttempt())
                 return
             }
             val candidate = configAttempt()
-            if (activeTunnel != tunnelSpec(candidate.config)) {
+            if (activeTunnel != tunnelSpec(this, candidate.config)) {
                 // MTU、接管范围或模式变化，需要重建系统 TUN。
                 rebuildTunnel(candidate)
                 return
@@ -887,6 +913,16 @@ class NamuVpnService : VpnService() {
                     publishIfLive(gen) {
                         ConfigStore.commitRollback(this, rollbackJson, attempt.profileName)
                         lastGoodJson = rollbackJson
+                        lastGoodConfig = cfg
+                        lastGoodProfile = attempt.profileName
+                        if (pendingApplyAttempt != null &&
+                            pendingApplyAttempt!!.revision <= attempt.revision
+                        ) {
+                            // 新的热重载已经成功，旧的离线待应用版本不再需要补跑。
+                            pendingApplyAttempt = null
+                        }
+                        lastAppliedDnsSignature = currentDnsSignature()
+                        lastObservedDnsSignature = lastAppliedDnsSignature
                         UidTablePublisher.setServiceDemand(needsUidMap(cfg))
                         // 热重载实际提交的是 rollbackJson（含规则快照后的路径），
                         // 诊断不能用未提交的候选 json。
@@ -934,7 +970,10 @@ class NamuVpnService : VpnService() {
 
     /** 在 nativeLock 内把上一版成功 JSON 重新下发；模式已变化时交给 rebuildTunnel。 */
     private fun rollbackToLastGood(pfd: ParcelFileDescriptor, failedMode: String, gen: Int): Boolean {
-        val prev = lastGoodJson ?: return false
+        val prevRaw = lastGoodJson ?: return false
+        // 回滚到的旧配置可能仍在「跟随系统 DNS」：切网后必须按当前底层网络
+        // 重新解析，否则内核会继续用上一张网络的地址。
+        val prev = ConfigStore.refreshFollowedDns(this, prevRaw, currentNetwork)
         if (activeTunnel?.mode != failedMode) return false
         return synchronized(nativeLock) {
             if (!isCurrent(gen) || !running || nativeOwner !== this) return@synchronized false
@@ -950,6 +989,9 @@ class NamuVpnService : VpnService() {
         }.also { ok ->
             if (ok) {
                 publishIfLive(gen) {
+                    lastGoodJson = prev
+                    lastAppliedDnsSignature = currentDnsSignature()
+                    lastObservedDnsSignature = lastAppliedDnsSignature
                     App.container.stats.resetSession()
                     runtime.markConnected(0L)
                     App.container.refreshRuntime()
@@ -963,7 +1005,7 @@ class NamuVpnService : VpnService() {
         picked: Network? = currentNetwork,
     ): EstablishedTun? {
         val cfg = attempt.config
-        val spec = tunnelSpec(cfg)
+        val spec = tunnelSpec(this, cfg)
         val pfd = buildTun(spec, picked)
         if (pfd != null) return EstablishedTun(pfd, spec, picked)
         if (spec.mtu == 1500) return null
@@ -1078,8 +1120,10 @@ class NamuVpnService : VpnService() {
                 val selection = SystemDns.selection(this@NamuVpnService, currentNetwork)
                 val signature = listOf(selection.primary, selection.secondary)
                     .joinToString(",") { it.orEmpty() }
-                if (signature != lastLinkDnsSignature) {
-                    lastLinkDnsSignature = signature
+                lastObservedDnsSignature = signature
+                // 比较对象必须是「内核已应用」而不是「上次观察到」：上次重载
+                // 失败时系统再次上报同一个地址，仍要重试，不能被去重吞掉。
+                if (signature != lastAppliedDnsSignature) {
                     reloadConfig()
                 }
             }
@@ -1115,6 +1159,18 @@ class NamuVpnService : VpnService() {
         val picked = pickUnderlyingNetwork()
         val current = currentNetwork
         if (consumeQueued && picked != targetNetwork) targetNetwork = null
+        // 离线保存的 TUN 变更：网络恢复后即使底层网络对象没换，也要补跑。
+        // 不能只依赖 decideNetworkSwitch（它会判定 NONE），否则一直停在「应用中」。
+        val pending = pendingApplyAttempt
+        // 已经有更新的保存请求：旧的离线待应用版本必须作废，不能让网络恢复后
+        // 先把旧配置补跑一遍，再被新请求覆盖。
+        if (pending != null && pending.revision != ApplyCoordinator.currentRevision()) {
+            pendingApplyAttempt = null
+        } else if (pending != null && picked != null && !rebuilding) {
+            mainHandler.removeCallbacks(rebuildRunnable)
+            rebuildTunnel(pending)
+            return@synchronized
+        }
         when (decideNetworkSwitch(
             pickedIsNull = picked == null,
             pickedIsCurrent = picked == current,
@@ -1270,19 +1326,59 @@ class NamuVpnService : VpnService() {
                         noNetworkAbort = true
                         return@synchronized
                     }
-                    val candidate = try {
-                        ConfigStore.buildNative(this, cfg, attempt.profileName, target)
-                    } catch (e: Exception) {
-                        android.util.Log.w("NamuVpn", "无法生成重建配置", e)
-                        configRejected = true
-                        return@synchronized
+                    var buildCfg = cfg
+                    var buildProfile = attempt.profileName
+                    var recoveryFallback = false
+                    var candidate: String? = null
+                    var frozenJson: String? = null
+                    fun prepare(c: AppConfig, profile: String): Boolean {
+                        val raw = runCatching {
+                            ConfigStore.buildNative(this, c, profile, target)
+                        }.getOrNull() ?: return false
+                        val frozen = ConfigStore.freezeRollbackRules(this, raw) ?: return false
+                        if (!NativeCore.nativeValidateConfig(frozen)) return false
+                        candidate = raw
+                        frozenJson = frozen
+                        return true
                     }
-                    val frozenJson = ConfigStore.freezeRollbackRules(this, candidate)
-                    if (frozenJson == null) {
-                        abortMessage = "规则快照写入失败，已中止重建（请检查存储空间）"
-                        return@synchronized
+                    if (!prepare(cfg, attempt.profileName)) {
+                        // 切网恢复不是「应用用户新设置」：最新保存的配置坏了，
+                        // 不能拿它反复重试到把 VPN 停掉。用上一份成功配置及其
+                        // 冻结规则在新网络上重新解析跟随系统的 DNS。
+                        if (prepared == null) {
+                            val prevCfg = lastGoodConfig
+                            val prevProfile = lastGoodProfile ?: attempt.profileName
+                            if (prevCfg != null && prepare(prevCfg, prevProfile)) {
+                                buildCfg = prevCfg
+                                buildProfile = prevProfile
+                                recoveryFallback = true
+                            } else {
+                                val prevJson = lastGoodJson?.let {
+                                    ConfigStore.refreshFollowedDns(this, it, target)
+                                }
+                                if (prevJson != null && NativeCore.nativeValidateConfig(prevJson)) {
+                                    val old = JSONObject(prevJson)
+                                    // 没有旧 AppConfig 时至少让本次 TUN 的 MTU/IPv6
+                                    // 与即将下发的旧 JSON 对齐，避免建好 TUN 才发现不匹配。
+                                    buildCfg = buildCfg.copy(
+                                        mtu = old.optInt("mtu", buildCfg.mtu)
+                                            .coerceIn(1280, 9000),
+                                        ipv6 = old.optBoolean("ipv6", buildCfg.ipv6 ?: true),
+                                    )
+                                    candidate = prevJson
+                                    frozenJson = prevJson
+                                    recoveryFallback = true
+                                } else {
+                                    configRejected = true
+                                    return@synchronized
+                                }
+                            }
+                        } else {
+                            configRejected = true
+                            return@synchronized
+                        }
                     }
-                    if (!NativeCore.nativeValidateConfig(frozenJson)) {
+                    val frozen = frozenJson ?: run {
                         configRejected = true
                         return@synchronized
                     }
@@ -1299,19 +1395,20 @@ class NamuVpnService : VpnService() {
                     App.container.stats.resetSession()
                     Thread.sleep(120)
                     if (!isCurrent(gen) || !running) return@synchronized
-                    val applied = establishTun(attempt, target ?: currentNetwork)
+                    val buildAttempt = ConfigAttempt(attempt.revision, buildProfile, buildCfg)
+                    val applied = establishTun(buildAttempt, target ?: currentNetwork)
                         ?: return@synchronized
                     val pfd = applied.pfd
                     var transferred = false
                     try {
-                        val fallback = applied.spec.mtu != tunnelSpec(cfg).mtu
+                        val fallback = applied.spec.mtu != tunnelSpec(this, buildCfg).mtu
                         val rebuiltJson = if (fallback) {
-                            JSONObject(candidate).put("mtu", applied.spec.mtu).toString()
-                        } else candidate
+                            JSONObject(candidate ?: frozen).put("mtu", applied.spec.mtu).toString()
+                        } else candidate ?: frozen
                         // 只更新已冻结的 JSON，回退 MTU 时不再写入规则快照。
                         val rollbackJson = if (fallback) {
-                            JSONObject(frozenJson).put("mtu", applied.spec.mtu).toString()
-                        } else frozenJson
+                            JSONObject(frozen).put("mtu", applied.spec.mtu).toString()
+                        } else frozen
                         val ok = isCurrent(gen) && running && startNative(pfd, rollbackJson)
                         // TUN 所有权与代际核对同处一个临界区。
                         if (!ok) return@synchronized
@@ -1320,18 +1417,38 @@ class NamuVpnService : VpnService() {
                             transferred = true
                             success = true
                             activeTunnel = applied.spec
-                            ConfigStore.commitRollback(this, rollbackJson, attempt.profileName)
+                            ConfigStore.commitRollback(this, rollbackJson, buildProfile)
                             lastGoodJson = rollbackJson
+                            lastGoodConfig = buildCfg
+                            lastGoodProfile = buildProfile
                             currentNetwork = applied.network
-                            lastLinkDnsSignature = currentDnsSignature()
+                            lastAppliedDnsSignature = currentDnsSignature()
+                            lastObservedDnsSignature = lastAppliedDnsSignature
+                            if (pendingApplyAttempt?.revision == attempt.revision) {
+                                pendingApplyAttempt = null
+                            } else if (pendingApplyAttempt != null &&
+                                pendingApplyAttempt!!.revision < attempt.revision
+                            ) {
+                                // 旧离线待应用版本已被这次更新的成功提交覆盖。
+                                pendingApplyAttempt = null
+                            }
                             scheduleNetworkScript(applied.network)
                             if (targetNetwork != null && targetNetwork != applied.network) {
                                 pendingNetworkRebuild = true
                             } else {
                                 targetNetwork = null
                             }
-                            ApplyCoordinator.onServiceResult(attempt.revision, true, "隧道重建成功", rebuiltJson)
-                            UidTablePublisher.setServiceDemand(needsUidMap(cfg))
+                            ApplyCoordinator.onServiceResult(
+                                attempt.revision,
+                                true,
+                                if (recoveryFallback) {
+                                    "已用上次成功配置恢复连接（新配置未生效）"
+                                } else {
+                                    "隧道重建成功"
+                                },
+                                rebuiltJson,
+                            )
+                            UidTablePublisher.setServiceDemand(needsUidMap(buildCfg))
                         }
                     } finally {
                         if (!transferred) {
@@ -1407,6 +1524,15 @@ class NamuVpnService : VpnService() {
                     val rejected = configRejected || rejectedMessage != null
                     if (noNetworkAbort) {
                         // 没有可用网络：旧隧道仍在，目标清空，等 onAvailable 重新评估。
+                        // 若本次是用户保存的 MTU/接管范围变更，必须保留待应用版本，
+                        // 否则 ApplyCoordinator 会一直停在「应用中」而没人补跑。
+                        if (prepared != null) {
+                            pendingApplyAttempt = prepared
+                            ApplyCoordinator.onWaitingForNetwork()
+                            // 网络可能在重建这段时间里已经恢复：主动复核一次，
+                            // 不能只等下一次 onAvailable（它可能已经错过了）。
+                            mainHandler.post { evaluateNetworks() }
+                        }
                         targetNetwork = null
                         pendingNetworkRebuild = false
                     } else if (rejected && targetNetwork == requestedNetwork) {
@@ -1446,8 +1572,10 @@ class NamuVpnService : VpnService() {
             rebuilding = false
             rebuildRetried = false
             rebuildRetryTarget = null
+            pendingApplyAttempt = null
             lastScriptedNetwork = null
-            lastLinkDnsSignature = null
+            lastObservedDnsSignature = null
+            lastAppliedDnsSignature = null
             rebuildAfterReload = false
             confirmSwitchGen = -1
             stopNetworkMonitor()

@@ -277,6 +277,28 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeStart<'local>(
             logging::error("core", "无效的 TUN fd");
             return false;
         }
+        // CA 必须在停旧内核之前加载并校验：坏 CA 不能先把仍在工作的旧引擎
+        // 停掉再报错。这里构建的 MitmState（含 MitmCa 与叶证书缓存）会一直
+        // 复用到后面的引擎安装，不能重新读一次 CA。
+        let stats: Arc<Stats> = Arc::new(Stats::new());
+        stats.hits.set_history_path(cfg.hit_history_file.clone());
+        stats.hits.set_persist_enabled(cfg.hit_history_enabled);
+        let mitm_state = Arc::new(std::sync::RwLock::new(Arc::new(
+            mitm::MitmState::build_with_stats(&cfg.mitm, Some(stats.clone())),
+        )));
+        // 冷启动不能「先报成功、再发现没解密」：与热重载同一判据。
+        if mitm_state
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .ca_unavailable()
+        {
+            logging::error(
+                "mitm",
+                "启动失败：启用 MITM 且存在解密域名，但 CA 不可用（重新生成或导入 CA）",
+            );
+            set_start_error("MITM 证书加载失败：请重新生成或导入 CA");
+            return false;
+        }
         stop_engine();
 
         let t_build = std::time::Instant::now();
@@ -313,9 +335,6 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeStart<'local>(
                 );
             }
         }
-        let stats: Arc<Stats> = Arc::new(Stats::new());
-        stats.hits.set_history_path(cfg.hit_history_file.clone());
-        stats.hits.set_persist_enabled(cfg.hit_history_enabled);
         crate::outbound::set_tuning(cfg.bbr, stats.clone());
         stats
             .filter_rules
@@ -376,22 +395,7 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeStart<'local>(
         let nodes = cfg.nodes.clone();
         let selected = cfg.selected.clone();
         let health = Arc::new(strategy::HealthRegistry::new());
-        let mitm_state = Arc::new(std::sync::RwLock::new(Arc::new(
-            mitm::MitmState::build_with_stats(&cfg.mitm, Some(stats.clone())),
-        )));
-        // 冷启动不能「先报成功、再发现没解密」：与热重载同一判据。
-        if mitm_state
-            .read()
-            .unwrap_or_else(|p| p.into_inner())
-            .ca_unavailable()
-        {
-            logging::error(
-                "mitm",
-                "启动失败：启用 MITM 且存在解密域名，但 CA 不可用（重新生成或导入 CA）",
-            );
-            set_start_error("MITM 证书加载失败：请重新生成或导入 CA");
-            return false;
-        }
+        // mitm_state 在停旧引擎之前已经构建并校验，这里直接复用同一份 CA。
         // 壳层可能在 nativeStart 之前就下发过 UID 表（服务启动顺序不保证）。
         // 这里先留空，等引擎安装前在 UID_GATE + ENGINE 下重放 pending，
         // 避免「先读 pending、后装引擎」窗口里新下发的表被覆盖。
@@ -1478,6 +1482,19 @@ fn dns_config_reusable(cfg: &Config, previous: &Config, previous_loaded_stamp: u
         && external_rule_stamp(cfg) == previous_loaded_stamp
 }
 
+/// MITM CA 内容版本：热重载去重必须看见「JSON 相同但 CA 文件被原子替换」。
+/// 只比 mtime/长度会漏掉等长且保留时间戳的替换，所以这里读实际 DER 指纹。
+fn mitm_ca_stamp(cfg: &Config) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    cfg.mitm.ca_file.hash(&mut h);
+    match crate::mitm::ca::fingerprint_from_pem_file(&cfg.mitm.ca_file) {
+        Ok(fp) => fp.hash(&mut h),
+        Err(_) => 0u8.hash(&mut h),
+    }
+    h.finish()
+}
+
 /// 规则热重载（sing-box serviceReload 同款）：只换过滤/分流引擎，TUN 与连接不中断。
 /// 同一份配置在短时间内的重复应用（保存动作触发的两次热重载）只解析一次。
 /// 规则集内容未变时还会命中 `ruleset::load_shared` 的进程内缓存。
@@ -1542,6 +1559,7 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeReloadRules<'local>(
             let mut h = std::collections::hash_map::DefaultHasher::new();
             json.hash(&mut h);
             external_rule_stamp(&cfg).hash(&mut h);
+            mitm_ca_stamp(&cfg).hash(&mut h);
             h.finish()
         };
         let session = ENGINE_SESSION.load(Ordering::Relaxed);
@@ -2180,13 +2198,13 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeVersion<'local>(
     mut env: JNIEnv<'local>,
     _class: JClass<'local>,
 ) -> jstring {
-    to_jstring(&mut env, "1.20.14".into())
+    to_jstring(&mut env, "1.20.15".into())
 }
 
 /// 给发布产物做独立校验用：即使 JNI 入口被裁剪，`llvm-strings` 仍能在
 /// libnanmen_core.so 里读到 `nanmen_core-1.18.2`，不必只信清单文件。
 #[no_mangle]
-pub static NAMU_CORE_VERSION: [u8; 19] = *b"nanmen_core-1.20.14";
+pub static NAMU_CORE_VERSION: [u8; 19] = *b"nanmen_core-1.20.15";
 
 #[cfg(test)]
 mod rule_test_transport_tests {
