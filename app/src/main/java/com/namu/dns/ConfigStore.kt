@@ -1491,6 +1491,13 @@ object ConfigStore {
 
     fun writeAtomicPublic(file: File, text: String) = writeAtomic(file, text)
 
+    /** 规则源同步的事务提交：先把正文写进临时文件，元数据确认可提交后再原子换入。 */
+    fun commitTempPublic(temp: File, target: File): Boolean = runCatching {
+        val expected = temp.length()
+        moveReplace(temp, target)
+        target.isFile && target.length() == expected
+    }.getOrDefault(false)
+
     private fun writeAtomic(file: File, text: String): Boolean {
         return try {
             file.parentFile?.mkdirs()

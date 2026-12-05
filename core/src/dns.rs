@@ -266,17 +266,23 @@ impl Cache {
     }
 }
 
-struct ReverseEntry {
+struct ReverseDomain {
     domain: String,
     expires: Instant,
-    /// 同一 IP 被多个域名共用（典型是 CDN）。此时反向域名只能作为候选，
-    /// 不能作为 QUIC 443 丢包的可靠依据。
-    ambiguous: bool,
+}
+
+struct ReverseEntry {
+    /// 同一 IP 可能被多个域名共用（典型是 CDN）。每个域名单独记过期时间：
+    /// 短 TTL 的域名只让自己失效，不能把同 IP 上长 TTL 的域名映射一起冲掉。
+    domains: Vec<ReverseDomain>,
 }
 
 pub struct ReverseMap {
     map: HashMap<IpAddr, ReverseEntry>,
     cap: usize,
+    /// 当前允许写入的 DNS 引擎代次。热重载换实例后，旧引擎晚到的应答
+    /// 不能再改这张共享表；已经交付给客户端的旧映射仍保留。
+    active_generation: u64,
 }
 
 impl ReverseMap {
@@ -284,7 +290,14 @@ impl ReverseMap {
         Self {
             map: HashMap::new(),
             cap: 8192,
+            active_generation: 0,
         }
+    }
+    pub fn set_active_generation(&mut self, generation: u64) {
+        self.active_generation = generation;
+    }
+    pub fn write_allowed(&self, generation: u64) -> bool {
+        self.active_generation == 0 || self.active_generation == generation
     }
     pub fn insert(&mut self, ip: IpAddr, domain: &str, ttl: u32) {
         // 运行时最短保留 5 秒，避免短 TTL 域名在连接建立前就丢失映射。
@@ -303,77 +316,80 @@ impl ReverseMap {
         self.insert_with_floor(ip, domain, ttl, 1);
     }
     /// 热重载：把旧引擎里尚未过期的 IP→域名映射带入新引擎。
-    /// 映射独立于 DNS 应答缓存：即使旧应答因新规则被丢弃，连接层仍需靠它
-    /// 把已缓存的 IP 重新送回新规则判定，不能直接落默认策略。
+    /// 每个域名单独保留剩余有效期，不能用一个字段覆盖整条 IP 记录。
     pub fn inherit_unexpired(&mut self, other: &ReverseMap) {
         let now = Instant::now();
         for (ip, e) in &other.map {
-            if e.expires <= now {
-                continue;
-            }
-            if let Some(existing) = self.map.get_mut(ip) {
-                if existing.expires > now {
-                    if !existing.domain.eq_ignore_ascii_case(&e.domain) {
-                        existing.ambiguous = true;
-                    }
-                    if e.expires > existing.expires {
-                        existing.expires = e.expires;
-                    }
+            for d in &e.domains {
+                if d.expires <= now {
                     continue;
                 }
+                self.merge_domain(*ip, &d.domain, d.expires);
             }
-            self.map.insert(
-                *ip,
-                ReverseEntry {
-                    domain: e.domain.clone(),
-                    expires: e.expires,
-                    ambiguous: e.ambiguous,
-                },
-            );
         }
+    }
+    fn merge_domain(&mut self, ip: IpAddr, domain: &str, expires: Instant) {
+        if let Some(existing) = self.map.get_mut(&ip) {
+            existing.domains.retain(|d| d.expires > Instant::now());
+            if let Some(d) = existing
+                .domains
+                .iter_mut()
+                .find(|d| d.domain.eq_ignore_ascii_case(domain))
+            {
+                if expires > d.expires {
+                    d.expires = expires;
+                }
+                return;
+            }
+            existing.domains.push(ReverseDomain {
+                domain: domain.to_string(),
+                expires,
+            });
+            return;
+        }
+        self.map.insert(
+            ip,
+            ReverseEntry {
+                domains: vec![ReverseDomain {
+                    domain: domain.to_string(),
+                    expires,
+                }],
+            },
+        );
     }
     fn insert_with_floor(&mut self, ip: IpAddr, domain: &str, ttl: u32, floor: u32) {
         let now = Instant::now();
         if self.map.len() > self.cap {
-            self.map.retain(|_, e| e.expires > now);
+            self.map.retain(|_, e| {
+                e.domains.retain(|d| d.expires > now);
+                !e.domains.is_empty()
+            });
             if self.map.len() > self.cap {
                 self.map.clear();
             }
         }
         let expires = now + Duration::from_secs(ttl.max(floor) as u64);
-        if let Some(existing) = self.map.get_mut(&ip) {
-            if existing.expires > now {
-                if !existing.domain.eq_ignore_ascii_case(domain) {
-                    existing.ambiguous = true;
-                }
-                existing.domain = domain.to_string();
-                existing.expires = expires;
-                return;
-            }
-        }
-        self.map.insert(
-            ip,
-            ReverseEntry {
-                domain: domain.to_string(),
-                expires,
-                ambiguous: false,
-            },
-        );
+        self.merge_domain(ip, domain, expires);
+    }
+    fn valid_domains(&self, ip: IpAddr) -> Vec<&ReverseDomain> {
+        let Some(e) = self.map.get(&ip) else {
+            return Vec::new();
+        };
+        let now = Instant::now();
+        e.domains.iter().filter(|d| d.expires > now).collect()
     }
     pub fn lookup(&self, ip: IpAddr) -> Option<String> {
-        let e = self.map.get(&ip)?;
-        if e.expires <= Instant::now() {
-            return None;
-        }
-        Some(e.domain.clone())
+        // 多域名共享时返回最近仍有效的一条，供非破坏性归因使用。
+        self.valid_domains(ip).last().map(|d| d.domain.clone())
     }
     /// 只在反向映射唯一时返回；QUIC 443 丢包等破坏性策略使用。
     pub fn lookup_confident(&self, ip: IpAddr) -> Option<String> {
-        let e = self.map.get(&ip)?;
-        if e.expires <= Instant::now() || e.ambiguous {
-            return None;
+        let valid = self.valid_domains(ip);
+        if valid.len() == 1 {
+            Some(valid[0].domain.clone())
+        } else {
+            None
         }
-        Some(e.domain.clone())
     }
 }
 
@@ -684,6 +700,10 @@ pub struct DnsEngine {
     /// 引擎代次：热重载换实例时递增。回包路径用它识别「查询发起后已换代」，
     /// 避免旧规则引擎的应答和反查映射继续影响新会话。
     generation: u64,
+    /// 本实例创建时实际加载的 cnip/ads/RULE-SET 等文件指纹。
+    /// 热重载不能用「现在读一次旧配置、再读一次新配置」比较，否则同路径
+    /// 原地替换后两边都读到新文件，会误判可复用而继续跑旧规则。
+    loaded_rule_stamp: u64,
     filter: std::sync::RwLock<Arc<FilterEngine>>,
     pub stats: Arc<Stats>,
     /// IP→域名映射跨引擎共享：它记录的是已观测到的 DNS 事实，不是策略结论。
@@ -828,8 +848,9 @@ impl DnsEngine {
         for issue in &hosts.rejected {
             logging::warn("dns", format!("Host 配置未生效：{}", issue));
         }
-        Self {
+        let engine = Self {
             generation: DNS_ENGINE_GENERATION.fetch_add(1, Ordering::Relaxed),
+            loaded_rule_stamp: 0,
             filter: std::sync::RwLock::new(filter),
             stats,
             reverse: Arc::new(Mutex::new(ReverseMap::new())),
@@ -869,7 +890,11 @@ impl DnsEngine {
             dot_sem: tokio::sync::Semaphore::new(4),
             real_cache: Mutex::new(HashMap::new()),
             hosts: std::sync::RwLock::new(Arc::new(hosts)),
+        };
+        if let Ok(mut rev) = engine.reverse.lock() {
+            rev.set_active_generation(engine.generation);
         }
+        engine
     }
 
     pub(crate) fn filter_snapshot(&self) -> Arc<FilterEngine> {
@@ -888,6 +913,9 @@ impl DnsEngine {
     /// 旧查询晚到的写入不会再落进一颗已被换下的孤立表里。
     pub fn adopt_reverse_from(&mut self, old: &DnsEngine) {
         self.reverse = old.reverse.clone();
+        if let Ok(mut rev) = self.reverse.lock() {
+            rev.set_active_generation(self.generation);
+        }
     }
 
     /// 规则热重载（sing-box serviceReload 同款）：换过滤引擎，不重启 TUN。
@@ -964,6 +992,15 @@ impl DnsEngine {
     /// prefer-ipv6：直连候选地址排序是否 v6 优先。
     pub fn prefer_ipv6(&self) -> bool {
         self.prefer_ipv6
+    }
+
+    /// 记录实例实际加载时的外部规则文件指纹；只在构建期调用。
+    pub fn set_loaded_rule_stamp(&mut self, stamp: u64) {
+        self.loaded_rule_stamp = stamp;
+    }
+
+    pub fn loaded_rule_stamp(&self) -> u64 {
+        self.loaded_rule_stamp
     }
 
     pub fn set_prefer_ipv6(&mut self, v: bool) {
@@ -1187,6 +1224,25 @@ impl DnsEngine {
     /// （DoH/DoT/UDP + 缓存 + rebind 防护），不经过 Fake-IP 与广告拦截，
     /// 也不再向物理网络系统 DNS 泄露直连域名。
     pub async fn resolve_real(self: &Arc<Self>, domain: &str, port: u16) -> Option<Vec<SocketAddr>> {
+        self.resolve_real_inner(domain, port, false).await
+    }
+
+    /// 首路拨号失败后的补探：忽略已有单族缓存，A/AAAA 都重新查，
+    /// 最多等 900ms，专门接「A 先到但连不上、AAAA 晚到」的场景。
+    pub async fn resolve_real_all(
+        self: &Arc<Self>,
+        domain: &str,
+        port: u16,
+    ) -> Option<Vec<SocketAddr>> {
+        self.resolve_real_inner(domain, port, true).await
+    }
+
+    async fn resolve_real_inner(
+        self: &Arc<Self>,
+        domain: &str,
+        port: u16,
+        force_all: bool,
+    ) -> Option<Vec<SocketAddr>> {
         let key = domain.trim().trim_end_matches('.').to_ascii_lowercase();
         if key.is_empty() {
             return None;
@@ -1212,7 +1268,7 @@ impl DnsEngine {
                 }
             }
         }
-        if !cached.is_empty() {
+        if !force_all && !cached.is_empty() {
             return Some(
                 cached
                     .into_iter()
@@ -1298,6 +1354,12 @@ impl DnsEngine {
                         out.push(ip);
                     }
                 }
+            }
+            // 首连优先：只要有一族拿到可用地址就立刻返回，另一族的查询
+            // 继续在后台跑完并写 real_cache，供首路失败后的补探使用。
+            // force_all 用于失败后的补探，必须等两族都到齐（或 900ms 截止）。
+            if !force_all && !out.is_empty() {
+                break;
             }
         }
         if out.is_empty() {
@@ -1394,13 +1456,23 @@ impl DnsEngine {
     }
 
     pub async fn resolve(self: &Arc<Self>, req_bytes: &[u8]) -> Option<Vec<u8>> {
-        self.resolve_impl(req_bytes, true).await
+        self.resolve_impl(req_bytes, true, false).await
+    }
+
+    /// DNS over TCP 入口：不做 UDP 载荷裁剪，ANY 合并结果按 TCP 自己的
+    /// 16 位长度上限返回。
+    pub async fn resolve_tcp(self: &Arc<Self>, req_bytes: &[u8]) -> Option<Vec<u8>> {
+        self.resolve_impl(req_bytes, true, true).await
     }
 
     /// 热重载跨越查询时，用当前引擎重新处理同一请求。
     /// 不重复记 DNS 查询数：客户端只发了一次查询，统计仍按一次算。
-    pub(crate) async fn resolve_requery(self: &Arc<Self>, req_bytes: &[u8]) -> Option<Vec<u8>> {
-        self.resolve_impl(req_bytes, false).await
+    pub(crate) async fn resolve_requery(
+        self: &Arc<Self>,
+        req_bytes: &[u8],
+        tcp: bool,
+    ) -> Option<Vec<u8>> {
+        self.resolve_impl(req_bytes, false, tcp).await
     }
 
     /// count_query=false 供 ANY 拆分的内部子查询使用：查询计数只在顶层记一次，
@@ -1409,6 +1481,7 @@ impl DnsEngine {
         self: &Arc<Self>,
         req_bytes: &[u8],
         count_query: bool,
+        tcp: bool,
     ) -> Option<Vec<u8>> {
         let req = match Message::from_vec(req_bytes) {
             Ok(m) => m,
@@ -1622,7 +1695,7 @@ impl DnsEngine {
 
         // ANY 不再转发上游：本地拆 A+AAAA 并行查询再合并应答（见 resolve_any）。
         if qtype == RecordType::ANY {
-            return Some(self.resolve_any(&req, &qname, id, started).await);
+            return Some(self.resolve_any(&req, &qname, id, started, tcp).await);
         }
 
         self.stats.dns_cache_lookups.fetch_add(1, Ordering::Relaxed);
@@ -1677,6 +1750,11 @@ impl DnsEngine {
             }
             if self.serve_expired {
                 // 乐观缓存：先应答过期条目（TTL 已在 get 里压到 5），后台刷新。
+                // 这条过期地址实际交付给了客户端，反查表必须按本次应答的 5s TTL
+                // 同步登记；否则连接层拿不到域名，会把直连流落到 FINAL 拦截。
+                if let Ok(msg) = Message::from_vec(&cached) {
+                    self.remember_reverse_answers(&qname, &msg);
+                }
                 self.stats.dns_stale.fetch_add(1, Ordering::Relaxed);
                 self.spawn_refresh(&key, &qname, &req);
                 self.stats
@@ -1863,6 +1941,7 @@ impl DnsEngine {
         qname: &str,
         id: u16,
         started: Instant,
+        tcp: bool,
     ) -> Vec<u8> {
         use hickory_proto::op::ResponseCode;
         self.stats.dns_any_split.fetch_add(1, Ordering::Relaxed);
@@ -1873,8 +1952,8 @@ impl DnsEngine {
         let a_bytes = a_req.to_vec().unwrap_or_default();
         let aaaa_bytes = aaaa_req.to_vec().unwrap_or_default();
         let (a, aaaa) = tokio::join!(
-            Box::pin(self.resolve_impl(&a_bytes, false)),
-            Box::pin(self.resolve_impl(&aaaa_bytes, false)),
+            Box::pin(self.resolve_impl(&a_bytes, false, tcp)),
+            Box::pin(self.resolve_impl(&aaaa_bytes, false, tcp)),
         );
         let ma = a.as_deref().and_then(|b| Message::from_vec(b).ok());
         let mb = aaaa.as_deref().and_then(|b| Message::from_vec(b).ok());
@@ -1932,7 +2011,7 @@ impl DnsEngine {
             .map(|e| e.max_payload() as usize)
             .unwrap_or(512)
             .max(512);
-        if bytes.len() > limit {
+        if !tcp && bytes.len() > limit {
             // UDP 口径：超限截断置 TC，客户端走 TCP 重试（DNS TCP 路径已有）。
             while bytes.len() > limit && out.answers().len() > 1 {
                 out.answers_mut().pop();
@@ -2139,6 +2218,15 @@ impl DnsEngine {
     /// 把真实应答里的 A/AAAA 登记到 IP→域名反查表。
     /// 有效期取「地址记录自身 TTL」与「CNAME 链最短 TTL」的较小值：
     /// 短 TTL 地址过期后，新 UDP 流必须重新解析，不能继续套旧域名规则。
+    /// 旧引擎晚到的应答不能改共享反查表；只有当前代次允许写入。
+    fn reverse_insert(&self, ip: IpAddr, domain: &str, ttl: u32) {
+        if let Ok(mut rev) = self.reverse.lock() {
+            if rev.write_allowed(self.generation) {
+                rev.insert_exact(ip, domain, ttl);
+            }
+        }
+    }
+
     fn remember_reverse_answers(&self, qname: &str, msg: &Message) {
         let cname_ttl = msg
             .answers()
@@ -2158,9 +2246,7 @@ impl DnsEngine {
             let ttl = cname_ttl
                 .map(|c| c.min(ans.ttl()))
                 .unwrap_or_else(|| ans.ttl());
-            if let Ok(mut rev) = self.reverse.lock() {
-                rev.insert_exact(ip, qname, ttl);
-            }
+            self.reverse_insert(ip, qname, ttl);
         }
     }
 
@@ -2174,29 +2260,39 @@ impl DnsEngine {
         // 时这是合规行为），若从应答反推就会和查询键不一致，导致永远不命中。
         let key = key.to_string();
         let rcode = msg.response_code();
-        let ttl = msg.answers().iter().map(|a| a.ttl()).min();
-        match ttl {
-            Some(t) => {
-                if t > 0 {
-                    if let Ok(mut c) = self.cache.lock() {
-                        c.put(key.clone(), resp.to_vec(), t);
-                    }
+        let cname_ttl = msg
+            .answers()
+            .iter()
+            .filter(|a| matches!(a.data(), Some(RData::CNAME(_))))
+            .map(|a| a.ttl())
+            .min();
+        let negative = rcode == hickory_proto::op::ResponseCode::NXDomain
+            || (rcode == hickory_proto::op::ResponseCode::NoError
+                && msg.answers().is_empty());
+        if negative {
+            // RFC 2308：严格按 SOA 的 min(TTL, MINIMUM)，且不能超过 CNAME 链
+            // 的有效期。带 CNAME 的 NXDOMAIN 若按别名 120s 缓存，会在别名过期后
+            // 继续返回 NXDOMAIN 而不向上游重查。
+            let mut ttl = negative_ttl(&msg).unwrap_or(self.negative_ttl).min(300);
+            if let Some(c) = cname_ttl {
+                ttl = ttl.min(c);
+            }
+            self.stats.dns_negative.fetch_add(1, Ordering::Relaxed);
+            if let Ok(mut c) = self.cache.lock() {
+                if ttl > 0 {
+                    c.put(key.clone(), resp.to_vec(), ttl);
+                } else {
+                    c.remove(&key);
                 }
             }
-            None => {
-                if rcode == hickory_proto::op::ResponseCode::NXDomain
-                    || (rcode == hickory_proto::op::ResponseCode::NoError
-                        && msg.answers().is_empty())
-                {
-                    // RFC 2308：严格按 SOA 的 min(TTL, MINIMUM)，不再抬到 10 秒下限；
-                    // 没有 SOA 时用可配置的保守固定值；TTL=0 表示上游明确「不要缓存」。
-                    let ttl = negative_ttl(&msg).unwrap_or(self.negative_ttl).min(300);
-                    self.stats.dns_negative.fetch_add(1, Ordering::Relaxed);
-                    if ttl > 0 {
-                        if let Ok(mut c) = self.cache.lock() {
-                            c.put(key.clone(), resp.to_vec(), ttl);
-                        }
-                    }
+        } else if let Some(t) = msg.answers().iter().map(|a| a.ttl()).min() {
+            if let Ok(mut c) = self.cache.lock() {
+                if t > 0 {
+                    c.put(key.clone(), resp.to_vec(), t);
+                } else {
+                    // 后台刷新拿到 TTL=0 的新地址：旧缓存必须立刻删除，
+                    // 否则下一次查询仍会命中旧地址，直到它自然过期。
+                    c.remove(&key);
                 }
             }
         }
@@ -2500,9 +2596,7 @@ impl DnsEngine {
                     // 实际回给客户端的 Host 静态地址也要进反查表：
                     // 否则同域名同 IP，走上游解析的 UDP 能命中域名规则，
                     // 走本地 Host 映射的连接却因为拿不到域名落到默认策略。
-                    if let Ok(mut rev) = self.reverse.lock() {
-                        rev.insert_exact(IpAddr::V4(*v4), qname, HOST_TTL);
-                    }
+                    self.reverse_insert(IpAddr::V4(*v4), qname, HOST_TTL);
                 }
                 IpAddr::V6(v6) if want_v6 => {
                     resp.add_answer(Record::from_rdata(
@@ -2510,9 +2604,7 @@ impl DnsEngine {
                         HOST_TTL,
                         RData::AAAA(AAAA(*v6)),
                     ));
-                    if let Ok(mut rev) = self.reverse.lock() {
-                        rev.insert_exact(IpAddr::V6(*v6), qname, HOST_TTL);
-                    }
+                    self.reverse_insert(IpAddr::V6(*v6), qname, HOST_TTL);
                 }
                 _ => {}
             }
@@ -2603,9 +2695,7 @@ impl DnsEngine {
                             HOST_TTL,
                             RData::A(A(v4)),
                         ));
-                        if let Ok(mut rev) = self.reverse.lock() {
-                            rev.insert_exact(IpAddr::V4(v4), qname, HOST_TTL);
-                        }
+                        self.reverse_insert(IpAddr::V4(v4), qname, HOST_TTL);
                     }
                     IpAddr::V6(v6) if want_v6 => {
                         resp.add_answer(Record::from_rdata(
@@ -2613,9 +2703,7 @@ impl DnsEngine {
                             HOST_TTL,
                             RData::AAAA(AAAA(v6)),
                         ));
-                        if let Ok(mut rev) = self.reverse.lock() {
-                            rev.insert_exact(IpAddr::V6(v6), qname, HOST_TTL);
-                        }
+                        self.reverse_insert(IpAddr::V6(v6), qname, HOST_TTL);
                     }
                     _ => {}
                 }
@@ -2734,7 +2822,9 @@ impl DnsEngine {
             Err(p) => p.into_inner().allocate(qname, qtype),
         };
         if let Ok(mut rev) = self.reverse.lock() {
-            rev.insert(ip, qname, 3600);
+            if rev.write_allowed(self.generation) {
+                rev.insert(ip, qname, 3600);
+            }
         }
         let mut resp = Message::new();
         resp.set_id(req.id())
@@ -3832,7 +3922,7 @@ mod tests {
     }
 
     #[test]
-    fn late_reverse_write_is_visible_after_engine_adoption() {
+    fn late_reverse_write_from_old_engine_is_discarded_after_adoption() {
         let cfg = DnsConfig::default();
         let old = DnsEngine::new(
             &cfg,
@@ -3858,18 +3948,30 @@ mod tests {
         );
         new.adopt_reverse_from(&old);
         assert_ne!(new.generation(), old.generation());
-        // 查询在旧引擎上发起、热重载后才完成：写入仍必须被新引擎看到。
-        old.reverse
-            .lock()
-            .unwrap()
-            .insert("5.6.7.8".parse().unwrap(), "late.example", 60);
+        // 查询在旧引擎上发起、热重载后才完成：旧引擎已被丢弃，
+        // 这条应答没有交付给客户端，不能污染新引擎共享的反查表。
+        let mut msg = Message::new();
+        msg.add_answer(Record::from_rdata(
+            Name::from_ascii("late.example").unwrap(),
+            60,
+            RData::A(A(Ipv4Addr::new(5, 6, 7, 8))),
+        ));
+        old.remember_reverse_answers("late.example", &msg);
         assert_eq!(
             new.reverse
                 .lock()
                 .unwrap()
-                .lookup("5.6.7.8".parse().unwrap())
+                .lookup("5.6.7.8".parse().unwrap()),
+            None
+        );
+        // 已经交付过的旧映射仍保留。
+        assert_eq!(
+            new.reverse
+                .lock()
+                .unwrap()
+                .lookup("1.2.3.4".parse().unwrap())
                 .as_deref(),
-            Some("late.example")
+            Some("early.example")
         );
     }
 
@@ -4595,7 +4697,7 @@ mod tests {
         let rev = engine.reverse.lock().unwrap();
         let entry = rev.map.get(&IpAddr::V4(ip)).expect("reverse entry");
         assert!(
-            entry.expires <= Instant::now() + Duration::from_secs(2),
+            entry.domains[0].expires <= Instant::now() + Duration::from_secs(2),
             "反查有效期必须取 CNAME 链最短 TTL，不能抬到 60 秒"
         );
     }
@@ -4689,6 +4791,101 @@ mod tests {
     }
 
     #[test]
+    fn short_ttl_domain_does_not_drop_long_ttl_domain() {
+        let mut rev = ReverseMap::new();
+        let ip = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 21));
+        rev.insert_exact(ip, "long.example.com", 120);
+        rev.insert_exact(ip, "short.example.com", 1);
+        // 手动把短 TTL 条目推到过期，验证只清理它自己。
+        if let Some(e) = rev.map.get_mut(&ip) {
+            if let Some(d) = e.domains.iter_mut().find(|d| d.domain == "short.example.com") {
+                d.expires = Instant::now() - Duration::from_secs(1);
+            }
+        }
+        assert_eq!(rev.lookup_confident(ip).as_deref(), Some("long.example.com"));
+        assert_eq!(rev.lookup(ip).as_deref(), Some("long.example.com"));
+    }
+
+    #[test]
+    fn zero_ttl_refresh_removes_old_cache_entry() {
+        use super::*;
+        use std::str::FromStr;
+        use crate::config::DnsConfig;
+        use crate::engine::FilterEngine;
+        use crate::stats::Stats;
+        let engine = DnsEngine::new(
+            &DnsConfig::default(),
+            Arc::new(FilterEngine::new()),
+            Arc::new(Stats::new()),
+            "nxdomain",
+            true,
+            false,
+            false,
+        );
+        let key = "zero-refresh.example|1";
+        engine.cache.lock().unwrap().put(key.into(), vec![0u8; 12], 60);
+        assert!(engine.cache.lock().unwrap().map.contains_key(key));
+        let mut msg = Message::new();
+        msg.set_message_type(MessageType::Response);
+        msg.set_response_code(ResponseCode::NoError);
+        msg.add_query(Query::query(
+            Name::from_str("zero-refresh.example").unwrap(),
+            RecordType::A,
+        ));
+        msg.add_answer(Record::from_rdata(
+            Name::from_str("zero-refresh.example").unwrap(),
+            0,
+            RData::A(A(Ipv4Addr::new(203, 0, 113, 22))),
+        ));
+        engine.cache_and_reverse(key, "zero-refresh.example", &msg.to_vec().unwrap());
+        assert!(!engine.cache.lock().unwrap().map.contains_key(key));
+    }
+
+    #[test]
+    fn cname_nxdomain_uses_soa_negative_ttl_not_alias_ttl() {
+        use super::*;
+        use std::str::FromStr;
+        use crate::config::DnsConfig;
+        use crate::engine::FilterEngine;
+        use crate::stats::Stats;
+        let engine = DnsEngine::new(
+            &DnsConfig::default(),
+            Arc::new(FilterEngine::new()),
+            Arc::new(Stats::new()),
+            "nxdomain",
+            true,
+            false,
+            false,
+        );
+        let key = "nx-cname.example|1";
+        let mut msg = Message::new();
+        msg.set_message_type(MessageType::Response);
+        msg.set_response_code(ResponseCode::NXDomain);
+        msg.add_query(Query::query(
+            Name::from_str("nx-cname.example").unwrap(),
+            RecordType::A,
+        ));
+        msg.add_answer(Record::from_rdata(
+            Name::from_str("nx-cname.example").unwrap(),
+            120,
+            RData::CNAME(CNAME(Name::from_str("alias.example").unwrap())),
+        ));
+        msg.add_name_server(Record::from_rdata(
+            Name::from_str("example").unwrap(),
+            1,
+            RData::SOA(SOA::new(
+                Name::from_str("ns.example").unwrap(),
+                Name::from_str("hostmaster.example").unwrap(),
+                1, 3600, 600, 86400, 1,
+            )),
+        ));
+        engine.cache_and_reverse(key, "nx-cname.example", &msg.to_vec().unwrap());
+        let c = engine.cache.lock().unwrap();
+        let e = c.map.get(key).expect("negative cached");
+        assert!(e.orig_ttl <= 1, "NXDOMAIN 必须取 SOA 负缓存 TTL，并受 CNAME 链约束");
+    }
+
+    #[test]
     fn reverse_map_marks_shared_ip_ambiguous() {
         let mut rev = ReverseMap::new();
         let ip = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 9));
@@ -4707,7 +4904,7 @@ mod tests {
         let mut rev = ReverseMap::new();
         let ip = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 10));
         rev.insert_restored(ip, "short.example.com", 2);
-        let expires = rev.map.get(&ip).unwrap().expires;
+        let expires = rev.map.get(&ip).unwrap().domains[0].expires;
         assert!(
             expires <= Instant::now() + Duration::from_secs(2),
             "恢复映射不能套 5 秒下限，必须沿用条目剩余 TTL"

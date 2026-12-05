@@ -157,6 +157,7 @@ const UID_WAIT_TCP: Duration = Duration::from_millis(260);
 /// 未知 UDP 流暂存上限：按流 32 包、总流 128 条封顶。UID 等待只有 200ms，
 /// 正常突发远小于此；超限直接按未知放行，绝不为了等归属把流量无限堆在内存里。
 const UDP_UID_STASH_PER_FLOW: usize = 32;
+const UDP_UID_STASH_BYTES_PER_FLOW: usize = 64 * 1024;
 const UDP_UID_STASH_FLOWS: usize = 128;
 const UID_WAIT_UDP: Duration = Duration::from_millis(200);
 const UID_WAIT_STEP: Duration = Duration::from_millis(20);
@@ -1610,6 +1611,7 @@ impl QuicPath {
 struct UdpUidStash {
     deadline: Instant,
     packets: VecDeque<(IpEndpoint, IpEndpoint, Vec<u8>)>,
+    bytes: usize,
 }
 
 struct UdpClient {
@@ -2527,7 +2529,7 @@ async fn dns_tcp_server(ctx: Arc<Ctx>, pipe: DuplexStream, slots: Arc<Semaphore>
             tokio::spawn(async move {
                 let _conn_slot = conn_slot;
                 let started = Instant::now();
-                let response = resolve_with_current(dns, dns_slot, &query, started).await;
+                let response = resolve_with_current(dns, dns_slot, &query, started, true).await;
                 drop(resolve_slot);
                 if let Some(resp) = response {
                     if resp.len() > 0xFFFF {
@@ -2570,24 +2572,45 @@ async fn resolve_with_current(
     slot: Arc<std::sync::RwLock<Arc<DnsEngine>>>,
     query: &[u8],
     started: Instant,
+    tcp: bool,
 ) -> Option<Vec<u8>> {
-    let generation = dns.generation();
-    let first = dns.resolve(query).await;
-    let current = slot
-        .read()
-        .unwrap_or_else(|p| p.into_inner())
-        .clone();
-    if current.generation() == generation {
-        return first;
+    // 每次查询完成都要重新核对代次，而不是只核对第一次。A 查询在途时
+    // 换到 B，A 回包后向 B 重查；若 B 查询期间又换到 C，B 的应答同样
+    // 不能回给客户端，必须继续用 C 重查。所有尝试共用原请求的 20s 预算。
+    let mut current = dns;
+    let mut requery = false;
+    loop {
+        let generation = current.generation();
+        let remaining = DNS_REPLY_BUDGET.saturating_sub(started.elapsed());
+        if remaining.is_zero() {
+            return None;
+        }
+        let result = if requery {
+            tokio::time::timeout(remaining, current.resolve_requery(query, tcp))
+                .await
+                .ok()
+                .flatten()
+        } else if tcp {
+            tokio::time::timeout(remaining, current.resolve_tcp(query))
+                .await
+                .ok()
+                .flatten()
+        } else {
+            tokio::time::timeout(remaining, current.resolve(query))
+                .await
+                .ok()
+                .flatten()
+        };
+        let latest = slot
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        if latest.generation() == generation {
+            return result;
+        }
+        current = latest;
+        requery = true;
     }
-    let remaining = DNS_REPLY_BUDGET.saturating_sub(started.elapsed());
-    if remaining.is_zero() {
-        return None;
-    }
-    tokio::time::timeout(remaining, current.resolve_requery(query))
-        .await
-        .ok()
-        .flatten()
 }
 
 fn dispatch_udp_dns(
@@ -2619,7 +2642,7 @@ fn dispatch_udp_dns(
             tokio::spawn(async move {
                 let _slot = slot;
                 let started = Instant::now();
-                if let Some(response) = resolve_with_current(dns, dns_slot, &query, started).await {
+                if let Some(response) = resolve_with_current(dns, dns_slot, &query, started, false).await {
                     let response = crate::dns::fit_udp_response(&query, response);
                     let _ = tx.send((binding, endpoint, response)).await;
                 }
@@ -4342,19 +4365,32 @@ pub async fn run(fd: RawFd, ctx: Arc<Ctx>) -> io::Result<()> {
                 // 不能把队首旧包提前放出去——那会让第二个包绕过 UID 等待，
                 // 首包反而在约 47ms 就被转发。
                 if let Some(mut st) = udp_uid_stash.remove(&key) {
-                    st.packets.push_back((dst, client, data));
+                    // 单流包数/字节数封顶：超限只丢新包，已有队列继续沿用
+                    // 首包 deadline，不能因为新包把队列撑爆或重新计时。
+                    let over_limit = st.packets.len() >= UDP_UID_STASH_PER_FLOW
+                        || st.bytes.saturating_add(data.len()) > UDP_UID_STASH_BYTES_PER_FLOW;
                     let release = uid.is_some()
                         || now_udp >= st.deadline
                         || dns_local
                         || !ctx.uid_needed();
                     if release {
+                        // 已到释放条件时，新包若未超限也随队列一起放行；
+                        // 超限则只丢新包，已有队列照常释放。
+                        if !over_limit {
+                            st.bytes = st.bytes.saturating_add(data.len());
+                            st.packets.push_back((dst, client, data));
+                        }
                         while let Some((d, c, p)) = st.packets.pop_front() {
                             ready.push((d, c, p, uid));
                         }
                         if uid.is_none() {
                             udp_uid_unknown.insert(key, now_udp + UID_UNKNOWN_TTL);
                         }
+                    } else if over_limit {
+                        udp_uid_stash.insert(key, st);
                     } else {
+                        st.bytes = st.bytes.saturating_add(data.len());
+                        st.packets.push_back((dst, client, data));
                         // 保留原 deadline：不能因为新包到达就重新计时或提前放行。
                         udp_uid_stash.insert(key, st);
                     }
@@ -4377,12 +4413,14 @@ pub async fn run(fd: RawFd, ctx: Arc<Ctx>) -> io::Result<()> {
                     server_port: dst.port,
                 });
                 let mut packets = VecDeque::new();
+                let bytes = data.len();
                 packets.push_back((dst, client, data));
                 udp_uid_stash.insert(
                     key,
                     UdpUidStash {
                         deadline: now_udp + UID_WAIT_UDP,
                         packets,
+                        bytes,
                     },
                 );
             }

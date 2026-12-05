@@ -3028,6 +3028,18 @@ pub fn validate_referenced_rule_sets(cfg: &Config) -> Result<(), String> {
         if report.rules.is_empty() {
             return Err(format!("规则集 {} 解析不出可用规则", path));
         }
+        // 文本能解析不等于内核能装入：PROTOCOL,QUIC 等未实现类型会在
+        // compile_rule 里被拒绝。必须按同一编译路径数一遍，避免「1 条变 0 条」
+        // 仍返回成功。至少要有 1 条能进入 RuleEngine 的规则。
+        let text = std::str::from_utf8(&bytes).map_err(|_| {
+            format!("规则集 {} 不是有效 UTF-8（文件可能已损坏）", path)
+        })?;
+        if count_route_rules(text, kind == "DOMAIN-SET") == 0 {
+            return Err(format!(
+                "规则集 {} 解析出的规则均无法被内核装载（如 PROTOCOL,QUIC 等未实现类型）",
+                path
+            ));
+        }
     }
     Ok(())
 }
@@ -3165,6 +3177,32 @@ mod tests {
         });
         let err = validate_referenced_rule_sets(&cfg).unwrap_err();
         assert!(err.contains("UTF-8"), "错误必须指出编码损坏: {err}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn rule_set_with_only_uncompilable_rules_is_rejected() {
+        let dir = std::env::temp_dir().join(format!(
+            "namu-zero-compile-ruleset-{}-{}",
+            std::process::id(),
+            crate::stats::now_ms()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("protocol-only.txt");
+        // 文本解析得到 1 条，但 compile_rule 会拒绝 PROTOCOL,QUIC；
+        // 预检必须按实际编译结果拒绝，不能只看报告条数。
+        std::fs::write(&path, "PROTOCOL,QUIC\n").unwrap();
+        let mut cfg = crate::config::Config::default();
+        cfg.rules.push(crate::config::RuleConf {
+            kind: "RULE-SET".into(),
+            value: path.to_string_lossy().to_string(),
+            action: "REJECT".into(),
+            source: None,
+            meta: None,
+            no_resolve: false,
+        });
+        let err = validate_referenced_rule_sets(&cfg).unwrap_err();
+        assert!(err.contains("无法被内核装载"), "错误必须指出编译后为空: {err}");
         std::fs::remove_dir_all(&dir).ok();
     }
 

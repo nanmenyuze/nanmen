@@ -1147,6 +1147,15 @@ object Actions {
         }
     }
 
+    /** 规则源正文先写临时文件，等元数据确认可提交后再换入正式缓存。 */
+    private fun stageRuleText(target: File, text: String): File {
+        target.parentFile?.mkdirs()
+        val temp = File.createTempFile(".${target.name}-", ".tmp", target.parentFile)
+        temp.writeText(text)
+        check(temp.readText() == text) { "规则缓存临时写入失败" }
+        return temp
+    }
+
     /** 下载并原子替换所有规则源；单个源失败时保留它的上一份文件。 */
     @Suppress("UNUSED_PARAMETER")
     suspend fun syncRuleSources(
@@ -1168,11 +1177,17 @@ object Actions {
         var totalLines = 0
         val errors = mutableListOf<String>()
         val results = mutableMapOf<String, RuleSource>()
+        // 4.7.1：同步先落临时文件，提交阶段再和元数据一起换入。
+        // 慢请求即使晚到，也不能先覆盖同 URL 的新缓存、再被元数据拒绝。
+        val staged = mutableMapOf<String, File>()
+        val targets = mutableMapOf<String, File>()
         selected.mapNotNull { source ->
             if (source.routingOnly) currentRoutingSources[source.id]?.takeIf { it.url == source.url } else source
         }.filter { it.enabled }.forEach { src ->
             val file = ConfigStore.globalRuleSetFile(App.context, src.url)
+            targets[src.id] = file
             val now = System.currentTimeMillis()
+            var stagedFile: File? = null
             try {
                 val conditional = buildMap {
                     if (file.length() > 0L && src.etag.isNotBlank()) put("If-None-Match", src.etag)
@@ -1251,8 +1266,8 @@ object Actions {
                     check(dnsLines > 0) { "规则集解析不出任何 DNS 规则（可能是错误页或不受支持的格式）" }
                     dnsLines
                 }
-                ConfigStore.writeAtomicPublic(file, text)
-                check(file.readText() == text) { "规则缓存写入失败" }
+                stagedFile = stageRuleText(file, text)
+                staged[src.id] = stagedFile
                 results[src.id] = src.copy(
                     name = RuleSetImport.resolvedName(text, src.name, src.url),
                     updatedAt = now,
@@ -1263,14 +1278,16 @@ object Actions {
                     notModified = false,
                     etag = fetched.headers["etag"] ?: "",
                     lastModified = fetched.headers["last-modified"] ?: "",
-                    cacheBytes = file.length(),
+                    cacheBytes = stagedFile.length(),
                     format = fmt,
                 )
                 updated += 1
                 totalLines += lines
             } catch (e: CancellationException) {
+                stagedFile?.delete()
                 throw e
             } catch (e: Exception) {
+                stagedFile?.delete()
                 val msg = "${src.displayName}: ${e.message ?: "下载失败"}"
                 errors.add(msg)
                 val cached = file.exists() && file.length() > 0
@@ -1287,7 +1304,39 @@ object Actions {
             }
         }
         withContext(Dispatchers.IO) {
-            GlobalRuleStore.update(App.context) { st ->
+            // 临时文件只在元数据确认可提交时换入；换入失败保留旧缓存。
+            // updateOk=false 时把已换入的目标恢复成提交前备份，避免「缓存新、元数据旧」。
+            val committed = mutableListOf<Pair<File, File?>>()
+            fun applyCache(r: RuleSource): Boolean {
+                val target = targets[r.id] ?: return false
+                val temp = staged.remove(r.id) ?: return true
+                val backup = try {
+                    if (target.exists()) {
+                        val b = File.createTempFile(".${target.name}-", ".bak", target.parentFile)
+                        target.copyTo(b, overwrite = true)
+                        b
+                    } else null
+                } catch (e: Exception) {
+                    temp.delete()
+                    errors.add("${r.displayName}: 规则缓存备份失败（${e.message ?: "IO 错误"}）")
+                    results[r.id] = r.copy(error = "规则缓存备份失败", stale = true)
+                    return false
+                }
+                if (!ConfigStore.commitTempPublic(temp, target)) {
+                    temp.delete()
+                    backup?.delete()
+                    errors.add("${r.displayName}: 规则缓存提交失败，已保留旧缓存")
+                    results[r.id] = r.copy(
+                        error = "规则缓存提交失败",
+                        stale = target.exists() && target.length() > 0,
+                        cacheBytes = if (target.exists()) target.length() else 0,
+                    )
+                    return false
+                }
+                committed.add(target to backup)
+                return true
+            }
+            val updateOk = GlobalRuleStore.update(App.context) { st ->
                 val currentById = st.ruleSets.associateBy { it.id }
                 // 只更新提交时仍存在、且 ID/URL/版本都没变的来源：
                 // 同步期间被删除的源不复活，换过地址的源不吃旧请求结果。
@@ -1295,8 +1344,10 @@ object Actions {
                     val r = results[source.id] ?: return@mapNotNull source
                     val base = baseUpdatedAt[source.id] ?: source.updatedAt
                     if (r.url != source.url || source.updatedAt > base) {
+                        staged.remove(source.id)?.delete()
                         return@mapNotNull source
                     }
+                    if (!applyCache(r)) return@mapNotNull source
                     r.copy(
                         enabled = source.enabled,
                         origin = source.origin,
@@ -1311,9 +1362,30 @@ object Actions {
                         it.id in selectedIds &&
                         it.id !in currentById &&
                         (it.error.isBlank() || it.cacheBytes > 0L)
+                }.mapNotNull { r ->
+                    if (!applyCache(r)) return@mapNotNull null
+                    r
                 }
                 st.copy(ruleSets = merged + additions)
             }
+            if (!updateOk) {
+                // 元数据落盘失败：把本次已换入的缓存恢复成旧版，保持「缓存+元数据」同一代。
+                for ((target, backup) in committed.asReversed()) {
+                    try {
+                        if (backup != null && backup.exists()) {
+                            ConfigStore.commitTempPublic(backup, target)
+                        } else if (backup == null) {
+                            target.delete()
+                        }
+                    } catch (_: Exception) {
+                    }
+                }
+                errors.add("规则源元数据提交失败，已回滚本次缓存")
+            }
+            // 未提交的临时文件（被删除/换址/失败的结果）全部清掉。
+            staged.values.forEach { it.delete() }
+            staged.clear()
+            if (!updateOk) return@withContext
             // 分流页（P2）读 cfg.ruleSources：同步结果元数据一并回写，避免页面停留在导入期旧值。
             settings.update { cur ->
                 var cfgChanged = false
@@ -2130,6 +2202,29 @@ object Actions {
             throw RuntimeException("远端配置地址已改变")
         }
         val (cfg, sources) = applyRemoteConfig(o, url.trim(), profileName)
+        // 4.7.1：清单合法修改同 ID 的 URL 属于显式换源，先在全局状态里改地址，
+        // 再让同步按新 URL 走。否则提交阶段会拿旧 source.url 把新结果挡掉。
+        val authorizedById = sources.associateBy { it.id }
+        GlobalRuleStore.update(App.context) { st ->
+            var changed = false
+            val next = st.ruleSets.map { old ->
+                val incoming = authorizedById[old.id] ?: return@map old
+                if (incoming.url == old.url) old else {
+                    changed = true
+                    old.copy(
+                        url = incoming.url,
+                        etag = "",
+                        lastModified = "",
+                        cacheBytes = 0L,
+                        lines = 0,
+                        error = "",
+                        stale = false,
+                        notModified = false,
+                    )
+                }
+            }
+            if (changed) st.copy(ruleSets = next) else st
+        }
         val sync = if (sources.any { it.enabled }) syncRuleSources(sources, profileName)
             else RuleSyncResult(0, 0, emptyList())
         RemoteConfigResult(

@@ -1,4 +1,4 @@
-# 南门 DNS 4.7.0（内核 1.20.9，versionCode 270）
+# 南门 DNS 4.7.1（内核 1.20.10，versionCode 271）
 
 > **最新版下载**：[APK](https://github.com/nanmenyuze/nanmen/releases/download/v4.7.0/NanmenDNS-4.7.0-official.apk) · [完整源码](https://github.com/nanmenyuze/nanmen/releases/download/v4.7.0/NanmenDNS-4.7.0-source.zip) · [mapping](https://github.com/nanmenyuze/nanmen/releases/download/v4.7.0/NanmenDNS-4.7.0-mapping.zip) · [Release 说明](https://github.com/nanmenyuze/nanmen/releases/tag/v4.7.0)
 > **历史版本**：[4.6.9](https://github.com/nanmenyuze/nanmen/releases/tag/v4.6.9) · [4.6.8](https://github.com/nanmenyuze/nanmen/releases/tag/v4.6.8) · [4.6.7](https://github.com/nanmenyuze/nanmen/releases/tag/v4.6.7) · [4.6.5](https://github.com/nanmenyuze/nanmen/releases/tag/v4.6.5) · [4.6.4](https://github.com/nanmenyuze/nanmen/releases/tag/v4.6.4) · [4.6.3](https://github.com/nanmenyuze/nanmen/releases/tag/v4.6.3) · [4.6.2](https://github.com/nanmenyuze/nanmen/releases/tag/v4.6.2) · [4.6.1](https://github.com/nanmenyuze/nanmen/releases/tag/v4.6.1) · [4.6](https://github.com/nanmenyuze/nanmen/releases/tag/v4.6) · [全部 Release](https://github.com/nanmenyuze/nanmen/releases)
@@ -18,7 +18,7 @@
 > ⑪ **切网脚本 no reactor / 返回值被吞**（`lib.rs`、`NamuVpnService.kt`）：JNI 从 Android 网络回调线程进入时显式进入内核 Tokio Handle，壳层检查 `-1` 并写日志。
 > ⑫ **热切节点后 2 秒内重载同配置假成功**（`lib.rs`）：运行状态检查、去重判断与提交共用引擎锁；热切成功清空去重记录，随后同配置重载一定真正提交。
 > ⑬ **休眠后定时脚本不唤醒 / 冷启动回滚诊断错配置**（`lib.rs`、`NamuVpnService.kt`）：脚本参数热更新与热重载后主动 `wake_scheduler()`；冷启动成功分支只提交实际生效的 `commitJson`，诊断不再显示候选失败配置。
-> 构建验证：Rust 606、MITM 116、Android 420 全过；内核 1.20.9，JNI 35 符号 × 2 ABI。注意：`validate_referenced_rule_sets` 仍会拒绝空或不可解析的本地 RULE-SET，这是 4.6.9 起的行为。
+> 构建验证：Rust 610、MITM 116、Android 420 全过；内核 1.20.10，JNI 35 符号 × 2 ABI。注意：`validate_referenced_rule_sets` 仍会拒绝空或不可解析的本地 RULE-SET，这是 4.6.9 起的行为。
 > 2026-12-05 4.6.9 正式版。DNS 应答/缓存/热重载、UID 覆盖层、规则集预检、脚本与热切、诊断回滚 11 项：
 > ① **SERVFAIL 被当成成功应答**（`dns.rs`）：响应校验拒绝 SERVFAIL/REFUSED/FORMERR/NOTIMP，同组竞速不再由失败应答抢先，串行主备会转备用，熔断计数正常累计；NXDOMAIN 与空 NOERROR 仍是正常结果。
 > ② **DNS 缓存写盘失败不再重试**（`dns.rs`）：缓存增加变更序号，临时文件与 rename 都成功且期间无新变更才清 dirty；目录恢复后下一次保存会重试，保存期间的新增记录不会被误清。

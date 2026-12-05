@@ -382,8 +382,23 @@ object GlobalRuleStore {
             return
         }
         val ok = update(context) { st ->
+            // 4.7.1：迁移不能按整行并集。先按「匹配身份」对齐：
+            // 全局已有同匹配（不管动作是否改过）就以全局为准，不把旧行并回去；
+            // 没有迁移基线的旧条目放进停用的「待确认」项，避免复活用户已删除的改写。
+            val pending = pendingMitm(st.localMitm, incoming)
+            val pendingExtra = if (pending.isEmpty) emptyList() else listOf(
+                ExtraMitm(
+                    id = "extra_migrated_pending",
+                    name = "升级迁移待确认",
+                    origin = "升级迁移",
+                    enabled = false,
+                    order = (st.extraMitm.maxOfOrNull { it.order } ?: 99999) + 1,
+                    content = pending,
+                ),
+            )
             st.copy(
                 localMitm = mergeMitm(st.localMitm, incoming),
+                extraMitm = st.extraMitm.filterNot { it.id == "extra_migrated_pending" } + pendingExtra,
                 // 同一键两边都有时，以已经存在的全局值为准，避免迁移覆盖用户
                 // 在全局入口里刚改过的参数。
                 scriptArguments = incomingArgs + st.scriptArguments,
@@ -392,15 +407,52 @@ object GlobalRuleStore {
         if (ok) runCatching { marker.writeText("1") }
     }
 
-    private fun mergeMitm(base: MitmContent, incoming: MitmContent): MitmContent = MitmContent(
-        urlRewrites = (base.urlRewrites + incoming.urlRewrites).distinct(),
-        headerRewrites = (base.headerRewrites + incoming.headerRewrites).distinct(),
-        loonRewrites = (base.loonRewrites + incoming.loonRewrites).distinct(),
-        bodyRewrites = (base.bodyRewrites + incoming.bodyRewrites).distinct(),
-        wsRewrites = (base.wsRewrites + incoming.wsRewrites).distinct(),
-        scripts = (base.scripts + incoming.scripts)
-            .distinctBy { ConfigStore.scriptKey(it) },
-    )
+    /** 迁移只保留全局现有内容；旧方案里没有身份基线的条目走 pendingMitm。 */
+    private fun mergeMitm(base: MitmContent, @Suppress("UNUSED_PARAMETER") incoming: MitmContent): MitmContent = base
+
+    /**
+     * 4.7.1：按匹配身份找出「全局没有基线」的旧条目，放进停用待确认项。
+     * URL/Header/Loon/Body 以首个 token（URL 正则）为身份；WS 以动作+URL
+     * （文本替换再带文本正则）；脚本以 scriptKey 为身份。
+     */
+    private fun pendingMitm(base: MitmContent, incoming: MitmContent): MitmContent {
+        fun firstToken(line: String): String =
+            line.trim().split(Regex("\\s+"), limit = 2).firstOrNull().orEmpty()
+
+        fun pendingLines(baseLines: List<String>, incomingLines: List<String>, key: (String) -> String): List<String> {
+            val known = baseLines.mapTo(HashSet()) { key(it) }
+            val seen = HashSet<String>()
+            return incomingLines.filter { line ->
+                val k = key(line)
+                k.isNotBlank() && k !in known && seen.add(k)
+            }
+        }
+
+        fun wsKey(line: String): String {
+            val t = line.trim().split(Regex("\\s+"))
+            if (t.isEmpty()) return ""
+            val action = t[0].lowercase()
+            return when (action) {
+                "ws-block" -> "ws-block|${t.getOrNull(1) ?: ".*"}"
+                "ws-text-replace" -> when {
+                    t.size == 3 -> "ws-text-replace|.*|${t[1]}"
+                    t.size >= 4 -> "ws-text-replace|${t[1]}|${t[2]}"
+                    else -> "ws-text-replace|${t.getOrNull(1).orEmpty()}"
+                }
+                else -> "ws|${t.getOrNull(1).orEmpty()}"
+            }
+        }
+
+        val knownScripts = base.scripts.mapTo(HashSet()) { ConfigStore.scriptKey(it) }
+        return MitmContent(
+            urlRewrites = pendingLines(base.urlRewrites, incoming.urlRewrites, ::firstToken),
+            headerRewrites = pendingLines(base.headerRewrites, incoming.headerRewrites, ::firstToken),
+            loonRewrites = pendingLines(base.loonRewrites, incoming.loonRewrites, ::firstToken),
+            bodyRewrites = pendingLines(base.bodyRewrites, incoming.bodyRewrites, ::firstToken),
+            wsRewrites = pendingLines(base.wsRewrites, incoming.wsRewrites, ::wsKey),
+            scripts = incoming.scripts.filter { knownScripts.add(ConfigStore.scriptKey(it)) },
+        )
+    }
 
     /** 纯函数迁移映射：便于单测验证幂等与来源标注。 */
     fun buildMigratedState(active: AppConfig, others: List<Pair<String, AppConfig>>): State {

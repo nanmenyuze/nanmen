@@ -317,7 +317,27 @@ async fn direct(target: &Target, dns: Option<&Arc<DnsEngine>>) -> io::Result<Box
             None => resolve_all(domain, target.port).await?,
         };
         let prefer = dns.map(|d| d.prefer_ipv6()).unwrap_or(false);
-        connect_any_with_pref(&addrs, prefer).await?
+        match connect_any_with_pref(&addrs, prefer).await {
+            Ok(s) => s,
+            Err(first_err) => {
+                // 首族地址先到即拨号；若这条路径失败，再等另一族晚到地址。
+                // 只有失败路径才付这 900ms 补探成本，成功首连不再白等 AAAA。
+                let Some(d) = dns else {
+                    return Err(first_err);
+                };
+                let late = d
+                    .resolve_real_all(domain, target.port)
+                    .await
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|a| !addrs.contains(a))
+                    .collect::<Vec<_>>();
+                if late.is_empty() {
+                    return Err(first_err);
+                }
+                connect_any_with_pref(&late, prefer).await?
+            }
+        }
     } else {
         // 已有真实 IP 就直接连该地址，不再重复解析（避免连到 CDN 的另一个节点）
         connect_any(&[SocketAddr::new(target.ip, target.port)]).await?

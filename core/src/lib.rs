@@ -186,6 +186,13 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeValidateConfig<'local>
         };
         match config::parse_lenient(&json) {
             Ok(cfg) => {
+                // 预检必须和启动/热重载同口径：规则集读取/UTF-8/格式/实际编译
+                // 条数都要在拆旧 TUN 前拒绝，不能只做 MITM 与 WG 校验。
+                if let Err(e) = crate::engine::validate_referenced_rule_sets(&cfg) {
+                    logging::error("core", format!("配置校验规则集失败: {e}"));
+                    set_start_error(e);
+                    return false;
+                }
                 // 冷启动/切网重建/热重载共用同一套 MITM 校验：启用 MITM 且确有
                 // 解密域名时，CA 不可用必须在这里就拒绝，而不是拆完旧 TUN 才发现。
                 let mitm = crate::mitm::MitmState::build(&cfg.mitm);
@@ -350,6 +357,7 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeStart<'local>(
             Some(cfg.dns.cache_file.clone())
         });
         dns.set_cn_ips(cn_ips_for(&cfg));
+        dns.set_loaded_rule_stamp(external_rule_stamp(&cfg));
         let dns: Arc<DnsEngine> = Arc::new(dns);
         logging::info(
             "core",
@@ -1313,6 +1321,7 @@ fn external_rule_stamp(cfg: &Config) -> u64 {
         cfg.cn_domains_file.as_deref(),
         cfg.geoip_db_file.as_deref(),
         cfg.asn_db_file.as_deref(),
+        cfg.fake_ip_file.as_deref(),
     ]
     .into_iter()
     .flatten()
@@ -1357,7 +1366,7 @@ fn external_rule_stamp(cfg: &Config) -> u64 {
 /// 热重载能否直接复用旧 DNS 实例：DNS 配置、过滤规则与过滤输入都没变时，
 /// 新建实例只会把旧实例的应答缓存/反查映射复制一遍，并给在途查询制造
 /// 「旧引擎写映射、新引擎决策」的窗口。节点/策略组等无关配置变化应保持实例。
-fn dns_config_reusable(cfg: &Config, previous: &Config) -> bool {
+fn dns_config_reusable(cfg: &Config, previous: &Config, previous_loaded_stamp: u64) -> bool {
     fn same_json<T: serde::Serialize>(a: &T, b: &T) -> bool {
         serde_json::to_value(a).ok() == serde_json::to_value(b).ok()
     }
@@ -1373,7 +1382,10 @@ fn dns_config_reusable(cfg: &Config, previous: &Config) -> bool {
         && cfg.fake_ip == previous.fake_ip
         && cfg.fake_ip_file == previous.fake_ip_file
         && cfg.mode == previous.mode
-        && external_rule_stamp(cfg) == external_rule_stamp(previous)
+        // 关键：候选指纹 = 现在磁盘上的文件；旧指纹 = 旧引擎创建时实际
+        // 加载的那一版。不能用「旧配置现在重读一次」比较，否则同路径
+        // 原地替换后两边都是新版本，旧引擎会被错误复用。
+        && external_rule_stamp(cfg) == previous_loaded_stamp
 }
 
 /// 规则热重载（sing-box serviceReload 同款）：只换过滤/分流引擎，TUN 与连接不中断。
@@ -1468,11 +1480,17 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeReloadRules<'local>(
             }
         }
         let old_mitm = engine.ctx.mitm();
+        let old_dns = engine
+            .ctx
+            .dns
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
         let (reuse_mitm, reuse_dns) = {
             let previous = engine.ctx.cfg.read().unwrap_or_else(|p| p.into_inner());
             (
                 old_mitm.can_reuse(&cfg.mitm, &previous.mitm),
-                dns_config_reusable(&cfg, &previous),
+                dns_config_reusable(&cfg, &previous, old_dns.loaded_rule_stamp()),
             )
         };
         let new_mitm = if reuse_mitm {
@@ -1511,12 +1529,6 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeReloadRules<'local>(
             }
         }
         // 旧引擎状态先落盘，新引擎从盘加载，Fake-IP 与缓存都不丢
-        let old_dns = engine
-            .ctx
-            .dns
-            .read()
-            .unwrap_or_else(|p| p.into_inner())
-            .clone();
         outbound::set_bootstrap(cfg.dns.bootstrap.clone());
         let filter = if reuse_dns {
             // DNS 配置与过滤输入完全没变：继续用同一颗 DNS 引擎，反查映射、
@@ -1556,6 +1568,7 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeReloadRules<'local>(
                 Some(cfg.dns.cache_file.clone())
             });
             new_dns.set_cn_ips(cn_ips_for(&cfg));
+            new_dns.set_loaded_rule_stamp(external_rule_stamp(&cfg));
             Arc::new(new_dns)
         };
         // 与 netstack 的新连接决策读锁配对：新连接要么看到旧快照，要么看到新快照。
@@ -1682,6 +1695,9 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeSetScriptArguments<'lo
         };
         let mitm = engine.ctx.mitm();
         mitm.engine.scripts.set_argument_values(key, map);
+        // 参数热改成功后必须让 2 秒去重失效：否则「提交 A → 热改 B →
+        // 立即重放 A」会命中上一次 A 的去重记录直接返回成功，B 继续生效。
+        invalidate_reload_dedupe();
         // 参数更新可能刚启用/改写定时脚本；空任务表的调度器正挂起等信号，
         // 这里必须主动唤醒它重算时间表，否则第一个定时脚本永远不会被调度。
         crate::cron::wake_scheduler();
@@ -2031,13 +2047,13 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeVersion<'local>(
     mut env: JNIEnv<'local>,
     _class: JClass<'local>,
 ) -> jstring {
-    to_jstring(&mut env, "1.20.9".into())
+    to_jstring(&mut env, "1.20.10".into())
 }
 
 /// 给发布产物做独立校验用：即使 JNI 入口被裁剪，`llvm-strings` 仍能在
 /// libnanmen_core.so 里读到 `nanmen_core-1.18.2`，不必只信清单文件。
 #[no_mangle]
-pub static NAMU_CORE_VERSION: [u8; 18] = *b"nanmen_core-1.20.9";
+pub static NAMU_CORE_VERSION: [u8; 19] = *b"nanmen_core-1.20.10";
 
 #[cfg(test)]
 mod rule_test_transport_tests {
