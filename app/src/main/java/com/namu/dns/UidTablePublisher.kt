@@ -95,10 +95,13 @@ internal object UidTablePublisher {
      * 把「当前是否真的需要归属」告诉内核：内核据此决定要不要为新流排队反查。
      * 只在 VPN 运行时生效，停止后清零，避免下一个会话凭旧标志空排队。
      */
-    private fun pushDemand(needed: Boolean) {
+    private fun pushDemand(@Suppress("UNUSED_PARAMETER") needed: Boolean) {
         if (!NativeCore.available) return
+        // 选路需求与页面展示需求分开下发：打开连接页只增加异步补填，
+        // 不让内核把「归属未知」当成必须等待首包的理由。
         runCatching {
-            NativeCore.nativeSetUidDemand(needed && vpnRunning)
+            NativeCore.nativeSetUidDemand(serviceNeeded && vpnRunning)
+            NativeCore.nativeSetUidUiDemand(uiNeeded && vpnRunning)
         }.onFailure { Log.w(TAG, "nativeSetUidDemand 失败", it) }
     }
 

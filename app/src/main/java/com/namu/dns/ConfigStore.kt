@@ -15,11 +15,28 @@ import java.io.File
 object ConfigStore {
     /** 模块正文/依赖/聚合按版本目录发布；此锁保证同一时刻只有一个重建在抓取快照。 */
     private val moduleBuildLock = Any()
+    /** 模块「正文 + 清单 + 聚合」发布代次；导出用它在读前读后校验同一版本。 */
+    private val modulePublishEpoch = java.util.concurrent.atomic.AtomicLong(0L)
     private const val MODULE_VERSION_PREFIX = "modules-build-"
     private const val MODULE_VERSION_POINTER = "modules-current.txt"
 
     /** 模块正文写入与版本抓取共用一把锁，避免快照复制到写了一半的模块文件。 */
     internal fun <T> withModuleBuildLock(block: () -> T): T = synchronized(moduleBuildLock) { block() }
+
+    internal fun modulePublishToken(): Long = modulePublishEpoch.get()
+
+    /**
+     * 把「正文提交 → 清单写入 → 聚合重建 → seal」包成一个发布事务。
+     * 导出只需比较前后代次，不必持有模块构建锁；中途有发布就整包重试。
+     */
+    internal fun <T> withModulePublish(block: () -> T): T {
+        modulePublishEpoch.incrementAndGet()
+        try {
+            return block()
+        } finally {
+            modulePublishEpoch.incrementAndGet()
+        }
+    }
 
     internal fun scriptNodeEnvironment(node: NodeInfo): Map<String, String> = mapOf(
         "nodeName" to node.name,

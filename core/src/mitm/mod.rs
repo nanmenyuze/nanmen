@@ -2549,7 +2549,7 @@ where
     let mut lease = match pooled {
         Some(conn) => pool::H1Lease::new(state.pool.clone(), pool_key.clone(), conn),
         None => {
-            let raw = outbound::connect(
+            let routed = outbound::connect_routed(
                 &route.action,
                 &route.nodes,
                 route.selected.as_deref(),
@@ -2557,14 +2557,32 @@ where
                 Some(&dns),
             )
             .await?;
-            let tls = outbound::tls_wrap(raw, host, state.engine.upstream_insecure).await?;
+            let tls = outbound::tls_wrap(
+                routed.stream,
+                host,
+                state.engine.upstream_insecure,
+            )
+            .await?;
             pool::H1Lease::new(
                 state.pool.clone(),
                 pool_key.clone(),
-                pool::H1Conn::new(Buffered::new(Box::new(tls) as outbound::BoxStream)),
+                pool::H1Conn::new_with_route(
+                    Buffered::new(Box::new(tls) as outbound::BoxStream),
+                    routed.node,
+                    routed.fallback_note,
+                ),
             )
         }
     };
+    // 新拨号或池中复用都要把实际出口回写到这条连接；否则回退后仍显示首选。
+    if let Some(actual) = lease.route_node() {
+        let (label, _, _, _) =
+            ctx.describe_route(&route.action, crate::ConnKind::Tcp, Some(host));
+        ctx.conns
+            .write()
+            .unwrap_or_else(|p| p.into_inner())
+            .update_route(conn_id, label, actual, lease.route_note());
+    }
     let ws_plan = if websocket {
         state.engine.ws_rules.plan(host, target.port, &req.path)
     } else {
@@ -2821,7 +2839,7 @@ where
                     ),
                 );
                 drop(lease);
-                let raw = outbound::connect(
+                let routed = outbound::connect_routed(
                     &route.action,
                     &route.nodes,
                     route.selected.as_deref(),
@@ -2829,12 +2847,32 @@ where
                     Some(&dns),
                 )
                 .await?;
-                let tls = outbound::tls_wrap(raw, host, state.engine.upstream_insecure).await?;
+                let tls = outbound::tls_wrap(
+                    routed.stream,
+                    host,
+                    state.engine.upstream_insecure,
+                )
+                .await?;
                 lease = pool::H1Lease::new(
                     state.pool.clone(),
                     pool_key.clone(),
-                    pool::H1Conn::new(Buffered::new(Box::new(tls) as outbound::BoxStream)),
+                    pool::H1Conn::new_with_route(
+                        Buffered::new(Box::new(tls) as outbound::BoxStream),
+                        routed.node,
+                        routed.fallback_note,
+                    ),
                 );
+                if let Some(actual) = lease.route_node() {
+                    let (label, _, _, _) = ctx.describe_route(
+                        &route.action,
+                        crate::ConnKind::Tcp,
+                        Some(host),
+                    );
+                    ctx.conns
+                        .write()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .update_route(conn_id, label, actual, lease.route_note());
+                }
                 from_pool = false;
                 continue;
             }

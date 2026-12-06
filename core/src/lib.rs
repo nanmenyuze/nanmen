@@ -118,6 +118,8 @@ static UID_SESSION: AtomicU64 = AtomicU64::new(1);
 /// 壳层声明「当前配置需要归属 UID」：按 App 分流、按 App MITM、金融保护任一开启。
 /// 内核据此把查不到归属的新流排进待查询清单——只看 UID 规则会漏掉后两者。
 pub(crate) static UID_DEMAND: AtomicBool = AtomicBool::new(false);
+/// 连接页展示归属：只驱动异步补填，绝不参与选路等待。
+pub(crate) static UID_UI_DEMAND: AtomicBool = AtomicBool::new(false);
 
 fn read_string(env: &mut JNIEnv, s: &JString) -> Option<String> {
     let js = env.get_string(s).ok()?;
@@ -1084,6 +1086,34 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeSetUidDemand<'local>(
     }));
 }
 
+/// 备份恢复覆盖 scripts/store.json 后重载共享存储，让运行中的脚本立即看到新状态。
+#[no_mangle]
+pub extern "system" fn Java_com_namu_dns_NativeCore_nativeReloadScriptStore<'local>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    path: JString<'local>,
+) -> jboolean {
+    let Some(path) = read_string(&mut env, &path) else {
+        return 0;
+    };
+    catch_unwind(AssertUnwindSafe(|| {
+        crate::script::reload_script_store(&path) as jboolean
+    }))
+    .unwrap_or(0)
+}
+
+/// 连接页是否正在展示归属。与 nativeSetUidDemand 分开，避免打开页面拖慢首包。
+#[no_mangle]
+pub extern "system" fn Java_com_namu_dns_NativeCore_nativeSetUidUiDemand<'local>(
+    _env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    needed: jboolean,
+) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        UID_UI_DEMAND.store(needed != 0, Ordering::Relaxed)
+    }));
+}
+
 /// 当前 UID 会话号。壳层轮询线程启动时取一次，每次下发都带上；
 /// 号变了说明内核已停止/重启，旧线程应自行退出。
 #[no_mangle]
@@ -1220,19 +1250,29 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeConnections<'local>(
             Err(p) => p.into_inner(),
         };
         match guard.as_ref() {
-            Some(engine) => engine
-                .ctx
-                .conns
-                .write()
-                .unwrap_or_else(|p| p.into_inner())
-                .json_since(since.max(0) as u64),
+            Some(engine) => {
+                let mut table = engine.ctx.conns.write().unwrap_or_else(|p| p.into_inner());
+                // 页面展示归属走异步补填：只看当前映射表，绝不在这里等待新流。
+                let ctx = &engine.ctx;
+                table.refresh_uids(|c| {
+                    let src: std::net::IpAddr = c.src_ip.parse().ok()?;
+                    let dst: std::net::IpAddr = c.dst_ip.parse().ok()?;
+                    let proto = if c.proto == "udp" {
+                        crate::uidmap::UidProto::Udp
+                    } else {
+                        crate::uidmap::UidProto::Tcp
+                    };
+                    ctx.peek_uid(proto, src, c.src_port, dst, c.dst_port)
+                });
+                table.json_since(since.max(0) as u64)
+            }
             None => {
-                "{\"items\":[],\"last\":0,\"total\":0,\"session\":0,\"overflow\":false}".to_string()
+                "{\"items\":[],\"last\":0,\"total\":0,\"session\":0,\"overflow\":false,\"reset\":false}".to_string()
             }
         }
     }))
     .unwrap_or_else(|_| {
-        "{\"items\":[],\"last\":0,\"total\":0,\"session\":0,\"overflow\":false}".to_string()
+        "{\"items\":[],\"last\":0,\"total\":0,\"session\":0,\"overflow\":false,\"reset\":false}".to_string()
     });
     to_jstring(&mut env, json)
 }
@@ -2292,13 +2332,13 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeVersion<'local>(
     mut env: JNIEnv<'local>,
     _class: JClass<'local>,
 ) -> jstring {
-    to_jstring(&mut env, "1.20.25".into())
+    to_jstring(&mut env, "1.20.26".into())
 }
 
 /// 给发布产物做独立校验用：即使 JNI 入口被裁剪，`llvm-strings` 仍能在
 /// libnanmen_core.so 里读到 `nanmen_core-1.20.25`，不必只信清单文件。
 #[no_mangle]
-pub static NAMU_CORE_VERSION: [u8; 19] = *b"nanmen_core-1.20.25";
+pub static NAMU_CORE_VERSION: [u8; 19] = *b"nanmen_core-1.20.26";
 
 #[cfg(test)]
 mod rule_test_transport_tests {

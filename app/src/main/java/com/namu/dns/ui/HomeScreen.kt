@@ -63,6 +63,7 @@ import com.namu.dns.Actions
 import com.namu.dns.NamuVpnService
 import com.namu.dns.NodeInfo
 import com.namu.dns.PrivateDnsController
+import com.namu.dns.RestoreGate
 import com.namu.dns.UiPrefs
 import com.namu.dns.core.LocalAppContainer
 import com.namu.dns.core.LocalDockClearance
@@ -278,6 +279,25 @@ fun HomeScreen(
                     }
                 },
             )
+        }
+
+        if (RestoreGate.blocked) {
+            Spacer(Modifier.height(12.dp))
+            GroupCard {
+                SettingsRow(
+                    title = "上次恢复未完成",
+                    subtitle = RestoreGate.message.ifBlank { "旧文件尚未全部还原，自动连接和后台更新已暂停。" },
+                    showDivider = false,
+                    rightContent = {
+                        TextAction("重试恢复", color = NamuColors.Blue) {
+                            scope.launch {
+                                val ok = withContext(Dispatchers.IO) { RestoreGate.retry(context) }
+                                messages.show(if (ok) "旧文件已全部还原" else "仍未还原，请检查日志后重试")
+                            }
+                        }
+                    },
+                )
+            }
         }
 
         if (connected && privateDnsBypass && stats.dnsQueries == 0L && stats.uptime > 30_000) {

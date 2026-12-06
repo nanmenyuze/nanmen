@@ -11,8 +11,8 @@ use std::time::Instant;
 
 /// 与 TUN 连接上限一致：活跃连接最多 1024 条，快照表不需要比它大。
 const MAX_ENTRIES: usize = 1024;
-/// 关闭事件环形缓冲：UI 每秒拉一次，2048 条足够覆盖一次密集短连接关闭。
-const CLOSED_CAP: usize = 2048;
+/// 增量事件环上限：UI 每秒拉一次；溢出时返回全量，绝不静默丢关闭/出口变更。
+const EVENT_CAP: usize = 4096;
 
 /// 每连接流量计：主循环只做原子累加（无锁），快照时读一次交给壳层算速率。
 #[derive(Debug, Default)]
@@ -24,10 +24,15 @@ pub struct ConnMeter {
 #[derive(Debug, Clone)]
 pub struct ConnInfo {
     pub id: u64,
+    /// 传输层：tcp / udp。实时连接页据此区分 TCP 与 UDP/QUIC 会话。
+    pub proto: &'static str,
     pub uid: Option<u32>,
     pub domain: Option<String>,
     pub dst_ip: String,
     pub dst_port: u16,
+    /// 客户端侧地址/端口；页面展示归属时用它异步回查 UID，不阻塞首包。
+    pub src_ip: String,
+    pub src_port: u16,
     pub action: String,
     pub rule: String,
     /// 实际选中的出口节点（策略组已展开）；DIRECT/BLOCK 等也写最终动作。
@@ -58,10 +63,14 @@ pub struct ConnInfo {
 #[derive(Debug, Clone)]
 pub struct ConnOut {
     pub id: u64,
+    pub proto: String,
     pub uid: Option<u32>,
     pub domain: Option<String>,
     pub dst_ip: String,
     pub dst_port: u16,
+    /// 客户端侧地址/端口；页面展示归属时用它异步回查 UID，不阻塞首包。
+    pub src_ip: String,
+    pub src_port: u16,
     pub action: String,
     pub rule: String,
     /// 实际选中的出口节点（策略组已展开）；DIRECT/BLOCK 等也写最终动作。
@@ -80,6 +89,19 @@ pub struct ConnOut {
     pub down_bps: u64,
 }
 
+/// 增量事件：内容变更与关闭各有独立序号，客户端按游标重放。
+#[derive(Debug, Clone)]
+enum ConnEvent {
+    Upsert(ConnOut),
+    Closed(u64),
+}
+
+#[derive(Debug, Clone)]
+struct ConnEventEntry {
+    seq: u64,
+    event: ConnEvent,
+}
+
 /// 会话代际：每次新建 ConnTable（内核重启/重建连接表）都换一个号。
 /// 壳层看到号变了就必须丢掉旧游标重读全量——新表的 id 从 1 开始，
 /// 若沿用旧游标，新连接全部落在 `id > since` 之外，增量永远看不到它们。
@@ -90,10 +112,11 @@ pub struct ConnTable {
     session: u64,
     next_id: u64,
     items: HashMap<u64, ConnInfo>,
-    closed: VecDeque<u64>,
-    /// 关闭事件环溢出：最老的关闭事件被丢弃，壳层必须重读全量，
-    /// 否则那些已关闭的连接会永远留在列表里。
-    closed_overflow: bool,
+    /// 独立于连接 id 的事件序号：关闭/出口变更/字节变化都进同一事件流。
+    next_event: u64,
+    events: VecDeque<ConnEventEntry>,
+    /// 事件环溢出后壳层游标可能落在窗口外，下一轮直接返回全量。
+    event_overflow: bool,
 }
 
 impl Default for ConnTable {
@@ -108,8 +131,9 @@ impl ConnTable {
             session: SESSION_SEQ.fetch_add(1, Ordering::Relaxed) + 1,
             next_id: 1,
             items: HashMap::new(),
-            closed: VecDeque::new(),
-            closed_overflow: false,
+            next_event: 1,
+            events: VecDeque::new(),
+            event_overflow: false,
         }
     }
 
@@ -117,16 +141,32 @@ impl ConnTable {
         self.session
     }
 
-    fn note_closed(&mut self, id: u64) {
-        if self.closed.len() >= CLOSED_CAP {
-            // 丢一条最早的关闭事件就必须让壳层整表重读，不能静默丢。
-            self.closed.pop_front();
-            self.closed_overflow = true;
-        }
-        self.closed.push_back(id);
+    /// 预留一个连接 id；运行日志、连接表、慢连接榜必须共用它。
+    pub fn reserve_id(&mut self) -> u64 {
+        self.alloc_id()
     }
 
-    /// 插入一条连接，返回快照 id；满时先淘汰开始时间最早的一条。
+    fn alloc_id(&mut self) -> u64 {
+        let id = self.next_id;
+        self.next_id = self.next_id.wrapping_add(1).max(1);
+        id
+    }
+
+    fn push_event(&mut self, event: ConnEvent) {
+        let seq = self.next_event;
+        self.next_event = self.next_event.wrapping_add(1).max(1);
+        if self.events.len() >= EVENT_CAP {
+            self.events.pop_front();
+            self.event_overflow = true;
+        }
+        self.events.push_back(ConnEventEntry { seq, event });
+    }
+
+    fn note_closed(&mut self, id: u64) {
+        self.push_event(ConnEvent::Closed(id));
+    }
+
+    /// 插入一条 TCP 连接（旧调用点/测试用，不带客户端地址）。
     #[allow(clippy::too_many_arguments)]
     pub fn insert(
         &mut self,
@@ -134,6 +174,53 @@ impl ConnTable {
         domain: Option<String>,
         dst_ip: String,
         dst_port: u16,
+        action: String,
+        rule: String,
+        node: String,
+        chain: String,
+        note: String,
+        mitm: bool,
+    ) -> (u64, Arc<ConnMeter>) {
+        self.insert_tracked(
+            None, "tcp", uid, domain, dst_ip, dst_port, String::new(), 0, action, rule, node, chain,
+            note, mitm,
+        )
+    }
+
+    /// 插入一条 UDP/QUIC 会话。
+    #[allow(clippy::too_many_arguments)]
+    pub fn insert_udp(
+        &mut self,
+        uid: Option<u32>,
+        domain: Option<String>,
+        dst_ip: String,
+        dst_port: u16,
+        src_ip: String,
+        src_port: u16,
+        action: String,
+        rule: String,
+        node: String,
+        chain: String,
+        note: String,
+    ) -> (u64, Arc<ConnMeter>) {
+        self.insert_tracked(
+            None, "udp", uid, domain, dst_ip, dst_port, src_ip, src_port, action, rule, node, chain,
+            note, false,
+        )
+    }
+
+    /// 指定 id（预留后）或自动分配；`proto` 为 tcp/udp。
+    #[allow(clippy::too_many_arguments)]
+    pub fn insert_tracked(
+        &mut self,
+        id: Option<u64>,
+        proto: &'static str,
+        uid: Option<u32>,
+        domain: Option<String>,
+        dst_ip: String,
+        dst_port: u16,
+        src_ip: String,
+        src_port: u16,
         action: String,
         rule: String,
         node: String,
@@ -152,17 +239,19 @@ impl ConnTable {
                 self.note_closed(oldest);
             }
         }
-        let id = self.next_id;
-        self.next_id = self.next_id.wrapping_add(1).max(1);
+        let id = id.unwrap_or_else(|| self.alloc_id());
         let meter = Arc::new(ConnMeter::default());
         self.items.insert(
             id,
             ConnInfo {
                 id,
+                proto,
                 uid,
                 domain,
                 dst_ip,
                 dst_port,
+                src_ip,
+                src_port,
                 action,
                 rule,
                 preferred_node: node.clone(),
@@ -182,6 +271,8 @@ impl ConnTable {
                 last_emit_route_rev: 0,
             },
         );
+        let out = conn_out(self.items.get(&id).expect("just inserted"), Instant::now());
+        self.push_event(ConnEvent::Upsert(out));
         (id, meter)
     }
 
@@ -194,7 +285,8 @@ impl ConnTable {
         node: String,
         note: Option<String>,
     ) {
-        if let Some(c) = self.items.get_mut(&id) {
+        let out = {
+            let Some(c) = self.items.get_mut(&id) else { return };
             let mut changed = false;
             if c.action != action {
                 c.action = action;
@@ -213,18 +305,27 @@ impl ConnTable {
                 }
                 changed = true;
             }
-            if changed {
-                c.route_rev = c.route_rev.wrapping_add(1);
+            if !changed {
+                return;
             }
-        }
+            c.route_rev = c.route_rev.wrapping_add(1);
+            conn_out(c, Instant::now())
+        };
+        self.push_event(ConnEvent::Upsert(out));
     }
 
     /// 写入内核采样出的每连接速率（10s 一次，主循环持有写锁时调用）。
     pub fn set_rates(&mut self, id: u64, up_bps: u64, down_bps: u64) {
-        if let Some(c) = self.items.get_mut(&id) {
+        let out = {
+            let Some(c) = self.items.get_mut(&id) else { return };
+            if c.up_bps == up_bps && c.down_bps == down_bps {
+                return;
+            }
             c.up_bps = up_bps;
             c.down_bps = down_bps;
-        }
+            conn_out(c, Instant::now())
+        };
+        self.push_event(ConnEvent::Upsert(out));
     }
 
     pub fn remove(&mut self, id: Option<u64>) {
@@ -243,54 +344,55 @@ impl ConnTable {
         self.items.is_empty()
     }
 
+    /// 页面展示归属用：只为仍未知的连接异步补查 UID，不参与选路等待。
+    pub fn refresh_uids<F>(&mut self, mut resolve: F)
+    where
+        F: FnMut(&ConnInfo) -> Option<u32>,
+    {
+        for c in self.items.values_mut() {
+            if c.uid.is_some() {
+                continue;
+            }
+            if let Some(uid) = resolve(c) {
+                c.uid = Some(uid);
+            }
+        }
+    }
+
     /// 最近的 `max` 条，按开始时间倒序（最新在前）。
     pub fn snapshot(&self, max: usize) -> Vec<ConnOut> {
         let now = Instant::now();
-        let mut rows: Vec<ConnOut> = self
-            .items
-            .values()
-            .map(|c| ConnOut {
-                id: c.id,
-                uid: c.uid,
-                domain: c.domain.clone(),
-                dst_ip: c.dst_ip.clone(),
-                dst_port: c.dst_port,
-                action: c.action.clone(),
-                rule: c.rule.clone(),
-                node: c.node.clone(),
-                preferred_node: c.preferred_node.clone(),
-                chain: c.chain.clone(),
-                note: c.note.clone(),
-                mitm: c.mitm,
-                age_ms: now.duration_since(c.started).as_millis() as u64,
-                up_bytes: c.meter.up.load(Ordering::Relaxed),
-                down_bytes: c.meter.down.load(Ordering::Relaxed),
-                up_bps: c.up_bps,
-                down_bps: c.down_bps,
-            })
-            .collect();
+        let mut rows: Vec<ConnOut> = self.items.values().map(|c| conn_out(c, now)).collect();
         // 用 id 倒序而不是 age_ms：同一毫秒内建立的连接 age_ms 相等，排序会不稳定。
         rows.sort_by(|a, b| b.id.cmp(&a.id));
         rows.truncate(max);
         rows
     }
 
-    /// 增量快照：返回 id > `since` 的新连接、字节/速率有变化的活跃连接，
-    /// 以及关闭连接 id。壳层第一次传 0 拿到全表，之后按 id 更新/删除，
-    /// 不再靠 total 猜哪条被关闭。`last` 仍只推进到新 id，变化重发不会重复建条目。
-    pub fn json_since(&mut self, since: u64) -> String {
+    /// 全量基线：记录已下发值，避免下一轮把整表当成「字节变化」重发。
+    fn baseline_all(&mut self) {
+        for c in self.items.values_mut() {
+            c.last_emit_up = c.meter.up.load(Ordering::Relaxed);
+            c.last_emit_down = c.meter.down.load(Ordering::Relaxed);
+            c.last_emit_up_bps = c.up_bps;
+            c.last_emit_down_bps = c.down_bps;
+            c.last_emit_route_rev = c.route_rev;
+        }
+    }
+
+    /// 把字节/速率/出口变化写成事件；同一轮只写一次。
+    fn emit_changed(&mut self) {
         let now = Instant::now();
-        let mut rows: Vec<ConnOut> = Vec::new();
+        let mut events = Vec::new();
         for c in self.items.values_mut() {
             let up = c.meter.up.load(Ordering::Relaxed);
             let down = c.meter.down.load(Ordering::Relaxed);
-            let changed = c.id > since
-                || up != c.last_emit_up
-                || down != c.last_emit_down
-                || c.up_bps != c.last_emit_up_bps
-                || c.down_bps != c.last_emit_down_bps
-                || c.route_rev != c.last_emit_route_rev;
-            if !changed {
+            if up == c.last_emit_up
+                && down == c.last_emit_down
+                && c.up_bps == c.last_emit_up_bps
+                && c.down_bps == c.last_emit_down_bps
+                && c.route_rev == c.last_emit_route_rev
+            {
                 continue;
             }
             c.last_emit_up = up;
@@ -298,56 +400,112 @@ impl ConnTable {
             c.last_emit_up_bps = c.up_bps;
             c.last_emit_down_bps = c.down_bps;
             c.last_emit_route_rev = c.route_rev;
-            rows.push(ConnOut {
-                id: c.id,
-                uid: c.uid,
-                domain: c.domain.clone(),
-                dst_ip: c.dst_ip.clone(),
-                dst_port: c.dst_port,
-                action: c.action.clone(),
-                rule: c.rule.clone(),
-                node: c.node.clone(),
-                preferred_node: c.preferred_node.clone(),
-                chain: c.chain.clone(),
-                note: c.note.clone(),
-                mitm: c.mitm,
-                age_ms: now.duration_since(c.started).as_millis() as u64,
-                up_bytes: up,
-                down_bytes: down,
-                up_bps: c.up_bps,
-                down_bps: c.down_bps,
-            });
+            events.push(conn_out(c, now));
         }
-        rows.sort_by_key(|r| r.id);
-        // 游标只能前进：某轮只重发了已存在的旧连接（字节变化）时，本轮的
-        // 最大 id 会小于旧游标，若直接回写，下一轮会把中间已显示的连接再发一遍。
-        let last = rows.last().map(|r| r.id).unwrap_or(0).max(since);
-        // 关闭事件只回一次：UI 每秒拉取，若把整个环一直重复下发，2048 个 id
-        // 会每秒占满一次快照，还会让旧事件掩盖本轮新关闭。这里取走即清空。
-        let closed = self
-            .closed
-            .drain(..)
-            .map(|id| id.to_string())
-            .collect::<Vec<_>>()
-            .join(",");
-        // 溢出标记只报一次：壳层收到后重读全量，标记随之复位。
-        let overflow = self.closed_overflow;
-        self.closed_overflow = false;
+        for ev in events {
+            self.push_event(ConnEvent::Upsert(ev));
+        }
+    }
+
+    /// 增量快照：`since=0` 取全量；否则按事件序号重放变更/关闭。
+    /// 游标落在事件窗口外（或来自旧会话）时返回全量并置 `reset=true`，
+    /// 壳层清空列表后从新游标继续，不会永远漏掉关闭事件。
+    pub fn json_since(&mut self, since: u64) -> String {
+        let now = Instant::now();
+        let current = self.next_event.saturating_sub(1);
+        let oldest = self.events.front().map(|e| e.seq).unwrap_or(self.next_event);
+        let reset = since != 0 && (since > current || since.saturating_add(1) < oldest);
+        let full = since == 0 || reset;
+        let mut rows: Vec<ConnOut> = Vec::new();
+        let mut closed: Vec<u64> = Vec::new();
+        // 先记录溢出标记；全量分支会清掉它，不能清完再读。
+        let overflow = self.event_overflow;
+        if full {
+            rows = self.items.values().map(|c| conn_out(c, now)).collect();
+            rows.sort_by(|a, b| b.id.cmp(&a.id));
+            self.baseline_all();
+            // 全量已经覆盖所有状态，旧事件没有保留价值；避免下一次游标
+            // 刚好落在旧窗口里又重放一遍。
+            self.events.clear();
+            self.event_overflow = false;
+        } else {
+            self.emit_changed();
+            let mut replay: std::collections::BTreeMap<u64, Option<ConnOut>> =
+                std::collections::BTreeMap::new();
+            for entry in self.events.iter().filter(|e| e.seq > since) {
+                match &entry.event {
+                    ConnEvent::Upsert(out) => {
+                        replay.insert(out.id, Some(out.clone()));
+                    }
+                    ConnEvent::Closed(id) => {
+                        replay.insert(*id, None);
+                    }
+                }
+            }
+            for (id, out) in replay {
+                match out {
+                    Some(out) => rows.push(out),
+                    None => closed.push(id),
+                }
+            }
+        }
+        let last = self.next_event.saturating_sub(1);
+        self.event_overflow = false;
         format!(
-            "{{\"items\":{},\"closed\":[{}],\"last\":{},\"total\":{},\"session\":{},\"overflow\":{}}}",
+            "{{\"items\":{},\"closed\":[{}],\"last\":{},\"total\":{},\"session\":{},\"overflow\":{},\"reset\":{}}}",
             to_json_array(&rows),
-            closed,
+            closed.iter().map(u64::to_string).collect::<Vec<_>>().join(","),
             last,
             self.items.len(),
             self.session,
-            overflow
+            overflow,
+            reset
         )
+    }
+
+    /// 周期回收：UDP 会话销毁后同步移除其展示行，避免 QUIC 行永远停留。
+    pub fn retain_udp(&mut self, active: &std::collections::HashSet<u64>) {
+        let stale: Vec<u64> = self
+            .items
+            .values()
+            .filter(|c| c.proto == "udp" && !active.contains(&c.id))
+            .map(|c| c.id)
+            .collect();
+        for id in stale {
+            self.items.remove(&id);
+            self.note_closed(id);
+        }
     }
 
     pub fn clear(&mut self) {
         self.items.clear();
-        self.closed.clear();
-        self.closed_overflow = false;
+        self.events.clear();
+        self.event_overflow = false;
+    }
+}
+
+fn conn_out(c: &ConnInfo, now: Instant) -> ConnOut {
+    ConnOut {
+        id: c.id,
+        proto: c.proto.to_string(),
+        uid: c.uid,
+        domain: c.domain.clone(),
+        dst_ip: c.dst_ip.clone(),
+        dst_port: c.dst_port,
+        src_ip: c.src_ip.clone(),
+        src_port: c.src_port,
+        action: c.action.clone(),
+        rule: c.rule.clone(),
+        node: c.node.clone(),
+        preferred_node: c.preferred_node.clone(),
+        chain: c.chain.clone(),
+        note: c.note.clone(),
+        mitm: c.mitm,
+        age_ms: now.duration_since(c.started).as_millis() as u64,
+        up_bytes: c.meter.up.load(Ordering::Relaxed),
+        down_bytes: c.meter.down.load(Ordering::Relaxed),
+        up_bps: c.up_bps,
+        down_bps: c.down_bps,
     }
 }
 
@@ -376,8 +534,9 @@ impl ConnOut {
             None => "null".to_string(),
         };
         format!(
-            "{{\"id\":{},\"uid\":{},\"domain\":{},\"ip\":\"{}\",\"port\":{},\"action\":\"{}\",\"rule\":\"{}\",\"node\":\"{}\",\"preferred\":\"{}\",\"chain\":\"{}\",\"note\":\"{}\",\"mitm\":{},\"ageMs\":{},\"up\":{},\"down\":{},\"upBps\":{},\"downBps\":{}}}",
+            "{{\"id\":{},\"proto\":\"{}\",\"uid\":{},\"domain\":{},\"ip\":\"{}\",\"port\":{},\"action\":\"{}\",\"rule\":\"{}\",\"node\":\"{}\",\"preferred\":\"{}\",\"chain\":\"{}\",\"note\":\"{}\",\"mitm\":{},\"ageMs\":{},\"up\":{},\"down\":{},\"upBps\":{},\"downBps\":{}}}",
             self.id,
+            escape(&self.proto),
             uid,
             domain,
             escape(&self.dst_ip),
@@ -411,6 +570,17 @@ pub fn to_json_array(rows: &[ConnOut]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn json_num(json: &str, key: &str) -> u64 {
+        let pat = format!("\"{}\":", key);
+        let start = json.find(&pat).expect("key") + pat.len();
+        json[start..]
+            .chars()
+            .take_while(|c| c.is_ascii_digit())
+            .collect::<String>()
+            .parse()
+            .expect("number")
+    }
 
     fn add(t: &mut ConnTable, uid: u32, domain: &str, action: &str) -> u64 {
         t.insert(
@@ -535,7 +705,7 @@ mod tests {
             "HK-02".into(),
             Some("首选节点失败，已回退".into()),
         );
-        let route_delta = t.json_since(b);
+        let route_delta = t.json_since(json_num(&second, "last"));
         assert!(route_delta.contains("\"id\":1"));
         assert!(route_delta.contains("HK-02"));
         assert!(route_delta.contains("已回退"));
@@ -543,12 +713,12 @@ mod tests {
 
         // B 先关闭：必须按 id 删除，不能用 total 猜最旧。
         t.remove(Some(b));
-        let third = t.json_since(b);
+        let third = t.json_since(json_num(&route_delta, "last"));
         assert!(third.contains("\"closed\":[2]"));
         assert_eq!(t.len(), 1);
         assert_eq!(t.snapshot(10)[0].id, a);
-        // 关闭事件取走即清空，下一轮不能重复下发 2048 个旧 id。
-        let fourth = t.json_since(b);
+        // 游标推进后，下一轮不能重复下发已确认的关闭事件。
+        let fourth = t.json_since(json_num(&third, "last"));
         assert!(fourth.contains("\"closed\":[]"));
     }
 
@@ -574,11 +744,11 @@ mod tests {
         meter_a.up.store(4096, Ordering::Relaxed);
         let second = t.json_since(b);
         assert!(second.contains("\"id\":1"));
-        assert!(second.contains("\"last\":2"), "游标不能从 2 退回 1：{}", second);
+        assert!(json_num(&second, "last") >= 2, "游标不能从 2 退回 1：{}", second);
         // 下一轮不会重复下发第 1 条。
-        let third = t.json_since(2);
+        let third = t.json_since(json_num(&second, "last"));
         assert!(!third.contains("\"id\":1"));
-        assert!(third.contains("\"last\":2"));
+        assert_eq!(json_num(&third, "last"), json_num(&second, "last"));
         let _ = a;
     }
 
@@ -599,20 +769,71 @@ mod tests {
     #[test]
     fn closed_overflow_is_reported_once() {
         let mut t = ConnTable::new();
-        let mut ids = Vec::new();
-        for i in 0..(CLOSED_CAP + 3) {
-            ids.push(add(&mut t, i as u32, "x.test", "直连"));
+        let keep = add(&mut t, 1, "keep.test", "直连");
+        let base = t.json_since(0);
+        let cursor = json_num(&base, "last");
+        // 生成超过事件环上限的「建立 + 关闭」事件，旧游标必然落在窗口外。
+        for i in 0..(EVENT_CAP / 2 + 3) {
+            let id = add(&mut t, (i + 2) as u32, "x.test", "直连");
+            t.remove(Some(id));
         }
-        for id in &ids {
-            t.remove(Some(*id));
-        }
-        let first = t.json_since(0);
-        assert!(first.contains("\"overflow\":true"));
-        // 只保留最后一圈，最早的 1/2/3 被丢掉。
-        assert!(first.contains("\"closed\":[4,"));
-        let second = t.json_since(0);
+        let first = t.json_since(cursor);
+        assert!(first.contains("\"overflow\":true"), "{}", first);
+        assert!(first.contains("\"reset\":true"));
+        // 全量重建后只保留仍存活的那条。
+        assert!(first.contains("keep.test"));
+        let second = t.json_since(json_num(&first, "last"));
         assert!(second.contains("\"overflow\":false"));
         assert!(second.contains("\"closed\":[]"));
+        let _ = keep;
+    }
+
+    /// 页面漏掉一帧后，只要游标还在事件窗口内，关闭事件必须能重放。
+    #[test]
+    fn closed_event_replays_for_skipped_client_frame() {
+        let mut t = ConnTable::new();
+        let a = add(&mut t, 1, "a.test", "直连");
+        let b = add(&mut t, 2, "b.test", "直连");
+        let base = t.json_since(0);
+        let seen = json_num(&base, "last");
+        t.remove(Some(b));
+        // 客户端上一次成功应用的是 seen；这一轮它没收到，下一轮仍用 seen。
+        let missed = t.json_since(seen);
+        assert!(missed.contains("\"closed\":[2]"), "{}", missed);
+        let replay = t.json_since(seen);
+        assert!(replay.contains("\"closed\":[2]"), "关闭事件必须可重放：{}", replay);
+        let applied = t.json_since(json_num(&replay, "last"));
+        assert!(applied.contains("\"closed\":[]"));
+        let _ = a;
+    }
+
+    /// UDP/QUIC 会话必须进入同一张连接表；会话销毁后按 id 关闭。
+    #[test]
+    fn udp_sessions_are_visible_and_retire_with_owner() {
+        let mut t = ConnTable::new();
+        let (id, meter) = t.insert_udp(
+            Some(10086),
+            Some("quic.example.com".into()),
+            "1.1.1.1".into(),
+            443,
+            "10.0.0.2".into(),
+            53000,
+            "代理".into(),
+            String::new(),
+            "HK-01".into(),
+            "Proxy → HK".into(),
+            String::new(),
+        );
+        meter.up.store(3, Ordering::Relaxed);
+        let json = t.json_since(0);
+        assert!(json.contains("\"proto\":\"udp\""));
+        assert!(json.contains("quic.example.com"));
+        assert!(json.contains("\"up\":3"));
+        let cursor = json_num(&json, "last");
+        t.retain_udp(&std::collections::HashSet::new());
+        let closed = t.json_since(cursor);
+        assert!(closed.contains(&format!("\"closed\":[{}]", id)));
+        assert!(t.is_empty());
     }
 
     #[test]

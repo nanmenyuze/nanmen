@@ -47,6 +47,12 @@ object NativeCore {
     @JvmStatic external fun nativeUidSession(): Long
     /** 声明当前配置是否需要归属 UID（分流 / 按 App MITM / 金融保护）。 */
     @JvmStatic external fun nativeSetUidDemand(needed: Boolean)
+
+    /** 连接页展示归属：只做异步补填，内核不会因此等待新流首包。 */
+    @JvmStatic external fun nativeSetUidUiDemand(needed: Boolean)
+
+    /** 恢复备份覆盖 scripts/store.json 后重载共享内存。 */
+    @JvmStatic external fun nativeReloadScriptStore(path: String): Boolean
     /** 编译后的规则（含模块与嵌套条件）是否真的需要 UID。 */
     @JvmStatic external fun nativeUidRulesNeeded(): Boolean
     /** 取走「查不到归属」的新连接清单，供 getConnectionOwnerUid 逐条反查。 */

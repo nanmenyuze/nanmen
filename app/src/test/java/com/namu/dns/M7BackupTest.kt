@@ -118,6 +118,31 @@ class M7BackupTest {
     }
 
     @Test
+    fun `presets wrong type is rejected before restore`() {
+        try {
+            M7Backup.inspect(JSONObject(backup()).put("presets", JSONObject()).toString())
+            fail("presets 类型错误应被拒绝")
+        } catch (e: IllegalArgumentException) {
+            assertTrue(e.message!!.contains("presets 格式错误"))
+        }
+    }
+
+    @Test
+    fun `module body hash and optional script store round trip`() {
+        val body = "[Rule]\nDOMAIN,ads.example,REJECT"
+        val hash = java.security.MessageDigest.getInstance("SHA-256")
+            .digest(body.toByteArray(Charsets.UTF_8))
+            .joinToString("") { "%02x".format(it) }
+        val raw = JSONObject(backup(moduleFiles = mapOf("module_abc123.sgmodule" to body))).apply {
+            put("moduleBodyHashes", JSONObject().put("module_abc123.sgmodule", hash))
+            put("scriptStore", """{"k":"v"}""")
+        }.toString()
+        val info = M7Backup.inspect(raw)
+        assertEquals(hash, info.moduleBodyHashes["module_abc123.sgmodule"])
+        assertEquals("""{"k":"v"}""", info.scriptStore)
+    }
+
+    @Test
     fun `active preset id round trips and old backups stay compatible`() {
         val preset = PresetStore.Preset("p2", "换机方案", 1L, emptyList())
         val presets = JSONArray().put(preset.toJson()).toString()

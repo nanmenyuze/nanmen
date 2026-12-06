@@ -60,6 +60,7 @@ fun BackupRestoreDialog(onDismiss: () -> Unit) {
     val scope = rememberCoroutineScope()
     var loading by remember { mutableStateOf(false) }
     var status by remember { mutableStateOf<String?>(null) }
+    var includeScriptStore by remember { mutableStateOf(false) }
     var pendingText by remember { mutableStateOf<String?>(null) }
     var pendingSummary by remember { mutableStateOf("") }
     val filePicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
@@ -135,7 +136,7 @@ fun BackupRestoreDialog(onDismiss: () -> Unit) {
                 loading = true
                 status = null
                 try {
-                    val where = M7Backup.export(ctx)
+                    val where = M7Backup.export(ctx, includeScriptStore)
                     status = "已导出：$where"
                 } catch (e: Exception) {
                     status = e.message ?: "导出失败"
@@ -145,6 +146,14 @@ fun BackupRestoreDialog(onDismiss: () -> Unit) {
             }
         },
     ) {
+        SettingsRow(
+            title = "同时迁移脚本持久数据",
+            subtitle = "包含 \$persistentStore 的 store.json；默认不导出，避免覆盖目标机脚本状态。",
+            showDivider = false,
+            rightContent = {
+                IosSwitch(checked = includeScriptStore, onCheckedChange = { includeScriptStore = it })
+            },
+        )
         TextButton(
             onClick = { filePicker.launch(arrayOf("application/json", "text/plain", "*/*")) },
             enabled = !loading,
@@ -294,7 +303,7 @@ fun LiveConnectionsDialog(
     onDismiss: () -> Unit,
 ) {
     val ctx = LocalContext.current
-    val net = remember { NetworkStatus.current(ctx) }
+    var net by remember { mutableStateOf(NetworkStatus.current(ctx)) }
     val store = remember { LiveConnStore() }
     var rows by remember { mutableStateOf<List<LiveConn>>(emptyList()) }
     var total by remember { mutableIntStateOf(0) }
@@ -315,6 +324,7 @@ fun LiveConnectionsDialog(
         }
         while (true) {
             val next = withContext(Dispatchers.IO) { store.refresh() }
+            net = withContext(Dispatchers.IO) { NetworkStatus.current(ctx) }
             rows = next
             total = store.total
             kotlinx.coroutines.delay(1000)
@@ -354,8 +364,8 @@ fun LiveConnectionsDialog(
                 )
                 else -> {
                     Text(
-                        "按建立时间倒序，显示前 ${rows.take(60).size} 条（内核共 $total 条）。" +
-                            "「实际出站」来自连接建立时的策略组解析，和规则测试的拟选节点可能因健康状态不同而不同；" +
+                        "按建立时间倒序，显示前 ${rows.take(60).size} 条（内核共 $total 条，TCP 与 UDP/QUIC 会话）。" +
+                            "「实际出站」来自拨号成功后的真实出口，和首选策略链可能因健康状态不同而不同；" +
                             "解析失败/回退原因会一并显示。",
                         fontSize = 11.sp, color = NamuColors.TextSub, lineHeight = 16.sp,
                     )
@@ -410,10 +420,10 @@ private fun LiveConnRow(ctx: android.content.Context, c: LiveConn) {
                 maxLines = 1,
             )
             Spacer(Modifier.width(8.dp))
-            Text(liveUptime(c.ageMs), fontSize = 10.sp, color = NamuColors.TextSub)
+            Text(liveUptime(c.ageNow()), fontSize = 10.sp, color = NamuColors.TextSub)
         }
         Text(
-            c.endpoint,
+            "#${c.id} · " + (if (c.proto == "udp") "UDP/QUIC · " else "TCP · ") + c.endpoint,
             fontSize = 12.sp,
             color = NamuColors.TextMain,
             maxLines = 1,

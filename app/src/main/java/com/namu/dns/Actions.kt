@@ -2172,6 +2172,7 @@ object Actions {
             order = existing?.order ?: -1,
         )
         withContext(Dispatchers.Main) {
+          ConfigStore.withModulePublish {
             check(transaction.commit()) { "模块正文或依赖提交失败，本次导入未生效" }
             val rulesBefore = GlobalRuleStore.state
             // 正文/依赖已换入，但全局模块清单写失败时不能继续重建聚合：
@@ -2195,6 +2196,7 @@ object Actions {
                 )
             }
             transaction.seal()
+          }
         }
         return ModuleResult(
             source.name,
@@ -2501,6 +2503,7 @@ object Actions {
             }
         }
         withContext(Dispatchers.Main) {
+          ConfigStore.withModulePublish {
             // 提交前以主线程当前状态为准：下载期间删除模块或改 URL 的，
             // 旧请求只能清掉自己的暂存文件。
                 val currentModules = GlobalRuleStore.state.modules
@@ -2600,6 +2603,7 @@ object Actions {
                     }
                 }
             }
+          }
         } finally {
             // 取消/异常：未提交的暂存文件全部清理，正式模块文件不动。
             stagedModules.values.forEach { runCatching { it.tx.close() } }

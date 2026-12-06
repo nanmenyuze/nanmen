@@ -1050,6 +1050,26 @@ fn shared_script_store(path: &str) -> Arc<ScriptStore> {
         .clone()
 }
 
+/// 恢复备份后按路径重载共享实例；返回 false 表示没有实例或文件不可读。
+pub fn reload_script_store(path: &str) -> bool {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let key = std::fs::canonicalize(trimmed)
+        .unwrap_or_else(|_| PathBuf::from(trimmed))
+        .to_string_lossy()
+        .into_owned();
+    let mut stores = SCRIPT_STORES.lock().unwrap_or_else(|p| p.into_inner());
+    match stores.get(&key) {
+        Some(store) => store.reload(),
+        None => {
+            stores.insert(key, Arc::new(ScriptStore::new(trimmed)));
+            true
+        }
+    }
+}
+
 /// 进程内 + 可选文件落盘的脚本存储。同一路径由 `shared_script_store`
 /// 复用实例；写入后立即原子落盘。
 struct ScriptStoreState {
@@ -1088,6 +1108,19 @@ impl ScriptStore {
                 serial: 0,
             }),
         }
+    }
+
+    /// 备份恢复覆盖 store.json 后，把同一进程内共享实例的内存表重新读盘。
+    /// 不能新建实例：旧引擎仍持有原 Arc，新建会让两份内存表写同一个文件。
+    pub fn reload(&self) -> bool {
+        let Some(file) = self.file.as_deref() else { return false };
+        let Ok(text) = std::fs::read_to_string(file) else { return false };
+        let Ok(map) = serde_json::from_str::<HashMap<String, String>>(&text) else {
+            return false;
+        };
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        state.map = map;
+        true
     }
 
     pub fn read(&self, key: &str) -> Option<String> {

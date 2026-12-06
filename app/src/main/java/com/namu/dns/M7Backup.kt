@@ -52,6 +52,10 @@ object M7Backup {
          * 旧备份没有该段时为 null，恢复走兼容路径只合并 modules，避免清空本机资产。
          */
         val ruleState: GlobalRuleStore.State? = null,
+        /** 模块正文哈希：文件名 → SHA-256，恢复时按同一份清单校验正文。 */
+        val moduleBodyHashes: Map<String, String> = emptyMap(),
+        /** 可选迁移的脚本 `$persistentStore` 状态（scripts/store.json 原文）。 */
+        val scriptStore: String? = null,
     )
 
     data class RestoreResult(
@@ -60,17 +64,56 @@ object M7Backup {
         val activeConfig: String,
         /** 当前配置中正文可用、能参与 rebuildModules 的启用模块数。 */
         val modules: Int = 0,
+        /** 本次从备份正文恢复的模块数；复用旧缓存需版本/来源可确认才计入。 */
+        val verifiedModules: Int = 0,
         val warnings: List<String> = emptyList(),
     )
 
-    /** 生成完整 JSON 备份；调用方负责用 SAF/MediaStore 落盘。 */
-    fun exportJson(context: Context): String = ConfigStore.runProfileFileIo {
+    /**
+     * 生成完整 JSON 备份；调用方负责用 SAF/MediaStore 落盘。
+     *
+     * 模块正文、脚本/规则集缓存与全局清单必须来自同一个已提交版本。模块发布
+     * 会在提交正文后、写清单前短暂出现「文件新、清单旧」的窗口；这里用发布
+     * 代次做乐观快照：读到的代次前后不一致就整包重读，绝不把两个版本拼进备份。
+     */
+    fun exportJson(context: Context, includeScriptStore: Boolean = false): String = ConfigStore.runProfileFileIo {
+        var raw = ""
+        var stable = false
+        for (attempt in 0 until 6) {
+            val token = ConfigStore.modulePublishToken()
+            raw = buildExportJson(context, includeScriptStore)
+            if (token == ConfigStore.modulePublishToken()) {
+                stable = true
+                break
+            }
+            Thread.sleep(50)
+        }
+        check(stable) { "模块正在更新，版本尚未稳定，请稍后重试备份" }
+        // 导出与恢复共用同一个上限：不能生成一份自己恢复不了的备份。
+        require(raw.toByteArray(Charsets.UTF_8).size <= MAX_BYTES) {
+            "备份超过 ${MAX_BYTES / 1024 / 1024} MiB，请减少模块/规则集正文后重试"
+        }
+        return@runProfileFileIo raw
+    }
+
+    private fun buildExportJson(context: Context, includeScriptStore: Boolean): String {
         // 与普通保存共用同一个文件队列边界：先等已入队的 .conf 写完，再在
         // 队列任务里同时取内存快照和磁盘正文，避免 app 配置是新版、正文是旧版。
         val (activeName, cfg) = App.container.settings.activeSnapshot()
         val active = ConfigFileStore.sanitize(activeName)
         val text = ConfigFileStore.exportText(context, active) ?: ConfigFile.fromAppConfig(cfg).toJson()
-        val raw = JSONObject().apply {
+        // 先取清单再读正文，仍由发布代次兜底：中途有提交就整包重试。
+        val modules = GlobalRuleStore.orderedModules()
+        val moduleFiles = readFiles(File(context.filesDir, "modules"), MODULE_FILE_RE)
+        val scriptFiles = readFiles(File(context.filesDir, "scripts"), SCRIPT_FILE_RE)
+        val ruleSetFiles = readFiles(context.filesDir, RULESET_FILE_RE)
+        val moduleHashes = JSONObject().apply {
+            for (name in moduleFiles.keys()) {
+                put(name, sha256(moduleFiles.optString(name).toByteArray(Charsets.UTF_8)))
+            }
+        }
+        val scriptStore = if (includeScriptStore) readScriptStore(context) else null
+        return JSONObject().apply {
             put("schema", SCHEMA)
             put("createdAt", System.currentTimeMillis())
             put("appVersion", BuildConfig.VERSION_NAME)
@@ -84,23 +127,25 @@ object M7Backup {
             put("profileNodes", JSONObject().put(active, JSONArray().apply {
                 cfg.nodes.forEach { put(it.toJson()) }
             }))
-            put("moduleFiles", readFiles(File(context.filesDir, "modules"), MODULE_FILE_RE))
-            put("scriptFiles", readFiles(File(context.filesDir, "scripts"), SCRIPT_FILE_RE))
-            put("ruleSetFiles", readFiles(context.filesDir, RULESET_FILE_RE))
-            put("modules", JSONArray().apply {
-                GlobalRuleStore.orderedModules().forEach { put(it.toJson()) }
-            })
+            put("moduleFiles", moduleFiles)
+            put("moduleBodyHashes", moduleHashes)
+            put("scriptFiles", scriptFiles)
+            put("ruleSetFiles", ruleSetFiles)
+            put("modules", JSONArray().apply { modules.forEach { put(it.toJson()) } })
             // 规则集源/本地规则/本地拦截/本地重写等全局状态：只带缓存文件会丢源，
             // 换机恢复后从规则页导入的规则集与手写规则全部消失。
             put("ruleState", GlobalRuleStore.state.toJson())
             put("presets", JSONArray().apply { PresetStore.state.forEach { put(it.toJson()) } })
             put("activePresetId", PresetStore.activeId ?: JSONObject.NULL)
+            scriptStore?.let { put("scriptStore", it) }
         }.toString(2)
-        // 导出与恢复共用同一个上限：不能生成一份自己恢复不了的备份。
-        require(raw.toByteArray(Charsets.UTF_8).size <= MAX_BYTES) {
-            "备份超过 ${MAX_BYTES / 1024 / 1024} MiB，请减少模块/规则集正文后重试"
-        }
-        return@runProfileFileIo raw
+    }
+
+    private fun readScriptStore(context: Context): String? {
+        val f = File(context.filesDir, "scripts/store.json")
+        if (!f.isFile || f.length() <= 0L || f.length() > 1024 * 1024L) return null
+        val text = runCatching { f.readText() }.getOrNull() ?: return null
+        return text.takeIf { runCatching { JSONObject(it) }.isSuccess }
     }
 
     /** 文件选择器入口：边读边限长，不能先读完 36 MiB 再检查。 */
@@ -151,13 +196,13 @@ object M7Backup {
         return out
     }
 
-    suspend fun export(context: Context): String = withContext(Dispatchers.IO) {
+    suspend fun export(context: Context, includeScriptStore: Boolean = false): String = withContext(Dispatchers.IO) {
         val ts = java.text.SimpleDateFormat("yyyyMMdd-HHmmss", java.util.Locale.US)
             .format(java.util.Date())
         Actions.exportText(
             context,
             "南门DNS-备份-$ts.json",
-            exportJson(context),
+            exportJson(context, includeScriptStore),
             mimeType = "application/json",
         )
     }
@@ -193,7 +238,25 @@ object M7Backup {
             }
         }
         val requestedActive = root.optString("activeConfig", ConfigFileStore.DEFAULT_NAME)
-        val presetsArr = root.optJSONArray("presets")
+        // presets 必须区分「缺失（旧备份，保留本机方案）」「合法空数组（显式清空）」
+        // 与「类型错误（拒绝预览）」。optJSONArray 会把类型错误吞成 null，不能再用它判断。
+        val presetsArr = if (root.has("presets")) {
+            require(!root.isNull("presets")) { "备份字段 presets 格式错误：应为数组，实际为 null" }
+            require(root.get("presets") is JSONArray) {
+                "备份字段 presets 格式错误：应为数组，实际为 ${root.get("presets")::class.java.simpleName}"
+            }
+            root.getJSONArray("presets")
+        } else {
+            null
+        }
+        val storeText = if (root.has("scriptStore") && !root.isNull("scriptStore")) {
+            val text = root.optString("scriptStore", "")
+            require(text.toByteArray(Charsets.UTF_8).size <= MAX_BYTES) { "备份字段 scriptStore 超过 32 MiB" }
+            require(text.isBlank() || runCatching { JSONObject(text) }.isSuccess) {
+                "备份字段 scriptStore 格式错误：应为 JSON 对象"
+            }
+            text.takeIf { it.isNotBlank() }
+        } else null
         return BackupInfo(
             appVersion = root.optString("appVersion", "?"),
             activeConfig = ConfigFileStore.sanitize(requestedActive),
@@ -201,6 +264,17 @@ object M7Backup {
             files = files,
             config = cfg,
             moduleFiles = readFiles(root, "moduleFiles", MODULE_FILE_RE),
+            moduleBodyHashes = root.optJSONObject("moduleBodyHashes")?.let { obj ->
+                buildMap {
+                    obj.keys().forEach { name ->
+                        require(MODULE_FILE_RE.matches(name)) { "备份包含非法模块文件名 $name" }
+                        val hash = obj.optString(name, "")
+                        require(hash.matches(Regex("[0-9a-f]{64}"))) { "模块 $name 的哈希格式无效" }
+                        put(name, hash)
+                    }
+                }
+            } ?: emptyMap(),
+            scriptStore = storeText,
             scriptFiles = readFiles(root, "scriptFiles", SCRIPT_FILE_RE),
             ruleSetFiles = readFiles(root, "ruleSetFiles", RULESET_FILE_RE),
             profileNodes = profileNodes,
@@ -217,7 +291,7 @@ object M7Backup {
                 List(arr.length()) { i -> arr.optJSONObject(i)?.let { PresetStore.Preset.fromJson(it) } }
                     .filterNotNull()
             } ?: emptyList(),
-            presetsPresent = root.has("presets"),
+            presetsPresent = presetsArr != null,
             activePresetId = if (root.isNull("activePresetId")) {
                 null
             } else {
@@ -254,6 +328,10 @@ object M7Backup {
         writeJournal(tx, PHASE_PREPARED, emptyList())
         try {
             info.moduleFiles.forEach { (name, text) ->
+                val expected = info.moduleBodyHashes[name]
+                require(expected == null || sha256(text.toByteArray(Charsets.UTF_8)) == expected) {
+                    "模块正文校验失败：$name 与备份清单不一致"
+                }
                 stage(staging, "$MODULES_DIR/$name", text)
                 staged += "$MODULES_DIR/$name"
             }
@@ -264,6 +342,13 @@ object M7Backup {
             info.ruleSetFiles.forEach { (name, text) ->
                 stage(staging, name, text)
                 staged += name
+            }
+            // 可选迁移：脚本 $persistentStore 的键值。只替换这一份文件，未勾选导出
+            // 时保持目标机原状态；恢复后的内核内存由 shared_script_store 重新读盘。
+            info.scriptStore?.let { text ->
+                val rel = "$SCRIPTS_DIR/store.json"
+                stage(staging, rel, text)
+                staged += rel
             }
             commitStaging(context, tx, staged)
             staging.deleteRecursively()
@@ -342,6 +427,9 @@ object M7Backup {
                 check(PresetStore.setActive(context, stillValid)) { "活动方案状态写入失败" }
             }
             check(ConfigStore.rebuildModules(context, restored)) { "模块聚合写入失败" }
+            // 完成标记也是事务的一部分：写标记失败必须走同一套回滚，
+            // 不能出现「界面报失败、磁盘却已经切到新设置」的半提交状态。
+            writeJournal(tx, PHASE_DONE, entries)
         } catch (t: Throwable) {
             // 回滚顺序：资产 → .conf → 持久状态。每一步都看结果，不做「失败也照删」。
             val assetFailures = mutableListOf<String>()
@@ -382,18 +470,30 @@ object M7Backup {
             }
             throw IllegalStateException(note, t)
         }
-        // 只有 done 事务记录落盘后才算恢复成功；记录失败就保留事务，让下次启动
-        // 按 assets 阶段回滚，不能出现「已经报成功、重启又回滚」的窗口。
-        writeJournal(tx, PHASE_DONE, entries)
+        // 只有 done 事务记录落盘后才算恢复成功；记录失败已在上面按同一事务回滚。
         tx.deleteRecursively()
+        if (info.scriptStore != null) {
+            val store = File(context.filesDir, "scripts/store.json")
+            val reloaded = runCatching {
+                NativeCore.nativeReloadScriptStore(store.absolutePath)
+            }.getOrDefault(false)
+            if (!reloaded) warnings += "脚本持久数据已写入，但内核未运行时未能立即重载，下次启动生效"
+        }
         val enabledModules = GlobalRuleStore.orderedModules().filter { it.enabled }
-        val liveModules = enabledModules.count {
-            ConfigStore.moduleFile(context, it.id).let { f -> f.exists() && f.length() > 0L }
+        // 只统计本次由备份正文恢复的模块。目标机旧缓存即使同 ID 存在，也不能
+        // 直接算成功：文本相同不代表来源/版本一致，缺正文必须明确告警。
+        val restoredBodies = info.moduleFiles.keys
+        val liveModules = enabledModules.count { module ->
+            val name = ConfigStore.moduleFile(context, module.id).name
+            val file = File(context.filesDir, "$MODULES_DIR/$name")
+            name in restoredBodies && file.isFile && file.length() > 0L
         }
-        val missing = enabledModules.filterNot {
-            ConfigStore.moduleFile(context, it.id).let { f -> f.exists() && f.length() > 0L }
+        val missing = enabledModules.filterNot { module ->
+            ConfigStore.moduleFile(context, module.id).name in restoredBodies
         }
-        missing.take(8).forEach { warnings += "模块 ${it.name.ifBlank { it.id }} 缺正文，未生效" }
+        missing.take(8).forEach {
+            warnings += "模块 ${it.name.ifBlank { it.id }} 缺正文，目标机旧缓存未计入恢复成功"
+        }
         // 规则集/脚本依赖缺失时 rebuildModules 会写进 modules_mitm.json；恢复结果一并带出。
         runCatching {
             val mitm = JSONObject(ConfigStore.moduleMitmFile(context).readText())
@@ -410,6 +510,7 @@ object M7Backup {
             nodes = mergedNodes.size,
             activeConfig = active,
             modules = liveModules,
+            verifiedModules = liveModules,
             warnings = warnings.distinct(),
         )
     }
@@ -441,8 +542,8 @@ object M7Backup {
             TxEntry(rel, existed, if (existed) sha256(dst) else "")
         }
         writeJournal(tx, PHASE_COMMITTING, entries)
-        // target -> 原文件备份（无原文件时为 null）
-        val committed = mutableListOf<Pair<File, File?>>()
+        // target -> (原文件备份, 原文件哈希)；无原文件时备份为 null。
+        val committed = mutableListOf<Triple<File, File?, String>>()
         try {
             for (entry in entries) {
                 val rel = entry.rel
@@ -451,6 +552,9 @@ object M7Backup {
                 val dst = File(root, rel)
                 dst.parentFile?.mkdirs()
                 val old = if (dst.exists()) {
+                    // 换入前先确认当前文件仍是建立事务时记录的那份；若已被
+                    // 其他任务改写，直接失败回滚，不能把来路不明的内容当旧副本。
+                    check(dst.isFile && sha256(dst) == entry.sha256) { "原文件 $rel 在校验前已变化" }
                     val b = File(backup, rel)
                     b.parentFile?.mkdirs()
                     check(dst.renameTo(b)) { "备份原文件 $rel 失败" }
@@ -460,15 +564,15 @@ object M7Backup {
                 }
                 // 先登记再改名：旧文件已经移走，这一步失败也必须能回滚，
                 // 否则它会留在 backup 里、dst 缺失，回滚清单漏掉这一项。
-                committed += dst to old
+                committed += Triple(dst, old, entry.sha256)
                 check(src.renameTo(dst)) { "切换 $rel 失败" }
             }
         } catch (t: Throwable) {
             // 回滚：已切换的恢复原样，原本不存在的删掉。
-            for ((dst, old) in committed.asReversed()) {
+            for ((dst, old, hash) in committed.asReversed()) {
                 runCatching {
-                    dst.delete()
-                    old?.renameTo(dst)
+                    if (old != null) restoreFromBackup(old, dst, hash)
+                    else if (dst.exists()) dst.delete()
                 }
             }
             throw t
@@ -490,6 +594,7 @@ object M7Backup {
             GlobalRuleStore.file(context),
             PresetStore.file(context),
             File(root, "preset-active.txt"),
+            File(root, "scripts/store.json"),
             ConfigStore.modulePointerFile(context),
             // DataStore 设置同样属于恢复事务；崩溃发生在设置写入一半时，
             // 启动恢复要能把 preferences_pb 一起还原。
@@ -526,9 +631,9 @@ object M7Backup {
             val old = File(backup, entry.rel)
             val step = runCatching {
                 if (old.isFile) {
-                    if (dst.exists() && !dst.delete()) return@runCatching false
-                    normalDir(dst.parentFile)
-                    old.renameTo(dst) && (entry.sha256.isBlank() || sha256(dst) == entry.sha256)
+                    // 先校验旧副本，再原子替换；任何一步失败都保留 dst 与 old 两份，
+                    // 不能先删当前文件，否则改名失败会把目标文件直接弄丢。
+                    restoreFromBackup(old, dst, entry.sha256)
                 } else if (entry.existed) {
                     // 上次回滚已经把它换回去了（backup 里的副本已被移走）。
                     dst.isFile && sha256(dst) == entry.sha256
@@ -645,8 +750,10 @@ object M7Backup {
         TxJournal(root.optString("phase", ""), entries)
     }.getOrNull()
 
-    private fun sha256(file: File): String =
-        MessageDigest.getInstance("SHA-256").digest(file.readBytes())
+    private fun sha256(file: File): String = sha256(file.readBytes())
+
+    private fun sha256(bytes: ByteArray): String =
+        MessageDigest.getInstance("SHA-256").digest(bytes)
             .joinToString("") { "%02x".format(it) }
 
     private data class TxEntry(val rel: String, val existed: Boolean, val sha256: String)
@@ -660,6 +767,41 @@ object M7Backup {
         }
         if (active == ConfigFileStore.DEFAULT_NAME) return true
         return runCatching { ConfigFileStore.delete(context, active) }.getOrDefault(false)
+    }
+
+    /**
+     * 用事务备份原子替换 [dst]。先把旧副本复制到目标目录并校验哈希，再移走
+     * 当前文件、换入新副本；校验或换入失败时尽量恢复原文件，并保留备份副本。
+     */
+    private fun restoreFromBackup(old: File, dst: File, expected: String): Boolean {
+        if (!old.isFile) return false
+        if (expected.isNotBlank() && sha256(old) != expected) return false
+        val parent = dst.parentFile ?: return false
+        normalDir(parent)
+        val tmp = File(parent, ".${dst.name}.restore-${System.nanoTime()}")
+        if (!runCatching { old.copyTo(tmp, overwrite = true).isFile }.getOrDefault(false)) return false
+        if (expected.isNotBlank() && sha256(tmp) != expected) {
+            tmp.delete()
+            return false
+        }
+        val hadDst = dst.exists()
+        val displaced = File(parent, ".${dst.name}.displaced-${System.nanoTime()}")
+        if (hadDst && !dst.renameTo(displaced)) {
+            tmp.delete()
+            return false
+        }
+        if (!tmp.renameTo(dst)) {
+            if (hadDst) displaced.renameTo(dst)
+            tmp.delete()
+            return false
+        }
+        if (expected.isNotBlank() && sha256(dst) != expected) {
+            dst.delete()
+            if (hadDst) displaced.renameTo(dst)
+            return false
+        }
+        if (hadDst) displaced.delete()
+        return true
     }
 
     private fun normalDir(dir: File?) {

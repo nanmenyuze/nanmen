@@ -190,7 +190,7 @@ async fn connect_upstream(
     state: &Arc<MitmState>,
     conn_id: u64,
 ) -> Result<Arc<super::pool::H2Entry>, io::Error> {
-    let raw = outbound::connect(
+    let routed = outbound::connect_routed(
         &route.action,
         &route.nodes,
         route.selected.as_deref(),
@@ -198,7 +198,12 @@ async fn connect_upstream(
         Some(&ctx.dns()),
     )
     .await?;
-    let tls = outbound::tls_wrap_h2(raw, host, state.engine.upstream_insecure).await?;
+    let tls = outbound::tls_wrap_h2(
+        routed.stream,
+        host,
+        state.engine.upstream_insecure,
+    )
+    .await?;
     let (send, conn) = ::h2::client::handshake(tls)
         .await
         .map_err(|e| outbound::io_err(format!("h2 上游握手失败: {}", e)))?;
@@ -207,7 +212,11 @@ async fn connect_upstream(
     // 请求挤在同一条连接上排队（长流堵住短请求）。池化时先按 1 保守入池，
     // 连接任务随后把对端真实上限写回条目。
     let max = if state.pool.enabled() { 1 } else { usize::MAX };
-    let entry = Arc::new(super::pool::H2Entry::new(send, max));
+    let entry = Arc::new(super::pool::H2Entry::new_with_route(
+        send,
+        max,
+        routed.node,
+    ));
     let close = entry.close_signal();
     let driver_entry = entry.clone();
     tokio::spawn(async move {
@@ -481,6 +490,17 @@ impl UpstreamHandle {
                     tokio::time::sleep(Duration::from_millis(150)).await;
                 }
             }
+        }
+        if let Some(actual) = success.as_ref().and_then(|e| e.route_node()) {
+            let (label, _, _, _) = ctx.describe_route(
+                &route.action,
+                crate::ConnKind::Tcp,
+                Some(host),
+            );
+            ctx.conns
+                .write()
+                .unwrap_or_else(|p| p.into_inner())
+                .update_route(conn_id, label, actual, None);
         }
         let Some(entry) = success else {
             let message = format!("h2 上游连接失败（已重试 1 次）: {}", last_error);

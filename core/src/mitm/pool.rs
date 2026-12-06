@@ -56,14 +56,27 @@ pub struct H1Conn {
     last_used: Instant,
     /// 已经确认关闭（读到 EOF / 复位 / 写失败）：绝不再放回池，也不参与复用。
     closed: bool,
+    /// 建连时实际拨号到的叶子节点；回退说明与首选策略链分开保留。
+    route_node: Option<String>,
+    route_note: Option<String>,
 }
 
 impl H1Conn {
     pub fn new(up: Buffered<BoxStream>) -> Self {
+        Self::new_with_route(up, None, None)
+    }
+
+    pub fn new_with_route(
+        up: Buffered<BoxStream>,
+        route_node: Option<String>,
+        route_note: Option<String>,
+    ) -> Self {
         Self {
             up,
             last_used: Instant::now(),
             closed: false,
+            route_node,
+            route_note,
         }
     }
 
@@ -282,6 +295,8 @@ pub struct H2Entry {
     /// 初始值按 1 保守处理；连接任务会把 `Connection::max_concurrent_send_streams`
     /// 的实时值写回来，避免按「无限」把短请求排到长流后面。
     max_streams: AtomicUsize,
+    /// 建连时实际拨到的叶子节点（池化后同一连接上的所有流共享）。
+    route_node: Option<String>,
     state: Mutex<H2State>,
     /// 空闲回收信号：上游连接任务 select 它。只把条目从池里摘掉时，
     /// 本地连接槽还持有同一个 Arc，引用计数不会归零，连接会一直挂到下游断开；
@@ -290,10 +305,23 @@ pub struct H2Entry {
 }
 
 impl H2Entry {
+    pub fn route_node(&self) -> Option<String> {
+        self.route_node.clone()
+    }
+
     pub fn new(send: ::h2::client::SendRequest<Bytes>, max_streams: usize) -> Self {
+        Self::new_with_route(send, max_streams, None)
+    }
+
+    pub fn new_with_route(
+        send: ::h2::client::SendRequest<Bytes>,
+        max_streams: usize,
+        route_node: Option<String>,
+    ) -> Self {
         Self {
             send,
             max_streams: AtomicUsize::new(max_streams.max(1)),
+            route_node,
             state: Mutex::new(H2State {
                 active: 0,
                 closed: false,
@@ -598,6 +626,15 @@ impl H1Lease {
 
     pub fn up(&mut self) -> &mut Buffered<BoxStream> {
         &mut self.up.as_mut().expect("h1 lease 已释放").up
+    }
+
+    /// 这条上游连接实际拨到的节点；从池里复用时沿用建连时记录，不会退回首选。
+    pub fn route_node(&self) -> Option<String> {
+        self.up.as_ref().and_then(|c| c.route_node.clone())
+    }
+
+    pub fn route_note(&self) -> Option<String> {
+        self.up.as_ref().and_then(|c| c.route_note.clone())
     }
 
     pub fn mark_reusable(&mut self) {

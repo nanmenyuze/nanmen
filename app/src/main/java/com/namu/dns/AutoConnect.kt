@@ -122,6 +122,7 @@ object AutoConnect {
     }
 
     private fun schedule(context: Context, delayMs: Long) {
+        if (RestoreGate.blocked) return
         val cfg = runCatching { App.container.settings.current() }.getOrNull() ?: return
         // S6 运行时接线：自动连接或 SSID 触发任一开启都要监听网络变化。
         if (!cfg.autoConnect && !cfg.ssidTriggerEnabled) return
@@ -146,6 +147,7 @@ object AutoConnect {
         generation: Long = intentGeneration.get(),
     ) {
         if (generation != intentGeneration.get()) return
+        if (RestoreGate.blocked) return
         val app = context.applicationContext
         val cfg = runCatching { App.container.settings.current() }.getOrNull() ?: return
         if (!cfg.autoConnect && !cfg.ssidTriggerEnabled) return

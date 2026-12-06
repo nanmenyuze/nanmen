@@ -178,6 +178,11 @@ impl Ctx {
             .has_uid_rules()
     }
 
+    /// 连接页只展示归属，不参与选路。它不能把新流拖进 UID 等待队列。
+    pub fn uid_ui_demand(&self) -> bool {
+        crate::UID_UI_DEMAND.load(Ordering::Relaxed)
+    }
+
     /// 新流首次选路/决定 MITM 前的限时归属查询。
     /// 已有归属直接返回；未知时把该流排进待查询清单，最多等 [budget]：
     /// 壳层用 getConnectionOwnerUid 反查后经覆盖层回传，命中即返回。
@@ -467,7 +472,7 @@ impl Ctx {
 
     /// 把规则动作展开成「实际出站 + 解析链 + 原因」，供实时连接与日志展示。
     /// 规则测试展示的是拟选节点；这里必须与真正 dial 的解析路径一致。
-    fn describe_route(
+    pub(crate) fn describe_route(
         &self,
         action: &Action,
         kind: ConnKind,
@@ -1624,6 +1629,9 @@ struct UdpUidStash {
 }
 
 struct UdpClient {
+    /// 实时连接页里的 UDP/QUIC 会话行；与 TCP 共用同一个 ConnTable。
+    conn_id: u64,
+    conn_meter: Arc<crate::conns::ConnMeter>,
     quic_path: Option<QuicPath>,
     /// 这条流已被识别为 QUIC（首包像 Initial，或后续包属于已知 QUIC 流）。
     /// 普通 UDP:443 不能被 QUIC 黑洞判定误杀。
@@ -2139,6 +2147,8 @@ fn spawn_udp_client(
     route_generation: u64,
     health: Option<crate::udp::UdpHealth>,
     decision_uid: Option<u32>,
+    conn_id: u64,
+    conn_meter: Arc<crate::conns::ConnMeter>,
 ) -> UdpClient {
     let (tx, rx) = mpsc::channel::<(Target, Vec<u8>)>(64);
     let generation = UDP_SESSION_GEN.fetch_add(1, Ordering::Relaxed);
@@ -2155,6 +2165,8 @@ fn spawn_udp_client(
         health,
     ));
     UdpClient {
+        conn_id,
+        conn_meter,
         quic_path: None,
         quic: false,
         decision_uid,
@@ -2165,6 +2177,14 @@ fn spawn_udp_client(
         route_domain,
         route_generation,
         last: Instant::now(),
+    }
+}
+
+fn udp_action_label(mode: &UdpMode) -> String {
+    match mode {
+        UdpMode::Direct => "DIRECT".to_string(),
+        UdpMode::Unsupported(reason) => format!("BLOCK: {reason}"),
+        _ => mode.node().map(|n| n.label()).unwrap_or_default(),
     }
 }
 
@@ -3348,6 +3368,19 @@ async fn run_inner(fd: RawFd, ctx: Arc<Ctx>) -> io::Result<()> {
                                 ));
                                 continue;
                             } else {
+                                // 只有连接页在看归属：登记异步查询后立即放行，
+                                // 选中行随后由 nativeConnections 补填，不拖首包。
+                                if ctx.uid_ui_demand() {
+                                    if let Some(r) = remote {
+                                        ctx.note_uid_pending(UidPendingFlow {
+                                            proto: crate::uidmap::UidProto::Tcp,
+                                            client_ip: IpAddr::from(r.addr),
+                                            client_port: r.port,
+                                            server_ip: local_ip,
+                                            server_port: port,
+                                        });
+                                    }
+                                }
                                 uid_phase = UidPhase::Done;
                             }
                         }
@@ -3583,7 +3616,8 @@ async fn run_inner(fd: RawFd, ctx: Arc<Ctx>) -> io::Result<()> {
                             true,
                         )
                     };
-                    let conn_id = ctx.stats.new_conn_id();
+                    // 运行日志、连接表、慢连接榜共用同一个连接 ID。
+                    let conn_id = ctx.conns.write().unwrap_or_else(|p| p.into_inner()).reserve_id();
                     let target_label = route_domain.clone().unwrap_or_else(|| local_ip.to_string());
                     let group = group.map(|name| (name, ctx.strategy_snapshot()));
                     let (action_label, route_node, route_chain, route_note) =
@@ -3763,11 +3797,15 @@ async fn run_inner(fd: RawFd, ctx: Arc<Ctx>) -> io::Result<()> {
                             read_wake.clone(),
                         ));
                         let (snap, meter) =
-                            ctx.conns.write().unwrap_or_else(|p| p.into_inner()).insert(
+                            ctx.conns.write().unwrap_or_else(|p| p.into_inner()).insert_tracked(
+                                Some(conn_id),
+                                "tcp",
                                 client_uid,
                                 mitm_host.clone(),
                                 local_ip.to_string(),
                                 port,
+                                remote.map(|r| IpAddr::from(r.addr).to_string()).unwrap_or_default(),
+                                remote.map(|r| r.port).unwrap_or(0),
                                 action_label.clone(),
                                 rule_detail.split('\n').next().unwrap_or("").to_string(),
                                 route_node.clone(),
@@ -3903,11 +3941,15 @@ async fn run_inner(fd: RawFd, ctx: Arc<Ctx>) -> io::Result<()> {
                         };
                         // 快照必须在 spawn 之前建好：拨号任务成功后会按实际出口修正它。
                         let (snap, meter) =
-                            ctx.conns.write().unwrap_or_else(|p| p.into_inner()).insert(
+                            ctx.conns.write().unwrap_or_else(|p| p.into_inner()).insert_tracked(
+                                Some(conn_id),
+                                "tcp",
                                 client_uid,
                                 route_domain.clone(),
                                 local_ip.to_string(),
                                 port,
+                                remote.map(|r| IpAddr::from(r.addr).to_string()).unwrap_or_default(),
+                                remote.map(|r| r.port).unwrap_or(0),
                                 action_label.clone(),
                                 rule_detail.split('\n').next().unwrap_or("").to_string(),
                                 route_node.clone(),
@@ -4533,6 +4575,16 @@ async fn run_inner(fd: RawFd, ctx: Arc<Ctx>) -> io::Result<()> {
                     dst.port,
                 );
                 let dns_local = dst.port == 53 && ctx.dns().hijack_enabled();
+                // 只有连接页在看归属：登记异步补填后立即放行，不占 UDP 等待预算。
+                if uid.is_none() && !ctx.uid_needed() && ctx.uid_ui_demand() {
+                    ctx.note_uid_pending(UidPendingFlow {
+                        proto: crate::uidmap::UidProto::Udp,
+                        client_ip: IpAddr::from(client.addr),
+                        client_port: client.port,
+                        server_ip: ip,
+                        server_port: dst.port,
+                    });
+                }
                 if let Some(until) = udp_uid_unknown.get(&key).copied() {
                     if uid.is_some() || now_udp >= until {
                         udp_uid_unknown.remove(&key);
@@ -4764,6 +4816,25 @@ async fn run_inner(fd: RawFd, ctx: Arc<Ctx>) -> io::Result<()> {
                             route_generation,
                         ))
                     });
+                    let action = udp_action_label(&mode);
+                    let node = mode.node().map(|n| n.label()).unwrap_or_default();
+                    let (conn_id, conn_meter) = ctx
+                        .conns
+                        .write()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .insert_udp(
+                            uid,
+                            route_domain.map(str::to_owned),
+                            target.ip.to_string(),
+                            target.port,
+                            IpAddr::from(client.addr).to_string(),
+                            client.port,
+                            action,
+                            String::new(),
+                            node,
+                            String::new(),
+                            String::new(),
+                        );
                     spawn_udp_client(
                         client,
                         mode,
@@ -4773,6 +4844,8 @@ async fn run_inner(fd: RawFd, ctx: Arc<Ctx>) -> io::Result<()> {
                         route_generation,
                         health,
                         uid,
+                        conn_id,
+                        conn_meter,
                     )
                 });
                 sess.last = Instant::now();
@@ -4786,6 +4859,7 @@ async fn run_inner(fd: RawFd, ctx: Arc<Ctx>) -> io::Result<()> {
                 }
                 match sess.tx.try_send((target, data)) {
                     Ok(()) => {
+                        sess.conn_meter.up.fetch_add(1, Ordering::Relaxed);
                         if let Some(path) = &quic_path {
                             let now = Instant::now();
                             quic_probe
@@ -4987,6 +5061,12 @@ async fn run_inner(fd: RawFd, ctx: Arc<Ctx>) -> io::Result<()> {
             for key in expired_udp {
                 udp_clients.remove(&key);
             }
+            let active_udp: std::collections::HashSet<u64> =
+                udp_clients.values().map(|c| c.conn_id).collect();
+            ctx.conns
+                .write()
+                .unwrap_or_else(|p| p.into_inner())
+                .retain_udp(&active_udp);
 
             reap_udp_targets(&mut sockets, &mut udp_dsts, now_i, |key| {
                 !udp_target_has_session(&udp_clients, key.0, key.1)
@@ -6172,6 +6252,8 @@ mod tests {
     /// 占位会话：目标表测试只看会话存在性。
     fn dummy_udp_client(last: Instant) -> UdpClient {
         UdpClient {
+            conn_id: 0,
+            conn_meter: Arc::new(crate::conns::ConnMeter::default()),
             quic_path: None,
             quic: false,
             decision_uid: None,

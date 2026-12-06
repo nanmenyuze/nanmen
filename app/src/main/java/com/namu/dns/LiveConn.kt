@@ -6,6 +6,8 @@ import org.json.JSONObject
 /** 一条活跃 TCP 连接的内核快照。`uid == null` 表示归属未解析（无 root 或表还没同步）。 */
 data class LiveConn(
     val id: Long,
+    /** tcp / udp。页面明确分开显示，不再把 UDP/QUIC 会话漏掉。 */
+    val proto: String = "tcp",
     val uid: Int?,
     val domain: String?,
     val ip: String,
@@ -22,7 +24,13 @@ data class LiveConn(
     val preferredNode: String = "",
     val chain: String = "",
     val note: String = "",
+    /** 收到这一帧时的单调时钟；内核只在内容变化时重发，页面必须自己推进时长。 */
+    val receivedAtMs: Long = 0L,
 ) {
+    fun ageNow(nowMs: Long = monotonicMs()): Long =
+        if (receivedAtMs <= 0L) ageMs
+        else ageMs + (nowMs - receivedAtMs).coerceAtLeast(0L)
+
     /** 瞬时速率（B/s），由 LiveConnStore 每次刷新时按两次采样差分算好写入。 */
     var upBps: Long = 0L
     var downBps: Long = 0L
@@ -48,6 +56,8 @@ data class LiveConn(
  * 壳层按 id 删除关闭项，不能再用 total 猜最旧——那会把仍在下载的长连删掉、
  * 留下后建的短连。首次传 0 拿全表，之后只更新变化项。
  */
+private fun monotonicMs(): Long = System.nanoTime() / 1_000_000L
+
 internal class LiveConnStore {
     private val items = LinkedHashMap<Long, LiveConn>()
     private var cursor = 0L
@@ -95,11 +105,31 @@ internal class LiveConnStore {
     internal fun applySnapshot(o: JSONObject) {
         total = o.optInt("total", items.size)
         // 内核换代：新表 id 从 1 开始，沿用旧游标会永远看不到新连接。
-        val newSession = o.optLong("session", session)
-        if (session != 0L && newSession != 0L && newSession != session) {
+        // 旧内核/测试快照没有 session 字段：不能把缺省 0 当成会话结束。
+        val hasSession = o.has("session")
+        val newSession = if (hasSession) o.optLong("session", 0L) else session
+        if (hasSession && newSession == 0L) {
+            // 内核已停止/重建间隙：session=0 是会话结束，不是「没有新数据」。
+            if (session != 0L || items.isNotEmpty()) {
+                items.clear()
+                prevBytes.clear()
+                total = 0
+                cursor = 0
+                lastSampleMs = 0
+            }
+            session = 0
+            return
+        }
+        if (hasSession && session != 0L && newSession != session) {
             needsFullReload = true
         }
-        if (newSession != 0L) session = newSession
+        if (hasSession) session = newSession
+        // 内核明确要求整表重读（游标落在事件窗口外）：先清空再应用本帧 items。
+        if (o.optBoolean("reset", false)) {
+            items.clear()
+            prevBytes.clear()
+            cursor = 0
+        }
         // 关闭事件环溢出：最老的关闭事件已被内核丢弃，只能整表重读。
         if (o.optBoolean("overflow", false)) needsFullReload = true
         cursor = o.optLong("last", cursor)
@@ -120,6 +150,7 @@ internal class LiveConnStore {
                 if (id <= 0) continue
                 items[id] = LiveConn(
                     id = id,
+                    proto = c.optString("proto", "tcp"),
                     uid = if (c.isNull("uid")) null else c.optInt("uid"),
                     domain = if (c.isNull("domain")) null else c.optString("domain"),
                     ip = c.optString("ip"),
@@ -134,6 +165,7 @@ internal class LiveConnStore {
                     preferredNode = c.optString("preferred"),
                     chain = c.optString("chain"),
                     note = c.optString("note"),
+                    receivedAtMs = monotonicMs(),
                 ).also {
                     // 内核 10s 采样给出的速率优先；本地差分只在没有内核值时兜底。
                     it.upBps = c.optLong("upBps")
