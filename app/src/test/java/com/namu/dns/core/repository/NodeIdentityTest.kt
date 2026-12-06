@@ -113,6 +113,24 @@ class NodeIdentityTest {
     }
 
     @Test
+    fun `tls verification setting is part of sid and upgrade keeps both lines`() {
+        val strict = NodeIdentity.ensure(node("strict").copy(insecure = false))
+        val insecure = strict.copy(name = "insecure", nodeId = "", sid = "", insecure = true)
+        assertNotEquals(strict.sid, NodeIdentity.sid(insecure))
+        assertEquals(2, Actions.dropSidDuplicates(listOf(strict, insecure)).size)
+
+        // 4.8.2 的旧 SID 未含 insecure：升级刷新同时收到两条时，
+        // 与旧节点证书设置相同的那条继承 nodeId，另一条拿新身份，不能被去重。
+        val incomingStrict = node("strict-new").copy(insecure = false, nodeId = "", sid = "")
+        val incomingInsecure = node("insecure-new").copy(insecure = true, nodeId = "", sid = "")
+        val merged = NodeIdentity.merge(listOf(strict), listOf(incomingStrict, incomingInsecure))
+        assertEquals(2, merged.nodes.size)
+        assertEquals(2, merged.nodes.map { it.nodeId }.toSet().size)
+        assertEquals(strict.nodeId, merged.nodes.first { !it.insecure }.nodeId)
+        assertNotEquals(strict.nodeId, merged.nodes.first { it.insecure }.nodeId)
+    }
+
+    @Test
     fun `udp capability is part of node identity and never merges two live lines`() {
         val udpOn = NodeIdentity.ensure(node("udp-on").copy(udp = true))
         val udpOff = udpOn.copy(name = "udp-off", nodeId = "", sid = "", udp = false)

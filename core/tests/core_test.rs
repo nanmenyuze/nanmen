@@ -252,7 +252,7 @@ proxies:
     type: vmess
     server: 7.7.7.7
     port: 443
-    uuid: 1111
+    uuid: 11111111-2222-3333-4444-555555555555
 proxy-groups:
   - name: Proxy
     type: select

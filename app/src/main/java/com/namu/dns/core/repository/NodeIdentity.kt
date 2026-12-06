@@ -19,7 +19,12 @@ object NodeIdentity {
         )
     }
 
-    fun sid(node: NodeInfo): String {
+    fun sid(node: NodeInfo): String = sidFor(node, includeInsecure = true)
+
+    /** 4.8.2 及以前的 SID：证书校验设置未入指纹，只用于升级时继承 nodeId。 */
+    internal fun legacySid(node: NodeInfo): String = sidFor(node, includeInsecure = false)
+
+    private fun sidFor(node: NodeInfo, includeInsecure: Boolean): String {
         val secret = listOfNotNull(
             node.uuid?.trim()?.takeIf { it.isNotEmpty() },
             node.password?.trim()?.takeIf { it.isNotEmpty() },
@@ -60,6 +65,9 @@ object NodeIdentity {
             "allowed" to node.allowedIps?.trim().orEmpty(),
             "hop" to node.portHop?.trim().orEmpty(),
             "pin" to node.pinSha256?.trim().orEmpty(),
+            // 证书校验会改变线路可用性与安全语义：同端点一条 insecure、一条严格校验
+            // 不能被 SID 去重成一条，否则策略组选择会落到另一条线上。
+            "insecure" to if (includeInsecure) node.insecure.toString() else "",
         ).filter { it.second.isNotEmpty() }
             .joinToString("|") { "${it.first}=${it.second}" }
         val canonical = listOf(
@@ -93,6 +101,10 @@ object NodeIdentity {
         val old = oldNodes.map(::ensure)
         val incomingSidCounts = incoming.groupingBy { sid(it) }.eachCount()
         val oldBySid = old.groupBy { it.sid }
+        // 升级迁移：4.8.2 的旧 SID 不含 insecure；按旧指纹 + 实际校验设置唯一对应时
+        // 继承原 nodeId，保证「只差 insecure」的两条线路各留各的，组选择不漂移。
+        val incomingLegacyCounts = incoming.groupingBy { legacySid(it) to it.insecure }.eachCount()
+        val oldByLegacy = old.groupBy { legacySid(it) to it.insecure }
         val oldByEndpoint = old.groupBy(::endpoint)
         // 轮换兜底按订阅源计数：跨源同 server:port 不算唯一对应。
         val incomingEndpointCounts = incoming.groupingBy { it.source to endpoint(it) }.eachCount()
@@ -109,13 +121,22 @@ object NodeIdentity {
                     if (oldBySid[sid].orEmpty().size > 1 || incomingSidCounts.getOrDefault(sid, 0) > 1) {
                         ambiguous += sid
                     }
-                    // 凭证或 transport 轮换：只有三元组在刷新前后都唯一、
-                    // 且限定同一订阅源时才继承，避免把组选择切到别源线路。
-                    val endpoint = endpoint(raw)
-                    val candidates = oldByEndpoint[endpoint].orEmpty()
-                        .filter { it.nodeId !in usedIds && it.source == raw.source }
-                    if (candidates.size == 1 && incomingEndpointCounts[raw.source to endpoint] == 1) {
-                        id = candidates.single().nodeId
+                    // 4.8.3 升级：新 SID 因 insecure 入指纹而变化时，旧 SID + 相同
+                    // 证书校验设置唯一对应才继承；否则继续走同源端点轮换兜底。
+                    val legacyKey = legacySid(raw) to raw.insecure
+                    val legacyCandidates = oldByLegacy[legacyKey].orEmpty()
+                        .filter { it.nodeId !in usedIds }
+                    if (legacyCandidates.size == 1 && incomingLegacyCounts.getOrDefault(legacyKey, 0) == 1) {
+                        id = legacyCandidates.single().nodeId
+                    } else {
+                        // 凭证或 transport 轮换：只有三元组在刷新前后都唯一、
+                        // 且限定同一订阅源时才继承，避免把组选择切到别源线路。
+                        val endpoint = endpoint(raw)
+                        val candidates = oldByEndpoint[endpoint].orEmpty()
+                            .filter { it.nodeId !in usedIds && it.source == raw.source }
+                        if (candidates.size == 1 && incomingEndpointCounts[raw.source to endpoint] == 1) {
+                            id = candidates.single().nodeId
+                        }
                     }
                 }
             }

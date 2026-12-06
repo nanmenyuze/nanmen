@@ -10,6 +10,7 @@ use std::collections::HashMap;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
@@ -52,6 +53,8 @@ pub struct UdpHealth {
     node: String,
     failure_threshold: u32,
     recovery_threshold: u32,
+    /// 建立这条 UDP 会话时的路由代次；热重载换端口后旧会话的结果必须丢弃。
+    epoch: u64,
 }
 
 impl UdpHealth {
@@ -60,17 +63,21 @@ impl UdpHealth {
         node: String,
         failure_threshold: u32,
         recovery_threshold: u32,
+        epoch: u64,
     ) -> Self {
         Self {
             registry,
             node,
             failure_threshold,
             recovery_threshold,
+            epoch,
         }
     }
 
     fn record(&self, ok: bool) {
-        self.registry.record(
+        self.registry.record_versioned(
+            self.epoch,
+            crate::strategy::CONN_SCOPE,
             &self.node,
             Transport::Udp,
             ok,
@@ -377,15 +384,23 @@ async fn ss_udp(
         }
         return;
     }
-    if let Some(h) = &health {
-        h.record(true);
-    }
     crate::logging::info("udp", format!("SS UDP 已启用: {}", node.label()));
     let mut buf = vec![0u8; 65535];
     let mut last_target: Option<IpEndpoint> = None;
     let mut target_map: BoundedMap<String, IpEndpoint> = BoundedMap::new(1024);
+    // connect() 只证明本地套接字绑定成功，服务端有没有回包完全未知。
+    // 首个有效回包前不记成功；协议没有独立探测，用 10s 等首包，超时记失败。
+    let mut first_reply = Box::pin(tokio::time::sleep(Duration::from_secs(10)));
+    let mut marked = false;
     loop {
         tokio::select! {
+            _ = &mut first_reply, if !marked => {
+                if let Some(h) = &health {
+                    h.record(false);
+                }
+                crate::logging::warn("udp", format!("SS UDP 等待首个回包超时: {}", node.label()));
+                break;
+            }
             msg = rx.recv() => {
                 match msg {
                     Some((target, data)) => {
@@ -393,7 +408,12 @@ async fn ss_udp(
                         last_target = Some(original);
                         target_map.insert(target_key(&target), original);
                         if let Ok(packet) = cipher.seal(&target, &data) {
-                            let _ = socket.send(&packet).await;
+                            if socket.send(&packet).await.is_err() {
+                                if let Some(h) = &health {
+                                    h.record(false);
+                                }
+                                break;
+                            }
                         }
                     }
                     None => break,
@@ -403,6 +423,13 @@ async fn ss_udp(
                 match res {
                     Ok(n) => {
                         if let Ok((target, payload)) = cipher.open(&buf[..n]) {
+                            // 只有解密成功的真实回包才能证明 UDP 通道可用。
+                            if !marked {
+                                if let Some(h) = &health {
+                                    h.record(true);
+                                }
+                                marked = true;
+                            }
                             // 优先还原成客户端原始请求的目标（Fake-IP），保证回包源地址一致。
                             let remote = target_map
                                 .get(&target_key(&target))
@@ -414,7 +441,12 @@ async fn ss_udp(
                             }
                         }
                     }
-                    Err(_) => break,
+                    Err(_) => {
+                        if let Some(h) = &health {
+                            h.record(false);
+                        }
+                        break;
+                    }
                 }
             }
         }
@@ -796,23 +828,32 @@ async fn tuic_udp(
             return;
         }
     };
-    if let Some(h) = &health {
-        h.record(true);
-    }
     crate::logging::info("udp", format!("TUIC UDP 已启用: {}", node.label()));
     let mut target_map: BoundedMap<String, IpEndpoint> = BoundedMap::new(1024);
+    let mut first_reply = Box::pin(tokio::time::sleep(Duration::from_secs(10)));
+    let mut marked = false;
     // recv_packet 内部的 accept_uni + 读头/地址/载荷不能跨 select 取消：
     // 发送分支先完成时若把正在读的 future 丢掉，已接受的 QUIC 流和整包都会丢。
     // 这里让同一个 future 持续存活到读完一包，发送分支独立处理。
     let mut recv_fut = Box::pin(assoc.recv_packet());
     loop {
         tokio::select! {
+            _ = &mut first_reply, if !marked => {
+                if let Some(h) = &health {
+                    h.record(false);
+                }
+                crate::logging::warn("udp", format!("TUIC UDP 等待首个回包超时: {}", node.label()));
+                break;
+            }
             msg = rx.recv() => {
                 match msg {
                     Some((target, data)) => {
                         let original = IpEndpoint::new(IpAddress::from(target.ip), target.port);
                         target_map.insert(target_key(&target), original);
                         if let Err(e) = assoc.send_packet(&target, &data).await {
+                            if let Some(h) = &health {
+                                h.record(false);
+                            }
                             crate::logging::warn("udp", format!("TUIC UDP 发送失败: {}", e));
                             break;
                         }
@@ -823,6 +864,12 @@ async fn tuic_udp(
             res = &mut recv_fut => {
                 match res {
                     Ok((target, payload)) => {
+                        if !marked {
+                            if let Some(h) = &health {
+                                h.record(true);
+                            }
+                            marked = true;
+                        }
                         let remote = target_map
                             .get(&target_key(&target))
                             .copied()
@@ -834,6 +881,9 @@ async fn tuic_udp(
                         recv_fut = Box::pin(assoc.recv_packet());
                     }
                     Err(e) => {
+                        if let Some(h) = &health {
+                            h.record(false);
+                        }
                         crate::logging::warn("udp", format!("TUIC UDP 回包失败: {}", e));
                         break;
                     }
@@ -861,19 +911,31 @@ async fn hysteria2_udp(
             return;
         }
     };
-    if let Some(h) = &health {
-        h.record(true);
-    }
     crate::logging::info("udp", format!("Hysteria2 UDP 已启用: {}", node.label()));
     let mut target_map: BoundedMap<String, IpEndpoint> = BoundedMap::new(1024);
+    let mut first_reply = Box::pin(tokio::time::sleep(Duration::from_secs(10)));
+    let mut marked = false;
     loop {
         tokio::select! {
+            _ = &mut first_reply, if !marked => {
+                if let Some(h) = &health {
+                    h.record(false);
+                }
+                crate::logging::warn(
+                    "udp",
+                    format!("Hysteria2 UDP 等待首个回包超时: {}", node.label()),
+                );
+                break;
+            }
             msg = rx.recv() => {
                 match msg {
                     Some((target, data)) => {
                         let original = IpEndpoint::new(IpAddress::from(target.ip), target.port);
                         target_map.insert(target_key(&target), original);
                         if let Err(e) = assoc.send_packet(&target, &data) {
+                            if let Some(h) = &health {
+                                h.record(false);
+                            }
                             crate::logging::warn("udp", format!("Hysteria2 UDP 发送失败: {}", e));
                             break;
                         }
@@ -884,6 +946,12 @@ async fn hysteria2_udp(
             res = assoc.recv_packet() => {
                 match res {
                     Ok((target, payload)) => {
+                        if !marked {
+                            if let Some(h) = &health {
+                                h.record(true);
+                            }
+                            marked = true;
+                        }
                         let remote = target_map
                             .get(&target_key(&target))
                             .copied()
@@ -893,6 +961,9 @@ async fn hysteria2_udp(
                         }
                     }
                     Err(e) => {
+                        if let Some(h) = &health {
+                            h.record(false);
+                        }
                         crate::logging::warn("udp", format!("Hysteria2 UDP 回包失败: {}", e));
                         break;
                     }

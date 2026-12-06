@@ -139,6 +139,8 @@ object Actions {
         val nodeTypes: String = "",
         /** 本次生效的抓取通道：UA 字符串或 `flag=clash`。 */
         val fetchHint: String = "",
+        /** 有结构损坏条目但仍提交了可用节点；后台刷新不会接受这种部分结果。 */
+        val partial: Boolean = false,
     )
 
     /** 解析 `subscription-userinfo: upload=...; download=...; total=...; expire=...`。 */
@@ -458,16 +460,39 @@ object Actions {
         }
     }
 
+    internal fun structuralDiagnostics(diagnostics: List<NodeDiagnostic>): List<NodeDiagnostic> =
+        diagnostics.filter { it.category == "invalid" }
+
+    internal fun requireProvidersReady(expansion: ClashRuleSets.Expansion) {
+        val pending = expansion.pending.distinctBy { it.name }
+        if (pending.isEmpty()) return
+        throw IllegalStateException(
+            "规则集依赖未就绪，已保留上一版订阅和规则：" +
+                pending.joinToString("、") { "${it.name}（${it.message}）" }.take(900),
+        )
+    }
+
     suspend fun importSubscription(
         rawInput: String,
         append: Boolean = false,
         refresh: Boolean = false,
         /** 指定来源刷新时传入其 id；普通导入为 null（当前订阅/剪贴板）。 */
         expectedSourceId: String? = null,
+        /** 调用方已持有该来源的刷新锁（refreshSubscription 内部使用）。 */
+        lockHeld: Boolean = false,
     ): ImportResult = withContext(Dispatchers.IO) {
         val input = rawInput.trim()
-        val profile = settings.activeConfigName()
         val isUrl = input.startsWith("http://") || input.startsWith("https://")
+        if (isUrl && !lockHeld) {
+            // 导入框的 URL 导入和手动/后台刷新必须共用同一来源锁，覆盖
+            // 下载到提交的全过程；否则先发出的慢请求可能后落库，覆盖新结果。
+            val key = expectedSourceId ?: subscriptionSourceId(input)
+            return@withContext subscriptionRefreshLocks.computeIfAbsent(key) { Mutex() }.withLock {
+                importSubscription(input, append, refresh, expectedSourceId, lockHeld = true)
+            }
+        }
+        val profile = settings.activeConfigName()
+        val beforeCommit = settings.current()
         // 与 FlClash / Clash Verge 一致：一次导入只发一次请求，URL 原样使用，
         // 不自动追加 flag，也不因为「解析出的协议少」而换 UA 重试——那样会把
         // 与 Clash Verge / FlClash 一致：一次请求、URL 原样、单一 UA。
@@ -585,6 +610,13 @@ object Actions {
                 fetchHint = fetchHint,
             )
         }
+        val structural = structuralDiagnostics(diagnostics)
+        if (structural.isNotEmpty() && refresh) {
+            throw IllegalStateException(
+                "订阅包含 ${structural.size} 条结构损坏节点，后台刷新已保留上一版：" +
+                    structural.take(3).joinToString("；") { "第${it.line}行 ${it.reason}" }.take(900),
+            )
+        }
         // Clash rule-providers：内核已把声明和 RULE-SET 引用带回来，这里下载/命中缓存后展开。
         val groupNames = groups.mapTo(HashSet()) { it.name }
         // 内核的 groups 是"声明过的组名"，包含成员只有 DIRECT/REJECT/空而被内核跳过的组；
@@ -616,6 +648,8 @@ object Actions {
         } else {
             ClashRuleSets.Expansion(rules, emptyList(), emptyList())
         }
+        // 依赖没拿到（换址、断网、无缓存）时不能拿空展开覆盖上一版规则。
+        requireProvidersReady(expansion)
         // 无 RULE-SET / DOMAIN-SET 时 ClashRuleSets 会把原列表原样返回。
         // 不能直接 rules.clear() 再 addAll(expansion.rules)：两者可能是同一个对象，
         // 会先把普通规则清空，再往空列表里加空列表。
@@ -653,8 +687,9 @@ object Actions {
                 "筛选后没有可用节点，已保留上一版配置；请检查来源的节点筛选规则",
             )
         }
+        var committed: AppConfig? = null
         withContext(Dispatchers.Main) {
-            settings.update { current ->
+            committed = settings.update { current ->
                 if (settings.activeConfigName() != profile) {
                     throw IllegalStateException("配置已切换，请重新导入订阅")
                 }
@@ -749,8 +784,20 @@ object Actions {
                     },
                 )
             }
-            if (runtime.current().connected) ApplyCoordinator.requestApply(App.context, "订阅更新")
         }
+        // 节点/策略同一次 nodes.json 提交；再等 DataStore 与活动 .conf 镜像
+        // 真正落盘。任一步失败都回滚内存并保留上一版，不请求内核应用。
+        try {
+            settings.flush()
+        } catch (t: Throwable) {
+            val applied = committed
+            if (applied != null && settings.current() == applied) {
+                withContext(Dispatchers.Main) { settings.set(beforeCommit) }
+                runCatching { settings.flush() }
+            }
+            throw t
+        }
+        if (runtime.current().connected) ApplyCoordinator.requestApply(App.context, "订阅更新")
         ImportResult(
             nodes = importedCount,
             rules = rules.size,
@@ -767,6 +814,7 @@ object Actions {
             payloadFormat = payloadFormat,
             nodeTypes = typeSummary(json),
             fetchHint = fetchHint,
+            partial = structural.isNotEmpty(),
         )
     }
 
@@ -886,7 +934,12 @@ object Actions {
             .computeIfAbsent(lockKey) { Mutex() }
             .withLock {
                 try {
-                    val result = importSubscription(url, refresh = true, expectedSourceId = expectedId)
+                    val result = importSubscription(
+                        url,
+                        refresh = true,
+                        expectedSourceId = expectedId,
+                        lockHeld = true,
+                    )
                     if (result.nodes == 0 && settings.activeConfigName() == profile) {
                         recordSourceFailure(meta?.id ?: subscriptionSourceId(url), subscriptionRefreshMessage(result))
                     }

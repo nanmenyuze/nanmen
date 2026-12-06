@@ -50,6 +50,8 @@ class DataStoreSettingsRepository(private val context: Context) : SettingsReposi
     private val stateLock = Any()
     /** 已入队但尚未完成磁盘写入的 DataStore 任务；备份恢复前必须清零。 */
     private val pendingWrites = AtomicInteger()
+    /** 已入队但尚未完成的 .conf 镜像写入；订阅提交必须等到并检查结果。 */
+    private val pendingFileWrites = java.util.concurrent.CopyOnWriteArrayList<java.util.concurrent.Future<Boolean>>()
 
     private val _config = MutableStateFlow(AppConfig())
     override val config: StateFlow<AppConfig> = _config.asStateFlow()
@@ -98,10 +100,21 @@ class DataStoreSettingsRepository(private val context: Context) : SettingsReposi
                 activeProfile?.general?.restoreLegacyDevicePreferences(stored) ?: stored
             }
             val loaded = activeProfile?.toAppConfig(base) ?: base
-            _config.value = nodeStore.initialize(loaded.copy(nodes = Actions.nameSubscriptionNodes(loaded.nodes)))
+            val initialized = nodeStore.initialize(
+                loaded.copy(nodes = Actions.nameSubscriptionNodes(loaded.nodes)),
+                activeConfigCache,
+            )
+            _config.value = initialized
+            // nodes.json 内嵌的提交可能比 .conf/DataStore 镜像新（上次写入中途被杀）。
+            // 启动时以它为准，并立刻把活动方案文件补齐到同一版本。
+            runCatching {
+                ConfigStore.runProfileFileIo {
+                    ConfigFileStore.save(context, activeConfigCache, initialized)
+                }
+            }
             if (p[Keys.PROFILE_DEVICE_PREFS] != true) {
                 dataStore.edit {
-                    it[Keys.CONFIG] = nodeStore.persistentConfig(base).toJson().toString()
+                    it[Keys.CONFIG] = nodeStore.persistentConfig(initialized).toJson().toString()
                     it[Keys.PROFILE_DEVICE_PREFS] = true
                 }
             }
@@ -114,7 +127,7 @@ class DataStoreSettingsRepository(private val context: Context) : SettingsReposi
         ConfigStore.withProfileFileBarrier {
             synchronized(stateLock) {
                 activeConfigCache = name
-                val normalized = nodeStore.synchronize(config)
+                val normalized = nodeStore.synchronize(config, name)
                 _config.value = normalized
                 val json = nodeStore.persistentConfig(normalized).toJson().toString()
                 enqueue(startUndispatched = true) {
@@ -136,7 +149,7 @@ class DataStoreSettingsRepository(private val context: Context) : SettingsReposi
     override fun set(config: AppConfig) {
         ConfigStore.withProfileFileBarrier {
             synchronized(stateLock) {
-                val normalized = nodeStore.synchronize(config)
+                val normalized = nodeStore.synchronize(config, activeConfigCache)
                 _config.value = normalized
                 persist(normalized)
             }
@@ -148,7 +161,7 @@ class DataStoreSettingsRepository(private val context: Context) : SettingsReposi
             synchronized(stateLock) {
                 val candidate = transform(_config.value)
                 if (candidate == _config.value) return@synchronized candidate
-                val next = nodeStore.synchronize(candidate)
+                val next = nodeStore.synchronize(candidate, activeConfigCache)
                 _config.value = next
                 persist(next)
                 next
@@ -180,6 +193,14 @@ class DataStoreSettingsRepository(private val context: Context) : SettingsReposi
     override suspend fun flush() {
         while (pendingWrites.get() > 0) delay(5)
         writeLock.withLock { dataStore.data.first() }
+        // 订阅入口要求「全部落盘成功后再宣布刷新成功」：等待已排队的
+        // .conf 写入并检查返回值，不能只看 DataStore。
+        val futures = pendingFileWrites.toList()
+        pendingFileWrites.removeAll(futures)
+        val failed = futures.any { future ->
+            runCatching { future.get() }.getOrDefault(false).not()
+        }
+        check(!failed) { "活动配置文件写入失败，本次更新已保留上一版" }
     }
 
     /**
@@ -189,7 +210,7 @@ class DataStoreSettingsRepository(private val context: Context) : SettingsReposi
     override suspend fun applyRestored(config: AppConfig, activeName: String) {
         val json = synchronized(stateLock) {
             activeConfigCache = activeName
-            val normalized = nodeStore.synchronize(config)
+            val normalized = nodeStore.synchronize(config, activeName)
             _config.value = normalized
             nodeStore.persistentConfig(normalized).toJson().toString()
         }
@@ -213,8 +234,10 @@ class DataStoreSettingsRepository(private val context: Context) : SettingsReposi
         // activeConfigCache 已经变成 B；若任务执行时才读 active，会把 A 的内容
         // 写进 B，A 反而保留旧版本。ConfigStore 是单线程队列，冻结后顺序仍可靠。
         val activeSnapshot = activeConfigCache
-        ConfigStore.submitFileIo {
-            runCatching { ConfigFileStore.save(context, activeSnapshot, cfg) }
+        pendingFileWrites += ConfigStore.submitFileIoResult {
+            check(ConfigFileStore.save(context, activeSnapshot, cfg)) {
+                "写入 $activeSnapshot 失败"
+            }
         }
     }
 

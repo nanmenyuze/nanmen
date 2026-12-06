@@ -633,8 +633,9 @@ fn engine_stats_json(include_groups: bool) -> String {
                         obj.insert("stackFailed".to_string(), serde_json::json!(stack_failed));
                         obj.insert(
                             "needsRebuild".to_string(),
-                            serde_json::json!(stack_failed
-                                && !engine.shutdown.load(Ordering::Relaxed)),
+                            serde_json::json!(
+                                stack_failed && !engine.shutdown.load(Ordering::Relaxed)
+                            ),
                         );
                     }
                     serde_json::to_string(&value).unwrap_or(stats_json)
@@ -1293,10 +1294,12 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeSelectNode<'local>(
                     .ctx
                     .mitm_route_generation
                     .fetch_add(1, Ordering::Relaxed);
-                engine
+                let epoch = engine
                     .ctx
                     .udp_route_generation
-                    .fetch_add(1, Ordering::Relaxed);
+                    .fetch_add(1, Ordering::Relaxed)
+                    + 1;
+                engine.ctx.health.set_epoch(epoch);
             }
             drop(selected);
             engine
@@ -1330,10 +1333,12 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeSelectNode<'local>(
             .unwrap_or_else(|p| p.into_inner())
             .group_selections
             .insert(group, node_id);
-        engine
+        let epoch = engine
             .ctx
             .udp_route_generation
-            .fetch_add(1, Ordering::Relaxed);
+            .fetch_add(1, Ordering::Relaxed)
+            + 1;
+        engine.ctx.health.set_epoch(epoch);
         invalidate_reload_dedupe();
         true
     }));
@@ -1756,6 +1761,16 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeReloadRules<'local>(
             .decision
             .write()
             .unwrap_or_else(|p| p.into_inner());
+        if udp_route_changed {
+            let epoch = engine
+                .ctx
+                .udp_route_generation
+                .fetch_add(1, Ordering::Relaxed)
+                + 1;
+            // 在发布新节点表之前推进健康代次：旧代在途拨号的结果从这一刻起
+            // 就不能写回，避免与新端口配置混在一起。
+            engine.ctx.health.set_epoch(epoch);
+        }
         crate::outbound::set_tuning(cfg.bbr, engine.stats.clone());
         engine
             .stats
@@ -1831,14 +1846,7 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeReloadRules<'local>(
         // 旧空表上重新挂起，空表热加载后的第一条定时脚本要等下一轮才发现。
         crate::cron::wake_scheduler();
         // 规则/策略/节点选择/过滤输入实际变化时，现有 UDP 五元组下一包才需要
-        // 按新规则重判；只改 DNS 日志开关等非路由项不能推进代次，否则同一条
-        // UDP 流会被无谓拆掉并按策略组轮询换到另一个出口。
-        if udp_route_changed {
-            engine
-                .ctx
-                .udp_route_generation
-                .fetch_add(1, Ordering::Relaxed);
-        }
+        // 按新规则重判；代次已在发布新快照前推进（见上方 decision 锁内）。
         // 只有本次提交真正成功后才推进“已加载”指纹；失败/回滚不会走到这里。
         LAST_UDP_ROUTE_STAMP.store(candidate_udp_route_stamp, Ordering::Relaxed);
         if let Ok(mut last) = LAST_RELOAD.lock() {
@@ -2277,13 +2285,13 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeVersion<'local>(
     mut env: JNIEnv<'local>,
     _class: JClass<'local>,
 ) -> jstring {
-    to_jstring(&mut env, "1.20.21".into())
+    to_jstring(&mut env, "1.20.22".into())
 }
 
 /// 给发布产物做独立校验用：即使 JNI 入口被裁剪，`llvm-strings` 仍能在
 /// libnanmen_core.so 里读到 `nanmen_core-1.18.2`，不必只信清单文件。
 #[no_mangle]
-pub static NAMU_CORE_VERSION: [u8; 19] = *b"nanmen_core-1.20.21";
+pub static NAMU_CORE_VERSION: [u8; 19] = *b"nanmen_core-1.20.22";
 
 #[cfg(test)]
 mod rule_test_transport_tests {

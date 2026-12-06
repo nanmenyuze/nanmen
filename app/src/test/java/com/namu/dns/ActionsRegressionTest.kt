@@ -183,6 +183,30 @@ class ActionsRegressionTest {
     }
 
     @Test
+    fun pendingProviderBlocksSubscriptionCommit() {
+        val expansion = ClashRuleSets.Expansion(
+            rules = emptyList(),
+            statuses = listOf(
+                ClashRuleSets.ProviderStatus("ads", "pending", 0, "无缓存，等待下载：offline"),
+            ),
+            warnings = emptyList(),
+        )
+        val error = runCatching { Actions.requireProvidersReady(expansion) }.exceptionOrNull()
+        assertTrue(error is IllegalStateException)
+        assertTrue(error!!.message!!.contains("ads"))
+        assertTrue(error.message!!.contains("保留上一版"))
+    }
+
+    @Test
+    fun onlyStructuralDiagnosticsTriggerPartialGuard() {
+        val invalid = Actions.NodeDiagnostic(3, "vless", "invalid", "UUID 格式无效", "")
+        val unsupported = Actions.NodeDiagnostic(4, "ssr", "unsupported_protocol", "暂不支持", "")
+        val info = Actions.NodeDiagnostic(1, "ss", "info_line", "订阅信息", "")
+        val structural = Actions.structuralDiagnostics(listOf(invalid, unsupported, info))
+        assertEquals(listOf(invalid), structural)
+    }
+
+    @Test
     fun `partial subscription reports skipped count`() {
         val result = Actions.ImportResult(
             nodes = 2,

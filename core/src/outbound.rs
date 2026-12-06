@@ -299,7 +299,8 @@ pub async fn connect_routed_with_filter(
                 match proxy(node, target.clone()).await {
                     Ok(stream) => {
                         let fallback_note = if idx > 0 {
-                            let note = format!("首选 {} 失败，已回落到 {}", preferred, node.label());
+                            let note =
+                                format!("首选 {} 失败，已回落到 {}", preferred, node.label());
                             logging::warn("proxy", note.clone());
                             Some(note)
                         } else {
@@ -415,20 +416,15 @@ async fn direct(
                 if remaining.is_zero() {
                     return Err(first_err);
                 }
-                let resolved = tokio::time::timeout(
-                    remaining,
-                    d.resolve_real_for_dial(domain, target.port),
-                )
-                .await
-                .ok()
-                .flatten()
-                .map(|(addrs, _)| addrs)
-                .unwrap_or_default();
-                let candidates = fallback_candidates_filtered(
-                    &resolved,
-                    first.ip(),
-                    candidate_filter,
-                );
+                let resolved =
+                    tokio::time::timeout(remaining, d.resolve_real_for_dial(domain, target.port))
+                        .await
+                        .ok()
+                        .flatten()
+                        .map(|(addrs, _)| addrs)
+                        .unwrap_or_default();
+                let candidates =
+                    fallback_candidates_filtered(&resolved, first.ip(), candidate_filter);
                 if candidates.is_empty() {
                     return Err(first_err);
                 }
@@ -497,10 +493,7 @@ pub async fn tcp_connect(host: &str, port: u16) -> io::Result<BoxStream> {
 /// 与 [`tcp_connect`] 相同，但返回内核实际建立的 TCP 对端地址。
 /// SOCKS5 UDP ASSOCIATE 在代理返回 0.0.0.0/:: 时必须沿用它，
 /// 不能重新解析节点域名：双栈/多 IP 节点可能解析到另一台服务器。
-pub async fn tcp_connect_with_peer(
-    host: &str,
-    port: u16,
-) -> io::Result<(BoxStream, SocketAddr)> {
+pub async fn tcp_connect_with_peer(host: &str, port: u16) -> io::Result<(BoxStream, SocketAddr)> {
     let started = std::time::Instant::now();
     let result: io::Result<(BoxStream, SocketAddr)> = async {
         let addrs = resolve_all(host, port).await?;
@@ -1020,6 +1013,49 @@ fn probe_host(parsed: &url::Url) -> Option<(String, String, Option<IpAddr>)> {
     }
 }
 
+/// HTTP Host 头必须带上非默认端口；漏掉会让 8080 测速被服务端当成 80，
+/// 返回 404/400 后又被误判成节点故障。
+fn probe_host_header(
+    display: &str,
+    bare: &str,
+    literal_ip: Option<IpAddr>,
+    port: u16,
+    https: bool,
+) -> String {
+    let default_port = if https { 443 } else { 80 };
+    if port == default_port {
+        return display.to_string();
+    }
+    if matches!(literal_ip, Some(IpAddr::V6(_))) {
+        format!("[{}]:{}", bare, port)
+    } else {
+        format!("{}:{}", display, port)
+    }
+}
+
+/// 从已读到的字节里取最终状态码：跳过 1xx 临时响应（103 Early Hints 后
+/// 仍会跟真正的 200/204），直到遇到非 1xx 的完整响应头。
+fn probe_status_from_headers(bytes: &[u8]) -> Result<Option<u16>, ProbeError> {
+    let mut rest = bytes;
+    loop {
+        let Some(pos) = rest.windows(4).position(|w| w == b"\r\n\r\n") else {
+            return Ok(None);
+        };
+        let head = String::from_utf8_lossy(&rest[..pos]);
+        let first = head.lines().next().unwrap_or("");
+        let code: u16 = first
+            .split_whitespace()
+            .nth(1)
+            .and_then(|s| s.parse().ok())
+            .ok_or_else(|| ProbeError::new(ProbeFail::Parse, "测速 URL 返回非 HTTP 响应"))?;
+        if (100..200).contains(&code) {
+            rest = &rest[pos + 4..];
+            continue;
+        }
+        return Ok(Some(code));
+    }
+}
+
 /// 通过真实节点探测一个测速 URL。只测 TCP/HTTP 路径；调用方必须把结果写入 TCP 健康状态，
 /// 不能据此宣称同一节点的 UDP 可用。
 /// 在途探测表：同一「节点名 + 测速目标」只真正拨号一次。
@@ -1064,9 +1100,8 @@ static PROBE_SHARED: std::sync::OnceLock<
     std::sync::Mutex<std::collections::HashMap<String, std::sync::Arc<ProbeSlot>>>,
 > = std::sync::OnceLock::new();
 
-fn probe_shared() -> &'static std::sync::Mutex<
-    std::collections::HashMap<String, std::sync::Arc<ProbeSlot>>,
-> {
+fn probe_shared(
+) -> &'static std::sync::Mutex<std::collections::HashMap<String, std::sync::Arc<ProbeSlot>>> {
     PROBE_SHARED.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
 }
 
@@ -1175,6 +1210,7 @@ pub async fn probe_node(node: &Node, url: &str, timeout: Duration) -> Result<u16
         .port_or_known_default()
         .ok_or_else(|| ProbeError::new(ProbeFail::Parse, "测速 URL 缺少端口"))?;
     let https = parsed.scheme() == "https";
+    let host_header = probe_host_header(&host_header, &host, literal_ip, port, https);
     let path = if parsed.query().is_some() {
         format!("{}?{}", parsed.path(), parsed.query().unwrap_or(""))
     } else if parsed.path().is_empty() {
@@ -1224,30 +1260,31 @@ pub async fn probe_node(node: &Node, url: &str, timeout: Duration) -> Result<u16
             .write_all(req.as_bytes())
             .await
             .map_err(|e| ProbeError::new(ProbeFail::Connect, e))?;
-        let mut buf = [0u8; 64];
-        let mut read = 0usize;
-        loop {
+        let mut buf: Vec<u8> = Vec::with_capacity(1024);
+        let code = loop {
+            if let Some(code) = probe_status_from_headers(&buf)? {
+                break code;
+            }
+            if buf.len() > 16 * 1024 {
+                return Err(ProbeError::new(ProbeFail::Parse, "测速 URL 响应头过长"));
+            }
+            let mut tmp = [0u8; 1024];
             let n = stream
-                .read(&mut buf[read..])
+                .read(&mut tmp)
                 .await
                 .map_err(|e| ProbeError::new(ProbeFail::Connect, e))?;
             if n == 0 {
-                break;
+                return Err(ProbeError::new(
+                    ProbeFail::Connect,
+                    if buf.is_empty() {
+                        "测速 URL 未返回数据"
+                    } else {
+                        "测速 URL 未返回完整响应头"
+                    },
+                ));
             }
-            read += n;
-            if buf[..read].windows(2).any(|w| w == b"\r\n") || read >= buf.len() {
-                break;
-            }
-        }
-        if read == 0 {
-            return Err(ProbeError::new(ProbeFail::Connect, "测速 URL 未返回数据"));
-        }
-        let first = String::from_utf8_lossy(&buf[..read]);
-        let code: u16 = first
-            .split_whitespace()
-            .nth(1)
-            .and_then(|s| s.parse().ok())
-            .ok_or_else(|| ProbeError::new(ProbeFail::Parse, "测速 URL 返回非 HTTP 响应"))?;
+            buf.extend_from_slice(&tmp[..n]);
+        };
         if (200..400).contains(&code) {
             Ok(code)
         } else {
@@ -1861,6 +1898,30 @@ mod tests {
     }
 
     #[test]
+    fn probe_status_skips_early_hints() {
+        let bytes = b"HTTP/1.1 103 Early Hints\r\nLink: </a.css>; rel=preload\r\n\r\nHTTP/1.1 204 No Content\r\n\r\n";
+        assert_eq!(probe_status_from_headers(bytes).unwrap(), Some(204));
+        let partial = b"HTTP/1.1 103 Early Hints\r\n\r\n";
+        assert_eq!(probe_status_from_headers(partial).unwrap(), None);
+    }
+
+    #[test]
+    fn probe_host_keeps_non_default_port_in_host_header() {
+        assert_eq!(
+            probe_host_header("example.com", "example.com", None, 8080, false),
+            "example.com:8080"
+        );
+        assert_eq!(
+            probe_host_header("example.com", "example.com", None, 443, true),
+            "example.com"
+        );
+        assert_eq!(
+            probe_host_header("[::1]", "::1", Some("::1".parse().unwrap()), 8080, false),
+            "[::1]:8080"
+        );
+    }
+
+    #[test]
     fn probe_host_strips_ipv6_brackets_for_dialing() {
         // host_str() 返回 `[addr]`：直接 parse 会失败并留下 0.0.0.0 占位，
         // TLS 也会收到带方括号的 ServerName。只有 HTTP Host 头保留方括号。
@@ -1958,11 +2019,7 @@ mod tests {
         let failed: IpAddr = "221.231.92.65".parse().unwrap();
         let direct: SocketAddr = "221.231.92.66:443".parse().unwrap();
         let proxied: SocketAddr = "8.8.8.8:443".parse().unwrap();
-        let addrs = vec![
-            SocketAddr::new(failed, 443),
-            direct,
-            proxied,
-        ];
+        let addrs = vec![SocketAddr::new(failed, 443), direct, proxied];
         // 模拟第二个地址命中 IP-CIDR→PROXY：复判过滤器必须把它剔掉，
         // 不能因为同域名首个地址是 DIRECT 就跟着直连。
         let allow = move |ip: IpAddr| ip == direct.ip();

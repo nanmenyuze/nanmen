@@ -221,7 +221,10 @@ impl Ctx {
                     let d = now + budget;
                     waits.insert(
                         key.clone(),
-                        UidWaitEntry { deadline: d, unknown_until: None },
+                        UidWaitEntry {
+                            deadline: d,
+                            unknown_until: None,
+                        },
                     );
                     d
                 }
@@ -232,7 +235,13 @@ impl Ctx {
                     });
                 }
                 let d = now + budget;
-                waits.insert(key.clone(), UidWaitEntry { deadline: d, unknown_until: None });
+                waits.insert(
+                    key.clone(),
+                    UidWaitEntry {
+                        deadline: d,
+                        unknown_until: None,
+                    },
+                );
                 d
             }
         };
@@ -243,8 +252,7 @@ impl Ctx {
                 break;
             }
             tokio::time::sleep(UID_WAIT_STEP.min(left)).await;
-            if let Some(uid) =
-                self.peek_uid(proto, client_ip, client_port, server_ip, server_port)
+            if let Some(uid) = self.peek_uid(proto, client_ip, client_port, server_ip, server_port)
             {
                 if let Ok(mut waits) = self.uid_waits.lock() {
                     waits.remove(&key);
@@ -257,7 +265,10 @@ impl Ctx {
         if let Ok(mut waits) = self.uid_waits.lock() {
             waits.insert(
                 key,
-                UidWaitEntry { deadline, unknown_until: Some(Instant::now() + UID_UNKNOWN_TTL) },
+                UidWaitEntry {
+                    deadline,
+                    unknown_until: Some(Instant::now() + UID_UNKNOWN_TTL),
+                },
             );
         }
         None
@@ -276,9 +287,7 @@ impl Ctx {
         {
             let mut waits = self.uid_waits.lock().unwrap_or_else(|p| p.into_inner());
             if waits.len() >= UID_WAITS_CAP {
-                waits.retain(|_, e| {
-                    e.deadline > now || e.unknown_until.is_some_and(|u| u > now)
-                });
+                waits.retain(|_, e| e.deadline > now || e.unknown_until.is_some_and(|u| u > now));
             }
             for flow in flows {
                 if self
@@ -302,7 +311,10 @@ impl Ctx {
                 }
                 waits.insert(
                     key,
-                    UidWaitEntry { deadline, unknown_until: None },
+                    UidWaitEntry {
+                        deadline,
+                        unknown_until: None,
+                    },
                 );
                 pending.push(flow.clone());
             }
@@ -378,10 +390,7 @@ impl Ctx {
     /// 记录一条「查不到归属」的新连接。无 root 的设备由壳层拿这份清单
     /// 逐条调用 `ConnectivityManager.getConnectionOwnerUid()` 补齐。
     pub fn note_uid_pending(&self, flow: UidPendingFlow) {
-        let mut q = self
-            .uid_pending
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
+        let mut q = self.uid_pending.lock().unwrap_or_else(|p| p.into_inner());
         if q.iter().any(|f| f.same(&flow)) {
             return;
         }
@@ -393,10 +402,7 @@ impl Ctx {
 
     /// 取走待解析清单：每条新连接只让壳层查一次，查不到就保持未知。
     pub fn take_uid_pending(&self) -> Vec<UidPendingFlow> {
-        let mut q = self
-            .uid_pending
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
+        let mut q = self.uid_pending.lock().unwrap_or_else(|p| p.into_inner());
         q.drain(..).collect()
     }
 
@@ -668,9 +674,9 @@ fn app_deadline_in(
             // 归属是否回来，归属回来后才重新开始 SNI 计时。
             // Fresh 也要尽快醒一次去登记查询，不能先睡满 60ms 嗅探窗口。
             let remain = match uid_phase {
-                UidPhase::Waiting(deadline) => deadline
-                    .saturating_duration_since(now)
-                    .min(UID_WAIT_STEP),
+                UidPhase::Waiting(deadline) => {
+                    deadline.saturating_duration_since(now).min(UID_WAIT_STEP)
+                }
                 UidPhase::Fresh => UID_WAIT_STEP,
                 UidPhase::Done => window.saturating_sub(now.duration_since(*sniff_at)),
             };
@@ -2629,10 +2635,7 @@ async fn resolve_with_current(
                 .ok()
                 .flatten()
         };
-        let latest = slot
-            .read()
-            .unwrap_or_else(|p| p.into_inner())
-            .clone();
+        let latest = slot.read().unwrap_or_else(|p| p.into_inner()).clone();
         if latest.generation() == generation {
             return result;
         }
@@ -2671,7 +2674,9 @@ fn dispatch_udp_dns(
             tokio::spawn(async move {
                 let _slot = slot;
                 let started = Instant::now();
-                if let Some(response) = resolve_with_current(dns, dns_slot, &query, started, false).await {
+                if let Some(response) =
+                    resolve_with_current(dns, dns_slot, &query, started, false).await
+                {
                     let ipv6 = matches!(endpoint.addr, IpAddress::Ipv6(_));
                     let response = fit_dns.fit_udp_response_for(&query, response, ipv6);
                     let _ = tx.send((binding, endpoint, response)).await;
@@ -2983,10 +2988,7 @@ async fn run_inner(fd: RawFd, ctx: Arc<Ctx>) -> io::Result<()> {
             .values()
             .map(|st| st.deadline.saturating_duration_since(now_deadline))
             .min();
-        let app_deadline = match (
-            app_deadline_in(&pending_accept, now_deadline),
-            udp_deadline,
-        ) {
+        let app_deadline = match (app_deadline_in(&pending_accept, now_deadline), udp_deadline) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
         };
@@ -3211,7 +3213,14 @@ async fn run_inner(fd: RawFd, ctx: Arc<Ctx>) -> io::Result<()> {
                 );
                 release_tcp_socket(&mut sockets, h);
             }
-            pending_accept.push((addr, port, handle, accepted_at, Instant::now(), UidPhase::Fresh));
+            pending_accept.push((
+                addr,
+                port,
+                handle,
+                accepted_at,
+                Instant::now(),
+                UidPhase::Fresh,
+            ));
         }
         // 不再为已消费端口预建 standby listener：收包路径只在 SYN&&!ACK 时按需建，
         // 下一条新连接的 SYN 自己会拿到 socket。预建的 standby 每个白占 512K+256K 大档，
@@ -3427,7 +3436,14 @@ async fn run_inner(fd: RawFd, ctx: Arc<Ctx>) -> io::Result<()> {
                                 https_could_intercept,
                             )
                         {
-                            still_pending.push((addr, port, handle, accepted_at, sniff_at, uid_phase));
+                            still_pending.push((
+                                addr,
+                                port,
+                                handle,
+                                accepted_at,
+                                sniff_at,
+                                uid_phase,
+                            ));
                             continue;
                         }
                         // 嗅探结果仅属于当前连接。写回 DNS 反查会让下一条
@@ -3510,11 +3526,25 @@ async fn run_inner(fd: RawFd, ctx: Arc<Ctx>) -> io::Result<()> {
                             if !first[..n].windows(4).any(|w| w == b"\r\n\r\n")
                                 && sniff_at.elapsed() < Duration::from_millis(SNI_WAIT_MS)
                             {
-                                still_pending.push((addr, port, handle, accepted_at, sniff_at, uid_phase));
+                                still_pending.push((
+                                    addr,
+                                    port,
+                                    handle,
+                                    accepted_at,
+                                    sniff_at,
+                                    uid_phase,
+                                ));
                                 continue;
                             }
                         } else if sniff_at.elapsed() < Duration::from_millis(SNI_WAIT_MS) {
-                            still_pending.push((addr, port, handle, accepted_at, sniff_at, uid_phase));
+                            still_pending.push((
+                                addr,
+                                port,
+                                handle,
+                                accepted_at,
+                                sniff_at,
+                                uid_phase,
+                            ));
                             continue;
                         }
                     }
@@ -3679,10 +3709,7 @@ async fn run_inner(fd: RawFd, ctx: Arc<Ctx>) -> io::Result<()> {
                     // 必须逐条可见，否则诊断只能看到改写数不涨却找不到原因。
                     if !dns_conn && port == 443 {
                         if let Some(d) = mitm_host.as_deref() {
-                            if let Some(left) = mitm_state
-                                .engine
-                                .bypass_remaining(d, client_uid)
-                            {
+                            if let Some(left) = mitm_state.engine.bypass_remaining(d, client_uid) {
                                 ctx.stats.mitm_bypassed.fetch_add(1, Ordering::Relaxed);
                                 logging::info(
                                     "mitm",
@@ -3836,6 +3863,8 @@ async fn run_inner(fd: RawFd, ctx: Arc<Ctx>) -> io::Result<()> {
                             .as_ref()
                             .and_then(|(name, strategy)| strategy.group_thresholds(name))
                             .unwrap_or((3, 2));
+                        // 拨号开始时的路由代次；期间热重载换端口则结果作废。
+                        let health_epoch = ctx.udp_route_generation.load(Ordering::Relaxed);
                         // 唤醒句柄必须在外层 clone 后 move 进 spawn 块，
                         // 否则 Arc 被 move 走，主循环这一轮之后就拿不到它了。
                         let relay_wake2 = relay_wake.clone();
@@ -3927,7 +3956,9 @@ async fn run_inner(fd: RawFd, ctx: Arc<Ctx>) -> io::Result<()> {
                                 if snapshot_fingerprint.is_some()
                                     && snapshot_fingerprint == current_fingerprint
                                 {
-                                    health.record(
+                                    health.record_versioned(
+                                        health_epoch,
+                                        crate::strategy::CONN_SCOPE,
                                         &health_node,
                                         Transport::Tcp,
                                         ok,
@@ -3966,7 +3997,8 @@ async fn run_inner(fd: RawFd, ctx: Arc<Ctx>) -> io::Result<()> {
                                         dial_breaker_clear(&mut br, &breaker_key);
                                         ip_breaker_clear(&mut br, local_ip, port);
                                     }
-                                    relay_stream(route.stream, rx, stx, relay_wake2, read_wake2).await
+                                    relay_stream(route.stream, rx, stx, relay_wake2, read_wake2)
+                                        .await
                                 }
                                 Err(e) => {
                                     // 直连失败记入冷却表：连续失败升级冷却，阻断无限重试。
@@ -3978,8 +4010,8 @@ async fn run_inner(fd: RawFd, ctx: Arc<Ctx>) -> io::Result<()> {
                                         // 不能计入 IP 级「多端口超时」熔断，否则三个关闭端口
                                         // 会把同一 IP 上原本健康的第四个端口一起静音。
                                         // 只按域名/IP 的普通冷却处理，且不参与链路自愈判据。
-                                        let refused = e.kind()
-                                            == std::io::ErrorKind::ConnectionRefused;
+                                        let refused =
+                                            e.kind() == std::io::ErrorKind::ConnectionRefused;
                                         let (healed, ip_armed) = {
                                             let mut br = dial_fails2
                                                 .lock()
@@ -3993,17 +4025,10 @@ async fn run_inner(fd: RawFd, ctx: Arc<Ctx>) -> io::Result<()> {
                                                 ip_breaker_clear(&mut br, local_ip, port);
                                                 (false, false)
                                             } else {
-                                                let healed = dial_breaker_record(
-                                                    &mut br,
-                                                    breaker_key,
-                                                    now,
-                                                );
-                                                let armed = ip_breaker_record(
-                                                    &mut br,
-                                                    local_ip,
-                                                    port,
-                                                    now,
-                                                );
+                                                let healed =
+                                                    dial_breaker_record(&mut br, breaker_key, now);
+                                                let armed =
+                                                    ip_breaker_record(&mut br, local_ip, port, now);
                                                 (healed, armed)
                                             }
                                         };
@@ -4133,7 +4158,9 @@ async fn run_inner(fd: RawFd, ctx: Arc<Ctx>) -> io::Result<()> {
                     conn.relay_closed = true;
                     break;
                 }
-                let Some(permit) = permit else { break; };
+                let Some(permit) = permit else {
+                    break;
+                };
                 match sock.recv_slice(&mut tcp_scratch) {
                     Ok(n) if n > 0 => {
                         touched = true;
@@ -4522,10 +4549,8 @@ async fn run_inner(fd: RawFd, ctx: Arc<Ctx>) -> io::Result<()> {
                     // 首包 deadline，不能因为新包把队列撑爆或重新计时。
                     let over_limit = st.packets.len() >= UDP_UID_STASH_PER_FLOW
                         || st.bytes.saturating_add(data.len()) > UDP_UID_STASH_BYTES_PER_FLOW;
-                    let release = uid.is_some()
-                        || now_udp >= st.deadline
-                        || dns_local
-                        || !ctx.uid_needed();
+                    let release =
+                        uid.is_some() || now_udp >= st.deadline || dns_local || !ctx.uid_needed();
                     if release {
                         // 已到释放条件时，新包若未超限也随队列一起放行；
                         // 超限则只丢新包，已有队列照常释放。
@@ -4740,6 +4765,7 @@ async fn run_inner(fd: RawFd, ctx: Arc<Ctx>) -> io::Result<()> {
                             node.label(),
                             failure,
                             recovery,
+                            route_generation,
                         ))
                     });
                     spawn_udp_client(
@@ -4868,7 +4894,6 @@ async fn run_inner(fd: RawFd, ctx: Arc<Ctx>) -> io::Result<()> {
                     now_q.duration_since(*at) < Duration::from_secs(QUIC_BLACKHOLE_TTL_SECS)
                 });
             }
-
         }
 
         // 定期回收闲置监听器 / UDP 会话，避免长期运行累积 socket
@@ -5407,26 +5432,12 @@ mod tests {
         assert!(app_deadline_in(&[], now).is_none());
         // 刚进入嗅探窗口：必须给出接近整窗的截止，主循环兜底不能把这个等待吃掉。
         let ip = IpAddress::v4(10, 0, 0, 1);
-        let row = (
-            ip,
-            443,
-            SocketHandle::default(),
-            now,
-            now,
-            UidPhase::Done,
-        );
+        let row = (ip, 443, SocketHandle::default(), now, now, UidPhase::Done);
         let d = app_deadline_in(&[row], now).expect("应给出截止时间");
         assert!(d >= Duration::from_millis(50) && d <= Duration::from_millis(SNI_WAIT_MS));
         // 已过窗口：不必再为它额外唤醒。
         let old = now - Duration::from_millis(SNI_WAIT_MS + 5);
-        let expired = (
-            ip,
-            443,
-            SocketHandle::default(),
-            old,
-            old,
-            UidPhase::Done,
-        );
+        let expired = (ip, 443, SocketHandle::default(), old, old, UidPhase::Done);
         assert!(app_deadline_in(&[expired], now).is_none());
     }
 

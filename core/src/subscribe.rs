@@ -1084,7 +1084,11 @@ fn map_clash_target(
 
 fn clash_node(v: &serde_yaml::Value) -> Option<Node> {
     let kind = yaml_str(v, "type")?;
-    let server = yaml_str(v, "server")?;
+    // Clash/Mihomo 的 server 必须是可拨号主机；空字符串曾被当成有效节点，
+    // 刷新时用它替换同来源的可用线路，导入数量还显示成功。
+    let server = yaml_str(v, "server")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())?;
     let port = yaml_u16(v, "port");
     if port == 0 {
         return None;
@@ -2253,6 +2257,11 @@ fn parse_vless(line: &str) -> Option<Node> {
     if uuid.is_empty() {
         return None;
     }
+    // 与 Clash 导入、拨号层使用同一套 UUID 校验：非空但格式错误的 VLESS
+    // 链接曾被计入有效节点，刷新时顶掉同来源的可用线路。
+    if crate::proto::vless::parse_uuid(&uuid).is_err() {
+        return None;
+    }
     let q: HashMap<String, String> = u.query_pairs().into_owned().collect();
     // 传输类型：tcp/ws/grpc/httpupgrade；Reality 只接 TCP。
     let network_raw = q.get("type").cloned().unwrap_or_default();
@@ -2883,6 +2892,34 @@ allowed-ips:
         assert!(super::clash_node(&vless).is_none());
         let vless_diag = super::clash_diagnostic(&vless, 1);
         assert!(vless_diag.reason.contains("UUID"), "{}", vless_diag.reason);
+    }
+
+    #[test]
+    fn vless_share_link_invalid_uuid_is_rejected() {
+        let v: Value = serde_json::from_str(&parse_to_json(
+            "vless://not-a-uuid@example.com:443?security=tls#bad",
+        ))
+        .unwrap();
+        assert!(v["nodes"].as_array().unwrap().is_empty());
+        assert_eq!(v["diagnostics"][0]["category"], "invalid");
+        let diag = &v["diagnostics"][0];
+        assert!(
+            diag["reason"].as_str().unwrap_or("").contains("UUID"),
+            "诊断必须说明 UUID 无效：{}",
+            diag
+        );
+    }
+
+    #[test]
+    fn clash_node_empty_server_is_rejected() {
+        let yaml = "proxies:\n  - {name: empty, type: vless, server: '', port: 443, uuid: 11111111-1111-4111-8111-111111111111}\n";
+        let v: Value = serde_json::from_str(&parse_to_json(yaml)).unwrap();
+        assert!(v["nodes"].as_array().unwrap().is_empty());
+        assert_eq!(v["diagnostics"][0]["category"], "invalid");
+        assert!(v["diagnostics"][0]["reason"]
+            .as_str()
+            .unwrap_or("")
+            .contains("server"));
     }
 
     #[test]

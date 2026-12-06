@@ -26,10 +26,20 @@ class GlobalNodeStore internal constructor(private val directory: File) {
     private var selections: Map<String, String> = emptyMap()
     private var subscription = ""
     private var sources: List<SubscriptionSource> = emptyList()
+    /** 与节点/选择同一次原子写入的完整策略配置快照。 */
+    private var configJson: String? = null
+    private var profileName: String? = null
 
     @Synchronized
-    fun initialize(config: AppConfig): AppConfig {
+    fun initialize(config: AppConfig, profile: String? = null): AppConfig {
         loadOnce()
+        // 4.8.3：nodes.json 内嵌同一提交的配置快照。nodes 与策略配置不再分两次
+        // 落盘，进程在中间被杀时重启会一起恢复，不会出现新节点配旧策略组。
+        // 旧快照没有 profile 字段（升级前）或 profile 相同才采信；切换方案
+        // 中途崩溃时以活动方案文件为准，节点库仍是全局的。
+        val snapshot = configJson
+            ?.takeIf { profileName == null || profile == null || profileName == profile }
+            ?.let { runCatching { AppConfig.fromJson(it) }.getOrNull() }
         if (!hasPersistentLibrary) {
             val merged = NodeIdentity.merge(emptyList(), config.nodes).nodes
             library = merged
@@ -46,6 +56,7 @@ class GlobalNodeStore internal constructor(private val directory: File) {
             persistNodes()
             persistSelections()
         } else {
+            val effective = snapshot ?: config
             var repaired = false
             val defaultValid = selections[NodeIdentity.DEFAULT_GROUP]
                 ?.let { id -> library.any { it.nodeId == id } } == true
@@ -53,7 +64,7 @@ class GlobalNodeStore internal constructor(private val directory: File) {
                 selections = selections + (NodeIdentity.DEFAULT_GROUP to library.first().nodeId)
                 repaired = true
             }
-            config.proxyGroups.forEach { group ->
+            effective.proxyGroups.forEach { group ->
                 val valid = selections[group.name]?.let { id -> library.any { it.nodeId == id } } == true
                 if (!valid) {
                     val fallback = group.members.asSequence()
@@ -66,13 +77,14 @@ class GlobalNodeStore internal constructor(private val directory: File) {
                 }
             }
             if (repaired || !selectionFile.isFile) persistSelections()
+            return mirror(effective)
         }
         return mirror(config)
     }
 
     /** 将旧 AppConfig 变更同步到全局节点库；所有 nodeId/选择迁移在一次调用内原子完成。 */
     @Synchronized
-    fun synchronize(config: AppConfig): AppConfig {
+    fun synchronize(config: AppConfig, profile: String? = null): AppConfig {
         loadOnce()
         check(hasPersistentLibrary) { "GlobalNodeStore must be initialized before synchronization" }
         val oldNodes = library
@@ -121,12 +133,33 @@ class GlobalNodeStore internal constructor(private val directory: File) {
             selected?.let { nextSelections[group] = it }
         }
 
+        val oldLibrary = library
+        val oldSelections = selections
+        val oldSubscription = subscription
+        val oldSources = sources
+        val oldConfigJson = configJson
+        val oldProfileName = profileName
         library = merged
         selections = nextSelections
         subscription = config.subscription
         sources = config.subscriptionSources
-        persistNodes()
-        persistSelections()
+        configJson = persistentConfig(config).toJson().toString()
+        profileName = profile
+        try {
+            // 唯一权威提交：节点、选择、订阅元数据和策略配置写进同一个 JSON，
+            // 原子 rename 成功后这次更新才算成立；DataStore/.conf 只是镜像。
+            persistNodes()
+        } catch (t: Throwable) {
+            library = oldLibrary
+            selections = oldSelections
+            subscription = oldSubscription
+            sources = oldSources
+            configJson = oldConfigJson
+            profileName = oldProfileName
+            throw t
+        }
+        // 兼容镜像失败不回滚已提交的 nodes.json，下次启动会从内嵌 selections 修复。
+        runCatching { persistSelections() }
         return mirror(config).copy(identityWarnings = notices)
     }
 
@@ -179,6 +212,9 @@ class GlobalNodeStore internal constructor(private val directory: File) {
             }
             library = NodeIdentity.merge(emptyList(), parsed).nodes
             subscription = root.optString("subscription", "")
+            configJson = root.optJSONObject("config")?.toString()
+                ?: root.optString("config", "").takeIf { it.isNotBlank() }
+            profileName = root.optString("profile", "").takeIf { it.isNotBlank() }
             sources = root.optJSONArray("subscriptionSources")?.let { items ->
                 buildList {
                     for (i in 0 until items.length()) {
@@ -195,10 +231,24 @@ class GlobalNodeStore internal constructor(private val directory: File) {
             return
         }
         hasPersistentLibrary = true
-        // 选中项是独立文件：它坏了只重建选择，绝不能把已经读好的节点库一起清空。
+        // 选中项优先用 nodes.json 内嵌的那一份：它与节点同一次原子提交。
+        // selection.json 只是兼容镜像，镜像损坏/滞后不能反向覆盖新提交。
         val validIds = library.map { it.nodeId }.toSet()
         var selectionChanged = false
-        if (selectionFile.isFile) {
+        val embeddedSelections = runCatching {
+            JSONObject(nodesFile.readText()).optJSONObject("selections")?.let { obj ->
+                buildMap {
+                    obj.keys().forEach { key ->
+                        val id = obj.optString(key, "").trim()
+                        if (key.isNotBlank() && id.isNotBlank() && id in validIds) put(key, id)
+                    }
+                }
+            }
+        }.getOrNull()
+        if (embeddedSelections != null) {
+            selections = embeddedSelections
+            selectionChanged = true
+        } else if (selectionFile.isFile) {
             runCatching {
                 val obj = JSONObject(selectionFile.readText())
                 val parsed = buildMap {
@@ -220,12 +270,17 @@ class GlobalNodeStore internal constructor(private val directory: File) {
     }
 
     private fun persistNodes() {
-        if (!directory.exists() && !directory.mkdirs()) return
+        if (!directory.exists() && !directory.mkdirs()) {
+            throw java.io.IOException("无法创建节点库目录: ${directory.absolutePath}")
+        }
         val root = JSONObject()
-            .put("version", 1)
+            .put("version", 2)
             .put("subscription", subscription)
             .put("subscriptionSources", JSONArray().apply { sources.forEach { put(it.toJson()) } })
             .put("nodes", JSONArray().apply { library.forEach { put(it.toJson()) } })
+            .put("selections", JSONObject().apply { selections.forEach { (group, id) -> put(group, id) } })
+        configJson?.let { runCatching { root.put("config", JSONObject(it)) } }
+        profileName?.let { root.put("profile", it) }
         writeAtomic(nodesFile, root.toString(2))
     }
 

@@ -7,7 +7,7 @@ use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
 /// 连接结果健康状态的作用域（全局，不属于某个测速组）。
-const CONN_SCOPE: &str = "conn";
+pub const CONN_SCOPE: &str = "conn";
 
 /// 探测结果按「组 + 测速地址」隔离：共用节点在 A/B 两组用不同测速地址，
 /// B 组失败不能删掉 A 组的健康结论。
@@ -246,8 +246,11 @@ impl GroupState {
         for (dst, src) in [(&self.tcp, &old.tcp), (&self.udp, &old.udp)] {
             *dst.last_switch.write().unwrap_or_else(|p| p.into_inner()) =
                 *src.last_switch.read().unwrap_or_else(|p| p.into_inner());
-            *dst.current.write().unwrap_or_else(|p| p.into_inner()) =
-                src.current.read().unwrap_or_else(|p| p.into_inner()).clone();
+            *dst.current.write().unwrap_or_else(|p| p.into_inner()) = src
+                .current
+                .read()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone();
         }
         self.rr
             .store(old.rr.load(Ordering::Relaxed), Ordering::Relaxed);
@@ -260,6 +263,8 @@ pub struct StrategySet {
     groups: Vec<GroupDef>,
     by_name: HashMap<String, usize>,
     node_types: HashMap<String, String>,
+    /// 成员名 → 全局永久 nodeId；一致性哈希必须按稳定身份，不能按可改名。
+    node_ids: HashMap<String, String>,
     /// nodeId → 运行协议仍使用的成员名；选择槽只保存前者。
     node_names_by_id: HashMap<String, String>,
     /// 节点是否真的能转发 UDP（协议能力 + 节点级 udp 开关）。
@@ -278,6 +283,7 @@ impl Default for StrategySet {
             groups: Vec::new(),
             by_name: HashMap::new(),
             node_types: HashMap::new(),
+            node_ids: HashMap::new(),
             node_names_by_id: HashMap::new(),
             node_udp: HashMap::new(),
             selections: BTreeMap::new(),
@@ -323,6 +329,7 @@ impl StrategySet {
     ) -> Self {
         let mut issues = Vec::new();
         let mut node_types = HashMap::new();
+        let mut node_ids = HashMap::new();
         let mut node_names_by_id = HashMap::new();
         let mut node_udp = HashMap::new();
         let mut node_counts: HashMap<String, usize> = HashMap::new();
@@ -334,6 +341,7 @@ impl StrategySet {
             *node_counts.entry(name.to_string()).or_insert(0) += 1;
             node_types.insert(name.to_string(), node.kind.clone());
             if !node.node_id.trim().is_empty() {
+                node_ids.insert(name.to_string(), node.node_id.trim().to_string());
                 node_names_by_id.insert(node.node_id.trim().to_string(), name.to_string());
             }
             node_udp.insert(name.to_string(), node.udp_supported());
@@ -614,6 +622,7 @@ impl StrategySet {
             groups,
             by_name,
             node_types,
+            node_ids,
             node_names_by_id,
             node_udp,
             selections: cfg.group_selections.clone(),
@@ -980,10 +989,17 @@ impl StrategySet {
             LbMode::RoundRobin => state.map(|s| s.next_rr(candidates.len())).unwrap_or(0),
             LbMode::ConsistentHash => {
                 let key = target.unwrap_or(group.name.as_str());
-                let mut hasher = DefaultHasher::new();
-                key.hash(&mut hasher);
-                group.name.hash(&mut hasher);
-                (hasher.finish() as usize) % candidates.len()
+                let ids: Vec<String> = candidates
+                    .iter()
+                    .map(|c| {
+                        if c.node_id.is_empty() {
+                            c.node.clone()
+                        } else {
+                            c.node_id.clone()
+                        }
+                    })
+                    .collect();
+                rendezvous_index(key, &group.name, &ids)
             }
         };
         let chosen = candidates[index].clone();
@@ -1096,6 +1112,7 @@ impl StrategySet {
         chain.push(member.to_string());
         Ok(Resolved {
             node: member.to_string(),
+            node_id: self.node_ids.get(member).cloned().unwrap_or_default(),
             chain: chain.clone(),
             latency_ms,
             transport,
@@ -1137,8 +1154,7 @@ impl StrategySet {
                             && (probe_snapshot
                                 .get(m)
                                 .map(|h| {
-                                    transport_health_known(&h.tcp)
-                                        || transport_health_known(&h.udp)
+                                    transport_health_known(&h.tcp) || transport_health_known(&h.udp)
                                 })
                                 .unwrap_or(false)
                                 || conn_snapshot
@@ -1189,12 +1205,10 @@ impl StrategySet {
 
     /// 组自己的真实连接失败/恢复阈值。实时连接记录必须使用它，不能写死 3/2。
     pub fn group_thresholds(&self, group: &str) -> Option<(u32, u32)> {
-        self.by_name
-            .get(group)
-            .map(|idx| {
-                let g = &self.groups[*idx];
-                (g.failure_threshold.max(1), g.recovery_threshold.max(1))
-            })
+        self.by_name.get(group).map(|idx| {
+            let g = &self.groups[*idx];
+            (g.failure_threshold.max(1), g.recovery_threshold.max(1))
+        })
     }
 
     /// 健康检查目标：url-test / fallback / load-balance 需要主动探测；
@@ -1296,6 +1310,8 @@ fn dfs_cycle(
 #[derive(Clone, Debug)]
 pub struct Resolved {
     pub node: String,
+    /// 叶子节点全局永久 ID；旧配置缺省为空，回退名称。
+    pub node_id: String,
     /// 顶层组 ... 叶子节点；select 组也包含组名。
     pub chain: Vec<String>,
     pub latency_ms: Option<u64>,
@@ -1311,6 +1327,7 @@ impl Resolved {
         }
         Self {
             node: node.to_string(),
+            node_id: String::new(),
             chain,
             latency_ms,
             transport,
@@ -1354,6 +1371,28 @@ const RECENT_CONN_FAILURE_MS: u64 = 5 * 60 * 1000;
 /// 成功后连续计数到恢复阈值，失败则重新计时，不会每包都重试。
 const UDP_RETRY_COOLDOWN_MS: u64 = 5 * 60 * 1000;
 
+/// Rendezvous Hashing：成员增减时只迁移原本落在该成员上的 key，
+/// 不会像 `hash % n` 那样因分母变化让大量无关目标一起换出口。
+fn rendezvous_index(key: &str, group: &str, ids: &[String]) -> usize {
+    if ids.is_empty() {
+        return 0;
+    }
+    let mut best = 0usize;
+    let mut best_score = 0u64;
+    for (index, id) in ids.iter().enumerate() {
+        let mut hasher = DefaultHasher::new();
+        key.hash(&mut hasher);
+        group.hash(&mut hasher);
+        id.hash(&mut hasher);
+        let score = hasher.finish();
+        if index == 0 || score > best_score {
+            best = index;
+            best_score = score;
+        }
+    }
+    best
+}
+
 fn effective_availability(
     health: &HealthRegistry,
     node: &str,
@@ -1367,6 +1406,14 @@ fn effective_availability(
         let last = health.last_check(node, transport);
         if last > 0 && crate::stats::now_ms().saturating_sub(last) <= RECENT_CONN_FAILURE_MS {
             return Availability::Unhealthy;
+        }
+        // 冷却结束：没有主动测速的节点也必须允许一次真实连接复试；
+        // 只有探测本身明确失败时才继续排除，否则会永久拉黑。
+        if probe == Availability::Unhealthy {
+            return Availability::Unhealthy;
+        }
+        if probe == Availability::Unknown {
+            return Availability::Unknown;
         }
     }
     if probe == Availability::Unknown {
@@ -1386,21 +1433,77 @@ pub struct NodeHealth {
 pub struct TransportHealth {
     /// None = 尚未探测；true/false = 已达到恢复/失败阈值后的稳定状态。
     pub healthy: Option<bool>,
+    /// 把 healthy 置为 false 时使用的失败阈值；用于让其他阈值不同的组
+    /// 判断「这次判死是否已经达到本组阈值」。
+    pub failed_threshold: u32,
     pub consecutive_failures: u32,
     pub consecutive_successes: u32,
     pub latency_ms: Option<u64>,
     pub last_check_ms: u64,
 }
 
-#[derive(Default)]
 pub struct HealthRegistry {
     /// scope → node → health。scope 为 `conn` 或 `probe|组|测速地址`。
     inner: RwLock<HashMap<String, HashMap<String, NodeHealth>>>,
+    /// 与 UDP 路由代次同步；旧代连接的结果必须丢弃，不能写回新配置。
+    epoch: std::sync::atomic::AtomicU64,
+}
+
+impl Default for HealthRegistry {
+    fn default() -> Self {
+        Self {
+            inner: RwLock::new(HashMap::new()),
+            epoch: std::sync::atomic::AtomicU64::new(1),
+        }
+    }
 }
 
 impl HealthRegistry {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// 配置/节点参数提交后推进代次。旧代在途拨号、UDP 会话的记账会被丢弃。
+    pub fn set_epoch(&self, epoch: u64) {
+        self.epoch
+            .store(epoch, std::sync::atomic::Ordering::Release);
+    }
+
+    pub fn epoch(&self) -> u64 {
+        self.epoch.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// 带版本校验的写入入口：校验与记账在同一把写锁内完成，避免
+    /// 「读完指纹 → 热重载 → 旧结果写回」的窗口。
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_versioned(
+        &self,
+        epoch: u64,
+        scope: &str,
+        node: &str,
+        transport: Transport,
+        ok: bool,
+        latency_ms: Option<u64>,
+        failure_threshold: u32,
+        recovery_threshold: u32,
+        now_ms: u64,
+    ) -> bool {
+        let mut guard = self.inner.write().unwrap_or_else(|p| p.into_inner());
+        if epoch != self.epoch.load(std::sync::atomic::Ordering::Acquire) {
+            return false;
+        }
+        Self::record_locked(
+            &mut guard,
+            scope,
+            node,
+            transport,
+            ok,
+            latency_ms,
+            failure_threshold,
+            recovery_threshold,
+            now_ms,
+        );
+        true
     }
 
     pub fn record(
@@ -1438,6 +1541,31 @@ impl HealthRegistry {
         now_ms: u64,
     ) {
         let mut guard = self.inner.write().unwrap_or_else(|p| p.into_inner());
+        Self::record_locked(
+            &mut guard,
+            scope,
+            node,
+            transport,
+            ok,
+            latency_ms,
+            failure_threshold,
+            recovery_threshold,
+            now_ms,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_locked(
+        guard: &mut HashMap<String, HashMap<String, NodeHealth>>,
+        scope: &str,
+        node: &str,
+        transport: Transport,
+        ok: bool,
+        latency_ms: Option<u64>,
+        failure_threshold: u32,
+        recovery_threshold: u32,
+        now_ms: u64,
+    ) {
         let entry = guard
             .entry(scope.to_string())
             .or_default()
@@ -1458,13 +1586,15 @@ impl HealthRegistry {
                 && state.consecutive_successes >= recovery_threshold.max(1)
             {
                 state.healthy = Some(true);
+                state.failed_threshold = 0;
             }
         } else {
             state.consecutive_failures = state.consecutive_failures.saturating_add(1);
             state.consecutive_successes = 0;
-            if state.healthy != Some(false)
-                && state.consecutive_failures >= failure_threshold.max(1)
-            {
+            if state.consecutive_failures >= failure_threshold.max(1) {
+                // 记录每次达到阈值的组；后续更高阈值的组达到自己的阈值时
+                // 取最大值，避免低阈值组的结论覆盖高阈值组。
+                state.failed_threshold = state.failed_threshold.max(failure_threshold.max(1));
                 state.healthy = Some(false);
             }
         }
@@ -1527,7 +1657,15 @@ impl HealthRegistry {
                 }
             }
             Some(false) => {
-                if s.consecutive_successes >= recover_need {
+                // 共享原始计数、各组按自己的阈值判定：低阈值组记录的一次失败
+                // 不能把高阈值组也立即判死。
+                if s.consecutive_failures < fail_need && s.failed_threshold < fail_need {
+                    if s.consecutive_successes >= recover_need {
+                        Availability::Healthy
+                    } else {
+                        Availability::Unknown
+                    }
+                } else if s.consecutive_successes >= recover_need {
                     Availability::Healthy
                 } else {
                     // 已明确判死：只有连续成功达到恢复阈值才恢复。失败次数已在
@@ -1912,12 +2050,21 @@ mod tests {
     }
 
     fn health_ok(health: &HealthRegistry, name: &str, latency: u64, ft: u32, rt: u32) {
-        health.record(name, Transport::Tcp, true, Some(latency), ft, rt, 1);
+        health.record(
+            name,
+            Transport::Tcp,
+            true,
+            Some(latency),
+            ft,
+            rt,
+            crate::stats::now_ms(),
+        );
     }
 
     fn health_fail(health: &HealthRegistry, name: &str, times: u32, ft: u32, rt: u32) {
+        let now = crate::stats::now_ms();
         for i in 0..times {
-            health.record(name, Transport::Tcp, false, None, ft, rt, i as u64 + 1);
+            health.record(name, Transport::Tcp, false, None, ft, rt, now + i as u64);
         }
     }
 
@@ -2080,6 +2227,8 @@ mod tests {
         let mut g = group("U", "url-test", &["n1", "n2"]);
         g.tolerance = 0;
         g.switch_interval = 30;
+        g.failure_threshold = 1;
+        g.recovery_threshold = 1;
         let cfg = config(vec![node("n1", "ss"), node("n2", "ss")], vec![g], &[]);
         let set = StrategySet::from_config_with_clock(&cfg, clock);
         let h = HealthRegistry::new();
@@ -2122,7 +2271,15 @@ mod tests {
         health_ok(&h, "n1", 42, 1, 1);
         // UDP 只有真实连接结果（没有主动测速快照）：诊断页不能因为 TCP
         // 测速记录存在就把 UDP 显示成 unknown。
-        h.record("n1", Transport::Udp, true, Some(9), 1, 1, crate::stats::now_ms());
+        h.record(
+            "n1",
+            Transport::Udp,
+            true,
+            Some(9),
+            1,
+            1,
+            crate::stats::now_ms(),
+        );
         let v = set.health_json(&h);
         let groups = v.as_array().unwrap();
         assert_eq!(groups.len(), 1);
@@ -2178,11 +2335,10 @@ mod tests {
 
     #[test]
     fn udp_failure_gets_a_limited_retry_after_cooldown() {
-        let cfg = config(
-            vec![node("n1", "ss")],
-            vec![group("F", "fallback", &["n1"])],
-            &[],
-        );
+        let mut g = group("F", "fallback", &["n1"]);
+        g.failure_threshold = 1;
+        g.recovery_threshold = 2;
+        let cfg = config(vec![node("n1", "ss")], vec![g], &[]);
         let set = StrategySet::from_config(&cfg);
         let h = HealthRegistry::new();
         let now = crate::stats::now_ms();
@@ -2374,8 +2530,26 @@ mod tests {
     #[test]
     fn health_results_are_isolated_by_group_and_probe_scope() {
         let health = HealthRegistry::new();
-        health.record_scoped("probe|A|https://a", "n1", Transport::Tcp, false, None, 1, 1, 1);
-        health.record_scoped("probe|B|https://b", "n1", Transport::Tcp, true, Some(8), 1, 1, 2);
+        health.record_scoped(
+            "probe|A|https://a",
+            "n1",
+            Transport::Tcp,
+            false,
+            None,
+            1,
+            1,
+            1,
+        );
+        health.record_scoped(
+            "probe|B|https://b",
+            "n1",
+            Transport::Tcp,
+            true,
+            Some(8),
+            1,
+            1,
+            2,
+        );
         assert_eq!(
             health.availability_scoped("probe|A|https://a", "n1", Transport::Tcp, 1, 1),
             Availability::Unhealthy
@@ -2388,6 +2562,110 @@ mod tests {
             health.availability_scoped("probe|A|https://a", "n1", Transport::Tcp, 1, 1),
             Availability::Unhealthy,
             "B 组成功不能把 A 组的失败洗掉"
+        );
+    }
+
+    #[test]
+    fn stale_health_epoch_is_dropped_at_write_entry() {
+        let health = HealthRegistry::new();
+        let old_epoch = health.epoch();
+        health.set_epoch(old_epoch + 1);
+        assert!(!health.record_versioned(
+            old_epoch,
+            CONN_SCOPE,
+            "n1",
+            Transport::Udp,
+            true,
+            Some(1),
+            1,
+            1,
+            crate::stats::now_ms(),
+        ));
+        assert_eq!(
+            health.availability("n1", Transport::Udp, 1, 1),
+            Availability::Unknown,
+            "旧代结果不能在热重载后写回"
+        );
+        assert!(health.record_versioned(
+            old_epoch + 1,
+            CONN_SCOPE,
+            "n1",
+            Transport::Udp,
+            true,
+            Some(1),
+            1,
+            1,
+            crate::stats::now_ms(),
+        ));
+        assert_eq!(
+            health.availability("n1", Transport::Udp, 1, 1),
+            Availability::Healthy
+        );
+    }
+
+    #[test]
+    fn rendezvous_hash_keeps_unrelated_targets_when_member_removed() {
+        let before = vec!["A".to_string(), "B".to_string(), "C".to_string()];
+        let after = vec!["A".to_string(), "B".to_string()];
+        let mut moved = 0;
+        for i in 0..1000 {
+            let key = format!("target-{i}.example:443");
+            let old = rendezvous_index(&key, "G", &before);
+            let new = rendezvous_index(&key, "G", &after);
+            if old != 2 && old != new {
+                moved += 1;
+            }
+        }
+        assert_eq!(moved, 0, "移除 C 不能迁移原本落在 A/B 的目标");
+    }
+
+    #[test]
+    fn group_thresholds_are_evaluated_from_shared_raw_counts() {
+        let health = HealthRegistry::new();
+        let now = crate::stats::now_ms();
+        // 阈值 1 的组记一次失败，不能直接把阈值 3 的组也判死。
+        health.record("n1", Transport::Tcp, false, None, 1, 2, now);
+        assert_eq!(
+            health.availability("n1", Transport::Tcp, 1, 2),
+            Availability::Unhealthy
+        );
+        assert_eq!(
+            health.availability("n1", Transport::Tcp, 3, 2),
+            Availability::Unknown,
+            "阈值 3 的组只看到 1 次失败，不应立即跳过"
+        );
+        health.record("n1", Transport::Tcp, false, None, 3, 2, now + 1);
+        health.record("n1", Transport::Tcp, false, None, 3, 2, now + 2);
+        assert_eq!(
+            health.availability("n1", Transport::Tcp, 3, 2),
+            Availability::Unhealthy
+        );
+
+        // 低阈值组连续记 3 次失败，即使高阈值组没亲手记到第 3 次，
+        // 原始失败计数也已达到高阈值，必须判死。
+        let h2 = HealthRegistry::new();
+        for i in 0..3 {
+            h2.record("n1", Transport::Tcp, false, None, 1, 2, now + i);
+        }
+        assert_eq!(
+            h2.availability("n1", Transport::Tcp, 3, 2),
+            Availability::Unhealthy
+        );
+    }
+
+    #[test]
+    fn failed_node_gets_limited_retry_after_cooldown_without_probe() {
+        let health = HealthRegistry::new();
+        let old = crate::stats::now_ms().saturating_sub(RECENT_CONN_FAILURE_MS + 1);
+        health.record("n1", Transport::Tcp, false, None, 1, 2, old);
+        assert_eq!(
+            health.availability("n1", Transport::Tcp, 1, 2),
+            Availability::Unhealthy
+        );
+        assert_eq!(
+            effective_availability(&health, "n1", Transport::Tcp, 1, 2, Availability::Unknown),
+            Availability::Unknown,
+            "冷却结束后没有主动测速也必须允许一次真实连接复试"
         );
     }
 
@@ -2410,12 +2688,20 @@ mod tests {
 
         let same = StrategySet::from_config_inheriting(&cfg, Some(&old));
         assert_eq!(
-            same.states.get("G").unwrap().current(Transport::Tcp).as_deref(),
+            same.states
+                .get("G")
+                .unwrap()
+                .current(Transport::Tcp)
+                .as_deref(),
             Some("n2"),
             "只改过滤规则/策略快照重建时不能重置当前成员"
         );
         assert_eq!(
-            same.states.get("G").unwrap().current(Transport::Udp).as_deref(),
+            same.states
+                .get("G")
+                .unwrap()
+                .current(Transport::Udp)
+                .as_deref(),
             Some("n1")
         );
 

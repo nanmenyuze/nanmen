@@ -2,6 +2,7 @@ package com.namu.dns.core.repository
 
 import com.namu.dns.AppConfig
 import com.namu.dns.NodeInfo
+import com.namu.dns.RuleItem
 import com.namu.dns.core.config.ConfigFile
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
@@ -65,6 +66,31 @@ class GlobalNodeStoreTest {
         assertEquals(updated.nodes[0].nodeId, updated.selectionIds[NodeIdentity.DEFAULT_GROUP])
         val text = ConfigFile.fromAppConfig(initial).toJson()
         assertEquals(text, ConfigFile.fromAppConfig(updated).toJson())
+    }
+
+    @Test
+    fun `nodes and routing config commit and restore together`() {
+        val store = store()
+        val initial = store.initialize(AppConfig(nodes = listOf(node("A")), selected = "A"))
+        val routing = listOf(RuleItem("DOMAIN-SUFFIX", "example.com", "block", "订阅"))
+        val nextNodes = listOf(initial.nodes.single(), node("B"))
+        val committed = store.synchronize(
+            initial.copy(nodes = nextNodes, selected = "B", rules = routing),
+            "main.conf",
+        )
+        assertTrue(File(tmp.root, "nodes/nodes.json").readText().contains("\"config\""))
+        // 删除兼容镜像，模拟选择文件写失败/滞后；重启仍从同一次 nodes.json 恢复。
+        File(tmp.root, "nodes/selection.json").delete()
+        val restarted = store().initialize(AppConfig(), "main.conf")
+        assertEquals(listOf("A", "B"), restarted.nodes.map { it.name })
+        assertEquals("B", restarted.selected)
+        assertEquals(routing, restarted.rules)
+        assertEquals(committed.selectionIds, restarted.selectionIds)
+
+        // 活动方案不同则不能把另一个方案的策略快照套上来；节点库仍全局恢复。
+        val other = store().initialize(AppConfig(rules = emptyList()), "other.conf")
+        assertTrue(other.rules.isEmpty())
+        assertEquals(listOf("A", "B"), other.nodes.map { it.name })
     }
 
     @Test

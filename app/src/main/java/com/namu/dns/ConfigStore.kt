@@ -177,6 +177,16 @@ object ConfigStore {
         }
     }
 
+    /** 与普通保存同队列，但返回 Future；订阅提交用它确认 .conf 真的落盘。 */
+    fun submitFileIoResult(task: () -> Unit): java.util.concurrent.Future<Boolean> {
+        fileIoBarrier.lock()
+        try {
+            return fileIo.submit(java.util.concurrent.Callable { runCatching { task() }.isSuccess })
+        } finally {
+            fileIoBarrier.unlock()
+        }
+    }
+
     /**
      * 配置状态与配置文件的统一事务边界。
      *

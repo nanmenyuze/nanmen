@@ -1,3 +1,32 @@
+# 南门 DNS 4.8.3（内核 1.20.22，versionCode 283）
+
+> **最新版下载**：[APK](https://github.com/nanmenyuze/nanmen/releases/download/v4.8.3/NanmenDNS-4.8.3-official.apk) · [完整源码](https://github.com/nanmenyuze/nanmen/releases/download/v4.8.3/NanmenDNS-4.8.3-source.zip) · [mapping](https://github.com/nanmenyuze/nanmen/releases/download/v4.8.3/NanmenDNS-4.8.3-mapping.zip) · [Release 说明](https://github.com/nanmenyuze/nanmen/releases/tag/v4.8.3)
+> **历史版本**：[4.8.2](https://github.com/nanmenyuze/nanmen/releases/tag/v4.8.2) · [4.8.1](https://github.com/nanmenyuze/nanmen/releases/tag/v4.8.1) · [全部 Release](https://github.com/nanmenyuze/nanmen/releases)
+
+>
+> 2026-12-06 4.8.3 正式版。4.8.2 实机审计 13 项：
+>
+> **订阅、节点与存储**
+> ① **规则集下载失败仍覆盖旧规则**（`Actions.kt`）：提交前检查订阅展开结果，pending/missing/unsupported 任一非空就中止，旧订阅和规则保持上一版。
+> ② **节点和策略分开提交可能混版**（`GlobalNodeStore.kt`、`DataStoreSettingsRepository.kt`）：`nodes.json` 升 v2，单文件内嵌 nodes/selections/subscription/config/profile，一次原子 rename 提交；失败回滚内存字段，启动用内嵌快照回写活动 `.conf`。
+> ③ **非法 UUID / 空 server 被当有效节点**（`subscribe.rs`）：Clash 节点先 trim 并拒绝空 server；VMess/VLESS 的 UUID 统一走 `parse_uuid`，非法直接返回诊断，不计入导入数量。
+> ④ **导入绕过订阅刷新锁**（`Actions.kt`）：URL 导入新增 `lockHeld`，未持锁时按来源获取同一把 Mutex，覆盖下载到提交全过程；后台刷新传 `lockHeld=true` 避免重入死锁。
+> ⑤ **部分解析成功就整源替换**（`Actions.kt`）：新增结构诊断筛选；后台刷新存在 `invalid` 节点时中止并保留上一版；手工导入允许提交但标记 partial。
+> ⑥ **SID 忽略 TLS insecure**（`NodeIdentity.kt`）：协议指纹加入 `insecure`；新增 legacySid 迁移，升级时按旧 SID + 相同 insecure 唯一继承 nodeId，再退化到同源端点轮换。
+>
+> **UDP 健康与策略组**
+> ⑦ **SS UDP 无回包也记成功**（`udp.rs`）：不再在本地 `connect()` 后记成功；首个解密有效回包才成功，明确 send/recv 错误记失败，10s 无首包记失败。
+> ⑧ **TUIC/Hysteria2 失败不回馈自动组**（`udp.rs`）：同样改为首包成功；建连、发送、收包失败均写 UDP 健康，供自动组切换和恢复。
+> ⑨ **换端口后旧健康结果写回**（`strategy.rs`、`netstack.rs`、`lib.rs`）：TCP/UDP 共用带代次校验的 `record_versioned`，校验与记账在同一写锁内；热重载在发布新节点表前推进代次，旧在途拨号/UDP 会话结果直接丢弃。
+> ⑩ **无测速时 TCP 节点永久排除**（`strategy.rs`）：失败冷却 5 分钟后返回 Unknown，允许一次真实连接复试；探测明确失败才继续排除，复试失败重新冷却。
+> ⑪ **组间失败阈值串扰**（`strategy.rs`）：健康表共享原始失败/成功计数，各组按自己的阈值独立判定；低阈值组记失败不再立即拖死高阈值组。
+>
+> **测速与负载均衡**
+> ⑫ **HTTP 测速误判合法响应**（`outbound.rs`）：Host 头保留非默认端口；跳过 1xx 临时响应，读到最终状态码再判定，103 Early Hints 后的 204 不再被当失败。
+> ⑬ **一致性哈希成员变化大量迁移**（`strategy.rs`）：由 `hash % 候选数` 改为按稳定 nodeId 的 Rendezvous Hashing，移除成员只迁移原本落在该成员上的目标。
+>
+> 构建验证：Rust 667、MITM 120、Android 446 全过；内核 1.20.22，JNI 36 符号 × 2 ABI；lintVitalRelease/assembleRelease/M0 通过。
+
 # 南门 DNS 4.8.2（内核 1.20.21，versionCode 282）
 
 > **最新版下载**：[APK](https://github.com/nanmenyuze/nanmen/releases/download/v4.8.2/NanmenDNS-4.8.2-official.apk) · [完整源码](https://github.com/nanmenyuze/nanmen/releases/download/v4.8.2/NanmenDNS-4.8.2-source.zip) · [mapping](https://github.com/nanmenyuze/nanmen/releases/download/v4.8.2/NanmenDNS-4.8.2-mapping.zip) · [Release 说明](https://github.com/nanmenyuze/nanmen/releases/tag/v4.8.2)
