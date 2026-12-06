@@ -190,12 +190,16 @@ async fn connect_upstream(
     state: &Arc<MitmState>,
     conn_id: u64,
 ) -> Result<Arc<super::pool::H2Entry>, io::Error> {
-    let routed = outbound::connect_routed(
+    let candidate_filter =
+        crate::netstack::candidate_filter_for(ctx, Some(host), target.port, None, true);
+    let routed = outbound::connect_routed_with_filter(
         &route.action,
         &route.nodes,
         route.selected.as_deref(),
         target.clone(),
         Some(&ctx.dns()),
+        Some(candidate_filter),
+        Vec::new(),
     )
     .await?;
     let tls = outbound::tls_wrap_h2(
@@ -204,14 +208,14 @@ async fn connect_upstream(
         state.engine.upstream_insecure,
     )
     .await?;
-    let (send, conn) = ::h2::client::handshake(tls)
+    // HTTP/2 握手结束时，对端 SETTINGS 可能还未到。让 h2 库和连接池从同一个
+    // 初始配额开始，避免驱动的首次 poll 把库的默认无限值当成实际配额写回池。
+    let max = if state.pool.enabled() { 1 } else { usize::MAX };
+    let (send, conn) = ::h2::client::Builder::new()
+        .initial_max_send_streams(max)
+        .handshake(tls)
         .await
         .map_err(|e| outbound::io_err(format!("h2 上游握手失败: {}", e)))?;
-    // 对端 SETTINGS_MAX_CONCURRENT_STREAMS：h2 握手返回时对端 SETTINGS 通常还没到，
-    // 此时 `max_concurrent_send_streams` 是「无限」的占位值，直接写进池会让多个
-    // 请求挤在同一条连接上排队（长流堵住短请求）。池化时先按 1 保守入池，
-    // 连接任务随后把对端真实上限写回条目。
-    let max = if state.pool.enabled() { 1 } else { usize::MAX };
     let entry = Arc::new(super::pool::H2Entry::new_with_route(
         send,
         max,
@@ -221,6 +225,7 @@ async fn connect_upstream(
     // 否则任务自己的引用会让 send 永远活着，连接无法在空闲回收时退出。
     let close = entry.close_signal();
     let capacity = entry.capacity_handle();
+    let capacity_changed = entry.capacity_changed();
     tokio::spawn(async move {
         // 空闲回收时直接丢掉连接任务（socket 随之关闭），不等所有 Arc 归零：
         // 本地连接槽还持有条目时，仅靠引用计数会挂到下游断开才释放。
@@ -230,11 +235,17 @@ async fn connect_upstream(
         // 空闲时也不会周期性唤醒事件循环。
         let mut conn_done = std::future::poll_fn(|cx| {
             let result = conn.as_mut().poll(cx);
-            capacity.store(conn.as_ref().get_ref().max_concurrent_send_streams(), Ordering::Relaxed);
+            let max_streams = conn.as_ref().get_ref().max_concurrent_send_streams();
+            if capacity.load(Ordering::Relaxed) != max_streams {
+                capacity.store(max_streams, Ordering::Release);
+                capacity_changed.notify_waiters();
+            }
             result
         });
         tokio::select! {
             result = &mut conn_done => {
+                close.close();
+                capacity_changed.notify_waiters();
                 if let Err(e) = result {
                     logging::warn("mitm", format!("#{} h2 上游连接结束: {}", conn_id, e));
                 }
@@ -310,22 +321,23 @@ impl UpstreamHandle {
         state: &Arc<MitmState>,
         conn_id: u64,
     ) -> Result<(super::pool::H2Lease, u64), String> {
-        let route = ctx.mitm_route_snapshot(&self.route);
-        let key = super::pool::h2_key(
-            host,
-            &self.target,
-            &route.action,
-            state.engine.upstream_insecure,
-            route.generation,
-        );
         enum Step {
             Leader(tokio::sync::watch::Sender<Option<Arc<ConnectOutcome>>>, u64),
             Wait(tokio::sync::watch::Receiver<Option<Arc<ConnectOutcome>>>, u64),
+            InitialCapacity(Arc<super::pool::H2Entry>, std::time::Instant),
         }
         // 同一批请求里已有流拿满配额时，最多让一条等待流重新发起一次建连；
         // 仍拿不到容量就在明确期限内等租约归还，绝不改拿 unbounded 租约。
         let mut quota_retries = 0u8;
         loop {
+            let route = ctx.mitm_route_snapshot(&self.route);
+            let key = super::pool::h2_key(
+                host,
+                &self.target,
+                &route.action,
+                state.engine.upstream_insecure,
+                route.generation,
+            );
             let step = {
                 let mut slot = self.slot.lock().await;
                 if slot.key.as_deref() != Some(key.as_str()) {
@@ -370,6 +382,12 @@ impl UpstreamHandle {
                 }
                 if let Some(rx) = slot.connecting.as_ref() {
                     Step::Wait(rx.clone(), slot.connecting_id)
+                } else if let Some((entry, deadline)) = slot.entry.as_ref().and_then(|(entry, _)| {
+                    entry
+                        .initial_capacity_deadline()
+                        .map(|deadline| (entry.clone(), deadline))
+                }) {
+                    Step::InitialCapacity(entry, deadline)
                 } else {
                     let request_id = slot.request_seq.wrapping_add(1);
                     slot.request_seq = request_id;
@@ -380,6 +398,9 @@ impl UpstreamHandle {
                 }
             };
             match step {
+                Step::InitialCapacity(entry, deadline) => {
+                    entry.wait_for_initial_capacity(deadline).await;
+                }
                 Step::Wait(mut rx, wait_id) => {
                     // 总时限必须盖住 leader 的两次拨号 + TLS + 150ms 退避；
                     // 超时或 leader 发送端异常关闭后立即退出，绝不在死通道上空转重试。
@@ -572,21 +593,28 @@ impl UpstreamHandle {
             }
             return Err(message);
         };
-        let (accepted, generation) = {
+        let pooled = state.pool.enabled();
+        let (generation, lease) = {
             let mut slot = self.slot.lock().await;
             if !slot_accepts(slot.key.as_deref(), slot.connecting_id, &key, request_id) {
-                (false, 0)
+                (None, None)
             } else {
+                // 先给发起建连的流占住租约，再公布条目给后来流。
+                let lease = if pooled {
+                    entry.reserve()
+                } else {
+                    entry.reserve_unbounded()
+                };
                 slot.generation = slot.generation.wrapping_add(1);
                 let generation = slot.generation;
                 slot.entry = Some((entry.clone(), generation));
                 slot.connecting = None;
                 slot.connecting_id = 0;
                 slot.failure = None;
-                (true, generation)
+                (Some(generation), lease)
             }
         };
-        if !accepted {
+        let Some(generation) = generation else {
             // 拨号期间出口/节点已切走：丢弃旧结果，不能把它装进新槽，
             // 也不能改写实时连接里的出口显示。
             entry.mark_closed();
@@ -599,21 +627,13 @@ impl UpstreamHandle {
                 })));
             }
             return Err(message);
-        }
-        // 先给本次发起建连的流占住租约，再发布 outcome。否则同批等待者
-        // 会在 leader 之前抢走唯一配额，leader 反而要等 10s。
-        let lease = if state.pool.enabled() {
-            entry.reserve()
-        } else {
-            Some(
-                entry
-                    .reserve_unbounded()
-                    .ok_or_else(|| "h2 新连接无可用流配额".to_string())?,
-            )
         };
-        if state.pool.enabled() {
-            state.pool.offer_h2(key.clone(), entry.clone());
-        }
+        let lease = if pooled {
+            state.pool.offer_h2(key, entry.clone());
+            lease
+        } else {
+            Some(lease.ok_or_else(|| "h2 新连接无可用流配额".to_string())?)
+        };
         if let Some(actual) = entry.route_node() {
             let (label, _, _, _) = ctx.describe_route(
                 &route.action,

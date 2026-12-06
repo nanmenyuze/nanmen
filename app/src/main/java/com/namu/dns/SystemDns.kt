@@ -4,6 +4,7 @@ import android.content.Context
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import java.net.Inet4Address
+import java.net.Inet6Address
 import java.net.InetAddress
 
 /**
@@ -38,6 +39,14 @@ object SystemDns {
 
     fun isFollow(value: String?): Boolean = value?.trim()?.equals(FOLLOW, true) == true
 
+    /**
+     * 混合上游里只要有一项是 system，就必须按「跟随系统 DNS」处理：
+     * 网络变化监听、缓存作用域和回滚都要覆盖这一项。旧实现只比较整个字段，
+     * `system,223.5.5.5` 会被当成普通自定义列表，切网时漏掉重载。
+     */
+    fun usesSystem(value: String?): Boolean =
+        value?.split(',', '\n')?.any { it.trim().equals(FOLLOW, true) } == true
+
     @Suppress("DEPRECATION")
     fun selection(context: Context, preferredNetwork: android.net.Network? = null): Selection {
         val cm = context.getSystemService(ConnectivityManager::class.java)
@@ -66,8 +75,11 @@ object SystemDns {
             if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) return@mapNotNull null
             if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) return@mapNotNull null
             val lp = cm.getLinkProperties(network) ?: return@mapNotNull null
+            // IPv6 路由器可以合法下发 fe80::/10 链路本地解析器。旧实现把它们
+            // 一并过滤掉，网络只下发这类 DNS 时会被误判成「没有系统 DNS」。
+            // 链路本地地址必须带接口作用域（fe80::1%wlan0），查询只能从该接口发出。
             val dns = lp.dnsServers
-                .filterNot { it.isLoopbackAddress || it.isLinkLocalAddress || it.isAnyLocalAddress }
+                .filterNot { it.isLoopbackAddress || it.isAnyLocalAddress }
                 .distinctBy { it.hostAddress }
             if (dns.isEmpty()) return@mapNotNull null
             network to (caps to dns)
@@ -87,28 +99,46 @@ object SystemDns {
         if (candidates == null) return Selection(null, null, "未获取到系统 DNS")
         val caps = candidates.second.first
         val all = candidates.second.second
+        val selectedNetwork = candidates.first
+        val lp = cm?.getLinkProperties(selectedNetwork)
         val v4 = all.filterIsInstance<Inet4Address>()
         val ordered = v4 + all.filterNot { it is Inet4Address }
-        val primary = ordered.getOrNull(0)?.hostAddress
-        val secondary = ordered.getOrNull(1)?.hostAddress
+        val primary = ordered.getOrNull(0)?.let { upstreamHost(it, lp?.interfaceName) }
+        val secondary = ordered.getOrNull(1)?.let { upstreamHost(it, lp?.interfaceName) }
         val label = when {
             caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> "Wi‑Fi"
             caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> "移动数据"
             caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> "以太网"
             else -> "底层网络"
         }
-        val selectedNetwork = candidates.first
-        val lp = cm?.getLinkProperties(selectedNetwork)
         // networkHandle 在同一网络存活期内稳定、切网后变化；interfaceName
         // 用来降低重启后 handle 复用的碰撞概率。
         val netKey = "${selectedNetwork.networkHandle}/${lp?.interfaceName.orEmpty()}"
         return Selection(primary, secondary, "$label 系统 DNS", netKey)
     }
 
+    /**
+     * 上游 host 文本：链路本地 IPv6 必须带 `%接口`，否则 fe80:: 没有路由域，
+     * 发送时会直接 EINVAL/ENETUNREACH。全局 IPv6 与 IPv4 保持原样。
+     */
+    internal fun upstreamHost(addr: InetAddress, interfaceName: String?): String {
+        val raw = addr.hostAddress ?: return ""
+        if (addr !is Inet6Address || !addr.isLinkLocalAddress) {
+            return raw.substringBefore('%')
+        }
+        val scope = addr.scopedInterface?.name ?: interfaceName
+        val base = raw.substringBefore('%')
+        return if (scope.isNullOrBlank()) base else "$base%$scope"
+    }
+
     fun display(value: String?, context: Context? = null): String {
-        if (!isFollow(value)) return value?.ifBlank { "未设置" } ?: "未设置"
+        if (!usesSystem(value)) return value?.ifBlank { "未设置" } ?: "未设置"
         val s = context?.let { selection(it) }
-        return if (s == null) "系统默认" else if (s.available) "系统默认 · ${s.networkLabel}" else "系统默认（未获取到 DNS）"
+        val label = if (s == null) "系统默认" else if (s.available) "系统默认 · ${s.networkLabel}" else "系统默认（未获取到 DNS）"
+        // 混合列表只替换 system 项，其余自定义上游原样显示。
+        return value.orEmpty().split(',', '\n').joinToString(",") {
+            if (isFollow(it)) label else it.trim()
+        }
     }
 
     private fun udp(host: String): String =

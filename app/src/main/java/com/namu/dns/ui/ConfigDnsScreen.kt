@@ -116,7 +116,7 @@ internal fun ConfigGeneralScreen(editor: ProfileEditor, onBack: () -> Unit) {
                     draft = draft.copy(preferIpv6 = it)
                 }
             }
-            Footnote("启用完整的 IPv6 支持。")
+            Footnote("开启后 IPv6 流量由 VPN 接管；关闭后不接管 IPv6，应用直连物理网络的 IPv6（AAAA 由内核拦回）。")
             Spacer(Modifier.height(16.dp))
             GroupCard {
                 SwitchRow("Fake-IP 应答", checked = draft.fakeIp, showDivider = false) { draft = draft.copy(fakeIp = it) }

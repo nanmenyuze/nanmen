@@ -1,6 +1,8 @@
 use crate::config::{Config, Node, Target};
 use crate::dns::DnsEngine;
-use crate::engine::{connection_filter_overlay, Action, ConnKind, RuleEngine};
+use crate::engine::{
+    connection_filter_overlay_for_mode, Action, ConnKind, RuleEngine,
+};
 use crate::logging;
 use crate::outbound::{self, BoxStream};
 use crate::stats::Stats;
@@ -1382,13 +1384,36 @@ fn dial_key(domain: Option<&str>, ip: IpAddr, port: u16) -> DialKey {
     }
 }
 
+impl DialKey {
+    fn ip(&self) -> IpAddr {
+        match self {
+            DialKey::Name(_, ip, _) | DialKey::Addr(ip, _) => *ip,
+        }
+    }
+
+    fn port(&self) -> u16 {
+        match self {
+            DialKey::Name(_, _, port) | DialKey::Addr(_, port) => *port,
+        }
+    }
+
+    fn domain(&self) -> Option<&str> {
+        match self {
+            DialKey::Name(d, _, _) => Some(d.as_str()),
+            DialKey::Addr(_, _) => None,
+        }
+    }
+}
+
 /// 直连拨号失败冷却表。只记 DIRECT：代理节点已有健康登记 + top3 回落，不重复管。
 #[derive(Default)]
 struct DialFails {
     /// 值=(连续失败次数, 冷却截止)。
     fails: HashMap<DialKey, (u32, Instant)>,
-    /// 近期失败（键+时刻），用于区分「目标全死了」和「本机链路出问题了」。
-    recent: VecDeque<(DialKey, Instant)>,
+    /// 近期失败（实际拨号地址 + 时刻），用于区分「目标全死了」和「本机链路出问题了」。
+    /// 按 IP 去重：同一 CDN 地址被多个域名共用时只是一次链路故障，
+    /// 按域名计数会把 8 个域名误判成 8 个独立目标，触发假自愈。
+    recent: VecDeque<(IpAddr, Instant)>,
     /// 链路自愈：多目标同时失败时暂停熔断，期间一律真实拨号。
     suspend_until: Option<Instant>,
     /// IP 级熔断：同一个地址被「多个不同高端口」轮番超时，说明该地址对本机
@@ -1442,6 +1467,11 @@ fn ip_breaker_armed(fails: &DialFails, ip: IpAddr, port: u16, now: Instant) -> b
 /// 记录一次高端口失败；返回 true 表示本次刚刚进入 IP 级冷却（调用方负责打日志）。
 fn ip_breaker_record(fails: &mut DialFails, ip: IpAddr, port: u16, now: Instant) -> bool {
     if port < IP_BREAKER_MIN_PORT {
+        return false;
+    }
+    // 链路自愈暂停期与 key 级熔断共用同一个暂停状态：判定是本机链路问题时，
+    // IP 级记账也不能继续累计，否则暂停期内的失败会把刚清空的表重新填满。
+    if fails.suspend_until.map(|u| now < u).unwrap_or(false) {
         return false;
     }
     let window = Duration::from_secs(IP_BREAKER_WINDOW_SECS);
@@ -1511,7 +1541,7 @@ fn dial_breaker_record(fails: &mut DialFails, key: DialKey, now: Instant) -> boo
         e.1 = now + cd;
     }
     let window = Duration::from_secs(LINK_FAIL_WINDOW_SECS);
-    fails.recent.push_back((key, now));
+    fails.recent.push_back((key.ip(), now));
     while fails
         .recent
         .front()
@@ -1520,8 +1550,9 @@ fn dial_breaker_record(fails: &mut DialFails, key: DialKey, now: Instant) -> boo
     {
         fails.recent.pop_front();
     }
-    let distinct: std::collections::HashSet<&DialKey> =
-        fails.recent.iter().map(|(k, _)| k).collect();
+    // 同一 IP 可能被多个域名共用：按地址去重后才代表「几个不同目标」。
+    let distinct: std::collections::HashSet<IpAddr> =
+        fails.recent.iter().map(|(ip, _)| *ip).collect();
     if distinct.len() >= LINK_FAIL_DISTINCT_TARGETS {
         fails.fails.clear();
         fails.recent.clear();
@@ -1547,6 +1578,52 @@ fn dial_breaker_record_refused(fails: &mut DialFails, key: DialKey, now: Instant
 
 fn dial_breaker_clear(fails: &mut DialFails, key: &DialKey) {
     fails.fails.remove(key);
+    // 已拨通的地址要从链路自愈的失败窗口里移除：成功证据不能被旧失败继续拖累。
+    let ip = key.ip();
+    fails.recent.retain(|(i, _)| *i != ip);
+}
+
+/// 按实际拨号地址恢复：同地址同端口的域名冷却一并解除。
+/// 「目标恢复」是地址级事实，不能让另一个仍在冷却的域名继续留在失败窗口里。
+fn dial_breaker_recover(fails: &mut DialFails, ip: IpAddr, port: u16) {
+    fails
+        .fails
+        .retain(|k, _| !(k.ip() == ip && k.port() == port));
+    fails.recent.retain(|(i, _)| *i != ip);
+}
+
+/// 当前应跳过的地址：已确认冷却的 key（同域名/同端口）与 IP 级熔断地址。
+/// 只跳过这些地址，不结束整条连接——同域名其他候选仍要按规则复判后拨号。
+fn cooled_addrs(
+    fails: &DialFails,
+    domain: Option<&str>,
+    primary: IpAddr,
+    port: u16,
+    now: Instant,
+) -> Vec<IpAddr> {
+    let mut out = Vec::new();
+    let mut push = |ip: IpAddr| {
+        if !out.contains(&ip) {
+            out.push(ip);
+        }
+    };
+    if dial_breaker_active(fails, &dial_key(domain, primary, port), now) {
+        push(primary);
+    }
+    if let Some(d) = domain {
+        for (key, (_, until)) in fails.fails.iter() {
+            if now >= *until || key.port() != port {
+                continue;
+            }
+            if key.domain().map_or(false, |k| k.eq_ignore_ascii_case(d)) {
+                push(key.ip());
+            }
+        }
+    }
+    if ip_breaker_armed(fails, primary, port, now) {
+        push(primary);
+    }
+    out
 }
 
 /// 熔断表清陈旧：冷却结束超过 5 分钟且无新失败的条目丢弃，
@@ -1812,7 +1889,10 @@ fn smol_now(start: Instant) -> SmolInstant {
 }
 
 fn dns_v6_addr() -> Ipv6Address {
-    Ipv6Address::new(0xfd00, 0x0001, 0, 0, 0, 0, 0, 53)
+    // 必须与 Android 侧公布的本地 DNS 一致：Shell 用 "fd00:1::53"，
+    // 文本里的 53 是十六进制 0x53；这里传十进制 53 会变成 fd00:1::35，
+    // IPv6 DNS 查询会打到没人监听的地�址。
+    Ipv6Address::new(0xfd00, 0x0001, 0, 0, 0, 0, 0, 0x53)
 }
 
 fn dns_v4_addr() -> Ipv4Address {
@@ -1826,6 +1906,17 @@ fn is_local_dns_endpoint(ep: IpEndpoint) -> bool {
     match ep.addr {
         IpAddress::Ipv4(a) => a == dns_v4_addr(),
         IpAddress::Ipv6(a) => a == dns_v6_addr(),
+    }
+}
+
+/// 应用被公布的本地 DNS 地址（10.10.10.53 / fd00:1::53）。
+/// 无论 DNS 劫持开关如何，这两个地址都必须由本地 DNS 服务端应答：
+/// 劫持关闭只应停止接管“其他目的地址”的 53 端口，不能把应用配置的
+/// 本地解析器一起切走——否则 TCP 查询会被当成普通连接，截断后失败。
+fn is_local_dns_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => Ipv4Address::from_octets(v4.octets()) == dns_v4_addr(),
+        IpAddr::V6(v6) => Ipv6Address::from_octets(v6.octets()) == dns_v6_addr(),
     }
 }
 
@@ -2250,6 +2341,34 @@ fn udp_mode(ctx: &Ctx, action: &Action) -> UdpMode {
     }
 }
 
+/// MITM 拨号共用的候选复判：域名结论只代表首个地址，真实 IP 仍要按
+/// 同一份连接上下文重新匹配规则。MITM 路径没有 UID 上下文时传 None。
+pub(crate) fn candidate_filter_for(
+    ctx: &Arc<Ctx>,
+    domain: Option<&str>,
+    port: u16,
+    uid: Option<u32>,
+    sniffed: bool,
+) -> Arc<outbound::CandidateFilter> {
+    let filter_ctx = ctx.clone();
+    let filter_domain = domain.map(str::to_owned);
+    Arc::new(move |ip| {
+        let (action, _, _) = decide_detail_for(
+            &filter_ctx,
+            filter_domain.as_deref(),
+            ip,
+            port,
+            None,
+            ConnKind::Tcp,
+            uid,
+            sniffed,
+            None,
+            false,
+        );
+        matches!(action, Action::Direct)
+    })
+}
+
 /// 返回最终出站动作和用于连接日志的判定原因。
 fn decide_detail_for(
     ctx: &Ctx,
@@ -2288,7 +2407,16 @@ fn decide_detail_for(
             base_domain,
         );
     let filter = ctx.dns().filter_snapshot();
-    let (mut action, mut detail, identity) = connection_filter_overlay(decision, domain, &filter);
+    // dns_only 只接管 DNS：连接层不再按域名改 Block，避免「先判直连、
+    // 随后又被通用过滤逻辑拦截」的自相矛盾结果。
+    let mode = ctx
+        .cfg
+        .read()
+        .unwrap_or_else(|p| p.into_inner())
+        .mode
+        .clone();
+    let (mut action, mut detail, identity) =
+        connection_filter_overlay_for_mode(&mode, decision, domain, &filter);
     if record_hits {
         if let Some(identity) = identity {
             let host = domain.map(str::to_owned).unwrap_or_else(|| ip.to_string());
@@ -3158,7 +3286,8 @@ async fn run_inner(fd: RawFd, ctx: Arc<Ctx>) -> io::Result<()> {
                             }
                         }
                         if let Some((_, dst)) = lookup_udp_flow(&pkt) {
-                            let is_dns = dst.port == 53 && ctx.dns().hijack_enabled();
+                            let is_dns = dst.port == 53
+                                && (ctx.dns().hijack_enabled() || is_local_dns_endpoint(dst));
                             // 劫持端口 53 的回包要保留原目的地址；固定 DNS 已有 socket。
                             // 普通 UDP 只绑定到 smoltcp，等待校验后再为每个报文选出口。
                             if !(is_dns && is_local_dns_endpoint(dst))
@@ -3429,7 +3558,8 @@ async fn run_inner(fd: RawFd, ctx: Arc<Ctx>) -> io::Result<()> {
                         .ok()
                         .and_then(|m| m.lookup(local_ip));
                     let has_dns_domain = domain.is_some();
-                    let dns_conn = port == 53 && ctx.dns().hijack_enabled();
+                    let dns_conn = port == 53
+                        && (ctx.dns().hijack_enabled() || is_local_dns_ip(local_ip));
                     let mut sni: Option<String> = None;
                     let mut sniff_attempted = false;
                     let mitm = ctx.mitm();
@@ -3652,80 +3782,8 @@ async fn run_inner(fd: RawFd, ctx: Arc<Ctx>) -> io::Result<()> {
                         release_tcp_socket(&mut sockets, handle);
                         continue;
                     }
-                    // 直连熔断：冷却期内抑制真实拨号（不发 SYN、不占拨号 worker），
-                    // 但绝不立即 RST——测速/探活 App 会把「秒拒」当成另一种结果，
-                    // 延迟读数和服务器排序都会被污染。保持与真实不可达完全一致的
-                    // 失败时序：静默等待后按「拨号失败」的同一条路径关闭连接。
-                    if !dns_conn && matches!(action, Action::Direct) {
-                        let key = dial_key(route_domain.as_deref(), local_ip, port);
-                        let (key_hit, ip_hit) = {
-                            let br = dial_fails.lock().unwrap_or_else(|p| p.into_inner());
-                            let now = Instant::now();
-                            let key_hit = dial_breaker_active(&br, &key, now);
-                            // IP 级只在 key 级没命中时单独计数，避免同一连接算两次
-                            let ip_hit = !key_hit && ip_breaker_armed(&br, local_ip, port, now);
-                            (key_hit, ip_hit)
-                        };
-                        if key_hit || ip_hit {
-                            let (stx, srx) = mpsc::channel::<Vec<u8>>(1);
-                            tokio::spawn(async move {
-                                tokio::time::sleep(Duration::from_secs(SUPPRESSED_DIAL_FAIL_SECS))
-                                    .await;
-                                // 与拨号失败 Err 分支完全相同的收尾：drop sender →
-                                // 主循环 relay_closed → 正常四次挥手，而不是 RST。
-                                drop(stx);
-                            });
-                            conns.push(TcpConn {
-                                handle,
-                                snap: None,
-                                to_relay: None,
-                                from_relay: srx,
-                                pending: VecDeque::new(),
-                                pending_bytes: 0,
-                                relay_paused: false,
-                                read_wake: Arc::new(Notify::new()),
-                                relay_closed: false,
-                                client_closed: false,
-                                closing: false,
-                                last_active: Instant::now(),
-                                meter: None,
-                                recv_full: false,
-                                send_stall_since: None,
-                                send_stall_logged: false,
-                                rate_prev_up: 0,
-                                rate_prev_down: 0,
-                                rate_last: Instant::now(),
-                                stall_prev_sq: 0,
-                                stall_prev_up: 0,
-                                stall_prev_down: 0,
-                                stall_progress_at: Instant::now(),
-                                stall_logged: false,
-                            });
-                            ctx.stats.active_conns.fetch_add(1, Ordering::Relaxed);
-                            ctx.stats.total_conns.fetch_add(1, Ordering::Relaxed);
-                            if ip_hit {
-                                ctx.stats
-                                    .dial_breaker_ip_rejected
-                                    .fetch_add(1, Ordering::Relaxed);
-                            } else {
-                                ctx.stats
-                                    .dial_breaker_rejected
-                                    .fetch_add(1, Ordering::Relaxed);
-                            }
-                            logging::info(
-                                "conn",
-                                format!(
-                                    "#{} {}冷却中，本机按拨号失败时序收尾（未发 SYN） {}:{}（{}s）",
-                                    conn_id,
-                                    if ip_hit { "IP 级熔断" } else { "熔断" },
-                                    target_label,
-                                    port,
-                                    SUPPRESSED_DIAL_FAIL_SECS
-                                ),
-                            );
-                            continue;
-                        }
-                    }
+                    // 直连熔断不再在这里终结整条连接：冷却只跳过已确认失败的地址，
+                    // 同域名的其他候选仍要按规则复判后拨号（见下方 skip_ips）。
                     // MITM：SNI/反向映射命中域名列表的 443 连接改走本地 TLS 终止 + 规则改写。
                     // 金融保护先于一切命中：支付/银行连接被劫持不是「解不开」，而是被弄断。
                     let mitm_state = ctx.mitm();
@@ -3920,6 +3978,20 @@ async fn run_inner(fd: RawFd, ctx: Arc<Ctx>) -> io::Result<()> {
                         let read_wake2 = read_wake.clone();
                         let dial_fails2 = dial_fails.clone();
                         let breaker_key = dial_key(route_domain.as_deref(), local_ip, port);
+                        // 冷却只跳过已确认失败的地址：同域名其他候选仍有机会。
+                        // 之前在这里直接结束整条连接，备用地址永远拨不出去。
+                        let skip_ips = if matches!(action2, Action::Direct) {
+                            let br = dial_fails.lock().unwrap_or_else(|p| p.into_inner());
+                            cooled_addrs(
+                                &br,
+                                route_domain.as_deref(),
+                                local_ip,
+                                port,
+                                Instant::now(),
+                            )
+                        } else {
+                            Vec::new()
+                        };
                         let ctx_for_dial = ctx.clone();
                         // 备用 IP 补拨前用同一套规则与过滤 overlay 复判。首个 IP
                         // 的 DIRECT 只代表它自己；同域名其他地址可能命中 IP-CIDR/
@@ -3977,7 +4049,8 @@ async fn run_inner(fd: RawFd, ctx: Arc<Ctx>) -> io::Result<()> {
                                 selected.as_deref(),
                                 target,
                                 Some(&dns),
-                                Some(candidate_filter.as_ref()),
+                                Some(candidate_filter),
+                                skip_ips,
                             )
                             .await;
                             let dial_ms = dial_start.elapsed().as_millis();
@@ -4043,66 +4116,188 @@ async fn run_inner(fd: RawFd, ctx: Arc<Ctx>) -> io::Result<()> {
                                         );
                                     }
                                     // 直连成功即清除冷却计数：路径恢复后不该继续被熔断。
+                                    // 按实际拨通地址清，Fake-IP/首选 IP 不能替真正成功的
+                                    // 备用地址背锅，也不能把成功证据留在失败窗口里。
                                     if matches!(health_action, Action::Direct) {
                                         let mut br =
                                             dial_fails2.lock().unwrap_or_else(|p| p.into_inner());
                                         dial_breaker_clear(&mut br, &breaker_key);
-                                        ip_breaker_clear(&mut br, local_ip, port);
+                                        if let Some(peer) = route.peer {
+                                            dial_breaker_recover(&mut br, peer.ip(), port);
+                                            ip_breaker_clear(&mut br, peer.ip(), port);
+                                        }
                                     }
                                     relay_stream(route.stream, rx, stx, relay_wake2, read_wake2)
                                         .await
                                 }
                                 Err(e) => {
-                                    // 直连失败记入冷却表：连续失败升级冷却，阻断无限重试。
-                                    // 多目标同时失败会触发链路自愈（判定为本机链路问题）。
-                                    // 同一地址多个高端口轮番超时会触发 IP 级熔断。
+                                    // 直连失败按结构化归因分桶：解析失败不是目标 IP 的错，
+                                    // 冷却跳过不是一次新失败，只有真实发过 SYN 的尝试才记熔断。
+                                    // 每次尝试按实际拨号地址记账，备用地址的失败不再算到首个 IP。
                                     if matches!(health_action, Action::Direct) {
-                                        let now = Instant::now();
-                                        // 端口拒绝（收到 RST）说明 IP 本身可达，只是该端口没开：
-                                        // 不能计入 IP 级「多端口超时」熔断，否则三个关闭端口
-                                        // 会把同一 IP 上原本健康的第四个端口一起静音。
-                                        // 只按域名/IP 的普通冷却处理，且不参与链路自愈判据。
-                                        let refused =
-                                            e.kind() == std::io::ErrorKind::ConnectionRefused;
-                                        let (healed, ip_armed) = {
-                                            let mut br = dial_fails2
-                                                .lock()
-                                                .unwrap_or_else(|p| p.into_inner());
-                                            if refused {
-                                                dial_breaker_record_refused(
-                                                    &mut br,
-                                                    breaker_key,
-                                                    now,
+                                        let failure = outbound::DialFailure::of(&e);
+                                        let stage = failure
+                                            .map(|f| f.stage)
+                                            .unwrap_or(outbound::DialStage::Connect);
+                                        let attempts =
+                                            failure.map(|f| f.attempts.clone()).unwrap_or_default();
+                                        match stage {
+                                            outbound::DialStage::Resolve => {
+                                                ctx_for_dial.stats.dns_upstream_fail.fetch_add(
+                                                    1,
+                                                    Ordering::Relaxed,
                                                 );
-                                                ip_breaker_clear(&mut br, local_ip, port);
-                                                (false, false)
-                                            } else {
-                                                let healed =
-                                                    dial_breaker_record(&mut br, breaker_key, now);
-                                                let armed =
-                                                    ip_breaker_record(&mut br, local_ip, port, now);
-                                                (healed, armed)
+                                                logging::warn(
+                                                    "conn",
+                                                    format!(
+                                                        "#{} 直连解析失败，不记目标熔断：{}",
+                                                        conn_id, e
+                                                    ),
+                                                );
                                             }
-                                        };
-                                        if healed {
-                                            logging::warn(
-                                                "conn",
-                                                format!(
-                                                    "{}s 内多个不同目标拨号失败，判定为本地链路问题：清空熔断并暂停 {}s",
-                                                    LINK_FAIL_WINDOW_SECS, LINK_SELF_HEAL_SUSPEND_SECS
-                                                ),
-                                            );
-                                        }
-                                        if ip_armed {
-                                            logging::warn(
-                                                "conn",
-                                                format!(
-                                                    "{} 在 {}s 内有 {} 个不同高端口拨号超时，判定该地址整体不可达：IP 级熔断生效（仅高端口）",
-                                                    local_ip,
-                                                    IP_BREAKER_WINDOW_SECS,
-                                                    IP_BREAKER_DISTINCT_PORTS
-                                                ),
-                                            );
+                                            outbound::DialStage::Suppressed => {
+                                                // 保持与真实拨号失败一致的收尾时序：冷却跳过
+                                                // 也不立即 RST，避免探活 App 把秒拒当成另一种结果。
+                                                tokio::time::sleep(Duration::from_secs(
+                                                    SUPPRESSED_DIAL_FAIL_SECS,
+                                                ))
+                                                .await;
+                                                ctx_for_dial
+                                                    .stats
+                                                    .dial_breaker_rejected
+                                                    .fetch_add(1, Ordering::Relaxed);
+                                                logging::info(
+                                                    "conn",
+                                                    format!(
+                                                        "#{} 直连候选均在冷却中，按拨号失败时序收尾（未发 SYN） {}:{}（{}s）",
+                                                        conn_id,
+                                                        target_label2,
+                                                        port,
+                                                        SUPPRESSED_DIAL_FAIL_SECS
+                                                    ),
+                                                );
+                                            }
+                                            outbound::DialStage::AllCandidatesRejected
+                                            | outbound::DialStage::Blocked
+                                            | outbound::DialStage::NoNode
+                                            | outbound::DialStage::Budget => {
+                                                logging::warn(
+                                                    "conn",
+                                                    format!(
+                                                        "#{} 直连未发起有效尝试（{}）：{}",
+                                                        conn_id,
+                                                        stage.as_str(),
+                                                        e
+                                                    ),
+                                                );
+                                            }
+                                            outbound::DialStage::Connect
+                                            | outbound::DialStage::Proxy => {
+                                                let now = Instant::now();
+                                                let (mut healed, mut ip_armed, mut recorded) =
+                                                    (false, false, 0);
+                                                {
+                                                    let mut br = dial_fails2
+                                                        .lock()
+                                                        .unwrap_or_else(|p| p.into_inner());
+                                                    for a in attempts.iter() {
+                                                        if a.outcome
+                                                            == outbound::AttemptOutcome::Unroutable
+                                                        {
+                                                            continue;
+                                                        }
+                                                        recorded += 1;
+                                                        // 端口拒绝（收到 RST）说明 IP 本身可达，
+                                                        // 只是该端口没开：不能计入 IP 级「多端口
+                                                        // 超时」熔断，也不参与链路自愈判据。
+                                                        if a.outcome
+                                                            == outbound::AttemptOutcome::Refused
+                                                        {
+                                                            dial_breaker_record_refused(
+                                                                &mut br,
+                                                                dial_key(
+                                                                    route_domain.as_deref(),
+                                                                    a.addr.ip(),
+                                                                    port,
+                                                                ),
+                                                                now,
+                                                            );
+                                                            ip_breaker_clear(
+                                                                &mut br,
+                                                                a.addr.ip(),
+                                                                port,
+                                                            );
+                                                        } else {
+                                                            healed |= dial_breaker_record(
+                                                                &mut br,
+                                                                dial_key(
+                                                                    route_domain.as_deref(),
+                                                                    a.addr.ip(),
+                                                                    port,
+                                                                ),
+                                                                now,
+                                                            );
+                                                            ip_armed |= ip_breaker_record(
+                                                                &mut br,
+                                                                a.addr.ip(),
+                                                                port,
+                                                                now,
+                                                            );
+                                                        }
+                                                    }
+                                                    if recorded == 0 {
+                                                        // 旧错误没有结构化地址：退回决策地址，
+                                                        // 保持兼容，但不影响新路径的精确归因。
+                                                        if e.kind()
+                                                            == std::io::ErrorKind::ConnectionRefused
+                                                        {
+                                                            dial_breaker_record_refused(
+                                                                &mut br,
+                                                                breaker_key.clone(),
+                                                                now,
+                                                            );
+                                                            ip_breaker_clear(
+                                                                &mut br,
+                                                                local_ip,
+                                                                port,
+                                                            );
+                                                        } else {
+                                                            healed |= dial_breaker_record(
+                                                                &mut br,
+                                                                breaker_key.clone(),
+                                                                now,
+                                                            );
+                                                            ip_armed |= ip_breaker_record(
+                                                                &mut br,
+                                                                local_ip,
+                                                                port,
+                                                                now,
+                                                            );
+                                                        }
+                                                    }
+                                                }
+                                                if healed {
+                                                    logging::warn(
+                                                        "conn",
+                                                        format!(
+                                                            "{}s 内多个不同地址拨号失败，判定为本地链路问题：清空熔断并暂停 {}s",
+                                                            LINK_FAIL_WINDOW_SECS,
+                                                            LINK_SELF_HEAL_SUSPEND_SECS
+                                                        ),
+                                                    );
+                                                }
+                                                if ip_armed {
+                                                    logging::warn(
+                                                        "conn",
+                                                        format!(
+                                                            "{} 在 {}s 内有 {} 个不同高端口拨号超时，判定该地址整体不可达：IP 级熔断生效（仅高端口）",
+                                                            local_ip,
+                                                            IP_BREAKER_WINDOW_SECS,
+                                                            IP_BREAKER_DISTINCT_PORTS
+                                                        ),
+                                                    );
+                                                }
+                                            }
                                         }
                                     }
                                     logging::warn(
@@ -4584,7 +4779,8 @@ async fn run_inner(fd: RawFd, ctx: Arc<Ctx>) -> io::Result<()> {
                     ip,
                     dst.port,
                 );
-                let dns_local = dst.port == 53 && ctx.dns().hijack_enabled();
+                let dns_local = dst.port == 53
+                    && (ctx.dns().hijack_enabled() || is_local_dns_endpoint(dst));
                 // 只有连接页在看归属：登记异步补填后立即放行，不占 UDP 等待预算。
                 if uid.is_none() && !ctx.uid_needed() && ctx.uid_ui_demand() {
                     ctx.note_uid_pending(UidPendingFlow {
@@ -5209,6 +5405,7 @@ async fn run_inner(fd: RawFd, ctx: Arc<Ctx>) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::engine::connection_filter_overlay;
 
     fn test_stats() -> Arc<Stats> {
         Arc::new(Stats::new())
@@ -5983,11 +6180,12 @@ mod tests {
         assert!(dial_breaker_active(&f, &victim, now));
         // 10s 窗口内不同目标接连失败（含上面的 victim，满 8 个即触发）：
         // 触发后进入暂停期，后续 record 返回 false，所以要累计「是否曾触发」。
+        // 注意每个目标必须是不同 IP：同一 CDN 地址被多个域名共用只算一个目标。
         let mut healed = false;
         for i in 0..LINK_FAIL_DISTINCT_TARGETS {
             let k = dial_key(
                 Some(&format!("host{}.example.com", i)),
-                IpAddr::V4(std::net::Ipv4Addr::new(2, 2, 2, 2)),
+                IpAddr::V4(std::net::Ipv4Addr::new(2, 2, 2, (i + 1) as u8)),
                 443,
             );
             healed = dial_breaker_record(&mut f, k, now) || healed;
@@ -6004,6 +6202,117 @@ mod tests {
         dial_breaker_record(&mut f, victim.clone(), after);
         dial_breaker_record(&mut f, victim.clone(), after);
         assert!(dial_breaker_active(&f, &victim, after));
+    }
+
+    #[test]
+    fn dial_breaker_same_cdn_ip_across_domains_counts_once() {
+        let mut f = DialFails::default();
+        let now = Instant::now();
+        let ip = IpAddr::V4(std::net::Ipv4Addr::new(151, 101, 1, 69));
+        // 同一张 CDN 证书被几十个域名共用：地址只有一个，不能按域名算成
+        // 多个独立目标，否则一次 CDN 故障就能触发假「本地链路问题」。
+        let mut healed = false;
+        for i in 0..(LINK_FAIL_DISTINCT_TARGETS * 3) {
+            let k = dial_key(
+                Some(&format!("cdn{}.example.com", i)),
+                ip,
+                443,
+            );
+            healed = dial_breaker_record(&mut f, k, now) || healed;
+        }
+        assert!(!healed, "同一地址的不同域名不应触发链路自愈");
+        let distinct: HashSet<IpAddr> = f.recent.iter().map(|(ip, _)| *ip).collect();
+        assert_eq!(distinct.len(), 1);
+    }
+
+    #[test]
+    fn ip_breaker_pauses_with_link_self_heal() {
+        let mut f = DialFails::default();
+        let now = Instant::now();
+        let victim = dial_key(None, IpAddr::V4(std::net::Ipv4Addr::new(1, 1, 1, 1)), 443);
+        for i in 0..LINK_FAIL_DISTINCT_TARGETS {
+            let k = dial_key(
+                Some(&format!("host{}.example.com", i)),
+                IpAddr::V4(std::net::Ipv4Addr::new(3, 3, 3, (i + 1) as u8)),
+                443,
+            );
+            dial_breaker_record(&mut f, k, now);
+        }
+        assert!(f.suspend_until.is_some());
+        // 暂停期内 IP 级记账也必须停：否则 30s 暂停刚清空的表会被重新填满，
+        // 出现「自愈期间 IP 级熔断仍然生效」的矛盾状态。
+        let ip = IpAddr::V4(std::net::Ipv4Addr::new(42, 81, 252, 154));
+        for port in 63861..63864 {
+            assert!(!ip_breaker_record(&mut f, ip, port, now));
+        }
+        assert!(!ip_breaker_armed(&f, ip, 63861, now));
+    }
+
+    #[test]
+    fn dial_breaker_recover_clears_same_addr_evidence() {
+        let mut f = DialFails::default();
+        let now = Instant::now();
+        let ip = IpAddr::V4(std::net::Ipv4Addr::new(93, 184, 216, 34));
+        for host in ["a.example.com", "b.example.com"] {
+            let k = dial_key(Some(host), ip, 443);
+            dial_breaker_record(&mut f, k.clone(), now);
+            dial_breaker_record(&mut f, k, now);
+        }
+        assert!(dial_breaker_active(
+            &f,
+            &dial_key(Some("a.example.com"), ip, 443),
+            now
+        ));
+        // 该地址 443 恢复：同地址同端口的失败证据一并移除，不能换个域名继续冷却。
+        dial_breaker_recover(&mut f, ip, 443);
+        assert!(!dial_breaker_active(
+            &f,
+            &dial_key(Some("a.example.com"), ip, 443),
+            now
+        ));
+        assert!(!dial_breaker_active(
+            &f,
+            &dial_key(Some("b.example.com"), ip, 443),
+            now
+        ));
+        assert!(f.recent.is_empty());
+    }
+
+    #[test]
+    fn cooled_addrs_skip_only_confirmed_targets() {
+        let mut f = DialFails::default();
+        let now = Instant::now();
+        let ip_a = IpAddr::V4(std::net::Ipv4Addr::new(93, 184, 216, 34));
+        let ip_b = IpAddr::V4(std::net::Ipv4Addr::new(93, 184, 216, 35));
+        for _ in 0..2 {
+            dial_breaker_record(
+                &mut f,
+                dial_key(Some("a.example.com"), ip_a, 443),
+                now,
+            );
+        }
+        // 同域名冷却地址会被跳过；同域名的另一个 IP、另一个域名都不连坐。
+        assert_eq!(
+            cooled_addrs(&f, Some("a.example.com"), ip_a, 443, now),
+            vec![ip_a]
+        );
+        assert_eq!(
+            cooled_addrs(&f, Some("a.example.com"), ip_b, 443, now),
+            vec![ip_a]
+        );
+        assert!(cooled_addrs(&f, Some("b.example.com"), ip_b, 443, now).is_empty());
+    }
+
+    #[test]
+    fn local_dns_endpoint_answers_regardless_of_hijack() {
+        assert!(is_local_dns_ip(IpAddr::V4(std::net::Ipv4Addr::new(
+            10, 10, 10, 53
+        ))));
+        let v6: IpAddr = "fd00:1::53".parse().unwrap();
+        assert!(is_local_dns_ip(v6));
+        assert!(!is_local_dns_ip(IpAddr::V4(std::net::Ipv4Addr::new(
+            1, 1, 1, 1
+        ))));
     }
 
     #[test]
@@ -6636,5 +6945,48 @@ mod tests {
         );
         assert_eq!(allowed, Action::Direct);
         assert_eq!(matched.unwrap().source_id.as_ref(), "__local_rules__");
+    }
+
+    #[test]
+    fn dns_only_mode_does_not_block_at_connection_layer() {
+        let cfg = Config {
+            mode: "dns_only".into(),
+            rules: vec![crate::config::RuleConf {
+                kind: "DOMAIN".into(),
+                value: "ads.example".into(),
+                action: "block,extended-matching".into(),
+                source: Some("广告模块".into()),
+                meta: None,
+                no_resolve: false,
+                enabled: true,
+            }],
+            ..Config::default()
+        };
+        let filter = crate::engine::build_filter(&cfg);
+        let decision = || {
+            (
+                Action::Direct,
+                "IP-CIDR → DIRECT".into(),
+                None,
+            )
+        };
+        // 「全量接管，仅过滤 DNS」：连接层保持直连，DNS 应答层才允许改 Block。
+        let (action, detail, _) = crate::engine::connection_filter_overlay_for_mode(
+            "dns_only",
+            decision(),
+            Some("ads.example"),
+            &filter,
+        );
+        assert_eq!(action, Action::Direct);
+        assert!(detail.contains("DIRECT"));
+        // 其他模式（rule/filter_only）仍保留连接层域名拦截能力。
+        let (action, _, matched) = crate::engine::connection_filter_overlay_for_mode(
+            "rule",
+            decision(),
+            Some("ads.example"),
+            &filter,
+        );
+        assert_eq!(action, Action::Block);
+        assert!(matched.is_some());
     }
 }

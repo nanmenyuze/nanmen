@@ -11,7 +11,7 @@ use hickory_proto::rr::{DNSClass, Name, RData, Record, RecordType};
 use once_cell::sync::Lazy;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -4031,6 +4031,11 @@ impl reqwest::dns::Resolve for BootstrapResolver {
 }
 
 async fn resolve_host(host: &str, port: u16, bootstrap: &str) -> Option<SocketAddr> {
+    // Android 下发的链路本地 IPv6 DNS 形如 fe80::1%wlan0：必须把接口名
+    // 解析成 scope_id，否则内核不知道从哪张网卡发出，send 会直接失败。
+    if let Some(addr) = scoped_literal(host, port) {
+        return Some(addr);
+    }
     if let Ok(ip) = host.parse::<IpAddr>() {
         return Some(SocketAddr::new(ip, port));
     }
@@ -4043,6 +4048,24 @@ async fn resolve_host(host: &str, port: u16, bootstrap: &str) -> Option<SocketAd
     let target = format!("{}:{}", host, port);
     let mut addrs = tokio::net::lookup_host(target).await.ok()?;
     addrs.next()
+}
+
+/// 解析带接口作用域的 IPv6 字面量：`fe80::1%wlan0` 或 `fe80::1%3`。
+/// 接口名通过 if_nametoindex 转成 scope_id；数字直接当 scope_id 使用。
+fn scoped_literal(host: &str, port: u16) -> Option<SocketAddr> {
+    let (ip_text, zone) = host.split_once('%')?;
+    let ip: Ipv6Addr = ip_text.trim().parse().ok()?;
+    let scope = if let Ok(n) = zone.parse::<u32>() {
+        n
+    } else {
+        let name = std::ffi::CString::new(zone).ok()?;
+        let idx = unsafe { libc::if_nametoindex(name.as_ptr()) };
+        if idx == 0 {
+            return None;
+        }
+        idx
+    };
+    Some(SocketAddr::V6(SocketAddrV6::new(ip, port, 0, scope)))
 }
 
 async fn bootstrap_query_one(bs: IpAddr, ok_name: &Name, qtype: RecordType) -> Option<IpAddr> {
@@ -4196,6 +4219,24 @@ fn root_store() -> rustls::RootCertStore {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn scoped_ipv6_literal_keeps_interface_scope() {
+        use super::scoped_literal;
+        use std::net::{IpAddr, Ipv6Addr, SocketAddr};
+        // 链路本地 IPv6 DNS：必须带 scope_id，否则 fe80:: 无路由域。
+        let got = scoped_literal("fe80::1%3", 53).expect("数字作用域应解析");
+        match got {
+            SocketAddr::V6(v6) => {
+                assert_eq!(v6.ip(), &Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1));
+                assert_eq!(v6.scope_id(), 3);
+            }
+            other => panic!("应为 IPv6，实际 {:?}", other),
+        }
+        // 普通字面量不走作用域分支。
+        assert!(scoped_literal("1.1.1.1", 53).is_none());
+        assert!(scoped_literal("fe80::1", 53).is_none());
+    }
+
     #[test]
     fn dns_cache_scope_binds_system_network_identity() {
         use super::dns_cache_scope;

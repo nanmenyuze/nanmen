@@ -1494,8 +1494,7 @@ pub(crate) fn connection_filter_overlay(
     decision: DecisionResult,
     domain: Option<&str>,
     filter: &FilterEngine,
-) -> DecisionResult {
-    let (action, detail, identity) = decision;
+) -> DecisionResult {    let (action, detail, identity) = decision;
     // 用户明确添加的本地直连规则可覆盖连接层拦截。通用分流规则
     // （国内 IP、订阅规则集等）只选出口，不具备过滤白名单语义。
     let local_allow = matches!(action, Action::Direct)
@@ -1520,6 +1519,21 @@ pub(crate) fn connection_filter_overlay(
         ),
         Some(filtered.meta.identity()),
     )
+}
+
+/// 按运行模式决定是否执行连接层域名拦截。
+/// `dns_only` 的语义是「全量接管，仅过滤 DNS」：连接本身应保持直连，
+/// 只允许 DNS 应答层做过滤；连接层再按识别出的域名改 Block 属于越权。
+pub(crate) fn connection_filter_overlay_for_mode(
+    mode: &str,
+    decision: DecisionResult,
+    domain: Option<&str>,
+    filter: &FilterEngine,
+) -> DecisionResult {
+    if mode.trim().eq_ignore_ascii_case("dns_only") {
+        return decision;
+    }
+    connection_filter_overlay(decision, domain, filter)
 }
 
 pub struct RuleEngine {
@@ -2591,6 +2605,11 @@ impl RuleEngine {
     /// 组播，以及 IPv6 的回环/唯一本地/链路本地/组播。不含 100.64/10（运营商
     /// NAT 段）——部分蜂窝网络用它做寻址，误判直连会绕过隧道。
     fn is_lan_or_reserved(ip: &IpAddr) -> bool {
+        // Fake-IP 是内核合成地址，不是局域网地址。v6 Fake-IP 落在 fc00:1::/64，
+        // 命中 is_unique_local()；若先判 LAN，全局代理下会被送进直连分支。
+        if crate::outbound::is_fake_ip(*ip) {
+            return false;
+        }
         match ip {
             IpAddr::V4(v4) => {
                 v4.is_private() || v4.is_loopback() || v4.is_link_local() || v4.is_multicast()
@@ -4059,6 +4078,26 @@ mod tests {
                 "{} 应直连，实际 {:?}",
                 ip,
                 action
+            );
+        }
+        // Fake-IP 是内核合成地址，不属于局域网基线。v6 Fake-IP 落在
+        // fc00:1::/64，若按 is_unique_local 判 LAN，全局代理下会被直连，
+        // 导致 IPv6 目标绕过代理（TCP/UDP 选路都要一致）。
+        for ip in ["fc00:1:0:1::1", "fc00:1:0:1::abcd", "198.18.0.1"] {
+            let (fake, why, _) = decide(ip, ConnKind::Tcp);
+            assert!(
+                matches!(fake, Action::Proxy),
+                "{} 是 Fake-IP，应走全局代理而不是局域网直连，实际 {:?}（{}）",
+                ip,
+                fake,
+                why
+            );
+            let (fake_udp, _, _) = decide(ip, ConnKind::Udp);
+            assert!(
+                matches!(fake_udp, Action::Proxy),
+                "{} UDP 也应走代理，实际 {:?}",
+                ip,
+                fake_udp
             );
         }
         // 公网地址不受基线影响。

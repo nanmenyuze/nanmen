@@ -225,6 +225,178 @@ pub struct ConnectRoute {
     pub node: Option<String>,
     /// 非空表示发生了回退：首选 X 失败，已回落到 Y。
     pub fallback_note: Option<String>,
+    /// 直连时真正建立 TCP 的对端地址；代理路径为 None。
+    /// 熔断记账必须用它，不能拿 Fake-IP 或决策时的首选地址代替。
+    pub peer: Option<SocketAddr>,
+}
+
+/// 拨号失败发生在哪一层。调用方据此决定要不要把这次失败记到目标/地址头上：
+/// 解析失败不是目标 IP 的错，冷却跳过也不是一次新的失败。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DialStage {
+    /// 域名解析失败/超时：不能记到任何目标地址。
+    Resolve,
+    /// 规则拦截。
+    Blocked,
+    /// 没有可用节点。
+    NoNode,
+    /// 所有候选都被规则复判或冷却名单拒绝：没有真正发过 SYN。
+    AllCandidatesRejected,
+    /// 冷却中的地址被跳过，且没有其他候选可拨。
+    Suppressed,
+    /// 至少一次真实连接尝试失败。
+    Connect,
+    /// 整次拨号总时限耗尽，无法归因到单个地址。
+    Budget,
+    /// 代理节点拨号失败。
+    Proxy,
+}
+
+impl DialStage {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            DialStage::Resolve => "resolve",
+            DialStage::Blocked => "blocked",
+            DialStage::NoNode => "no-node",
+            DialStage::AllCandidatesRejected => "all-rejected",
+            DialStage::Suppressed => "suppressed",
+            DialStage::Connect => "connect",
+            DialStage::Budget => "budget",
+            DialStage::Proxy => "proxy",
+        }
+    }
+}
+
+/// 单次真实连接尝试的结果。按实际拨号地址记账，备用地址的失败不再算到首个 IP 头上。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AttemptOutcome {
+    Refused,
+    TimedOut,
+    Unroutable,
+    Failed,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DialAttempt {
+    pub addr: SocketAddr,
+    pub outcome: AttemptOutcome,
+}
+
+/// 带结构化归因的拨号错误。包在 io::Error 里跨 API 传递，调用方用
+/// [`DialFailure::of`] 取回；`io::ErrorKind` 仍保留，旧的
+/// `e.kind() == ConnectionRefused` 判断继续成立。
+#[derive(Debug)]
+pub struct DialFailure {
+    pub stage: DialStage,
+    pub attempts: Vec<DialAttempt>,
+    msg: String,
+    kind: io::ErrorKind,
+}
+
+impl DialFailure {
+    pub fn new(
+        stage: DialStage,
+        attempts: Vec<DialAttempt>,
+        msg: impl Into<String>,
+        kind: io::ErrorKind,
+    ) -> Self {
+        Self {
+            stage,
+            attempts,
+            msg: msg.into(),
+            kind,
+        }
+    }
+
+    /// 从任意 io::Error 里取出结构化归因；普通错误返回 None。
+    pub fn of(err: &io::Error) -> Option<&DialFailure> {
+        err.get_ref()?.downcast_ref::<DialFailure>()
+    }
+
+    pub fn into_io(self) -> io::Error {
+        io::Error::new(self.kind, self)
+    }
+}
+
+impl std::fmt::Display for DialFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.msg)
+    }
+}
+
+impl std::error::Error for DialFailure {}
+
+fn attempt(addr: SocketAddr, outcome: AttemptOutcome) -> DialAttempt {
+    DialAttempt { addr, outcome }
+}
+
+fn dial_failure(
+    stage: DialStage,
+    addr: SocketAddr,
+    outcome: AttemptOutcome,
+    msg: impl Into<String>,
+    kind: io::ErrorKind,
+) -> io::Error {
+    DialFailure::new(stage, vec![attempt(addr, outcome)], msg, kind).into_io()
+}
+
+/// 合并两次尝试的归因：保留先发生错误的语义阶段，把后一次的真实地址追加上去。
+fn merge_dial_errors(first: io::Error, later: io::Error) -> io::Error {
+    let (first_stage, mut attempts, first_msg, kind) = match DialFailure::of(&first) {
+        Some(f) => (f.stage, f.attempts.clone(), f.msg.clone(), f.kind),
+        None => (DialStage::Connect, Vec::new(), first.to_string(), first.kind()),
+    };
+    let later_msg = match DialFailure::of(&later) {
+        Some(f) => {
+            for a in &f.attempts {
+                if !attempts.contains(a) {
+                    attempts.push(*a);
+                }
+            }
+            f.msg.clone()
+        }
+        None => later.to_string(),
+    };
+    DialFailure::new(
+        first_stage,
+        attempts,
+        format!("{}；后续候选：{}", first_msg, later_msg),
+        kind,
+    )
+    .into_io()
+}
+
+/// 一次拨号共用的候选检查：规则复判 + 冷却名单 + 预留段，三条入口
+/// （普通 TCP、Fake-IP 还原、MITM）都用同一份策略，不再各写一套。
+#[derive(Clone, Default)]
+pub struct CandidatePolicy {
+    pub filter: Option<Arc<CandidateFilter>>,
+    pub skip: Vec<IpAddr>,
+}
+
+impl CandidatePolicy {
+    pub fn new(filter: Option<Arc<CandidateFilter>>, skip: Vec<IpAddr>) -> Self {
+        Self { filter, skip }
+    }
+
+    pub fn allows(&self, addr: SocketAddr) -> bool {
+        !self.skip.contains(&addr.ip())
+            && !is_unroutable(addr.ip())
+            && self
+                .filter
+                .as_ref()
+                .map_or(true, |allow| allow(addr.ip()))
+    }
+
+    pub fn retain(&self, addrs: Vec<SocketAddr>) -> Vec<SocketAddr> {
+        let mut out = Vec::with_capacity(addrs.len());
+        for addr in addrs {
+            if self.allows(addr) && !out.contains(&addr) {
+                out.push(addr);
+            }
+        }
+        out
+    }
 }
 
 /// 直连补拨候选的规则复判：返回 false 的地址在本次补拨中直接跳过。
@@ -251,32 +423,58 @@ pub async fn connect_routed(
     target: Target,
     dns: Option<&Arc<DnsEngine>>,
 ) -> io::Result<ConnectRoute> {
-    connect_routed_with_filter(action, nodes, selected, target, dns, None).await
+    connect_routed_with_filter(
+        action,
+        nodes,
+        selected,
+        target,
+        dns,
+        None,
+        Vec::new(),
+    )
+    .await
 }
 
-/// 带直连候选复判的拨号入口。`candidate_filter` 由 netstack 用同一套规则/
+/// 带候选复判的拨号入口。`candidate_filter` 由 netstack 用同一套规则/
 /// 过滤 overlay 生成：备用 IP 在补拨前必须仍是 DIRECT，不能拿首个 IP 的
-/// 决策结果直接套到同域名的其他地址上。
+/// 决策结果直接套到同域名的其他地址上。`skip` 是本轮冷却/禁止拨号的地址，
+/// 只跳过这些地址，同域名的其他候选继续拨。
 pub async fn connect_routed_with_filter(
     action: &Action,
     nodes: &[Node],
     selected: Option<&str>,
     target: Target,
     dns: Option<&Arc<DnsEngine>>,
-    candidate_filter: Option<&CandidateFilter>,
+    candidate_filter: Option<Arc<CandidateFilter>>,
+    skip: Vec<IpAddr>,
 ) -> io::Result<ConnectRoute> {
+    let policy = CandidatePolicy::new(candidate_filter, skip);
     match action {
-        Action::Block => Err(io_err("被规则拦截")),
-        Action::Direct => direct(&target, dns, candidate_filter)
-            .await
-            .map(|stream| ConnectRoute {
+        Action::Block => Err(DialFailure::new(
+            DialStage::Blocked,
+            Vec::new(),
+            "被规则拦截",
+            io::ErrorKind::PermissionDenied,
+        )
+        .into_io()),
+        Action::Direct => {
+            let (stream, peer) = direct(&target, dns, &policy).await?;
+            Ok(ConnectRoute {
                 stream,
                 node: None,
                 fallback_note: None,
-            }),
+                peer: Some(peer),
+            })
+        }
         Action::Proxy => {
             if nodes.is_empty() {
-                return Err(io_err("没有可用节点，请先导入订阅"));
+                return Err(DialFailure::new(
+                    DialStage::NoNode,
+                    Vec::new(),
+                    "没有可用节点，请先导入订阅",
+                    io::ErrorKind::NotFound,
+                )
+                .into_io());
             }
             let mut ordered: Vec<&Node> = Vec::new();
             if let Some(name) = selected {
@@ -310,6 +508,7 @@ pub async fn connect_routed_with_filter(
                             stream,
                             node: Some(node.label()),
                             fallback_note,
+                            peer: None,
                         });
                     }
                     Err(e) => {
@@ -329,6 +528,7 @@ pub async fn connect_routed_with_filter(
                 stream,
                 node: Some(node.label()),
                 fallback_note: None,
+                peer: None,
             })
         }
         Action::Group(name) => Err(io_err(format!("策略组未解析: {}", name))),
@@ -363,104 +563,172 @@ async fn proxy(node: &Node, target: Target) -> io::Result<BoxStream> {
 async fn direct(
     target: &Target,
     dns: Option<&Arc<DnsEngine>>,
-    candidate_filter: Option<&CandidateFilter>,
-) -> io::Result<BoxStream> {
+    policy: &CandidatePolicy,
+) -> io::Result<(BoxStream, SocketAddr)> {
+    // 整次拨号（首拨 + 晚到补拨）共用一个截止时间：两批各拿一份 4s 预算，
+    // 调用方取消后晚到任务还会继续跑，最坏能把一次连接拖到 8s。
+    let deadline = tokio::time::Instant::now() + DIAL_TOTAL_BUDGET;
     // Fake-IP 只用于让流量进入 TUN，直连前必须还原真实地址；
     // 代理节点则直接接收域名，不做本地解析。
     let sock = if is_fake_ip(target.ip) {
         let Some(domain) = target.domain.as_deref() else {
-            return Err(io_err("Fake-IP 缺少域名映射"));
+            return Err(dial_failure(
+                DialStage::Resolve,
+                SocketAddr::new(target.ip, target.port),
+                AttemptOutcome::Failed,
+                "Fake-IP 缺少域名映射",
+                io::ErrorKind::NotFound,
+            ));
         };
         // 优先走本地 DNS 引擎（加密上游 + 缓存 + rebind 防护），
         // 不再向物理网络系统 DNS 泄露直连域名；无引擎时才回退系统解析。
         let (addrs, dial_id) = match dns {
-            Some(d) => d
-                .resolve_real_for_dial(domain, target.port)
-                .await
-                .ok_or_else(|| io_err(format!("直连解析 {} 失败", domain)))?,
-            None => (resolve_all(domain, target.port).await?, 0),
+            Some(d) => match tokio::time::timeout_at(
+                deadline,
+                d.resolve_real_for_dial(domain, target.port),
+            )
+            .await
+            {
+                Ok(Some(v)) => v,
+                Ok(None) => {
+                    return Err(DialFailure::new(
+                        DialStage::Resolve,
+                        Vec::new(),
+                        format!("直连解析 {} 失败", domain),
+                        io::ErrorKind::NotFound,
+                    )
+                    .into_io())
+                }
+                Err(_) => {
+                    return Err(DialFailure::new(
+                        DialStage::Resolve,
+                        Vec::new(),
+                        format!("直连解析 {} 超时", domain),
+                        io::ErrorKind::TimedOut,
+                    )
+                    .into_io())
+                }
+            },
+            None => match resolve_all(domain, target.port).await {
+                Ok(v) => (v, 0),
+                Err(e) => {
+                    return Err(DialFailure::new(
+                        DialStage::Resolve,
+                        Vec::new(),
+                        e.to_string(),
+                        e.kind(),
+                    )
+                    .into_io())
+                }
+            },
         };
         let prefer = dns.map(|d| d.prefer_ipv6()).unwrap_or(false);
-        if let Some(d) = dns {
+        // 还原后的首族候选也要过同一份检查：同域名的第二个地址可能命中
+        // IP-CIDR/GEOIP 而应走代理/拦截，不能沿用 Fake-IP 的 DIRECT 结论。
+        let first = policy.retain(addrs.clone());
+        let late = match dns {
+            Some(d) => {
+                let d = d.clone();
+                let domain = domain.to_string();
+                let known = addrs.clone();
+                let port = target.port;
+                Some(async move {
+                    d.resolve_real_late(&domain, port, &known, Some(dial_id))
+                        .await
+                        .unwrap_or_default()
+                })
+            }
+            None => None,
+        };
+        match late {
             // 首族拨号与另一族的晚到结果并行：另一族一到就错峰开拨，
             // 不再等首族 2s 静默超时后才去取 AAAA/其它地址。
-            let d = d.clone();
-            let domain = domain.to_string();
-            let first = addrs.clone();
-            let port = target.port;
-            let late = async move {
-                d.resolve_real_late(&domain, port, &first, Some(dial_id))
-                    .await
-                    .unwrap_or_default()
-                    .into_iter()
-                    .filter(|a| !first.contains(a))
-                    .collect::<Vec<_>>()
-            };
-            connect_with_late(&addrs, prefer, late).await?
-        } else {
-            connect_any_with_pref(&addrs, prefer).await?
+            Some(late) => connect_with_late(&first, prefer, late, deadline, policy.clone()).await?,
+            None => connect_any_with_pref_until(&first, prefer, deadline).await?,
         }
     } else {
         // 已有真实 IP 时优先只拨这一个地址，避免 CDN 节点漂移。但移动网络
         // 对单个边缘 IP 的 SYN 丢包很常见（诊断里多次 2s 超时），失败后
         // 允许在同域名的其他解析结果里补拨一次；正常路径仍保持单 IP。
         let first = SocketAddr::new(target.ip, target.port);
-        let started = std::time::Instant::now();
-        match connect_one(first).await {
-            Ok(sock) => sock,
-            Err(first_err) => {
-                let (Some(domain), Some(d)) = (target.domain.as_deref(), dns) else {
-                    return Err(first_err);
-                };
-                let remaining = DIAL_TOTAL_BUDGET.saturating_sub(started.elapsed());
-                if remaining.is_zero() {
-                    return Err(first_err);
+        let first_err = if !policy.allows(first) {
+            // 冷却/规则只跳过这个地址，同域名的其他候选仍要尝试。
+            let stage = if policy.skip.contains(&first.ip()) {
+                DialStage::Suppressed
+            } else {
+                DialStage::AllCandidatesRejected
+            };
+            DialFailure::new(
+                stage,
+                vec![attempt(first, AttemptOutcome::Failed)],
+                format!("直连候选 {} 未通过规则或冷却检查", first),
+                io::ErrorKind::Other,
+            )
+            .into_io()
+        } else {
+            match connect_one(first).await {
+                Ok(sock) => {
+                    let peer = sock.peer_addr().unwrap_or(first);
+                    return Ok((Box::new(MeteredStream::new(sock)), peer));
                 }
-                let resolved =
-                    tokio::time::timeout(remaining, d.resolve_real_for_dial(domain, target.port))
-                        .await
-                        .ok()
-                        .flatten()
-                        .map(|(addrs, _)| addrs)
-                        .unwrap_or_default();
-                let candidates =
-                    fallback_candidates_filtered(&resolved, first.ip(), candidate_filter);
-                if candidates.is_empty() {
-                    return Err(first_err);
-                }
-                let remaining = DIAL_TOTAL_BUDGET.saturating_sub(started.elapsed());
-                if remaining.is_zero() {
-                    return Err(first_err);
-                }
-                match tokio::time::timeout(
-                    remaining,
-                    connect_any_with_pref(&candidates, d.prefer_ipv6()),
-                )
-                .await
-                {
-                    Ok(Ok(sock)) => {
-                        logging::info(
-                            "outbound",
-                            format!(
-                                "直连 {} 首地址 {} 失败（{}），同域名备用地址补拨成功",
-                                domain, first, first_err
-                            ),
-                        );
-                        sock
-                    }
-                    Ok(Err(e)) => return Err(e),
-                    Err(_) => return Err(first_err),
-                }
+                Err(e) => e,
             }
+        };
+        let (Some(domain), Some(d)) = (target.domain.as_deref(), dns) else {
+            return Err(first_err);
+        };
+        let (resolved, dial_id) =
+            match tokio::time::timeout_at(deadline, d.resolve_real_for_dial(domain, target.port))
+                .await
+            {
+                Ok(Some(v)) => v,
+                // 解析失败/超时时保留首个地址的真实失败：解析不是它的错。
+                _ => return Err(first_err),
+            };
+        let candidates = fallback_candidates_filtered(&resolved, first.ip(), policy);
+        let late = {
+            let d = d.clone();
+            let domain = domain.to_string();
+            let known = resolved.clone();
+            let port = target.port;
+            async move {
+                d.resolve_real_late(&domain, port, &known, Some(dial_id))
+                    .await
+                    .unwrap_or_default()
+            }
+        };
+        match connect_with_late(
+            &candidates,
+            d.prefer_ipv6(),
+            late,
+            deadline,
+            policy.clone(),
+        )
+        .await
+        {
+            Ok(sock) => {
+                logging::info(
+                    "outbound",
+                    format!(
+                        "直连 {} 首地址 {} 失败（{}），同域名备用地址补拨成功",
+                        domain, first, first_err
+                    ),
+                );
+                sock
+            }
+            Err(e) => return Err(merge_dial_errors(first_err, e)),
         }
     };
-    Ok(Box::new(MeteredStream::new(sock)))
+    let peer = sock
+        .peer_addr()
+        .unwrap_or_else(|_| SocketAddr::new(target.ip, target.port));
+    Ok((Box::new(MeteredStream::new(sock)), peer))
 }
 
-/// 同域名补拨候选：排除刚失败的 IP、不可路由地址和重复项。
+/// 同域名补拨候选：排除刚失败的 IP、不可路由地址、冷却名单和重复项。
 #[cfg(test)]
 fn fallback_candidates(addrs: &[SocketAddr], failed: IpAddr) -> Vec<SocketAddr> {
-    fallback_candidates_filtered(addrs, failed, None)
+    fallback_candidates_filtered(addrs, failed, &CandidatePolicy::default())
 }
 
 /// 在 [`fallback_candidates`] 基础上再按候选 IP 复判规则。
@@ -469,14 +737,11 @@ fn fallback_candidates(addrs: &[SocketAddr], failed: IpAddr) -> Vec<SocketAddr> 
 fn fallback_candidates_filtered(
     addrs: &[SocketAddr],
     failed: IpAddr,
-    filter: Option<&CandidateFilter>,
+    policy: &CandidatePolicy,
 ) -> Vec<SocketAddr> {
     let mut out = Vec::new();
     for addr in addrs {
-        if addr.ip() == failed || is_unroutable(addr.ip()) || out.contains(addr) {
-            continue;
-        }
-        if filter.is_some_and(|allow| !allow(addr.ip())) {
+        if addr.ip() == failed || out.contains(addr) || !policy.allows(*addr) {
             continue;
         }
         out.push(*addr);
@@ -600,7 +865,13 @@ pub fn is_unroutable(ip: IpAddr) -> bool {
 
 async fn connect_one(addr: SocketAddr) -> io::Result<TcpStream> {
     if is_unroutable(addr.ip()) {
-        return Err(io_err(format!("目的地址不可路由 {}", addr)));
+        return Err(dial_failure(
+            DialStage::Connect,
+            addr,
+            AttemptOutcome::Unroutable,
+            format!("目的地址不可路由 {}", addr),
+            io::ErrorKind::InvalidInput,
+        ));
     }
     match tokio::time::timeout(Duration::from_secs(2), TcpStream::connect(addr)).await {
         Ok(Ok(s)) => {
@@ -608,8 +879,27 @@ async fn connect_one(addr: SocketAddr) -> io::Result<TcpStream> {
             tune_tcp(&s);
             Ok(s)
         }
-        Ok(Err(e)) => Err(e),
-        Err(_) => Err(io_err(format!("直连超时 {}", addr))),
+        Ok(Err(e)) => {
+            let outcome = if e.kind() == io::ErrorKind::ConnectionRefused {
+                AttemptOutcome::Refused
+            } else {
+                AttemptOutcome::Failed
+            };
+            Err(dial_failure(
+                DialStage::Connect,
+                addr,
+                outcome,
+                format!("直连 {} 失败: {}", addr, e),
+                e.kind(),
+            ))
+        }
+        Err(_) => Err(dial_failure(
+            DialStage::Connect,
+            addr,
+            AttemptOutcome::TimedOut,
+            format!("直连超时 {}", addr),
+            io::ErrorKind::TimedOut,
+        )),
     }
 }
 
@@ -757,11 +1047,11 @@ async fn race_two(a: SocketAddr, b: SocketAddr) -> io::Result<TcpStream> {
         r = fa.as_mut() => match r {
             Ok(s) => Ok(s),
             // 先返回失败不代表另一个也失败：另一个一直在并发跑，等它出结果。
-            Err(e1) => fb.await.map_err(|_| e1),
+            Err(e1) => fb.await.map_err(|e2| merge_dial_errors(e1, e2)),
         },
         r = fb.as_mut() => match r {
             Ok(s) => Ok(s),
-            Err(e2) => fa.await.map_err(|_| e2),
+            Err(e2) => fa.await.map_err(|e1| merge_dial_errors(e1, e2)),
         },
     }
 }
@@ -802,60 +1092,120 @@ const DIAL_TOTAL_BUDGET: Duration = Duration::from_secs(4);
 /// 让 250ms 能避免大多数「v4 明明可用却多开一条 v6」的浪费。
 const DIAL_HEAD_START: Duration = Duration::from_millis(250);
 
+/// 拨号任务守卫：调用方取消（future 被 drop）时一并终止晚到补拨任务。
+/// 之前 `tokio::spawn` 后只在成功返回时手动 abort，调用方取消时任务会
+/// 继续跑自己的 4s 预算，白占一个拨号 worker。
+struct AbortOnDrop<T>(tokio::task::JoinHandle<T>);
+
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 /// 首族拨号与「另一族晚到地址」并行：晚到结果一到就单独开拨，
-/// 与仍在跑的首族竞速。旧实现要等首族完整失败（2~4s）才消费晚到结果，
-/// 双栈首连因此白等一个拨号周期。
+/// 与仍在跑的首族竞速。两批共用一个截止时间，调用方取消时晚到任务一并终止。
 async fn connect_with_late<F>(
     addrs: &[SocketAddr],
     prefer_v6: bool,
     late: F,
+    deadline: tokio::time::Instant,
+    policy: CandidatePolicy,
 ) -> io::Result<TcpStream>
 where
     F: std::future::Future<Output = Vec<SocketAddr>> + Send + 'static,
 {
-    let mut first = Box::pin(connect_any_with_pref(addrs, prefer_v6));
+    let mut first = Box::pin(connect_any_with_pref_until(addrs, prefer_v6, deadline));
     let (tx, mut rx) = mpsc::channel::<io::Result<TcpStream>>(1);
-    let late_task = tokio::spawn(async move {
-        let extra = late.await;
+    let late_task = AbortOnDrop(tokio::spawn(async move {
+        // 晚到地址也必须过同一份候选检查：规则复判与冷却名单不能只作用于首批。
+        let extra = policy.retain(late.await);
         if extra.is_empty() {
             return;
         }
-        let r = connect_any_with_pref(&extra, prefer_v6).await;
+        let r = connect_any_with_pref_until(&extra, prefer_v6, deadline).await;
         let _ = tx.send(r).await;
-    });
+    }));
     let mut first_err: Option<io::Error> = None;
+    let mut late_err: Option<io::Error> = None;
     let mut first_done = false;
     let mut late_done = false;
-    loop {
-        if first_done && late_done {
-            return Err(first_err.unwrap_or_else(|| io_err("没有可用地址")));
+    let outcome = tokio::time::timeout_at(deadline, async {
+        loop {
+            if first_done && late_done {
+                return Err(match (first_err.take(), late_err.take()) {
+                    (Some(a), Some(b)) => merge_dial_errors(a, b),
+                    (Some(a), None) => a,
+                    (None, Some(b)) => b,
+                    (None, None) => DialFailure::new(
+                        DialStage::Connect,
+                        Vec::new(),
+                        "没有可用地址",
+                        io::ErrorKind::NotFound,
+                    )
+                    .into_io(),
+                });
+            }
+            tokio::select! {
+                r = &mut first, if !first_done => {
+                    first_done = true;
+                    match r {
+                        Ok(s) => return Ok(s),
+                        Err(e) => first_err = Some(e),
+                    }
+                }
+                msg = rx.recv(), if !late_done => {
+                    match msg {
+                        Some(Ok(s)) => return Ok(s),
+                        Some(Err(e)) => {
+                            late_done = true;
+                            late_err = Some(e);
+                        }
+                        None => late_done = true,
+                    }
+                }
+            }
         }
-        tokio::select! {
-            r = &mut first, if !first_done => {
-                first_done = true;
-                match r {
-                    Ok(s) => {
-                        late_task.abort();
-                        return Ok(s);
+    })
+    .await;
+    drop(late_task);
+    match outcome {
+        Ok(r) => r,
+        Err(_) => {
+            // 预算耗尽无法归因到单个地址：只报总时限，让调用方不要拿
+            // 「首个 IP」替整批候选背锅。
+            let mut attempts = Vec::new();
+            for e in [first_err.as_ref(), late_err.as_ref()].into_iter().flatten() {
+                if let Some(f) = DialFailure::of(e) {
+                    for a in &f.attempts {
+                        if !attempts.contains(a) {
+                            attempts.push(*a);
+                        }
                     }
-                    Err(e) => first_err = Some(e),
                 }
             }
-            msg = rx.recv(), if !late_done => {
-                match msg {
-                    Some(Ok(s)) => {
-                        late_task.abort();
-                        return Ok(s);
-                    }
-                    Some(Err(_)) => {}
-                    None => late_done = true,
-                }
-            }
+            Err(DialFailure::new(
+                DialStage::Budget,
+                attempts,
+                "直连总时限超时（4s，首拨与晚到补拨共用）",
+                io::ErrorKind::TimedOut,
+            )
+            .into_io())
         }
     }
 }
 
 pub async fn connect_any_with_pref(addrs: &[SocketAddr], prefer_v6: bool) -> io::Result<TcpStream> {
+    let deadline = tokio::time::Instant::now() + DIAL_TOTAL_BUDGET;
+    connect_any_with_pref_until(addrs, prefer_v6, deadline).await
+}
+
+/// 在调用方给定的总截止时间前完成候选竞速与顺序补试。
+async fn connect_any_with_pref_until(
+    addrs: &[SocketAddr],
+    prefer_v6: bool,
+    deadline: tokio::time::Instant,
+) -> io::Result<TcpStream> {
     let ordered = order_candidates(addrs, prefer_v6);
     // 保留段地址直接剔除：不参与竞速、不占 2 秒单拨超时，也不计入"候选全部未通"。
     let ordered: Vec<SocketAddr> = ordered
@@ -863,13 +1213,22 @@ pub async fn connect_any_with_pref(addrs: &[SocketAddr], prefer_v6: bool) -> io:
         .filter(|a| !is_unroutable(a.ip()))
         .collect();
     if ordered.is_empty() {
-        return Err(io_err(format!(
-            "目的地址不可路由 {}",
+        return Err(DialFailure::new(
+            DialStage::AllCandidatesRejected,
             addrs
-                .first()
-                .map(|a| a.to_string())
-                .unwrap_or_else(|| "-".into())
-        )));
+                .iter()
+                .map(|a| attempt(*a, AttemptOutcome::Unroutable))
+                .collect(),
+            format!(
+                "目的地址不可路由 {}",
+                addrs
+                    .first()
+                    .map(|a| a.to_string())
+                    .unwrap_or_else(|| "-".into())
+            ),
+            io::ErrorKind::InvalidInput,
+        )
+        .into_io());
     }
     let race = async {
         let mut it = ordered.iter().copied();
@@ -887,14 +1246,20 @@ pub async fn connect_any_with_pref(addrs: &[SocketAddr], prefer_v6: bool) -> io:
         for c in it {
             match connect_one(c).await {
                 Ok(s) => return Ok(s),
-                Err(e) => last = e,
+                Err(e) => last = merge_dial_errors(last, e),
             }
         }
         Err(last)
     };
-    match tokio::time::timeout(DIAL_TOTAL_BUDGET, race).await {
+    match tokio::time::timeout_at(deadline, race).await {
         Ok(r) => r,
-        Err(_) => Err(io_err("直连总时限超时（4s，候选全部未通）")),
+        Err(_) => Err(DialFailure::new(
+            DialStage::Budget,
+            Vec::new(),
+            "直连总时限超时（4s，候选全部未通）",
+            io::ErrorKind::TimedOut,
+        )
+        .into_io()),
     }
 }
 
@@ -1847,6 +2212,84 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn late_candidate_is_dialed_after_first_batch_fails() {
+        // 真实 IPv4 首拨失败后，晚到的 IPv6（这里用本地监听模拟）必须立即补拨，
+        // 不能因为首批结果为空就立刻报错。
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let live = listener.local_addr().unwrap();
+        let closed = {
+            let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            l.local_addr().unwrap()
+        };
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        let late = async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            vec![live]
+        };
+        let started = std::time::Instant::now();
+        let sock = connect_with_late(
+            &[closed],
+            false,
+            late,
+            deadline,
+            CandidatePolicy::default(),
+        )
+        .await
+        .expect("晚到候选应补拨成功");
+        assert_eq!(sock.peer_addr().unwrap(), live);
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "晚到候选不该等首批完整超时"
+        );
+    }
+
+    #[test]
+    fn candidate_policy_is_shared_by_fake_ip_and_mitm_paths() {
+        let direct: SocketAddr = "93.184.216.34:443".parse().unwrap();
+        let proxied: SocketAddr = "8.8.8.8:443".parse().unwrap();
+        let cooled: SocketAddr = "93.184.216.35:443".parse().unwrap();
+        let allow = Arc::new(move |ip: IpAddr| ip == direct.ip() || ip == cooled.ip());
+        let policy = CandidatePolicy::new(Some(allow), vec![cooled.ip()]);
+        // Fake-IP 还原后的候选与 MITM 拨号共用同一份检查：
+        // 命中 IP-CIDR→PROXY 的地址被剔除，冷却地址被跳过。
+        assert_eq!(policy.retain(vec![direct, proxied, cooled]), vec![direct]);
+    }
+
+    #[test]
+    fn merged_dial_failure_keeps_every_attempt_and_error_kind() {
+        let a: SocketAddr = "1.1.1.1:443".parse().unwrap();
+        let b: SocketAddr = "2.2.2.2:443".parse().unwrap();
+        let first = DialFailure::new(
+            DialStage::Connect,
+            vec![DialAttempt {
+                addr: a,
+                outcome: AttemptOutcome::TimedOut,
+            }],
+            "首个地址超时",
+            io::ErrorKind::TimedOut,
+        )
+        .into_io();
+        let later = DialFailure::new(
+            DialStage::Connect,
+            vec![DialAttempt {
+                addr: b,
+                outcome: AttemptOutcome::Refused,
+            }],
+            "备用地址拒绝",
+            io::ErrorKind::ConnectionRefused,
+        )
+        .into_io();
+        let merged = merge_dial_errors(first, later);
+        let failure = DialFailure::of(&merged).expect("结构化归因不能丢");
+        assert_eq!(failure.stage, DialStage::Connect);
+        assert_eq!(failure.attempts.len(), 2);
+        assert_eq!(failure.attempts[0].addr, a);
+        assert_eq!(failure.attempts[1].addr, b);
+        // io::ErrorKind 仍保留首个失败，旧调用方的判断继续成立。
+        assert_eq!(merged.kind(), io::ErrorKind::TimedOut);
+    }
+
+    #[tokio::test]
     async fn connect_any_rejects_unroutable_candidates_immediately() {
         let started = std::time::Instant::now();
         let err = connect_any(&[SocketAddr::from(([0, 0, 0, 1], 13861))])
@@ -2022,9 +2465,10 @@ mod tests {
         let addrs = vec![SocketAddr::new(failed, 443), direct, proxied];
         // 模拟第二个地址命中 IP-CIDR→PROXY：复判过滤器必须把它剔掉，
         // 不能因为同域名首个地址是 DIRECT 就跟着直连。
-        let allow = move |ip: IpAddr| ip == direct.ip();
+        let allow = Arc::new(move |ip: IpAddr| ip == direct.ip());
+        let policy = CandidatePolicy::new(Some(allow), Vec::new());
         assert_eq!(
-            fallback_candidates_filtered(&addrs, failed, Some(&allow)),
+            fallback_candidates_filtered(&addrs, failed, &policy),
             vec![direct]
         );
     }

@@ -21,6 +21,8 @@ use std::time::{Duration, Instant};
 const MAX_H1_IDLE: usize = 64;
 /// h2 全池条目上限：单键 4 条只限同域，跨域仍可能累积；全池按最旧空闲淘汰。
 const MAX_H2_IDLE: usize = 128;
+/// 同一条刚建连的 h2 连接只共享这一段等待窗口。
+const H2_INITIAL_CAPACITY_GRACE: Duration = Duration::from_millis(200);
 
 /// 池键包含实际拨号配置的代际，防止相同 PROXY 或节点名称串用旧出口。
 pub fn h1_key(
@@ -332,6 +334,8 @@ pub struct H2Entry {
     /// 的实时值写回来，避免按「无限」把短请求排到长流后面。0 是合法值：
     /// 对端明确关闭并发流后，本地不能把它抬成 1。
     max_streams: Arc<AtomicUsize>,
+    opened_at: Instant,
+    capacity_changed: Arc<tokio::sync::Notify>,
     /// 建连时实际拨到的叶子节点（池化后同一连接上的所有流共享）。
     route_node: Option<String>,
     state: Mutex<H2State>,
@@ -357,7 +361,7 @@ impl H2Close {
         }
     }
 
-    fn close(&self) {
+    pub(super) fn close(&self) {
         self.closed.store(true, Ordering::Release);
         self.notify.notify_one();
     }
@@ -393,6 +397,8 @@ impl H2Entry {
         Self {
             send,
             max_streams: Arc::new(AtomicUsize::new(max_streams.max(1))),
+            opened_at: Instant::now(),
+            capacity_changed: Arc::new(tokio::sync::Notify::new()),
             route_node,
             state: Mutex::new(H2State {
                 active: 0,
@@ -415,8 +421,39 @@ impl H2Entry {
         self.max_streams.clone()
     }
 
+    pub fn capacity_changed(&self) -> Arc<tokio::sync::Notify> {
+        self.capacity_changed.clone()
+    }
+
+    pub fn initial_capacity_deadline(&self) -> Option<Instant> {
+        let deadline = self.opened_at + H2_INITIAL_CAPACITY_GRACE;
+        if Instant::now() < deadline
+            && self.max_streams.load(Ordering::Acquire) == 1
+            && !self.is_closed()
+        {
+            Some(deadline)
+        } else {
+            None
+        }
+    }
+
+    pub async fn wait_for_initial_capacity(&self, deadline: Instant) {
+        let changed = self.capacity_changed.notified();
+        tokio::pin!(changed);
+        changed.as_mut().enable();
+        let still_full = {
+            let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            let limit = self.max_streams.load(Ordering::Acquire);
+            !state.closed && !self.close.is_closed() && limit == 1 && state.active >= limit
+        };
+        if still_full {
+            let _ = tokio::time::timeout_at(deadline.into(), changed).await;
+        }
+    }
+
     fn signal_close(&self) {
         self.close.close();
+        self.capacity_changed.notify_waiters();
     }
 
     pub fn mark_closed(&self) {
@@ -425,7 +462,7 @@ impl H2Entry {
     }
 
     pub fn is_closed(&self) -> bool {
-        self.state.lock().unwrap_or_else(|p| p.into_inner()).closed
+        self.close.is_closed() || self.state.lock().unwrap_or_else(|p| p.into_inner()).closed
     }
 
     pub fn reserve_unbounded(self: &Arc<Self>) -> Option<H2Lease> {
@@ -456,12 +493,13 @@ impl H2Entry {
     pub fn set_capacity(&self, limit: usize) {
         // 不能 `.max(1)`：对端 SETTINGS 明确给 0 时，抬成 1 会让同批
         // 请求绕过并发配额挤进这条连接。
-        self.max_streams.store(limit, Ordering::Relaxed);
+        self.max_streams.store(limit, Ordering::Release);
+        self.capacity_changed.notify_waiters();
     }
 
     fn reserve_with_limit(self: &Arc<Self>, limit: usize) -> Option<H2Lease> {
         let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        if state.closed || state.active >= limit {
+        if state.closed || self.close.is_closed() || state.active >= limit {
             return None;
         }
         state.active += 1;
@@ -473,7 +511,8 @@ impl H2Entry {
     fn evict_if_expired(&self, idle: Duration) -> Option<H2Eviction> {
         let eviction = {
             let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-            if state.closed {
+            if state.closed || self.close.is_closed() {
+                state.closed = true;
                 Some(H2Eviction::Closed)
             } else if state.active == 0 && state.idle_since.elapsed() > idle {
                 state.closed = true;
@@ -540,6 +579,8 @@ impl Drop for H2Lease {
         };
         if close {
             self.entry.signal_close();
+        } else {
+            self.entry.capacity_changed.notify_waiters();
         }
     }
 }
@@ -949,6 +990,50 @@ mod tests {
             .await
             .expect("租约归还后应拿到配额");
         drop(lease);
+    }
+
+    #[tokio::test]
+    async fn fresh_capacity_wait_wakes_on_capacity_release_or_driver_close() {
+        for close_driver in [false, true] {
+            let entry = h2_entry().await;
+            entry.set_capacity(1);
+            let held = entry.reserve().unwrap();
+            let deadline = entry.initial_capacity_deadline().unwrap();
+            let progress = async {
+                tokio::time::sleep(Duration::from_millis(15)).await;
+                if close_driver {
+                    entry.close_signal().close();
+                    entry.capacity_changed().notify_waiters();
+                    Some(held)
+                } else {
+                    drop(held);
+                    None
+                }
+            };
+            let held_after = tokio::time::timeout(Duration::from_millis(100), async {
+                let ((), held_after) =
+                    tokio::join!(entry.wait_for_initial_capacity(deadline), progress);
+                held_after
+            })
+            .await
+            .unwrap();
+            assert_eq!(entry.reserve().is_none(), close_driver);
+            drop(held_after);
+        }
+    }
+
+    #[tokio::test]
+    async fn fresh_capacity_wait_shares_the_open_deadline_and_excludes_real_zero() {
+        let entry = h2_entry().await;
+        entry.set_capacity(1);
+        let held = entry.reserve().unwrap();
+        let deadline = entry.initial_capacity_deadline().unwrap();
+        assert_eq!(entry.initial_capacity_deadline(), Some(deadline));
+        entry.set_capacity(0);
+        assert!(entry.initial_capacity_deadline().is_none());
+        assert!(entry.reserve().is_none());
+        drop(held);
+        assert!(entry.reserve().is_none());
     }
 
     #[tokio::test]

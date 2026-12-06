@@ -11,6 +11,7 @@ fn rule(kind: &str, value: &str, action: &str) -> RuleConf {
         source: None,
         meta: None,
         no_resolve: false,
+        enabled: true,
     }
 }
 

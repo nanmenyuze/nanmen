@@ -124,6 +124,7 @@ fun SettingsScreen(
 
 }
 
+@Suppress("ProduceStateDoesNotAssignValue")
 @Composable
 fun AdvancedSettingsScreen(onRestart: () -> Unit) {
     val container = LocalAppContainer.current

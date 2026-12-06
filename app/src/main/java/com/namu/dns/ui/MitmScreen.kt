@@ -45,6 +45,7 @@ import org.json.JSONObject
  * 规则主要来自模块的 [MITM] / [URL Rewrite] / [Header Rewrite]；这里管理全局开关、
  * 证书与手动补充的域名。启用后内核按 URL 正则拒绝或改写响应体，握手失败自动放行。
  */
+@Suppress("ProduceStateDoesNotAssignValue")
 @Composable
 fun MitmScreen(certificateOnly: Boolean) {
     val container = LocalAppContainer.current

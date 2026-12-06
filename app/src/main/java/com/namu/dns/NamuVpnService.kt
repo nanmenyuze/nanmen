@@ -54,14 +54,19 @@ internal fun tunnelSpec(
         fullRoute = cfg.mode != "dns_only" || cfg.dnsOnlyFullRoute || GlobalRuleStore.state.scope.enabled,
     )
 
-/** 服务内版本：IPv6 取配置与启用模块合并后的实际值，与 buildNative 下发值一致。 */
-internal fun tunnelSpec(context: Context, cfg: AppConfig, appliedMtu: Int = cfg.mtu.coerceIn(1280, 9000)) =
-    tunnelSpec(cfg, appliedMtu, ConfigStore.effectiveIpv6(context, cfg))
+/** 服务内版本：IPv6 取同一份模块快照，与 buildNative 下发值一致。 */
+internal fun tunnelSpec(
+    cfg: AppConfig,
+    appliedMtu: Int = cfg.mtu.coerceIn(1280, 9000),
+    module: ConfigStore.ModuleSnapshot,
+) = tunnelSpec(cfg, appliedMtu, module.effectiveIpv6(cfg))
 
 private data class ConfigAttempt(
     val revision: Long,
     val profileName: String,
     val config: AppConfig,
+    /** 本次应用固定使用的模块版本与 modules_mitm.json 快照。 */
+    val module: ConfigStore.ModuleSnapshot,
 )
 
 private data class EstablishedTun(
@@ -315,7 +320,9 @@ class NamuVpnService : VpnService() {
     private fun configAttempt(): ConfigAttempt {
         val revision = ApplyCoordinator.currentRevision()
         val (name, cfg) = settings.activeSnapshot()
-        return ConfigAttempt(revision, name, cfg)
+        // 模块指针与 modules_mitm.json 只读一次：建 TUN、重载判断、生成内核
+        // JSON 都从 attempt.module 取值，避免中途升级模块导致两处 IPv6 不一致。
+        return ConfigAttempt(revision, name, cfg, ConfigStore.moduleSnapshot(this))
     }
 
     private fun reportApplyFailure(gen: Int, revision: Long, reason: String): Boolean {
@@ -716,10 +723,16 @@ class NamuVpnService : VpnService() {
                 // 候选配置生成失败也要走下面的「上次成功快照」分支；不能在这里直接
                 // startFailed 返回，否则一份写坏的当前配置会把可用回滚点一起跳过。
                 val candidate = runCatching {
-                    ConfigStore.buildNative(this, cfg, attempt.profileName, applied.network)
+                    ConfigStore.buildNative(
+                        this,
+                        cfg,
+                        attempt.profileName,
+                        applied.network,
+                        attempt.module,
+                    )
                 }.getOrNull()
                 val json = candidate?.let {
-                    if (applied.spec.mtu == tunnelSpec(this, cfg).mtu) it
+                    if (applied.spec.mtu == tunnelSpec(cfg, module = attempt.module).mtu) it
                     else JSONObject(it).put("mtu", applied.spec.mtu).toString()
                 }
                 // 回滚必须绑定「当时的规则内容」：只存路径时，规则文件被新版覆盖后
@@ -899,7 +912,7 @@ class NamuVpnService : VpnService() {
                 return
             }
             val candidate = configAttempt()
-            if (activeTunnel != tunnelSpec(this, candidate.config)) {
+            if (activeTunnel != tunnelSpec(candidate.config, module = candidate.module)) {
                 // MTU、接管范围或模式变化，需要重建系统 TUN。
                 rebuildTunnel(candidate)
                 return
@@ -910,7 +923,13 @@ class NamuVpnService : VpnService() {
         val cfg = attempt.config
         Thread {
             try {
-                val json = ConfigStore.buildNative(this, cfg, attempt.profileName, currentNetwork)
+                val json = ConfigStore.buildNative(
+                    this,
+                    cfg,
+                    attempt.profileName,
+                    currentNetwork,
+                    attempt.module,
+                )
                 val rollbackJson = ConfigStore.freezeRollbackRules(this, json)
                 if (rollbackJson == null) {
                     reportApplyFailure(gen, attempt.revision, "规则快照写入失败，仍在使用上一版配置（请检查存储空间）")
@@ -1053,13 +1072,36 @@ class NamuVpnService : VpnService() {
     ): EstablishedTun? {
         val cfg = attempt.config
         // 切网恢复必须沿用上次实际成功的规格；正常启动/重建才按当前配置计算。
-        val spec = forcedSpec ?: tunnelSpec(this, cfg)
-        val pfd = buildTun(spec, picked)
-        if (pfd != null) return EstablishedTun(pfd, spec, picked)
+        val spec = forcedSpec ?: tunnelSpec(cfg, module = attempt.module)
+        // establish() 返回 null = 授权未就绪/被撤销，重试 MTU 没有意义；
+        // 参数被系统拒绝时才会抛 IllegalArgumentException，只有这一类
+        // 才值得回退 MTU 1500。旧实现把两者混在一起，授权失败也会白试一次。
+        try {
+            val pfd = buildTun(spec, picked)
+            if (pfd != null) return EstablishedTun(pfd, spec, picked)
+            return null
+        } catch (e: IllegalArgumentException) {
+            android.util.Log.w(
+                "NamuVpn",
+                "TUN 参数被系统拒绝（mtu=${spec.mtu}），尝试回退 1500",
+                e,
+            )
+        } catch (e: SecurityException) {
+            android.util.Log.w("NamuVpn", "TUN 授权失败，不重试 MTU", e)
+            return null
+        } catch (e: IllegalStateException) {
+            android.util.Log.w("NamuVpn", "TUN 建立状态异常，不重试 MTU", e)
+            return null
+        }
         if (spec.mtu == 1500) return null
         // 个别 TUN 驱动不支持巨帧：回退 1500 并写回配置。
         val fallbackSpec = spec.copy(mtu = 1500)
-        val fallback = buildTun(fallbackSpec, picked) ?: return null
+        val fallback = try {
+            buildTun(fallbackSpec, picked)
+        } catch (e: IllegalArgumentException) {
+            android.util.Log.w("NamuVpn", "MTU 1500 仍被系统拒绝", e)
+            null
+        } ?: return null
         runCatching {
             settings.update {
                 if (it === cfg && settings.activeConfigName() == attempt.profileName) it.copy(mtu = 1500) else it
@@ -1077,19 +1119,22 @@ class NamuVpnService : VpnService() {
             .addDnsServer("10.10.10.53")
             .setBlocking(false)
 
-        // IPv6 总开关关闭时不建 v6 地址/路由：v6 流量留在物理网络，AAAA 已被内核等效关闭。
+        // 无论 IPv6 开关如何，TUN 都必须声明 v6 地址族：Android 只给
+        // 「有 IPv6 地址的 VPN 网络」放行应用 IPv6。没有地址时系统会直接
+        // 阻断被接管应用的全部 IPv6，与「关闭后走物理网络」的说明相反。
+        builder.addAddress("fd00:1::1", 64)
         if (spec.ipv6) {
-            builder.addAddress("fd00:1::1", 64)
             builder.addRoute("fd00:1::53", 128)
             builder.addDnsServer("fd00:1::53")
         }
         if (spec.fullRoute) {
             builder.addRoute("0.0.0.0", 0)
-            if (!spec.ipv6) {
-                // 全路由且关闭 IPv6 时仍接管 ::/0（内核层丢弃），避免物理网卡双栈旁路泄漏。
-                builder.addAddress("fd00:1::1", 64)
+            // 关闭 IPv6 = 本 VPN 不接管 v6：不添加 ::/0，应用按物理网络的
+            // IPv6 直连。若仍加 ::/0，v6 会被拉进 TUN 交给内核丢弃，
+            // 变成「全阻断」——那是另一个语义，页面说明也已按前者统一。
+            if (spec.ipv6) {
+                builder.addRoute("::", 0)
             }
-            builder.addRoute("::", 0)
         }
         try {
             builder.addDisallowedApplication(packageName)
@@ -1165,8 +1210,8 @@ class NamuVpnService : VpnService() {
             override fun onLinkPropertiesChanged(network: Network, linkProperties: android.net.LinkProperties) {
                 if (!running || stopping) return
                 val cfg = settings.current()
-                val follows = SystemDns.isFollow(cfg.dnsUpstream) ||
-                    SystemDns.isFollow(cfg.dnsFallback)
+                val follows = SystemDns.usesSystem(cfg.dnsUpstream) ||
+                    SystemDns.usesSystem(cfg.dnsFallback)
                 if (!follows) return
                 // 主用或备用任一跟随系统都要复核。按当前隧道实际使用的底层网络
                 // 重新组装，只有实际 DNS 地址变化才重载；不能只看 primary 且
@@ -1229,7 +1274,7 @@ class NamuVpnService : VpnService() {
                 return@synchronized
             }
         } else if (pending != null && picked != null && !rebuilding) {
-            if (tun == null || activeTunnel != tunnelSpec(this, pending.config)) {
+            if (tun == null || activeTunnel != tunnelSpec(pending.config, module = pending.module)) {
                 pendingApplyAttempt = pending
                 mainHandler.removeCallbacks(rebuildRunnable)
                 rebuildTunnel(pending)
@@ -1428,7 +1473,7 @@ class NamuVpnService : VpnService() {
                     var frozenJson: String? = null
                     fun prepare(c: AppConfig, profile: String): Boolean {
                         val raw = runCatching {
-                            ConfigStore.buildNative(this, c, profile, target)
+                            ConfigStore.buildNative(this, c, profile, target, attempt.module)
                         }.getOrNull() ?: return false
                         val frozen = ConfigStore.freezeRollbackRules(this, raw) ?: return false
                         if (!NativeCore.nativeValidateConfig(frozen)) return false
@@ -1501,13 +1546,15 @@ class NamuVpnService : VpnService() {
                     App.container.stats.resetSession()
                     Thread.sleep(120)
                     if (!isCurrent(gen) || !running) return@synchronized
-                    val buildAttempt = ConfigAttempt(attempt.revision, buildProfile, buildCfg)
+                    val buildAttempt =
+                        ConfigAttempt(attempt.revision, buildProfile, buildCfg, attempt.module)
                     val applied = establishTun(buildAttempt, target ?: currentNetwork, recoverySpec)
                         ?: return@synchronized
                     val pfd = applied.pfd
                     var transferred = false
                     try {
-                        val fallback = applied.spec.mtu != tunnelSpec(this, buildCfg).mtu
+                        val fallback =
+                            applied.spec.mtu != tunnelSpec(buildCfg, module = attempt.module).mtu
                         val rebuiltJson = if (fallback) {
                             JSONObject(candidate ?: frozen).put("mtu", applied.spec.mtu).toString()
                         } else candidate ?: frozen

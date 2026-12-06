@@ -51,6 +51,7 @@ fn domain_regex_and_port_rules_execute() {
                 source: None,
                 meta: None,
                 no_resolve: false,
+                enabled: true,
             },
             RuleConf {
                 kind: "PORT".into(),
@@ -59,6 +60,7 @@ fn domain_regex_and_port_rules_execute() {
                 source: None,
                 meta: None,
                 no_resolve: false,
+                enabled: true,
             },
         ],
         final_policy: "direct".into(),
@@ -114,6 +116,7 @@ fn rules_split() {
                 source: None,
                 meta: None,
                 no_resolve: false,
+                enabled: true,
             },
             RuleConf {
                 kind: "DOMAIN".into(),
@@ -122,6 +125,7 @@ fn rules_split() {
                 source: None,
                 meta: None,
                 no_resolve: false,
+                enabled: true,
             },
             RuleConf {
                 kind: "IP-CIDR".into(),
@@ -130,6 +134,7 @@ fn rules_split() {
                 source: None,
                 meta: None,
                 no_resolve: false,
+                enabled: true,
             },
         ],
         final_policy: "direct".into(),
@@ -182,6 +187,7 @@ fn cn_direct_before_final() {
             source: None,
             meta: None,
             no_resolve: false,
+            enabled: true,
         }],
         final_policy: "proxy".into(),
         cn_direct: true,
@@ -442,7 +448,7 @@ fn fake_ip_response_has_stable_reverse_mapping() {
     assert_eq!(first[2..], second[2..]);
     assert_eq!(b.answers()[0].data(), a.answers()[0].data());
     assert_eq!(
-        dns.reverse.lock().unwrap().lookup(ip).as_deref(),
+        dns.reverse_lookup(ip).1.as_deref(),
         Some("www.example.com")
     );
 
@@ -729,6 +735,7 @@ fn route_keyword_rule_case_insensitive() {
             source: None,
             meta: None,
             no_resolve: false,
+            enabled: true,
         }],
         final_policy: "direct".into(),
         cn_direct: false,
@@ -842,6 +849,7 @@ fn decide_detail_matches_decide() {
                 source: None,
                 meta: None,
                 no_resolve: false,
+                enabled: true,
             },
             RuleConf {
                 kind: "FINAL".into(),
@@ -850,6 +858,7 @@ fn decide_detail_matches_decide() {
                 source: None,
                 meta: None,
                 no_resolve: false,
+                enabled: true,
             },
         ],
         cn_direct: false,
@@ -1108,6 +1117,7 @@ fn geoip_multi_country_and_asn_rules_match() {
         source: None,
         meta: None,
         no_resolve: false,
+        enabled: true,
     };
     let cfg = Config {
         rules: vec![
@@ -1175,6 +1185,7 @@ fn wildcard_and_geoip_rules_match_common_clash_syntax() {
                 source: None,
                 meta: None,
                 no_resolve: false,
+                enabled: true,
             },
             RuleConf {
                 kind: "GEOIP".into(),
@@ -1183,6 +1194,7 @@ fn wildcard_and_geoip_rules_match_common_clash_syntax() {
                 source: None,
                 meta: None,
                 no_resolve: false,
+                enabled: true,
             },
         ],
         cn_direct: false,
@@ -1250,6 +1262,7 @@ fn protocol_rule_matches_conn_kind() {
             source: None,
             meta: None,
             no_resolve: false,
+            enabled: true,
         }],
         final_policy: "direct".into(),
         ..Default::default()
@@ -1285,6 +1298,7 @@ fn protocol_rule_invalid_value_is_rejected() {
             source: None,
             meta: None,
             no_resolve: false,
+            enabled: true,
         }],
         final_policy: "direct".into(),
         ..Default::default()

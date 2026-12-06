@@ -108,6 +108,7 @@ import java.io.ByteArrayOutputStream
 import java.net.HttpURLConnection
 import java.net.URL
 
+@Suppress("ProduceStateDoesNotAssignValue")
 @Composable
 fun ModulesScreen(
     onRestart: () -> Unit,

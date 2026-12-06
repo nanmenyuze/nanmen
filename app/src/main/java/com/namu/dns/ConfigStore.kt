@@ -339,20 +339,39 @@ object ConfigStore {
     }
 
     /**
+     * 模块版本快照：一次配置应用只读一次模块指针和 modules_mitm.json。
+     * 建 TUN、重载判断、生成内核 JSON 都从同一份快照取值，避免中途发布
+     * 新模块版本时 Android 路由和内核读到不同的 IPv6/Host 设置。
+     */
+    data class ModuleSnapshot(
+        val version: java.io.File?,
+        val enabled: Boolean,
+        val mitm: JSONObject?,
+    ) {
+        fun effectiveIpv6(cfg: AppConfig): Boolean = ConfigStore.effectiveIpv6(cfg, mitm)
+    }
+
+    fun moduleSnapshot(context: Context): ModuleSnapshot {
+        val enabled = GlobalRuleStore.enabledModules().isNotEmpty()
+        val version = moduleVersionDir(context)
+        // 已停用模块时不再读旧模块文件：否则上一版模块的 ipv6=false 会继续生效。
+        val mitm = if (enabled && version != null) {
+            runCatching { JSONObject(moduleMitmFile(context, version).readText()) }.getOrNull()
+        } else {
+            null
+        }
+        return ModuleSnapshot(version, enabled, mitm)
+    }
+
+    /**
      * 内核实际生效的 IPv6 开关：显式配置优先，否则取启用模块的 generalOptions.ipv6。
      * 建 TUN、下发 IPv6 DNS、判断是否需要重建必须共用这一个值，不能一处按
      * 「未设置=开启」、另一处按模块的 false 处理。
      */
-    fun effectiveIpv6(context: Context, cfg: AppConfig): Boolean {
-        val moduleMitm = if (GlobalRuleStore.enabledModules().isNotEmpty()) {
-            runCatching {
-                JSONObject(moduleMitmFile(context, moduleVersionDir(context)).readText())
-            }.getOrNull()
-        } else null
-        return effectiveIpv6(cfg, moduleMitm)
-    }
+    fun effectiveIpv6(context: Context, cfg: AppConfig): Boolean =
+        effectiveIpv6(cfg, moduleSnapshot(context).mitm)
 
-    private fun effectiveIpv6(cfg: AppConfig, moduleMitm: JSONObject?): Boolean =
+    internal fun effectiveIpv6(cfg: AppConfig, moduleMitm: JSONObject?): Boolean =
         cfg.ipv6
             ?: moduleMitm?.optJSONObject("generalOptions")?.takeIf { it.has("ipv6") }
                 ?.let { it.optString("ipv6").equals("true", true) || it.optString("ipv6") == "1" }
@@ -363,11 +382,13 @@ object ConfigStore {
         cfg: AppConfig,
         profileName: String = ConfigFileStore.activeName(context),
         network: android.net.Network? = null,
+        module: ModuleSnapshot? = null,
     ): String {
         val dir = context.filesDir
         // 一次构建固定使用同一个模块版本：不能用当前指针逐个文件取路径，
         // 否则构建中途发布新版本会拼出「新聚合 + 旧依赖」的混合配置。
-        val moduleVersion = moduleVersionDir(context)
+        val modules = module ?: moduleSnapshot(context)
+        val moduleVersion = modules.version
         val ads = mutableListOf<File>()
         // 规则文件 → 归属名，只用于 DNS 命中归因（日志显示「哪份规则集命中」），不改匹配。
         val adsLabels = LinkedHashMap<String, String>()
@@ -396,16 +417,14 @@ object ConfigStore {
 
         // 小火箭式模块：启用中的模块规则合并到本地过滤/分流。
         val moduleBlock = moduleBlockFile(context, moduleVersion)
-        if (GlobalRuleStore.enabledModules().isNotEmpty() && moduleBlock.exists() && moduleBlock.length() > 0) {
+        if (modules.enabled && moduleBlock.exists() && moduleBlock.length() > 0) {
             ads.add(moduleBlock)
             adsLabels[moduleBlock.absolutePath] = "模块拦截"
         }
 
         val root = JSONObject()
         // MITM/Host 分区：active 配置 + 启用模块合并。DNS 也要读同一份 Host 映射。
-        val moduleMitm = if (GlobalRuleStore.enabledModules().isNotEmpty()) {
-            runCatching { JSONObject(moduleMitmFile(context, moduleVersion).readText()) }.getOrNull()
-        } else null
+        val moduleMitm = modules.mitm
         val hostMeta = LinkedHashMap<String, RuleMeta>()
         moduleMitm?.optJSONArray("ruleMeta")?.let { a ->
             for (i in 0 until a.length()) {
@@ -543,7 +562,7 @@ object ConfigStore {
                 put("cache_file", File(context.filesDir, "namu_cache.json").absolutePath)
                 put(
                     "cache_network",
-                    if (SystemDns.isFollow(cfg.dnsUpstream) || SystemDns.isFollow(cfg.dnsFallback)) {
+                    if (SystemDns.usesSystem(cfg.dnsUpstream) || SystemDns.usesSystem(cfg.dnsFallback)) {
                         sysDns.networkKey
                     } else {
                         ""
@@ -553,7 +572,7 @@ object ConfigStore {
         )
         // 回滚/冷启动重放时要按新网络重新解析「跟随系统」的 DNS。内核配置里
         // 只有解析后的地址，必须额外保存原始表达式，不能拿旧网络地址硬套。
-        if (SystemDns.isFollow(cfg.dnsUpstream) || SystemDns.isFollow(cfg.dnsFallback)) {
+        if (SystemDns.usesSystem(cfg.dnsUpstream) || SystemDns.usesSystem(cfg.dnsFallback)) {
             root.put("_raw_dns_upstream", cfg.dnsUpstream)
             root.put("_raw_dns_fallback", cfg.dnsFallback)
             root.put("_raw_allow_dns_fallback", cfg.allowDnsFallback)
@@ -564,7 +583,7 @@ object ConfigStore {
         root.put("nodes", JSONArray().apply {
             if (!nodelessMode) cfg.nodes.forEach { put(it.toJson(includeSource = false)) }
         })
-        val moduleRules = if (GlobalRuleStore.enabledModules().isNotEmpty()) {
+        val moduleRules = if (modules.enabled) {
             runCatching { JSONArray(moduleRulesFile(context, moduleVersion).readText()) }.getOrNull()
         } else null
         root.put("proxy_groups", JSONArray().apply {
@@ -913,7 +932,9 @@ object ConfigStore {
                     }
                     val target = freezeOneFile(snapshotDir, File(path)) ?: return null
                     frozen.put(target)
-                    labels?.optString(path, null)?.let { frozenLabels.put(target, it) }
+                    labels?.optString(path)?.takeIf { it.isNotBlank() }?.let {
+                        frozenLabels.put(target, it)
+                    }
                 }
                 root.put("ads_files", frozen)
                 if (frozenLabels.length() > 0) root.put("ads_file_labels", frozenLabels)

@@ -2549,12 +2549,16 @@ where
     let mut lease = match pooled {
         Some(conn) => pool::H1Lease::new(state.pool.clone(), pool_key.clone(), conn),
         None => {
-            let routed = outbound::connect_routed(
+            let candidate_filter =
+                crate::netstack::candidate_filter_for(ctx, Some(host), target.port, None, true);
+            let routed = outbound::connect_routed_with_filter(
                 &route.action,
                 &route.nodes,
                 route.selected.as_deref(),
                 target.clone(),
                 Some(&dns),
+                Some(candidate_filter),
+                Vec::new(),
             )
             .await?;
             let tls = outbound::tls_wrap(
@@ -2839,12 +2843,16 @@ where
                     ),
                 );
                 drop(lease);
-                let routed = outbound::connect_routed(
+                let candidate_filter =
+                    crate::netstack::candidate_filter_for(ctx, Some(host), target.port, None, true);
+                let routed = outbound::connect_routed_with_filter(
                     &route.action,
                     &route.nodes,
                     route.selected.as_deref(),
                     target.clone(),
                     Some(&dns),
+                    Some(candidate_filter),
+                    Vec::new(),
                 )
                 .await?;
                 let tls = outbound::tls_wrap(

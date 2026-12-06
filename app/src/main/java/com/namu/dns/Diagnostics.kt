@@ -148,12 +148,12 @@ object Diagnostics {
                 "（手动解密域名 ${mitmScope.hostnames.size} 个，跳过 ${mitmScope.skipHostnames.size} 个，" +
                 "按 App=${mitmScope.appMode}）",
         )
-        val upstreamText = if (SystemDns.isFollow(cfg.dnsUpstream)) {
+        val upstreamText = if (SystemDns.usesSystem(cfg.dnsUpstream)) {
             SystemDns.display(cfg.dnsUpstream, context)
         } else {
             redactEndpoint(cfg.dnsUpstream)
         }
-        val fallbackText = if (SystemDns.isFollow(cfg.dnsFallback)) {
+        val fallbackText = if (SystemDns.usesSystem(cfg.dnsFallback)) {
             SystemDns.display(cfg.dnsFallback, context)
         } else {
             redactEndpoint(cfg.dnsFallback)
