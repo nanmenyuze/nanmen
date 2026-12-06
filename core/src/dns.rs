@@ -12,7 +12,7 @@ use once_cell::sync::Lazy;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -294,9 +294,14 @@ pub struct ReverseMap {
 
 impl ReverseMap {
     pub fn new() -> Self {
+        Self::new_with_cap(8192)
+    }
+    /// Fake-IP 反查独立于真实 IP 反查：容量必须覆盖整个分配池，
+    /// 否则池里仍有效的地址会因为真实 IP 缓存写满而被整表清空。
+    pub fn new_with_cap(cap: usize) -> Self {
         Self {
             map: HashMap::new(),
-            cap: 8192,
+            cap,
             active_generation: 0,
         }
     }
@@ -365,14 +370,37 @@ impl ReverseMap {
         );
     }
     fn insert_with_floor(&mut self, ip: IpAddr, domain: &str, ttl: u32, floor: u32) {
+        if self.cap == 0 {
+            return;
+        }
         let now = Instant::now();
-        if self.map.len() > self.cap {
+        // 只有新 IP 才需要腾位置；同一 IP 续期不能因为表满而被误删。
+        if !self.map.contains_key(&ip) && self.map.len() >= self.cap {
             self.map.retain(|_, e| {
                 e.domains.retain(|d| d.expires > now);
                 !e.domains.is_empty()
             });
-            if self.map.len() > self.cap {
-                self.map.clear();
+            // 逐项回收最接近过期的地址，绝不再整表清空：旧映射仍可能
+            // 被客户端缓存使用，清空会让新 UDP 流查不到域名。
+            while self.map.len() >= self.cap {
+                let victim = self
+                    .map
+                    .iter()
+                    .filter_map(|(candidate, e)| {
+                        e.domains
+                            .iter()
+                            .map(|d| d.expires)
+                            .min()
+                            .map(|expires| (*candidate, expires))
+                    })
+                    .min_by_key(|(_, expires)| *expires)
+                    .map(|(candidate, _)| candidate);
+                match victim {
+                    Some(candidate) => {
+                        self.map.remove(&candidate);
+                    }
+                    None => break,
+                }
             }
         }
         let expires = now + Duration::from_secs(ttl.max(floor) as u64);
@@ -405,12 +433,40 @@ impl ReverseMap {
     }
 }
 
+const FAKE_POOL_CAP: usize = 65_536;
+const FAKE_SAVE_LIMIT: usize = 8_192;
+const FAKE_TTL: u32 = 60;
+const FAKE_V4_FIRST: u32 = 0xC6120001;
+const FAKE_V4_LAST: u32 = 0xC613FFFE;
+const FAKE_V4_COUNT: usize = (FAKE_V4_LAST - FAKE_V4_FIRST + 1) as usize;
+const FAKE_V6_COUNT: usize = 0xFFFE;
+
+fn unix_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+#[derive(Clone)]
+struct FakeIpEntry {
+    ip: IpAddr,
+    /// 最近一次应答时间（Unix 秒）。重复查询会刷新，保存时按它优先保留
+    /// 仍在 TTL 内的热门域名，而不是只看首次分配顺序。
+    last_seen: u64,
+    ttl: u32,
+}
+
 struct FakeIpPool {
-    by_domain: HashMap<String, IpAddr>,
+    by_domain: HashMap<String, FakeIpEntry>,
     /// 分配顺序，池满时淘汰最老一条（原来整表清空会让存量 Fake-IP 指向错的域名）。
     order: VecDeque<String>,
     next4: u32,
     next6: u64,
+    /// 按地址族记录真实占用，游标回卷后跳过仍有效的地址，避免把同一个
+    /// Fake-IP 再发给第二个域名。
+    used4: HashSet<u32>,
+    used6: HashSet<u16>,
     dirty: bool,
 }
 
@@ -419,64 +475,175 @@ impl FakeIpPool {
         Self {
             by_domain: HashMap::new(),
             order: VecDeque::new(),
-            next4: 0xC6120001, // 198.18.0.1，Clash 常用 Fake-IP 段
+            next4: FAKE_V4_FIRST, // 198.18.0.1，Clash 常用 Fake-IP 段
             next6: 1,
+            used4: HashSet::new(),
+            used6: HashSet::new(),
             dirty: false,
         }
     }
 
-    /// 返回 `(分配的地址, 被淘汰的旧地址)`。淘汰必须让调用方同步删掉
+    fn restore_entry(&mut self, key: &str, ip: IpAddr, last_seen: u64, ttl: u32) {
+        if key.is_empty() || !key.contains('|') || self.by_domain.contains_key(key) {
+            return;
+        }
+        if self.by_domain.len() >= FAKE_POOL_CAP {
+            return;
+        }
+        // 快照可能被外部改坏：key 的地址族必须与 IP 一致，IP 必须落在
+        // Fake-IP 段内，否则恢复后会把这个地址当成可反查的 Fake-IP。
+        let valid = match ip {
+            IpAddr::V4(v4) => {
+                key.starts_with("4|")
+                    && (FAKE_V4_FIRST..=FAKE_V4_LAST).contains(&u32::from(v4))
+            }
+            IpAddr::V6(v6) => {
+                let seg = v6.segments();
+                key.starts_with("6|")
+                    && seg[..7] == [0xfc00, 1, 0, 1, 0, 0, 0]
+                    && (1..=0xFFFE).contains(&seg[7])
+            }
+        };
+        if !valid {
+            return;
+        }
+        let duplicate = match ip {
+            IpAddr::V4(v4) => self.used4.contains(&u32::from(v4)),
+            IpAddr::V6(v6) => self.used6.contains(&v6.segments()[7]),
+        };
+        if duplicate {
+            return;
+        }
+        match ip {
+            IpAddr::V4(v4) => {
+                self.used4.insert(u32::from(v4));
+            }
+            IpAddr::V6(v6) => {
+                self.used6.insert(v6.segments()[7]);
+            }
+        }
+        self.by_domain.insert(
+            key.to_string(),
+            FakeIpEntry {
+                ip,
+                last_seen,
+                ttl: ttl.max(1),
+            },
+        );
+        self.order.push_back(key.to_string());
+    }
+
+    /// 从分配顺序里淘汰一条；`family` 限定地址族，`None` 表示任意。
+    /// 返回被释放的地址，调用方必须同步删除它的 IP→域名反查。
+    fn evict_one(&mut self, family: Option<bool>) -> Option<IpAddr> {
+        loop {
+            let pos = self.order.iter().position(|key| match family {
+                Some(v4) => key.starts_with(if v4 { "4|" } else { "6|" }),
+                None => true,
+            })?;
+            let key = self.order.remove(pos)?;
+            let Some(entry) = self.by_domain.remove(&key) else {
+                continue;
+            };
+            match entry.ip {
+                IpAddr::V4(v4) => {
+                    self.used4.remove(&u32::from(v4));
+                }
+                IpAddr::V6(v6) => {
+                    self.used6.remove(&v6.segments()[7]);
+                }
+            }
+            return Some(entry.ip);
+        }
+    }
+
+    /// 返回 `(分配的地址, 被淘汰的旧地址列表)`。淘汰必须让调用方同步删掉
     /// IP→域名反查，否则池里已经换给新域名，连接层却仍按旧域名选路。
-    fn allocate(&mut self, domain: &str, qtype: RecordType) -> (IpAddr, Option<IpAddr>) {
+    fn allocate(&mut self, domain: &str, qtype: RecordType, ttl: u32) -> (IpAddr, Vec<IpAddr>) {
         let v4 = qtype == RecordType::A;
         let key = format!("{}|{}", if v4 { "4" } else { "6" }, domain);
-        if let Some(ip) = self.by_domain.get(&key) {
-            return (*ip, None);
+        let now = unix_secs();
+        if let Some(entry) = self.by_domain.get_mut(&key) {
+            // 续发同一地址：刷新应答时间和 TTL，保存时才能优先保留热门域名。
+            entry.last_seen = now;
+            entry.ttl = ttl.max(1);
+            self.dirty = true;
+            return (entry.ip, Vec::new());
         }
+        let mut evicted = Vec::new();
         // 池满后按分配顺序淘汰最老一条，保留其余映射（整表清空会误路由）。
-        let mut evicted = None;
-        while self.by_domain.len() >= 65536 {
-            match self.order.pop_front() {
-                Some(old) => {
-                    if let Some(ip) = self.by_domain.remove(&old) {
-                        evicted = Some(ip);
-                    }
-                }
+        while self.by_domain.len() >= FAKE_POOL_CAP {
+            match self.evict_one(None) {
+                Some(ip) => evicted.push(ip),
                 None => break,
+            }
+        }
+        // 地址族耗尽而池里还有另一族的条目时，只按本族回收规则淘汰本族。
+        if (v4 && self.used4.len() >= FAKE_V4_COUNT) || (!v4 && self.used6.len() >= FAKE_V6_COUNT) {
+            if let Some(ip) = self.evict_one(Some(v4)) {
+                evicted.push(ip);
+            }
+        }
+        let ip = if v4 {
+            loop {
+                let ip = self.next4;
+                self.next4 = if self.next4 >= FAKE_V4_LAST {
+                    FAKE_V4_FIRST
+                } else {
+                    self.next4 + 1
+                };
+                if !self.used4.contains(&ip) {
+                    break IpAddr::V4(Ipv4Addr::from(ip));
+                }
+            }
+        } else {
+            loop {
+                let n = self.next6 as u16;
+                self.next6 = if self.next6 >= 0xFFFE {
+                    1
+                } else {
+                    self.next6 + 1
+                };
+                if !self.used6.contains(&n) {
+                    break IpAddr::V6(Ipv6Addr::new(0xfc00, 1, 0, 1, 0, 0, 0, n));
+                }
+            }
+        };
+        match ip {
+            IpAddr::V4(v4) => {
+                self.used4.insert(u32::from(v4));
+            }
+            IpAddr::V6(v6) => {
+                self.used6.insert(v6.segments()[7]);
             }
         }
         self.dirty = true;
         self.order.push_back(key.clone());
-        let ip = if v4 {
-            let ip = IpAddr::V4(Ipv4Addr::from(self.next4));
-            self.next4 = if self.next4 >= 0xC613FFFE {
-                0xC6120001
-            } else {
-                self.next4 + 1
-            };
-            ip
-        } else {
-            let n = self.next6 as u16;
-            let ip = IpAddr::V6(Ipv6Addr::new(0xfc00, 1, 0, 1, 0, 0, 0, n));
-            self.next6 = if self.next6 >= 0xFFFE {
-                1
-            } else {
-                self.next6 + 1
-            };
-            ip
-        };
-        self.by_domain.insert(key, ip);
+        self.by_domain.insert(
+            key,
+            FakeIpEntry {
+                ip,
+                last_seen: now,
+                ttl: ttl.max(1),
+            },
+        );
         (ip, evicted)
     }
 
-    /// 已落盘的 Fake-IP 映射。重启恢复时反查表要和池一起恢复，否则客户端
-    /// 缓存里的 198.18.x.x 在首次 UDP 连接时找不到域名，会一直无响应。
-    fn entries(&self) -> Vec<(IpAddr, String)> {
+    /// 仍在 TTL 内的 Fake-IP 映射（含剩余 TTL）。重启恢复时反查表要和池
+    /// 一起恢复，否则客户端缓存里的 198.18.x.x 在首次 UDP 连接时找不到域名。
+    fn entries(&self) -> Vec<(IpAddr, String, u32)> {
+        let now = unix_secs();
         self.by_domain
             .iter()
-            .filter_map(|(key, ip)| {
+            .filter_map(|(key, entry)| {
                 let (_, domain) = key.split_once('|')?;
-                Some((*ip, domain.to_string()))
+                let expires = entry.last_seen.saturating_add(entry.ttl as u64);
+                let remaining = expires.saturating_sub(now);
+                if remaining == 0 {
+                    return None;
+                }
+                Some((entry.ip, domain.to_string(), remaining.min(u32::MAX as u64) as u32))
             })
             .collect()
     }
@@ -486,22 +653,49 @@ impl FakeIpPool {
         if !self.dirty {
             return;
         }
-        self.dirty = false;
+        let now = unix_secs();
         // 只保存最近 8192 条，避免长期运行后文件涨到几 MB、每 60s 写盘耗电。
-        let mut saved: HashMap<&String, &IpAddr> = HashMap::new();
-        for key in self.order.iter().rev().take(8192) {
-            if let Some(ip) = self.by_domain.get(key) {
-                saved.insert(key, ip);
-            }
+        // 仍在 TTL 内的条目优先，其次按最近应答时间排序：只按首次分配顺序
+        // 会把刚续发过的热门域名挤掉。
+        let mut all: Vec<(&String, &FakeIpEntry)> = self.by_domain.iter().collect();
+        all.sort_by(|a, b| {
+            let a_live = a.1.last_seen.saturating_add(a.1.ttl as u64) > now;
+            let b_live = b.1.last_seen.saturating_add(b.1.ttl as u64) > now;
+            b_live.cmp(&a_live).then(b.1.last_seen.cmp(&a.1.last_seen))
+        });
+        let chosen: Vec<(&String, &FakeIpEntry)> =
+            all.into_iter().take(FAKE_SAVE_LIMIT).collect();
+        let mut saved = serde_json::Map::new();
+        let mut detailed = Vec::with_capacity(chosen.len());
+        for (key, entry) in chosen {
+            saved.insert(
+                key.clone(),
+                serde_json::Value::String(entry.ip.to_string()),
+            );
+            detailed.push(serde_json::json!({
+                "key": key,
+                "ip": entry.ip.to_string(),
+                "last_seen": entry.last_seen,
+                "ttl": entry.ttl,
+            }));
         }
         let json = serde_json::json!({
             "by_domain": saved,
+            "entries": detailed,
             "next4": self.next4,
             "next6": self.next6,
         });
         let tmp = format!("{}.tmp", path);
-        if std::fs::write(&tmp, json.to_string()).is_ok() {
-            let _ = std::fs::rename(&tmp, path);
+        let result = std::fs::write(&tmp, json.to_string())
+            .and_then(|_| std::fs::rename(&tmp, path));
+        match result {
+            Ok(()) => self.dirty = false,
+            Err(e) => {
+                // 失败必须保留 dirty，下一轮保存继续重试；临时文件清掉，
+                // 避免目录恢复后留下永远不生效的 .tmp。
+                let _ = std::fs::remove_file(&tmp);
+                logging::warn("dns", format!("Fake-IP 快照保存失败 {}: {}", path, e));
+            }
         }
     }
 
@@ -512,22 +706,46 @@ impl FakeIpPool {
         let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else {
             return;
         };
-        if let Some(map) = v.get("by_domain").and_then(|m| m.as_object()) {
+        let now = unix_secs();
+        if let Some(entries) = v.get("entries").and_then(|e| e.as_array()) {
+            for item in entries {
+                let (Some(key), Some(ip)) = (
+                    item.get("key").and_then(|k| k.as_str()),
+                    item.get("ip")
+                        .and_then(|i| i.as_str())
+                        .and_then(|i| i.parse::<IpAddr>().ok()),
+                ) else {
+                    continue;
+                };
+                let last_seen = item.get("last_seen").and_then(|n| n.as_u64()).unwrap_or(now);
+                let ttl = item
+                    .get("ttl")
+                    .and_then(|n| n.as_u64())
+                    .unwrap_or(60)
+                    .min(u32::MAX as u64) as u32;
+                self.restore_entry(key, ip, last_seen, ttl);
+            }
+        } else if let Some(map) = v.get("by_domain").and_then(|m| m.as_object()) {
+            // 4.8.5 及更早只存了 key→ip，没有应答时间：按当前时间恢复，
+            // 保证升级后第一次启动不会把已有 Fake-IP 全部当成过期。
             for (k, val) in map {
-                if let Some(s) = val.as_str() {
-                    if let Ok(ip) = s.parse::<IpAddr>() {
-                        self.by_domain.insert(k.clone(), ip);
-                        self.order.push_back(k.clone());
-                    }
+                if let Some(ip) = val.as_str().and_then(|s| s.parse::<IpAddr>().ok()) {
+                    self.restore_entry(k, ip, now, FAKE_TTL);
                 }
             }
         }
         if let Some(n) = v.get("next4").and_then(|n| n.as_u64()) {
-            self.next4 = n as u32;
+            let n = n as u32;
+            self.next4 = if (FAKE_V4_FIRST..=FAKE_V4_LAST).contains(&n) {
+                n
+            } else {
+                FAKE_V4_FIRST
+            };
         }
         if let Some(n) = v.get("next6").and_then(|n| n.as_u64()) {
-            self.next6 = n;
+            self.next6 = if (1..=0xFFFE).contains(&n) { n } else { 1 };
         }
+        self.dirty = false;
     }
 }
 
@@ -738,6 +956,9 @@ pub struct DnsEngine {
     /// IP→域名映射跨引擎共享：它记录的是已观测到的 DNS 事实，不是策略结论。
     /// 热重载后旧查询晚到的映射仍应被新连接看到，再由新规则重新判定。
     pub reverse: Arc<Mutex<ReverseMap>>,
+    /// Fake-IP 专用反查表，与真实 IP 反查彻底拆开：Fake-IP 池可容纳 65536 条，
+    /// 混在 8192 条真实 IP 缓存里会在第 8193 条时把仍有效的映射整表清空。
+    fake_reverse: Arc<Mutex<ReverseMap>>,
     cache: Mutex<Cache>,
     primary: Vec<UpstreamKind>,
     /// [DNS] 按域名策略：(后缀, ".后缀", 上游列表)，按后缀长度降序，最长命中优先。
@@ -749,7 +970,10 @@ pub struct DnsEngine {
     block_mode: String,
     block_enabled: bool,
     fake_enabled: bool,
-    fake_pool: Mutex<FakeIpPool>,
+    /// 热重载前后共用同一份分配池，旧引擎已经发出的地址不能被新引擎重发。
+    fake_pool: Arc<Mutex<FakeIpPool>>,
+    /// 池是否已从磁盘恢复；共享池热重载时不能再读旧快照回退游标。
+    fake_loaded: Arc<AtomicBool>,
     fake_path: Option<String>,
     /// Fake-IP 排除表：局域网、联网探测、NTP/STUN 等必须返回真实地址。
     fake_filter: Vec<FakeFilterEntry>,
@@ -811,6 +1035,29 @@ struct SharedDnsAnswer {
     reason: &'static str,
     identity: Option<crate::hits::RuleIdentity>,
     target: Option<String>,
+    /// 实际胜出的上游来源与 DNS 响应码，日志不能把它们丢掉。
+    via: &'static str,
+    rcode: &'static str,
+}
+
+/// Host 别名处理结果：别名函数只返回实际结果，由调用方按原查询类型
+/// 统一写一条 DNS 日志，避免「A/AAAA 拦截」和「A 放行」同时出现。
+struct HostAliasReply {
+    bytes: Vec<u8>,
+    action: &'static str,
+    detail: String,
+}
+
+fn rcode_label(code: ResponseCode) -> &'static str {
+    match code {
+        ResponseCode::NoError => "NOERROR",
+        ResponseCode::FormErr => "FORMERR",
+        ResponseCode::ServFail => "SERVFAIL",
+        ResponseCode::NXDomain => "NXDOMAIN",
+        ResponseCode::NotImp => "NOTIMP",
+        ResponseCode::Refused => "REFUSED",
+        _ => "OTHER",
+    }
 }
 
 /// 证书库与 TLS 配置只加载一次（原来每次查询都读一遍系统证书）。
@@ -891,6 +1138,7 @@ impl DnsEngine {
             filter: std::sync::RwLock::new(filter),
             stats,
             reverse: Arc::new(Mutex::new(ReverseMap::new())),
+            fake_reverse: Arc::new(Mutex::new(ReverseMap::new_with_cap(FAKE_POOL_CAP))),
             cache: Mutex::new(Cache::new(cfg.cache_size, cfg.cache_ttl)),
             primary,
             policies,
@@ -900,7 +1148,8 @@ impl DnsEngine {
             block_mode: block_mode.to_string(),
             block_enabled,
             fake_enabled,
-            fake_pool: Mutex::new(FakeIpPool::new()),
+            fake_pool: Arc::new(Mutex::new(FakeIpPool::new())),
+            fake_loaded: Arc::new(AtomicBool::new(false)),
             fake_path: None,
             fake_filter,
             fallback_filter: cfg.fallback_filter,
@@ -934,6 +1183,9 @@ impl DnsEngine {
         if let Ok(mut rev) = engine.reverse.lock() {
             rev.set_active_generation(engine.generation);
         }
+        if let Ok(mut rev) = engine.fake_reverse.lock() {
+            rev.set_active_generation(engine.generation);
+        }
         engine
     }
 
@@ -951,9 +1203,17 @@ impl DnsEngine {
 
     /// 热重载：新引擎直接接续旧引擎的 IP→域名映射（同一个 Arc），
     /// 旧查询晚到的写入不会再落进一颗已被换下的孤立表里。
+    /// Fake-IP 分配池与反查表也必须同一份：只共享反查、却从磁盘恢复分配
+    /// 游标，会把旧引擎已经发出的地址再发给第二个域名。
     pub fn adopt_reverse_from(&mut self, old: &DnsEngine) {
         self.reverse = old.reverse.clone();
+        self.fake_reverse = old.fake_reverse.clone();
+        self.fake_pool = old.fake_pool.clone();
+        self.fake_loaded = old.fake_loaded.clone();
         if let Ok(mut rev) = self.reverse.lock() {
+            rev.set_active_generation(self.generation);
+        }
+        if let Ok(mut rev) = self.fake_reverse.lock() {
             rev.set_active_generation(self.generation);
         }
     }
@@ -973,15 +1233,23 @@ impl DnsEngine {
     /// 后续连接拿到的域名会按新 FilterEngine 重新判定，旧映射不会被当成放行结论。
     pub fn inherit_reverse_from(&self, old: &DnsEngine) {
         // 已经共享同一张表时无需（也不能）再次加锁拷贝。
-        if Arc::ptr_eq(&self.reverse, &old.reverse) {
-            return;
+        if !Arc::ptr_eq(&self.reverse, &old.reverse) {
+            let old = old
+                .reverse
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if let Ok(mut rev) = self.reverse.lock() {
+                rev.inherit_unexpired(&old);
+            }
         }
-        let old = old
-            .reverse
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
-        if let Ok(mut rev) = self.reverse.lock() {
-            rev.inherit_unexpired(&old);
+        if !Arc::ptr_eq(&self.fake_reverse, &old.fake_reverse) {
+            let old = old
+                .fake_reverse
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if let Ok(mut rev) = self.fake_reverse.lock() {
+                rev.inherit_unexpired(&old);
+            }
         }
     }
 
@@ -1151,16 +1419,23 @@ impl DnsEngine {
         let mut restored = Vec::new();
         if let Some(p) = &path {
             if let Ok(mut pool) = self.fake_pool.lock() {
-                pool.load(p);
-                restored = pool.entries();
+                // 热重载时池和反查表已经由 adopt_reverse_from 共享，不能
+                // 再从磁盘快照重新 load：快照保存的是旧游标，会把旧引擎
+                // 已发出的地址重新纳回可分配范围。
+                if !self.fake_loaded.swap(true, Ordering::SeqCst) {
+                    pool.load(p);
+                    restored = pool.entries();
+                }
             }
         }
         // 池子和反查表必须一起恢复：只恢复池会出现「地址能重新分配，
         // 但客户端拿旧地址直接发 UDP 时连接层查不到域名」。
-        if let Ok(mut rev) = self.reverse.lock() {
-            if rev.write_allowed(self.generation) {
-                for (ip, domain) in restored {
-                    rev.insert(ip, &domain, 3600);
+        if !restored.is_empty() {
+            if let Ok(mut rev) = self.fake_reverse.lock() {
+                for (ip, domain, ttl) in restored {
+                    // Fake-IP 是本次分配事实，不受引擎代次限制：热重载前
+                    // 旧引擎晚到的应答也必须能被新连接反查到域名。
+                    rev.insert_restored(ip, &domain, ttl);
                 }
             }
         }
@@ -1351,6 +1626,23 @@ impl DnsEngine {
                 pool.save(p);
             }
         }
+    }
+
+    /// 连接层反查：Fake-IP 池与真实 IP 缓存分表后，先查 Fake-IP 专用表，
+    /// 未命中再回落到真实 IP 反查。返回 `(唯一域名, 最近域名)`。
+    pub fn reverse_lookup(&self, ip: IpAddr) -> (Option<String>, Option<String>) {
+        let fake = self
+            .fake_reverse
+            .lock()
+            .map(|map| (map.lookup_confident(ip), map.lookup(ip)))
+            .unwrap_or_default();
+        if fake.1.is_some() {
+            return fake;
+        }
+        self.reverse
+            .lock()
+            .map(|map| (map.lookup_confident(ip), map.lookup(ip)))
+            .unwrap_or_default()
     }
 
     /// 直连路径的真实解析：Fake-IP 还原 / 直连域名统一走本引擎上游
@@ -1611,9 +1903,35 @@ impl DnsEngine {
             .add_query(Query::query(name, qtype));
         let fwd = prepare_forward(&msg);
         let bytes = fwd.to_vec().ok()?;
-        let resp = self.query_upstream(&bytes, &msg).await?;
+        let t0 = Instant::now();
+        let (resp, via) = self.exchange_with_breaker(&bytes, &msg).await;
+        self.stats.record_dns_ms(t0.elapsed().as_millis() as u64);
+        let Some(resp) = resp else {
+            if self.query_log {
+                dns_log::add(
+                    &key,
+                    &format!("{:?}", qtype),
+                    "失败",
+                    &format!("直连解析 · {} · 上游无响应", via),
+                    t0.elapsed().as_millis() as u64,
+                );
+            }
+            return None;
+        };
+        let rcode = Message::from_vec(&resp)
+            .map(|m| rcode_label(m.response_code()))
+            .unwrap_or("INVALID");
         if self.rebind_protection && is_rebind(&resp, &key, &filter) {
             logging::warn("dns", format!("rebind 防护拦截(直连解析) {}", key));
+            if self.query_log {
+                dns_log::add(
+                    &key,
+                    &format!("{:?}", qtype),
+                    "拦截",
+                    &format!("直连解析 · rebind 防护 · {} · {}", via, rcode),
+                    t0.elapsed().as_millis() as u64,
+                );
+            }
             return None;
         }
         // Fake-IP 直连同样要查 CNAME 链：查询名正常、链上目标命中拦截时
@@ -1623,6 +1941,15 @@ impl DnsEngine {
                 "dns",
                 format!("CNAME 伪装拦截(直连解析) {} -> {}", key, target),
             );
+            if self.query_log {
+                dns_log::add(
+                    &key,
+                    &format!("{:?}", qtype),
+                    "拦截",
+                    &format!("直连解析 · CNAME 伪装 · {} · {}", via, rcode),
+                    t0.elapsed().as_millis() as u64,
+                );
+            }
             return None;
         }
         let rmsg = Message::from_vec(&resp).ok()?;
@@ -1650,6 +1977,21 @@ impl DnsEngine {
                 }
                 _ => {}
             }
+        }
+        if self.query_log {
+            // 直连真实解析是独立的上游查询，必须单独进耗时分布和日志：
+            // 否则客户端日志只有一条 Fake-IP，真实上游的延迟/来源/应答码全丢失。
+            dns_log::add(
+                &key,
+                &format!("{:?}", qtype),
+                if out.is_empty() { "失败" } else { "放行" },
+                &if out.is_empty() {
+                    format!("直连解析 · {} · {} · 无可用地址", via, rcode)
+                } else {
+                    format!("直连解析 · {} · {}", via, rcode)
+                },
+                t0.elapsed().as_millis() as u64,
+            );
         }
         if out.is_empty() {
             return None;
@@ -1857,24 +2199,30 @@ impl DnsEngine {
                         return Some(resp);
                     }
                     HostEntry::Alias(alias) => {
-                        let resp = if self.block_aaaa && qtype == RecordType::AAAA {
+                        let reply = if self.block_aaaa && qtype == RecordType::AAAA {
                             self.stats.dns_aaaa_blocked.fetch_add(1, Ordering::Relaxed);
-                            self.empty_response(&req)
+                            HostAliasReply {
+                                bytes: self.empty_response(&req),
+                                action: "过滤",
+                                detail: "AAAA 已关闭".to_string(),
+                            }
                         } else {
                             self.host_alias_response(&req, qtype, &qname, &alias).await
                         };
                         self.stats
                             .record_local_ms(started.elapsed().as_millis() as u64);
                         if self.query_log {
+                            // 别名处理只返回实际结果，这里按原查询类型统一写一条日志：
+                            // 不能再让别名层写「A/AAAA 拦截」、外层又补一条「A 放行」。
                             dns_log::add(
                                 &qname,
                                 &qtype_label,
-                                "放行",
-                                "Host·别名",
+                                reply.action,
+                                &reply.detail,
                                 started.elapsed().as_millis() as u64,
                             );
                         }
-                        return Some(resp);
+                        return Some(reply.bytes);
                     }
                     HostEntry::Server(_) => {
                         // 由 exchange_with_breaker 读取同一份 HostMap 选择上游；
@@ -2039,7 +2387,7 @@ impl DnsEngine {
                     cell: cell_ref,
                 };
                 let t0 = Instant::now();
-                let (r, _via) = engine.exchange_with_breaker(&fwd_bytes, &req2).await;
+                let (r, via) = engine.exchange_with_breaker(&fwd_bytes, &req2).await;
                 engine.stats.record_dns_ms(t0.elapsed().as_millis() as u64);
                 let r = match r {
                     Some(r) => {
@@ -2051,6 +2399,8 @@ impl DnsEngine {
                                 reason: "rebind",
                                 identity: None,
                                 target: None,
+                                via,
+                                rcode: rcode_label(ResponseCode::NoError),
                             })
                         } else if let Some((target, meta)) =
                             blocked_cname_target(&r, &filter, qtype, &qname2)
@@ -2074,14 +2424,21 @@ impl DnsEngine {
                                 reason: "cname",
                                 identity: Some(meta.identity()),
                                 target: Some(target),
+                                via,
+                                rcode: rcode_label(ResponseCode::NoError),
                             })
                         } else {
+                            let rcode = Message::from_vec(&r)
+                                .map(|m| rcode_label(m.response_code()))
+                                .unwrap_or("INVALID");
                             engine.cache_and_reverse(&key3, &qname2, &r);
                             Some(SharedDnsAnswer {
                                 bytes: r,
                                 reason: "",
                                 identity: None,
                                 target: None,
+                                via,
+                                rcode,
                             })
                         }
                     }
@@ -2123,10 +2480,15 @@ impl DnsEngine {
             if self.query_log {
                 let detail = match shared.reason {
                     "cname" => match &shared.identity {
-                        Some(id) => format!("CNAME 伪装 · {}", block_source_label(id)),
-                        None => "CNAME 伪装".to_string(),
+                        Some(id) => format!(
+                            "CNAME 伪装 · {} · {} · {}",
+                            block_source_label(id),
+                            shared.via,
+                            shared.rcode
+                        ),
+                        None => format!("CNAME 伪装 · {} · {}", shared.via, shared.rcode),
                     },
-                    _ => "rebind 防护".to_string(),
+                    _ => format!("rebind 防护 · {} · {}", shared.via, shared.rcode),
                 };
                 dns_log::add(
                     &qname,
@@ -2137,11 +2499,19 @@ impl DnsEngine {
                 );
             }
         } else if self.query_log {
+            // 过滤判定（action）、上游来源和 DNS 响应码分开保留：
+            // 备用返回 NXDOMAIN 时，日志必须能看出是备用胜出且应答是 NXDOMAIN，
+            // 不能只剩一句「放行·上游」。
+            let detail = if leader {
+                format!("{} · {}", shared.via, shared.rcode)
+            } else {
+                format!("并发合并 · {} · {}", shared.via, shared.rcode)
+            };
             dns_log::add(
                 &qname,
                 &qtype_label,
                 "放行",
-                if leader { "上游" } else { "并发合并" },
+                &detail,
                 started.elapsed().as_millis() as u64,
             );
         }
@@ -2896,13 +3266,18 @@ impl DnsEngine {
         qtype: RecordType,
         qname: &str,
         alias: &str,
-    ) -> Vec<u8> {
+    ) -> HostAliasReply {
+        let failed = || HostAliasReply {
+            bytes: self.servfail_response(req),
+            action: "失败",
+            detail: "Host·别名 · 解析失败".to_string(),
+        };
         let Some(original) = req.queries().first().map(|q| q.name().clone()) else {
-            return self.servfail_response(req);
+            return failed();
         };
         let Ok((current, chain, target_ips)) = self.walk_host_aliases(original, qname, alias)
         else {
-            return self.servfail_response(req);
+            return failed();
         };
 
         // 别名不能成为绕过过滤的另一条路径：本地 IP 分支和走上游分支
@@ -2932,16 +3307,11 @@ impl DnsEngine {
                     "dns",
                     format!("Host 别名拦截 {} -> {}（别名链命中规则）", qname, current),
                 );
-                if self.query_log {
-                    dns_log::add(
-                        qname,
-                        "A/AAAA",
-                        "拦截",
-                        &format!("Host·别名 · {}", block_source_label(&meta)),
-                        0,
-                    );
-                }
-                return self.blocked_response(req, qtype);
+                return HostAliasReply {
+                    bytes: self.blocked_response(req, qtype),
+                    action: "拦截",
+                    detail: format!("Host·别名 · {}", block_source_label(&meta)),
+                };
             }
         }
 
@@ -2966,7 +3336,7 @@ impl DnsEngine {
                 }
             }
             let Some(owner) = Name::from_ascii(&current).ok() else {
-                return self.servfail_response(req);
+                return failed();
             };
             let want_v4 = qtype == RecordType::A || qtype == RecordType::ANY;
             let want_v6 =
@@ -2992,11 +3362,16 @@ impl DnsEngine {
                     _ => {}
                 }
             }
-            return resp.to_vec().unwrap_or_else(|_| self.servfail_response(req));
+            let bytes = resp.to_vec().unwrap_or_else(|_| self.servfail_response(req));
+            return HostAliasReply {
+                bytes,
+                action: "放行",
+                detail: "Host·别名".to_string(),
+            };
         }
 
         let Ok(final_name) = Name::from_ascii(&current) else {
-            return self.servfail_response(req);
+            return failed();
         };
         let mut alias_req = req.clone();
         if let Some(q) = alias_req.queries_mut().first_mut() {
@@ -3004,13 +3379,18 @@ impl DnsEngine {
         }
         let fwd = prepare_forward(&alias_req);
         let Ok(bytes) = fwd.to_vec() else {
-            return self.servfail_response(req);
+            return failed();
         };
-        let Some(upstream) = self.query_upstream(&bytes, &alias_req).await else {
-            return self.servfail_response(req);
+        let (upstream, via) = self.exchange_with_breaker(&bytes, &alias_req).await;
+        let Some(upstream) = upstream else {
+            return HostAliasReply {
+                bytes: self.servfail_response(req),
+                action: "失败",
+                detail: format!("Host·别名 · {} · 上游无响应", via),
+            };
         };
         let Ok(msg) = Message::from_vec(&upstream) else {
-            return self.servfail_response(req);
+            return failed();
         };
         // 上游应答里的 CNAME 目标仍要查（别名链本身已在进入本地/上游分支前查过）。
         if !filter.is_explicit_allow(qname) {
@@ -3025,16 +3405,11 @@ impl DnsEngine {
                     "dns",
                     format!("CNAME 伪装拦截(Host 别名) {} -> {}", qname, target),
                 );
-                if self.query_log {
-                    dns_log::add(
-                        qname,
-                        "A/AAAA",
-                        "拦截",
-                        &format!("CNAME 伪装 · {}", block_source_label(&meta)),
-                        0,
-                    );
-                }
-                return self.blocked_response(req, qtype);
+                return HostAliasReply {
+                    bytes: self.blocked_response(req, qtype),
+                    action: "拦截",
+                    detail: format!("CNAME 伪装 · {}", block_source_label(&meta)),
+                };
             }
         }
         let mut out = Message::new();
@@ -3060,22 +3435,34 @@ impl DnsEngine {
         out.add_name_servers(msg.name_servers().iter().cloned());
         // 别名查上游拿到的真实地址也要登记反查，否则后续 UDP 流只看到 IP。
         self.remember_reverse_answers(qname, &msg);
-        out.to_vec().unwrap_or_else(|_| self.servfail_response(req))
+        let bytes = out.to_vec().unwrap_or_else(|_| self.servfail_response(req));
+        HostAliasReply {
+            bytes,
+            action: "放行",
+            detail: format!("Host·别名 · {} · {}", via, rcode_label(msg.response_code())),
+        }
     }
 
     fn fake_response(&self, req: &Message, qtype: RecordType, qname: &str) -> Vec<u8> {
-        let (ip, evicted) = match self.fake_pool.lock() {
-            Ok(mut pool) => pool.allocate(qname, qtype),
-            Err(p) => p.into_inner().allocate(qname, qtype),
-        };
-        if let Ok(mut rev) = self.reverse.lock() {
-            if rev.write_allowed(self.generation) {
-                if let Some(old) = evicted {
-                    rev.remove_ip(old);
-                }
-                rev.insert(ip, qname, 3600);
-            }
+        // 分配池与反查表在同一段临界区里更新：否则池刚淘汰的地址可能在
+        // 反查删除前被另一个查询重新分配，旧域名映射会把新流带错。
+        let mut pool = self
+            .fake_pool
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let (ip, evicted) = pool.allocate(qname, qtype, FAKE_TTL);
+        let mut rev = self
+            .fake_reverse
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        for old in evicted {
+            rev.remove_ip(old);
         }
+        // 每次应答都刷新 TTL：重复查询会把热门域名的有效期往后推，
+        // 保存时按最近应答时间优先保留它。
+        rev.insert(ip, qname, FAKE_TTL);
+        drop(rev);
+        drop(pool);
         let mut resp = Message::new();
         resp.set_id(req.id())
             .set_message_type(MessageType::Response)
@@ -5138,7 +5525,8 @@ mod tests {
         req.queries_mut()[0].set_query_type(RecordType::A);
         let bytes = engine
             .host_alias_response(&req, RecordType::A, "alias.example", "target.example")
-            .await;
+            .await
+            .bytes;
         let msg = Message::from_vec(&bytes).unwrap();
         assert_eq!(msg.response_code(), ResponseCode::NoError);
         assert_eq!(msg.answers().len(), 2, "CNAME + A");
@@ -5160,7 +5548,8 @@ mod tests {
         req.queries_mut()[0].set_query_type(RecordType::A);
         let bytes = engine
             .host_alias_response(&req, RecordType::A, "multi.example", "mid.example")
-            .await;
+            .await
+            .bytes;
         let msg = Message::from_vec(&bytes).unwrap();
         assert_eq!(msg.response_code(), ResponseCode::NoError);
         let cnames = msg
@@ -5193,7 +5582,8 @@ mod tests {
         req.queries_mut()[0].set_query_type(RecordType::A);
         let bytes = engine
             .host_alias_response(&req, RecordType::A, "x.example", "y.example")
-            .await;
+            .await
+            .bytes;
         let msg = Message::from_vec(&bytes).unwrap();
         assert_eq!(msg.response_code(), ResponseCode::ServFail);
     }
@@ -5466,4 +5856,377 @@ mod tests {
             "没有本地放行时别名目标仍应被拦截"
         );
     }
+    fn test_dns_engine(fake: bool) -> DnsEngine {
+        let cfg = DnsConfig::default();
+        DnsEngine::new(
+            &cfg,
+            Arc::new(FilterEngine::new()),
+            Arc::new(Stats::new()),
+            "nxdomain",
+            true,
+            fake,
+            false,
+        )
+    }
+
+    fn temp_fake_path(tag: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!(
+            "namu-dns-{}-{}-{}",
+            tag,
+            std::process::id(),
+            unix_secs()
+        ))
+    }
+
+    /// 热重载必须共用同一个 Fake-IP 池：旧引擎已发出的地址，新引擎不能
+    /// 从磁盘快照回退游标后再发一次。
+    #[test]
+    fn hot_reload_shares_fake_pool_and_keeps_allocated_addresses() {
+        let dir = temp_fake_path("hot-reload");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("fakeip.json");
+        // 模拟旧版本快照：游标停在池首地址。
+        let seed = serde_json::json!({
+            "by_domain": {"4|seed.example": "198.18.0.1"},
+            "next4": FAKE_V4_FIRST,
+            "next6": 1,
+        });
+        std::fs::write(&path, seed.to_string()).unwrap();
+
+        let mut old = test_dns_engine(true);
+        old.set_fake_path(Some(path.to_string_lossy().into_owned()));
+        let (old_ip, _) = match old.fake_pool.lock() {
+            Ok(mut p) => p.allocate("old.example", RecordType::A, FAKE_TTL),
+            Err(p) => p.into_inner().allocate("old.example", RecordType::A, FAKE_TTL),
+        };
+        // fake_response 会同步写反查；这里直接操作池，补上同一步。
+        old.fake_reverse.lock().unwrap().insert(old_ip, "old.example", FAKE_TTL);
+        old.save_state();
+
+        let mut fresh = test_dns_engine(true);
+        fresh.adopt_reverse_from(&old);
+        fresh.set_fake_path(Some(path.to_string_lossy().into_owned()));
+        let (new_ip, _) = match fresh.fake_pool.lock() {
+            Ok(mut p) => p.allocate("new.example", RecordType::A, FAKE_TTL),
+            Err(p) => p.into_inner().allocate("new.example", RecordType::A, FAKE_TTL),
+        };
+        fresh.fake_reverse.lock().unwrap().insert(new_ip, "new.example", FAKE_TTL);
+        assert_ne!(old_ip, new_ip, "旧引擎已发出的 Fake-IP 不能被新引擎重发");
+        assert_ne!(old_ip, "198.18.0.1".parse::<IpAddr>().unwrap());
+        let guard = fresh.fake_reverse.lock().unwrap();
+        assert_eq!(guard.lookup(old_ip).as_deref(), Some("old.example"));
+        assert_eq!(guard.lookup(new_ip).as_deref(), Some("new.example"));
+        drop(guard);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Fake-IP 反查独立成池容量表：超过真实反查 8192 条也不能清空旧映射。
+    #[test]
+    fn fake_reverse_keeps_valid_entries_after_real_cache_size() {
+        let engine = test_dns_engine(true);
+        let mut rev = engine.fake_reverse.lock().unwrap();
+        let first = IpAddr::V4(Ipv4Addr::new(198, 18, 0, 1));
+        for i in 0..8_194u32 {
+            let ip = IpAddr::V4(Ipv4Addr::from(0xC6120001 + i));
+            rev.insert(ip, &format!("d{}.example", i), FAKE_TTL);
+        }
+        assert!(rev.lookup(first).is_some(), "第 8194 条插入后旧映射仍在 TTL 内");
+        assert_eq!(rev.map.len(), 8_194);
+        drop(rev);
+        assert!(engine.reverse.lock().unwrap().map.is_empty(), "真实反查表不能被 Fake-IP 污染");
+    }
+
+    /// IPv6 游标回卷后跳过仍被占用的地址，不能把同一地址发给两个域名。
+    #[test]
+    fn ipv6_cursor_wrap_skips_occupied_address() {
+        let mut pool = FakeIpPool::new();
+        pool.used6.insert(1);
+        pool.next6 = 0xFFFE;
+        let (first, _) = pool.allocate("first.example", RecordType::AAAA, FAKE_TTL);
+        let (second, _) = pool.allocate("second.example", RecordType::AAAA, FAKE_TTL);
+        assert_ne!(first, second);
+        match first {
+            IpAddr::V6(v6) => assert_eq!(v6.segments()[7], 0xFFFE),
+            _ => panic!("expected IPv6"),
+        }
+        match second {
+            IpAddr::V6(v6) => assert_eq!(v6.segments()[7], 2, "回卷后跳过 1，不能重发"),
+            _ => panic!("expected IPv6"),
+        }
+    }
+
+    /// 写盘失败（rename 失败）必须保留 dirty；目录恢复后再保存能补上快照。
+    #[test]
+    fn fake_snapshot_retries_after_rename_failure() {
+        let dir = temp_fake_path("save-retry");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("fakeip.json");
+        // 目标路径先做成非空目录，write 成功但 rename 必然失败。
+        std::fs::create_dir_all(&path).unwrap();
+        std::fs::write(path.join("occupied"), b"x").unwrap();
+
+        let mut pool = FakeIpPool::new();
+        let _ = pool.allocate("retry.example", RecordType::A, FAKE_TTL);
+        pool.save(path.to_string_lossy().as_ref());
+        assert!(pool.dirty, "rename 失败后不能清待写标记");
+        assert!(!path.with_extension("json.tmp").exists(), "失败后要清掉临时文件");
+
+        std::fs::remove_dir_all(&path).unwrap();
+        pool.save(path.to_string_lossy().as_ref());
+        assert!(!pool.dirty);
+        assert!(path.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 达到 8192 条保存上限时，仍在 TTL 内的热门域名优先于更早的冷条目。
+    #[test]
+    fn fake_snapshot_prefers_live_recent_domains() {
+        let dir = temp_fake_path("save-live");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("fakeip.json");
+        let mut pool = FakeIpPool::new();
+        let _ = pool.allocate("hot.example", RecordType::A, FAKE_TTL);
+        for i in 0..8_200 {
+            let _ = pool.allocate(&format!("cold{}.example", i), RecordType::A, FAKE_TTL);
+        }
+        let now = unix_secs();
+        for (key, entry) in pool.by_domain.iter_mut() {
+            if key.ends_with("|hot.example") {
+                entry.last_seen = now;
+                entry.ttl = FAKE_TTL;
+            } else {
+                entry.last_seen = now.saturating_sub(120);
+                entry.ttl = FAKE_TTL;
+            }
+        }
+        pool.save(path.to_string_lossy().as_ref());
+        let text = std::fs::read_to_string(&path).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let keys: Vec<&str> = v["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|e| e["key"].as_str())
+            .collect();
+        assert!(keys.contains(&"4|hot.example"), "热门域名不能因首次分配早而被挤掉");
+        assert_eq!(keys.len(), FAKE_SAVE_LIMIT);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 重启加载后沿用已有分配，游标回卷也不会重复发放。
+    /// 反查表达到容量上限时只能逐项淘汰最接近过期的地址，
+    /// 不能像旧实现那样整表清空仍有效的映射。
+    #[test]
+    fn reverse_map_at_capacity_evicts_only_oldest() {
+        let mut rev = ReverseMap::new_with_cap(2);
+        let first = IpAddr::V4(Ipv4Addr::new(93, 184, 216, 1));
+        let second = IpAddr::V4(Ipv4Addr::new(93, 184, 216, 2));
+        let third = IpAddr::V4(Ipv4Addr::new(93, 184, 216, 3));
+        rev.insert_restored(first, "first.example", 1);
+        rev.insert_restored(second, "second.example", 60);
+        rev.insert_restored(third, "third.example", 60);
+        assert_eq!(rev.map.len(), 2);
+        assert!(rev.lookup(first).is_none(), "最早过期的一条应被回收");
+        assert_eq!(rev.lookup(second).as_deref(), Some("second.example"));
+        assert_eq!(rev.lookup(third).as_deref(), Some("third.example"));
+    }
+
+    #[test]
+    fn fake_snapshot_roundtrip_preserves_allocations() {
+        let dir = temp_fake_path("roundtrip");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("fakeip.json");
+        let mut pool = FakeIpPool::new();
+        let (hot_ip, _) = pool.allocate("hot.example", RecordType::A, FAKE_TTL);
+        let _ = pool.allocate("other.example", RecordType::A, FAKE_TTL);
+        pool.save(path.to_string_lossy().as_ref());
+
+        let mut restored = FakeIpPool::new();
+        restored.load(path.to_string_lossy().as_ref());
+        let (again, _) = restored.allocate("hot.example", RecordType::A, FAKE_TTL);
+        assert_eq!(again, hot_ip);
+        let (fresh_ip, _) = restored.allocate("fresh.example", RecordType::A, FAKE_TTL);
+        assert_ne!(fresh_ip, hot_ip);
+        assert_eq!(restored.by_domain.len(), 3);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Host 别名拦截只能产生一条日志：不能同时出现「A/AAAA 拦截」和「A 放行」。
+    #[tokio::test]
+    async fn host_alias_block_logs_exactly_once_with_original_qtype() {
+        use crate::config::DnsConfig;
+        use crate::engine::FilterEngine;
+        use crate::stats::Stats;
+        dns_log::clear();
+        let mut cfg = DnsConfig::default();
+        cfg.hosts
+            .insert("alias-log.example".into(), "blocked-log.example".into());
+        let mut filter = FilterEngine::new();
+        filter.load_text("||blocked-log.example^");
+        let engine = Arc::new(DnsEngine::new(
+            &cfg,
+            Arc::new(filter),
+            Arc::new(Stats::new()),
+            "nxdomain",
+            true,
+            false,
+            true,
+        ));
+        let mut req = query(71, "alias-log.example");
+        req.queries_mut()[0].set_query_type(RecordType::A);
+        let resp = engine.resolve(&req.to_vec().unwrap()).await.unwrap();
+        let msg = Message::from_vec(&resp).unwrap();
+        assert_eq!(msg.response_code(), ResponseCode::NXDomain);
+        let rows: Vec<serde_json::Value> =
+            serde_json::from_str(&dns_log::json_snapshot()).unwrap();
+        let mine: Vec<&serde_json::Value> = rows
+            .iter()
+            .filter(|r| r["domain"] == "alias-log.example")
+            .collect();
+        assert_eq!(mine.len(), 1, "一次 A 查询只能有一条日志");
+        assert_eq!(mine[0]["qtype"], "A");
+        assert_eq!(mine[0]["action"], "拦截");
+        assert!(mine[0]["detail"].as_str().unwrap().contains("Host·别名"));
+    }
+
+    /// 备用上游返回 NXDOMAIN 时，日志必须保留「备用」来源和 NXDOMAIN 响应码。
+    #[tokio::test]
+    async fn fallback_nxdomain_log_keeps_source_and_rcode() {
+        use crate::config::DnsConfig;
+        use crate::engine::FilterEngine;
+        use crate::stats::Stats;
+        dns_log::clear();
+        let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let fallback = sock.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut buf = [0u8; 1024];
+            loop {
+                let Ok((n, peer)) = sock.recv_from(&mut buf).await else {
+                    break;
+                };
+                let Ok(req) = Message::from_vec(&buf[..n]) else {
+                    continue;
+                };
+                let mut resp = Message::new();
+                resp.set_id(req.id())
+                    .set_message_type(MessageType::Response)
+                    .set_op_code(req.op_code())
+                    .set_recursion_desired(req.recursion_desired())
+                    .set_recursion_available(true)
+                    .set_response_code(ResponseCode::NXDomain);
+                for q in req.queries() {
+                    resp.add_query(q.clone());
+                }
+                let _ = sock.send_to(&resp.to_vec().unwrap(), peer).await;
+            }
+        });
+        let cfg = DnsConfig {
+            // 未监听端口：主上游失败后进入备用。
+            upstream: "udp://127.0.0.1:1".into(),
+            fallback: format!("udp://{}", fallback),
+            race: false,
+            fallback_filter: false,
+            cache_file: String::new(),
+            ..DnsConfig::default()
+        };
+        let engine = Arc::new(DnsEngine::new(
+            &cfg,
+            Arc::new(FilterEngine::new()),
+            Arc::new(Stats::new()),
+            "nxdomain",
+            true,
+            false,
+            true,
+        ));
+        let mut req = query(72, "fallback-nxdomain.example");
+        req.queries_mut()[0].set_query_type(RecordType::A);
+        let resp = engine.resolve(&req.to_vec().unwrap()).await.unwrap();
+        let msg = Message::from_vec(&resp).unwrap();
+        assert_eq!(msg.response_code(), ResponseCode::NXDomain);
+        let rows: Vec<serde_json::Value> =
+            serde_json::from_str(&dns_log::json_snapshot()).unwrap();
+        let row = rows
+            .iter()
+            .find(|r| r["domain"] == "fallback-nxdomain.example")
+            .expect("必须有日志");
+        assert_eq!(row["action"], "放行");
+        let detail = row["detail"].as_str().unwrap();
+        assert!(detail.contains("备用"), "detail={detail}");
+        assert!(detail.contains("NXDOMAIN"), "detail={detail}");
+    }
+
+    /// Fake-IP 直连前的真实解析必须单独记日志并进耗时分布，
+    /// 不能只留下一条 Fake-IP 应答。
+    #[tokio::test]
+    async fn direct_real_resolution_logs_upstream_latency_and_result() {
+        use crate::config::DnsConfig;
+        use crate::engine::FilterEngine;
+        use crate::stats::Stats;
+        dns_log::clear();
+        let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let upstream = sock.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut buf = [0u8; 1024];
+            loop {
+                let Ok((n, peer)) = sock.recv_from(&mut buf).await else {
+                    break;
+                };
+                let Ok(req) = Message::from_vec(&buf[..n]) else {
+                    continue;
+                };
+                let mut resp = Message::new();
+                resp.set_id(req.id())
+                    .set_message_type(MessageType::Response)
+                    .set_op_code(req.op_code())
+                    .set_recursion_desired(req.recursion_desired())
+                    .set_recursion_available(true)
+                    .set_response_code(ResponseCode::NoError);
+                for q in req.queries() {
+                    resp.add_query(q.clone());
+                    if q.query_type() == RecordType::A {
+                        resp.add_answer(Record::from_rdata(
+                            q.name().clone(),
+                            60,
+                            RData::A(A(Ipv4Addr::new(93, 184, 216, 34))),
+                        ));
+                    }
+                }
+                let _ = sock.send_to(&resp.to_vec().unwrap(), peer).await;
+            }
+        });
+        let cfg = DnsConfig {
+            upstream: format!("udp://{}", upstream),
+            fallback: String::new(),
+            block_aaaa: true,
+            cache_file: String::new(),
+            ..DnsConfig::default()
+        };
+        let engine = Arc::new(DnsEngine::new(
+            &cfg,
+            Arc::new(FilterEngine::new()),
+            Arc::new(Stats::new()),
+            "nxdomain",
+            true,
+            true,
+            true,
+        ));
+        let addrs = engine
+            .resolve_real("direct-log.example", 443)
+            .await
+            .expect("直连真实解析必须返回地址");
+        assert_eq!(addrs, vec!["93.184.216.34:443".parse().unwrap()]);
+        let rows: Vec<serde_json::Value> =
+            serde_json::from_str(&dns_log::json_snapshot()).unwrap();
+        let row = rows
+            .iter()
+            .find(|r| r["domain"] == "direct-log.example")
+            .expect("直连解析必须有日志");
+        assert_eq!(row["action"], "放行");
+        let detail = row["detail"].as_str().unwrap();
+        assert!(detail.contains("直连解析"), "detail={detail}");
+        assert!(detail.contains("上游"), "detail={detail}");
+        assert!(detail.contains("NOERROR"), "detail={detail}");
+        assert!(row["ms"].as_u64().is_some());
+    }
+
 }

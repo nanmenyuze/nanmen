@@ -33,6 +33,8 @@ interface LogRepository {
 interface LogSource {
     fun logs(sinceId: Long): List<LogEntry>
     fun dnsLogs(sinceId: Long): List<DnsLogEntry>
+    /** 含 5 秒待合并记录的只读快照，导出必须与诊断报告同口径。 */
+    fun dnsSnapshot(): List<DnsLogEntry>
     fun clearLogs()
     fun clearDnsLogs()
 }
@@ -56,29 +58,37 @@ object NativeLogSource : LogSource {
         }
     }
 
-    override fun dnsLogs(sinceId: Long): List<DnsLogEntry> {
-        val arr = JSONArray(NativeCore.nativeDnsLogs(sinceId))
-        return buildList {
-            for (i in 0 until arr.length()) {
-                val o = arr.getJSONObject(i)
-                add(
-                    DnsLogEntry(
-                        id = o.optLong("id"),
-                        ts = o.optLong("ts"),
-                        domain = o.optString("domain"),
-                        qtype = o.optString("qtype"),
-                        action = o.optString("action"),
-                        detail = o.optString("detail"),
-                        ms = o.optLong("ms"),
-                        count = o.optLong("count", 1),
-                    ),
-                )
-            }
-        }
-    }
+    override fun dnsLogs(sinceId: Long): List<DnsLogEntry> =
+        parseDnsLogJson(NativeCore.nativeDnsLogs(sinceId))
+
+    override fun dnsSnapshot(): List<DnsLogEntry> =
+        parseDnsLogJson(NativeCore.nativeDnsLogsSnapshot())
 
     override fun clearLogs() = NativeCore.nativeClearLogs()
     override fun clearDnsLogs() = NativeCore.nativeClearDnsLogs()
+}
+
+/** 页面轮询与导出共用同一解析口径；max_ms 缺省时回落平均值。 */
+internal fun parseDnsLogJson(json: String): List<DnsLogEntry> {
+    val arr = JSONArray(json)
+    return buildList {
+        for (i in 0 until arr.length()) {
+            val o = arr.getJSONObject(i)
+            add(
+                DnsLogEntry(
+                    id = o.optLong("id"),
+                    ts = o.optLong("ts"),
+                    domain = o.optString("domain"),
+                    qtype = o.optString("qtype"),
+                    action = o.optString("action"),
+                    detail = o.optString("detail"),
+                    ms = o.optLong("ms"),
+                    maxMs = o.optLong("max_ms", o.optLong("ms")),
+                    count = o.optLong("count", 1),
+                ),
+            )
+        }
+    }
 }
 
 class DefaultLogRepository(

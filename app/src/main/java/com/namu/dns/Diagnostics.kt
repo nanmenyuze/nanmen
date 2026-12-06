@@ -7,10 +7,12 @@ import android.net.NetworkCapabilities
 import android.os.Build
 import android.os.Debug
 import com.namu.dns.core.repository.HitSnapshotParser
+import com.namu.dns.core.repository.NativeLogSource
 import com.namu.dns.ui.formatBytes
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
+import java.net.URI
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -20,6 +22,61 @@ import java.util.Locale
  * 只读统计，不改配置、不清日志。
  */
 object Diagnostics {
+
+    /**
+     * 分享报告前统一脱敏：只保留协议、主机、端口和上游类型，
+     * 路径、查询参数、userinfo 中的令牌/签名一律不导出。
+     */
+    internal fun redactEndpoint(raw: String?): String {
+        if (raw.isNullOrBlank()) return "未设置"
+        return raw.split(',', '\n')
+            .mapNotNull { part ->
+                val s = part.trim()
+                if (s.isEmpty()) null else redactOneEndpoint(s)
+            }
+            .joinToString(", ")
+    }
+
+    private fun redactOneEndpoint(raw: String): String {
+        if (raw.equals(SystemDns.FOLLOW, true)) return "系统默认"
+        val scheme = raw.substringBefore("://", "").lowercase()
+        if (scheme.isEmpty()) {
+            // 裸地址按内核默认 UDP:53 解释；userinfo（令牌/账号）必须丢弃。
+            val bare = raw.substringAfterLast('@')
+            return "udp://$bare:53（UDP）"
+        }
+        val uri = runCatching { URI(raw) }.getOrNull()
+        val host = uri?.host?.takeIf { it.isNotBlank() }
+            ?: raw.substringAfter("://").substringBefore('/').substringBefore('?').substringBefore('#')
+        if (host.isBlank()) return "$scheme://（无效地址）"
+        val defaultPort = when (scheme) {
+            "https" -> 443
+            "http" -> 80
+            "tls", "dot" -> 853
+            "udp" -> 53
+            else -> -1
+        }
+        val port = uri?.port?.takeIf { it > 0 } ?: defaultPort
+        val kind = when (scheme) {
+            "https", "http" -> "DoH"
+            "tls", "dot" -> "DoT"
+            "udp" -> "UDP"
+            else -> scheme.uppercase(Locale.US)
+        }
+        val shownScheme = if (scheme == "dot") "tls" else scheme
+        val hostPort = if (port > 0) "$host:$port" else host
+        return "$shownScheme://$hostPort（$kind）"
+    }
+
+    /** 规则源等普通 URL：同样只保留协议、主机、端口，不带路径与查询参数。 */
+    internal fun redactUrl(raw: String?): String {
+        if (raw.isNullOrBlank()) return "（未配置）"
+        val uri = runCatching { URI(raw.trim()) }.getOrNull() ?: return "（无效地址）"
+        val scheme = uri.scheme ?: return "（无效地址）"
+        val host = uri.host ?: return "$scheme://（无效地址）"
+        val port = uri.port.takeIf { it > 0 }
+        return if (port != null) "$scheme://$host:$port" else "$scheme://$host"
+    }
 
     suspend fun export(context: Context): String = withContext(Dispatchers.Default) {
         // JNI 统计、Debug.getMemoryInfo、几百条日志拼接都不能压主线程。
@@ -44,24 +101,8 @@ object Diagnostics {
         // 页面的游标和合并周期完全不动。
         val dnsLogs = runCatching {
             if (!NativeCore.available) return@runCatching emptyList<DnsLogEntry>()
-            val arr = org.json.JSONArray(NativeCore.nativeDnsLogsSnapshot())
-            buildList {
-                for (i in 0 until arr.length()) {
-                    val o = arr.optJSONObject(i) ?: continue
-                    add(
-                        DnsLogEntry(
-                            id = o.optLong("id"),
-                            ts = o.optLong("ts"),
-                            domain = o.optString("domain"),
-                            qtype = o.optString("qtype"),
-                            action = o.optString("action"),
-                            detail = o.optString("detail"),
-                            ms = o.optLong("ms"),
-                            count = o.optLong("count", 1),
-                        ),
-                    )
-                }
-            }
+            // 与日志页导出复用同一个解析入口和同一份只读快照。
+            NativeLogSource.dnsSnapshot()
         }.getOrElse { logs.dns }
 
         sb.appendLine("南门DNS 诊断报告")
@@ -107,15 +148,24 @@ object Diagnostics {
                 "（手动解密域名 ${mitmScope.hostnames.size} 个，跳过 ${mitmScope.skipHostnames.size} 个，" +
                 "按 App=${mitmScope.appMode}）",
         )
+        val upstreamText = if (SystemDns.isFollow(cfg.dnsUpstream)) {
+            SystemDns.display(cfg.dnsUpstream, context)
+        } else {
+            redactEndpoint(cfg.dnsUpstream)
+        }
+        val fallbackText = if (SystemDns.isFollow(cfg.dnsFallback)) {
+            SystemDns.display(cfg.dnsFallback, context)
+        } else {
+            redactEndpoint(cfg.dnsFallback)
+        }
         sb.appendLine(
-            "DNS：上游 ${SystemDns.display(cfg.dnsUpstream, context)}，回落 " +
-                "${SystemDns.display(cfg.dnsFallback, context)}，查询日志=" + cfg.dnsQueryLog,
+            "DNS：上游 $upstreamText，回落 $fallbackText，查询日志=" + cfg.dnsQueryLog,
         )
         sb.appendLine(
             "过滤：enable=true（3.9.8 起无总闸），mode=${cfg.blockMode}，cnDirect=${cfg.cnDirect}，" +
                 "fakeIp=${cfg.fakeIp}",
         )
-        sb.appendLine("规则源：${cfg.rulesUrl.ifBlank { "（未配置）" }}")
+        sb.appendLine("规则源：${redactUrl(cfg.rulesUrl)}")
         sb.appendLine(
             "自动更新=${cfg.autoUpdateRules}，自动接管私人 DNS=${cfg.autoDisablePrivateDns}，上次更新=" +
                 if (cfg.rulesUpdatedAt > 0) {
@@ -411,7 +461,8 @@ object Diagnostics {
             dnsLogs.forEach { e ->
                 sb.appendLine(
                     "${fmt.format(Date(e.ts))} ${e.domain} ${e.qtype} ${e.action} ${e.detail} " +
-                        "x${e.count} ${e.ms}ms",
+                        "x${e.count} ${e.ms}ms" +
+                        if (e.maxMs > e.ms) "（最大 ${e.maxMs}ms）" else "",
                 )
             }
         }
@@ -448,8 +499,8 @@ object Diagnostics {
         } else {
             sb.appendLine("命中来源（今日 / 累计）：")
             snap.sources.take(20).forEach { s ->
-                val rule = s.ruleId.takeIf { it.isNotBlank() }?.let { "｜规则 $it" }.orEmpty()
-                sb.appendLine("  - ${s.sourceName}（${s.sourceType}）今日 ${s.hitsToday} / 累计 ${s.hitsTotal}$rule")
+                // 来源是聚合计数，不再附首条规则的 ID；逐条规则见下方最近命中。
+                sb.appendLine("  - ${s.sourceName}（${s.sourceType}）今日 ${s.hitsToday} / 累计 ${s.hitsTotal}")
             }
         }
         if (snap.ring.isEmpty()) {

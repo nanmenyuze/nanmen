@@ -13,6 +13,8 @@ pub struct DnsLogItem {
     pub action: String,
     pub detail: String,
     pub ms: u64,
+    /// 合并窗口内的最大单次耗时：平均值会把偶发慢查询抹平。
+    pub max_ms: u64,
     /// 时间窗口内同一域名/动作的合并次数；1 表示单条。
     pub count: u64,
 }
@@ -26,6 +28,7 @@ struct Pending {
     first: Instant,
     count: u64,
     ms_sum: u64,
+    ms_max: u64,
     ts: u64,
 }
 
@@ -71,6 +74,7 @@ fn push_item(inner: &mut Inner, p: Pending) {
         action: p.action,
         detail: p.detail,
         ms,
+        max_ms: p.ms_max,
         count: p.count,
     });
 }
@@ -109,6 +113,7 @@ pub fn add(domain: &str, qtype: &str, action: &str, detail: &str, ms: u64) {
         if now.duration_since(p.first) < WINDOW {
             p.count += 1;
             p.ms_sum += ms;
+            p.ms_max = p.ms_max.max(ms);
             return;
         }
     }
@@ -129,6 +134,7 @@ pub fn add(domain: &str, qtype: &str, action: &str, detail: &str, ms: u64) {
             first: now,
             count: 1,
             ms_sum: ms,
+            ms_max: ms,
             ts: now_ms(),
         },
     );
@@ -185,6 +191,7 @@ fn snapshot_of(inner: &Inner) -> String {
             action: p.action.clone(),
             detail: p.detail.clone(),
             ms: if p.count == 0 { 0 } else { p.ms_sum / p.count },
+            max_ms: p.ms_max,
             count: p.count,
         });
     }
@@ -204,6 +211,7 @@ mod tests {
             action: "拦截".into(),
             detail: "规则".into(),
             ms: 3,
+            max_ms: 3,
             count: 1,
         }
     }
@@ -217,6 +225,7 @@ mod tests {
             first,
             count,
             ms_sum: 6,
+            ms_max: 6,
             ts: 2,
         }
     }
@@ -262,5 +271,42 @@ mod tests {
             pending: HashMap::new(),
         };
         assert_eq!(snapshot_of(&inner), "[]");
+    }
+
+    /// 8 次 10ms + 1 次 1530ms：平均值 178ms 会掩盖慢查询，最大值必须保留。
+    #[test]
+    fn merged_window_keeps_average_and_max() {
+        let now = Instant::now();
+        let mut inner = Inner {
+            seq: 0,
+            items: VecDeque::new(),
+            pending: HashMap::new(),
+        };
+        let mut p = pending("slow.test", now, 9);
+        p.ms_sum = 8 * 10 + 1_530;
+        p.ms_max = 1_530;
+        push_item(&mut inner, p);
+        assert_eq!(inner.items.len(), 1);
+        let item = &inner.items[0];
+        assert_eq!(item.count, 9);
+        assert_eq!(item.ms, 178);
+        assert_eq!(item.max_ms, 1_530);
+
+        inner.pending.insert(
+            key("slow.test", "A", "拦截", "规则"),
+            Pending {
+                domain: "slow.test".into(),
+                qtype: "A".into(),
+                action: "拦截".into(),
+                detail: "规则".into(),
+                first: now,
+                count: 9,
+                ms_sum: 1_610,
+                ms_max: 1_530,
+                ts: 2,
+            },
+        );
+        let rows: Vec<serde_json::Value> = serde_json::from_str(&snapshot_of(&inner)).unwrap();
+        assert_eq!(rows[1]["max_ms"], 1_530);
     }
 }

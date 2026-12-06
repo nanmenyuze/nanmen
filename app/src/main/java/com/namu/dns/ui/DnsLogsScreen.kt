@@ -44,6 +44,7 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.namu.dns.core.LocalAppContainer
 import com.namu.dns.Actions
+import com.namu.dns.core.repository.NativeLogSource
 import kotlinx.coroutines.launch
 import com.namu.dns.DnsLogEntry
 import java.text.SimpleDateFormat
@@ -106,9 +107,13 @@ fun DnsLogsScreen() {
                 scope.launch {
                     try {
                         val ts = java.text.SimpleDateFormat("yyyyMMdd-HHmmss", java.util.Locale.US).format(java.util.Date())
-                        val body = logs.joinToString("\n") {
+                        // 和诊断报告共用同一个只读快照：页面列表来自增量游标，
+                        // 5 秒合并窗口里的刚发生查询不在其中，不能拿来导出。
+                        val exported = NativeLogSource.dnsSnapshot()
+                        val body = exported.joinToString("\n") {
                             "${timeFmt.format(Date(it.ts))} ${it.domain} ${it.qtype} ${it.action} ${it.detail} " +
-                                "x${it.count} ${it.ms}ms"
+                                "x${it.count} ${it.ms}ms" +
+                                if (it.maxMs > it.ms) "（最大 ${it.maxMs}ms）" else ""
                         }
                         val where = Actions.exportText(ctx, "namu_dns_log_$ts.txt", body)
                         messages.show("已导出：$where")
@@ -164,7 +169,10 @@ fun DnsLogsScreen() {
                                 append(entry.domain).append(' ').append(entry.qtype).append(' ')
                                 append(entry.action).append(' ').append(entry.detail)
                                 if (entry.count > 1) append(" · 5 秒 ").append(entry.count).append(" 次")
-                                if (entry.ms > 0) append(' ').append(entry.ms).append("ms")
+                                if (entry.ms > 0) {
+                                    append(' ').append(entry.ms).append("ms")
+                                    if (entry.maxMs > entry.ms) append("（最大 ").append(entry.maxMs).append("ms）")
+                                }
                             }
                             clipboard.setText(AnnotatedString(text))
                             messages.show("已复制单条查询")
@@ -223,7 +231,13 @@ private fun DnsLogRow(entry: DnsLogEntry, timeFmt: SimpleDateFormat, onCopy: () 
                 )
                 if (entry.ms > 0) {
                     Spacer(Modifier.width(6.dp))
-                    Text("${entry.ms}ms", fontSize = 10.sp, color = NamuColors.TextTertiary)
+                    // 平均值 + 最大值并列：8×10ms 加 1×1530ms 不能只显示 178ms。
+                    val timing = if (entry.maxMs > entry.ms) {
+                        "${entry.ms}/${entry.maxMs}ms"
+                    } else {
+                        "${entry.ms}ms"
+                    }
+                    Text(timing, fontSize = 10.sp, color = NamuColors.TextTertiary)
                 }
             }
         }

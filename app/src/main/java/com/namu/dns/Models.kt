@@ -470,6 +470,8 @@ data class DnsLogEntry(
     val action: String,
     val detail: String,
     val ms: Long,
+    /** 5 秒窗口内的最大单次耗时；平均值会掩盖偶发慢查询。 */
+    val maxMs: Long = ms,
     /** 5 秒窗口内合并的重复查询次数；1 表示单条。 */
     val count: Long = 1,
 )

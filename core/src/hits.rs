@@ -645,7 +645,8 @@ impl HitStore {
                     "hitsToday": v.hits_today,
                     "hitsTotal": v.hits_total,
                     "order": v.order,
-                    "ruleId": inner.rules.get(key).cloned().unwrap_or_default(),
+                    // 来源是聚合口径，不能把首条命中规则的 ID 挂在总命中数旁边；
+                    // 逐条归因由 ring 里的最近命中记录提供。
                 })
             })
             .collect::<Vec<Value>>();
@@ -1088,6 +1089,26 @@ mod tests {
         assert_eq!(v2["hitsToday"], 3);
     }
 
+    /// 同模块两条规则各命中一次：来源汇总只显示总次数，不能把两次
+    /// 都挂到首条规则 ID 旁边；逐条归因仍由最近命中环提供。
+    #[test]
+    fn source_summary_does_not_attach_first_rule_id() {
+        let store = HitStore::default();
+        let mut first = identity("a", 1, "模块 A");
+        first.rule_id = std::sync::Arc::from("r1");
+        let mut second = identity("a", 2, "模块 A");
+        second.rule_id = std::sync::Arc::from("r2");
+        store.record_hit(&first, "one.test", "block");
+        store.record_hit(&second, "two.test", "block");
+        let v: Value = serde_json::from_str(&store.snapshot_json(-1)).unwrap();
+        assert_eq!(v["sources"][0]["hitsToday"], 2);
+        assert!(v["sources"][0]["ruleId"].is_null());
+        let ring = v["ring"].as_array().unwrap();
+        assert_eq!(ring.len(), 2);
+        assert!(ring.iter().any(|e| e["ruleId"] == "r1"));
+        assert!(ring.iter().any(|e| e["ruleId"] == "r2"));
+    }
+
     /// 跨天读取：今日计数归零，但来源与累计保留。
     #[test]
     fn reload_across_day_resets_today_but_keeps_sources() {
@@ -1113,7 +1134,8 @@ mod tests {
         assert_eq!(v["hitsToday"], 0);
         assert_eq!(v["hitsTotal"], 9);
         assert_eq!(v["sources"][0]["hitsTotal"], 9);
-        assert_eq!(v["sources"][0]["ruleId"], "r1");
+        // 来源是聚合口径：不能在总命中数旁边挂首条规则的 ID。
+        assert!(v["sources"][0]["ruleId"].is_null());
     }
 
     #[test]

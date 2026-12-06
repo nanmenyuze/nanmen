@@ -11,11 +11,13 @@ class LogRepositoryTest {
     private class FakeSource(
         var runtimeBatch: List<LogEntry> = emptyList(),
         var dnsBatch: List<DnsLogEntry> = emptyList(),
+        var dnsSnapshotBatch: List<DnsLogEntry> = emptyList(),
     ) : LogSource {
         var clearedRuntime = false
         var clearedDns = false
         override fun logs(sinceId: Long): List<LogEntry> = runtimeBatch
         override fun dnsLogs(sinceId: Long): List<DnsLogEntry> = dnsBatch
+        override fun dnsSnapshot(): List<DnsLogEntry> = dnsSnapshotBatch
         override fun clearLogs() { clearedRuntime = true }
         override fun clearDnsLogs() { clearedDns = true }
     }

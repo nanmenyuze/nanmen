@@ -4614,11 +4614,7 @@ async fn run_inner(fd: RawFd, ctx: Arc<Ctx>) -> io::Result<()> {
                 // 归属查询已在暂存阶段完成：这里不再 await，RwLockReadGuard 不跨 await。
                 let decision_guard = ctx.decision.read().unwrap_or_else(|p| p.into_inner());
                 let dns = ctx.dns();
-                let (domain, outbound_domain) = dns
-                    .reverse
-                    .lock()
-                    .map(|map| (map.lookup_confident(ip), map.lookup(ip)))
-                    .unwrap_or_default();
+                let (domain, outbound_domain) = dns.reverse_lookup(ip);
                 // 先判协议、再取 SNI：普通 UDP 不能因为目标 IP 反查到域名就被迫降。
                 let quic_like = crate::quic::looks_like_quic_initial(&data);
                 let quic_host = quic_initial.sniff(key, &data);

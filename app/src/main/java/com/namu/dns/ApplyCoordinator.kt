@@ -75,8 +75,16 @@ object ApplyCoordinator {
         val json = runCatching { JSONObject(lastAppliedJson ?: "") }.getOrNull()
         if (json != null && json.length() > 0) {
             val dns = json.optJSONObject("dns")
-            out.add("生效 DNS 上游：${dns?.optString("upstream").orEmpty().ifBlank { "（未连接）" }}")
-            out.add("生效 fallback：${dns?.optString("fallback").orEmpty().ifBlank { "关闭" }}")
+            val appliedUpstream = dns?.optString("upstream").orEmpty()
+            val appliedFallback = dns?.optString("fallback").orEmpty()
+            out.add(
+                "生效 DNS 上游：" +
+                    if (appliedUpstream.isBlank()) "（未连接）" else Diagnostics.redactEndpoint(appliedUpstream),
+            )
+            out.add(
+                "生效 fallback：" +
+                    if (appliedFallback.isBlank()) "关闭" else Diagnostics.redactEndpoint(appliedFallback),
+            )
             out.add("生效 hijack：${dns?.optBoolean("hijack", true)}，block_aaaa：${dns?.optBoolean("block_aaaa", false)}")
             out.add("生效 ipv6：${json.optBoolean("ipv6", true)}，prefer_ipv6：${json.optBoolean("prefer_ipv6", false)}")
             out.add("生效 Fake-IP 排除：${dns?.optJSONArray("fake_ip_filter")?.length() ?: 0} 条，按域名策略：${dns?.optJSONArray("policies")?.length() ?: 0} 条")
