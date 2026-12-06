@@ -1581,6 +1581,11 @@ impl RuleEngine {
         let filter_only = cfg.mode.eq_ignore_ascii_case("filter_only");
         let mut rules = Vec::new();
         for rc in &cfg.rules {
+            // 回滚快照里包名无法重新解析时会写 enabled=false；Rust 端必须
+            // 和壳层使用同一启用状态，否则旧 UID 规则仍会命中。
+            if !rc.enabled {
+                continue;
+            }
             let kind_upper = rc.kind.to_ascii_uppercase();
             // 3.9.3：规则集直读。壳层只下发本地文件路径 + 类型 + 策略，不再把十万条
             // 规则序列化成 JSON 推过来；这里就地展开，位置、顺序、归因 meta 都不变。
@@ -1719,7 +1724,7 @@ impl RuleEngine {
             .mitm
             .scripts
             .iter()
-            .filter(|sc| !sc.name.trim().is_empty())
+            .filter(|sc| !sc.name.trim().is_empty() && script_conf_enabled(sc))
             .map(|sc| (sc.name.trim().to_string(), sc.source.clone()))
             .collect();
         let mut rule_order: Vec<_> = (0..rules.len())
@@ -3147,6 +3152,9 @@ pub fn count_route_rules(text: &str, domain_set: bool) -> i32 {
 /// 外层仍返回成功；这里在提交前显式拒绝，并保留具体来源路径。
 pub fn validate_referenced_rule_sets(cfg: &Config) -> Result<(), String> {
     for rc in &cfg.rules {
+        if !rc.enabled {
+            continue;
+        }
         let kind = rc.kind.to_ascii_uppercase();
         if (kind != "RULE-SET" && kind != "DOMAIN-SET") || !rc.value.starts_with('/') {
             continue;
@@ -3222,6 +3230,26 @@ pub fn validate_referenced_rule_sets(cfg: &Config) -> Result<(), String> {
     Ok(())
 }
 
+/// SCRIPT 分流引用与普通脚本引擎使用同一启用判定：静态 enable=false
+/// 以及 enable=${arg} 关掉的脚本，都不能被路由规则绕过执行。
+fn script_conf_enabled(sc: &crate::script::ScriptRuleConf) -> bool {
+    if !sc.enable {
+        return false;
+    }
+    let param = sc.enable_param.trim();
+    if param.is_empty() {
+        return true;
+    }
+    let value = sc
+        .argument_values
+        .get(param)
+        .or_else(|| sc.arguments.get(param));
+    match value.map(|v| v.trim().to_ascii_lowercase()) {
+        None => true,
+        Some(v) => !matches!(v.as_str(), "0" | "false" | "no" | "off"),
+    }
+}
+
 fn route_kind_dns_opaque(kind: &str) -> bool {
     matches!(
         kind,
@@ -3237,6 +3265,7 @@ fn route_kind_dns_opaque(kind: &str) -> bool {
             | "PROCESS-NAME"
             | "PROCESS-PATH"
             | "PROCESS-NAME-WILDCARD"
+            | "PROTOCOL"
             | "SCRIPT"
             | "AND"
             | "OR"
@@ -3245,6 +3274,17 @@ fn route_kind_dns_opaque(kind: &str) -> bool {
             | "RULE-SET"
             | "DOMAIN-SET"
     )
+}
+
+/// DNS 顺序表里的“占位”规则必须本身能被连接层编译；端口值非法时
+/// 连接编译器已丢弃该条，DNS 不能再让它挡住后面的合法域名拦截。
+fn dns_opaque_rule_valid(rc: &crate::config::RuleConf) -> bool {
+    match rc.kind.trim().to_ascii_uppercase().as_str() {
+        "PORT" | "DST-PORT" | "DEST-PORT" | "SRC-PORT" => {
+            parse_port_range(rc.value.trim()).is_some()
+        }
+        _ => true,
+    }
 }
 
 pub fn build_filter(cfg: &Config) -> FilterEngine {
@@ -3263,6 +3303,9 @@ pub fn build_filter(cfg: &Config) -> FilterEngine {
     // 切 DNS-only 就放行。展开后仍按原顺序、原归因进入顺序表。
     let mut expanded: Vec<crate::config::RuleConf> = Vec::with_capacity(cfg.rules.len());
     for rc in &cfg.rules {
+        if !rc.enabled {
+            continue;
+        }
         let kind_upper = rc.kind.to_ascii_uppercase();
         if (kind_upper == "RULE-SET" || kind_upper == "DOMAIN-SET") && rc.value.starts_with('/') {
             let slot = rc.meta.as_ref().map(|m| m.order).unwrap_or(0);
@@ -3284,6 +3327,8 @@ pub fn build_filter(cfg: &Config) -> FilterEngine {
     // 普通 DOMAIN/SUFFIX DIRECT 判定，否则「预匹配拦截写在后面」会被前面的
     // 普通直连挡住。稳定排序保留同相位内的配置顺序。
     expanded.sort_by_key(|rc| !action_is_pre_match_block(&rc.action));
+    let dns_only = cfg.mode.eq_ignore_ascii_case("dns_only");
+    let mut dns_only_skipped: Vec<String> = Vec::new();
     for rc in &expanded {
         let kind_upper = rc.kind.to_ascii_uppercase();
         let is_block = action_is_block(&rc.action);
@@ -3307,10 +3352,19 @@ pub fn build_filter(cfg: &Config) -> FilterEngine {
         if kind_upper != "DOMAIN" && kind_upper != "DOMAIN-SUFFIX" {
             if filter.add_route_order(&rc.kind, &rc.value, is_block, is_direct, rc.meta.as_ref()) {
                 route_blocked += 1;
-            } else if route_kind_dns_opaque(&kind_upper) {
-                // 端口/UID/IP/进程/脚本或含这些条件的逻辑树：DNS 无法判定，
-                // 但必须占住配置顺序，挡住后面仅凭域名得出的 REJECT/DIRECT 结论。
-                filter.add_route_unknown(&rc.kind, &rc.value);
+            } else if route_kind_dns_opaque(&kind_upper) && dns_opaque_rule_valid(rc) {
+                if dns_only {
+                    // 仅 DNS 模式连接层直接直连，PORT/UID/IP 等规则没有执行机会。
+                    // 不能给它们占位，否则后面本可在 DNS 阶段执行的域名拦截会被
+                    // “不确定”永久挡住。这里明确记下哪些规则在该模式下无效。
+                    if dns_only_skipped.len() < 32 {
+                        dns_only_skipped.push(format!("{} {}", rc.kind, rc.value));
+                    }
+                } else {
+                    // 端口/UID/IP/进程/脚本或含这些条件的逻辑树：DNS 无法判定，
+                    // 但必须占住配置顺序，挡住后面仅凭域名得出的 REJECT/DIRECT 结论。
+                    filter.add_route_unknown(&rc.kind, &rc.value);
+                }
             }
             continue;
         }
@@ -3334,6 +3388,16 @@ pub fn build_filter(cfg: &Config) -> FilterEngine {
             format!(
                 "分流规则已并入 DNS 顺序表 {} 条（含规则集展开）",
                 route_blocked
+            ),
+        );
+    }
+    if !dns_only_skipped.is_empty() {
+        logging::warn(
+            "filter",
+            format!(
+                "仅 DNS 模式下有 {} 条连接层规则无效（不参与 DNS 判定）：{}",
+                dns_only_skipped.len(),
+                dns_only_skipped.join("；")
             ),
         );
     }
@@ -3381,6 +3445,7 @@ mod tests {
             source: None,
             meta: None,
             no_resolve: false,
+            enabled: true,
         });
         let err = validate_referenced_rule_sets(&cfg).unwrap_err();
         assert!(err.contains("UTF-8"), "错误必须指出编码损坏: {err}");
@@ -3407,6 +3472,7 @@ mod tests {
             source: None,
             meta: None,
             no_resolve: false,
+            enabled: true,
         });
         let err = validate_referenced_rule_sets(&cfg).unwrap_err();
         assert!(err.contains("无法被内核装载"), "错误必须指出编译后为空: {err}");
@@ -3638,6 +3704,7 @@ mod tests {
                 source: None,
                 meta: None,
                 no_resolve: false,
+                enabled: true,
             },
             crate::config::RuleConf {
                 kind: "DOMAIN-SUFFIX".into(),
@@ -3646,6 +3713,7 @@ mod tests {
                 source: None,
                 meta: None,
                 no_resolve: false,
+                enabled: true,
             },
         ];
         cfg
@@ -3732,6 +3800,7 @@ mod tests {
                 source: Some("本地".into()),
                 meta: None,
                 no_resolve: false,
+                enabled: true,
             }],
             ..Config::default()
         };
@@ -3781,6 +3850,7 @@ mod tests {
                 source: None,
                 meta: None,
                 no_resolve: false,
+                enabled: true,
             },
             crate::config::RuleConf {
                 kind: "RULE-SET".into(),
@@ -3797,7 +3867,8 @@ mod tests {
                     order: 2,
                 }),
                 no_resolve: false,
-            },
+                enabled: true,
+                },
             crate::config::RuleConf {
                 kind: "DOMAIN-SUFFIX".into(),
                 value: "after.example".into(),
@@ -3805,6 +3876,7 @@ mod tests {
                 source: None,
                 meta: None,
                 no_resolve: false,
+                enabled: true,
             },
         ];
         let engine = RuleEngine::from_config(&cfg);
@@ -3844,6 +3916,7 @@ mod tests {
             source: None,
             meta: None,
             no_resolve: false,
+            enabled: true,
         }];
         let engine = RuleEngine::from_config(&cfg);
         // 包名误写成 UID 时该条规则必须被丢弃，否则会匹配不到任何连接却让人以为生效
@@ -3864,6 +3937,7 @@ mod tests {
                 source: None,
                 meta: None,
                 no_resolve: false,
+                enabled: true,
             },
             crate::config::RuleConf {
                 kind: "DOMAIN-SUFFIX".into(),
@@ -3872,6 +3946,7 @@ mod tests {
                 source: None,
                 meta: None,
                 no_resolve: false,
+                enabled: true,
             },
         ];
         let engine = RuleEngine::from_config(&cfg);
@@ -4004,6 +4079,7 @@ mod tests {
                 source: Some("手写".into()),
                 meta: None,
                 no_resolve: false,
+                enabled: true,
             }],
             ..Config::default()
         };
@@ -4074,6 +4150,7 @@ mod tests {
             source: None,
             meta: None,
             no_resolve: false,
+            enabled: true,
         }];
         let engine = RuleEngine::from_config(&cfg);
         let (a, _) = engine.decide_input(&MatchInput {
@@ -4111,6 +4188,7 @@ mod tests {
             source: None,
             meta: None,
             no_resolve: false,
+            enabled: true,
         };
         for kind in ["FINAL", "MATCH"] {
             for action in ["", "null"] {
@@ -4190,6 +4268,7 @@ mod tests {
                 source: None,
                 meta: None,
                 no_resolve: false,
+                enabled: true,
             }],
             ..Default::default()
         };
@@ -4215,6 +4294,7 @@ mod tests {
                 source: None,
                 meta: None,
                 no_resolve: false,
+                enabled: true,
             }],
             ..Default::default()
         };
@@ -4244,6 +4324,7 @@ mod tests {
                 source: None,
                 meta: None,
                 no_resolve: false,
+                enabled: true,
             }],
             ..Default::default()
         };
@@ -4266,6 +4347,7 @@ mod tests {
                     source: None,
                     meta: None,
                     no_resolve: false,
+                    enabled: true,
                 },
                 crate::config::RuleConf {
                     kind: "DOMAIN-SUFFIX".into(),
@@ -4274,6 +4356,7 @@ mod tests {
                     source: None,
                     meta: None,
                     no_resolve: false,
+                    enabled: true,
                 },
             ],
             ..Default::default()
@@ -4301,6 +4384,7 @@ mod tests {
                 source: None,
                 meta: None,
                 no_resolve: false,
+                enabled: true,
             },
             crate::config::RuleConf {
                 kind: "DOMAIN-SUFFIX".into(),
@@ -4309,6 +4393,7 @@ mod tests {
                 source: None,
                 meta: None,
                 no_resolve: false,
+                enabled: true,
             },
             crate::config::RuleConf {
                 kind: "DOMAIN-KEYWORD".into(),
@@ -4317,6 +4402,7 @@ mod tests {
                 source: None,
                 meta: None,
                 no_resolve: false,
+                enabled: true,
             },
             crate::config::RuleConf {
                 kind: "DOMAIN-REGEX".into(),
@@ -4325,6 +4411,7 @@ mod tests {
                 source: None,
                 meta: None,
                 no_resolve: false,
+                enabled: true,
             },
             crate::config::RuleConf {
                 kind: "DOMAIN-WILDCARD".into(),
@@ -4333,6 +4420,7 @@ mod tests {
                 source: None,
                 meta: None,
                 no_resolve: false,
+                enabled: true,
             },
             crate::config::RuleConf {
                 kind: "DOMAIN".into(),
@@ -4341,6 +4429,7 @@ mod tests {
                 source: None,
                 meta: None,
                 no_resolve: false,
+                enabled: true,
             },
         ];
         let f = build_filter(&cfg);
@@ -4370,6 +4459,7 @@ mod tests {
             source: None,
             meta: None,
             no_resolve: false,
+            enabled: true,
         };
         cfg.rules = vec![
             rc("DOMAIN", "direct.example.com", "DIRECT"),
@@ -4393,6 +4483,7 @@ mod tests {
             source: None,
             meta: None,
             no_resolve: false,
+            enabled: true,
         };
         cfg.rules = vec![
             // 443 端口直连在前：DNS 没有端口，不能假装它不命中。
@@ -4441,6 +4532,7 @@ mod tests {
             source: None,
             meta: None,
             no_resolve: false,
+            enabled: true,
         }];
         let f = build_filter(&cfg);
         // 分流拦截是用户明确指令，不能被广告过滤总开关一起关掉。
@@ -4457,6 +4549,7 @@ mod tests {
             source: None,
             meta: None,
             no_resolve: false,
+            enabled: true,
         }];
         let f = build_filter(&cfg);
         // 非法正则不能让内核 panic 或误匹配任何域名
@@ -4473,6 +4566,7 @@ mod tests {
             source: None,
             meta: None,
             no_resolve: false,
+            enabled: true,
         }];
         let engine = RuleEngine::from_config(&cfg);
         // 包名类规则由壳层展开成 UID 后下发；内核直接收到时应拒绝而不是误匹配
@@ -4487,6 +4581,7 @@ mod tests {
             source: None,
             meta: None,
             no_resolve: false,
+            enabled: true,
         }
     }
 
@@ -4565,6 +4660,7 @@ mod tests {
                 source: None,
                 meta: None,
                 no_resolve: false,
+                enabled: true,
             },
             crate::config::RuleConf {
                 kind: "OR".into(),
@@ -4573,6 +4669,7 @@ mod tests {
                 source: None,
                 meta: None,
                 no_resolve: false,
+                enabled: true,
             },
             crate::config::RuleConf {
                 kind: "NOT".into(),
@@ -4581,6 +4678,7 @@ mod tests {
                 source: None,
                 meta: None,
                 no_resolve: false,
+                enabled: true,
             },
         ];
         cfg
@@ -4656,6 +4754,7 @@ mod tests {
             source: None,
             meta: None,
             no_resolve: false,
+            enabled: true,
         }];
         let engine = RuleEngine::from_config(&cfg);
         let ip: IpAddr = "1.2.3.4".parse().unwrap();
@@ -4692,6 +4791,7 @@ mod tests {
             source: None,
             meta: None,
             no_resolve: false,
+            enabled: true,
         }];
         let engine = RuleEngine::from_config(&cfg);
         assert_eq!(
@@ -4715,6 +4815,7 @@ mod tests {
             source: None,
             meta: None,
             no_resolve: false,
+            enabled: true,
         }];
         let engine = RuleEngine::from_config(&cfg);
         let ip: IpAddr = "1.2.3.4".parse().unwrap();
@@ -4935,6 +5036,7 @@ mod tests {
                 source: Some("订阅".into()),
                 meta: None,
                 no_resolve: true,
+                enabled: true,
             }],
             ..Config::default()
         };
@@ -4971,6 +5073,7 @@ mod tests {
                 source: Some("本地".into()),
                 meta: None,
                 no_resolve: true,
+                enabled: true,
             }],
             ..Config::default()
         };
@@ -5097,6 +5200,7 @@ mod tests {
                 source: Some(format!("src{}", i % 4)),
                 meta: None,
                 no_resolve: i % 7 == 0,
+                enabled: true,
             });
         }
         let mut cfg = Config::default();
@@ -5156,6 +5260,7 @@ mod tests {
             source: meta.as_ref().map(|m| m.source_name.clone()),
             meta,
             no_resolve: false,
+            enabled: true,
         }
     }
 
@@ -5436,5 +5541,103 @@ mod tests {
             engine.rule_matches(0, &input, &dom, &dom, false, None),
             "没有域名目标时 IP 条件仍应正常匹配"
         );
+    }
+
+    #[test]
+    fn disabled_uid_rule_is_not_compiled() {
+        let cfg = Config {
+            rules: vec![
+                crate::config::RuleConf {
+                    kind: "UID".into(),
+                    value: "10100".into(),
+                    action: "BLOCK".into(),
+                    source: None,
+                    meta: None,
+                    no_resolve: false,
+                    enabled: false,
+                },
+                rc("MATCH", "", "DIRECT", None),
+            ],
+            ..Config::default()
+        };
+        let engine = RuleEngine::from_config(&cfg);
+        let input = MatchInput {
+            domain: Some("example.com"),
+            ip: "1.2.3.4".parse().unwrap(),
+            port: 443,
+            source_port: None,
+            kind: ConnKind::Tcp,
+            uid: Some(10100),
+        };
+        assert_eq!(engine.decide_input(&input).0, Action::Direct);
+    }
+
+    #[test]
+    fn protocol_rule_occupies_dns_order_before_later_domain_block() {
+        let cfg = Config {
+            rules: vec![
+                rc("PROTOCOL", "TCP", "DIRECT", None),
+                rc("DOMAIN-SUFFIX", "blocked.example", "REJECT", None),
+            ],
+            ..Config::default()
+        };
+        let filter = build_filter(&cfg);
+        assert!(
+            !filter.is_blocked("blocked.example"),
+            "PROTOCOL 规则在连接层可能先命中，DNS 不能越过它直接拦截"
+        );
+    }
+
+    #[test]
+    fn dns_only_skips_opaque_port_rule_and_keeps_later_domain_block() {
+        let cfg = Config {
+            mode: "dns_only".into(),
+            rules: vec![
+                rc("PORT", "443", "DIRECT", None),
+                rc("DOMAIN-SUFFIX", "blocked.example", "REJECT", None),
+            ],
+            ..Config::default()
+        };
+        let filter = build_filter(&cfg);
+        assert!(
+            filter.is_blocked("blocked.example"),
+            "仅 DNS 模式应忽略连接层端口规则，后面的域名拦截必须执行"
+        );
+    }
+
+    #[test]
+    fn invalid_port_does_not_occupy_dns_order() {
+        let cfg = Config {
+            rules: vec![
+                rc("PORT", "70000", "DIRECT", None),
+                rc("DOMAIN-SUFFIX", "blocked.example", "REJECT", None),
+            ],
+            ..Config::default()
+        };
+        let filter = build_filter(&cfg);
+        assert!(
+            filter.is_blocked("blocked.example"),
+            "编译失败的端口规则不能挡住后面的合法域名拦截"
+        );
+    }
+
+    #[test]
+    fn disabled_script_is_not_available_to_script_rule() {
+        let cfg = Config {
+            mitm: crate::mitm::MitmConfig {
+                scripts: vec![crate::script::ScriptRuleConf {
+                    name: "disabled".into(),
+                    phase: "request".into(),
+                    pattern: ".*".into(),
+                    source: "function match(){return true}".into(),
+                    enable: false,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            ..Config::default()
+        };
+        let engine = RuleEngine::from_config(&cfg);
+        assert!(engine.rule_scripts.is_empty());
     }
 }

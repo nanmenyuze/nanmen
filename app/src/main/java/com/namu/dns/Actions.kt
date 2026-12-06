@@ -1208,7 +1208,9 @@ object Actions {
 
     /** 304/失败回退时按缓存内容重算有效条数，口径与下载分支一致。 */
     private fun cachedEffectiveLines(file: File, src: RuleSource): Int {
-        val text = runCatching { file.readText() }.getOrDefault("")
+        // 304 复用时必须从 .orig 原文重新展开 UID；直接读缓存会拿到上次
+        // 生成的 UID 副本，应用重装后无法按新 UID 更新。
+        val text = AppRuleSetRewriter.prepareFile(App.context, file).orEmpty()
         if (text.isEmpty()) return 0
         val fmt = detectRuleSourceFormat(text, src.format)
         return if (src.routingOnly) {
@@ -1373,7 +1375,7 @@ object Actions {
                     check(dnsLines > 0) { "规则集解析不出任何 DNS 规则（可能是错误页或不受支持的格式）" }
                     dnsLines
                 }
-                stagedFile = stageRuleText(file, text)
+                stagedFile = stageRuleText(file, fetched.text)
                 staged[src.id] = stagedFile
                 results[src.id] = src.copy(
                     name = RuleSetImport.resolvedName(text, src.name, src.url),
@@ -1957,7 +1959,7 @@ object Actions {
                     throw RuntimeException("没有通过校验的域名/CIDR 规则")
                 }
                 if (tx != null) {
-                    tx.stage(file, text)
+                    tx.stage(file, fetchedText)
                 } else {
                     ConfigStore.withModuleBuildLock {
                         ConfigStore.writeAtomicPublic(file, text)

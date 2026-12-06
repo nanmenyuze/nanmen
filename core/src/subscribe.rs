@@ -982,6 +982,7 @@ fn parse_clash(value: &serde_yaml::Value) -> ParseResult {
                             source: Some("订阅".into()),
                             meta: None,
                             no_resolve,
+                            enabled: true,
                         });
                     } else {
                         warnings.push(format!("规则集引用格式无效: {}", s));
@@ -1013,6 +1014,7 @@ fn parse_clash(value: &serde_yaml::Value) -> ParseResult {
                         source: Some("订阅".into()),
                         meta: None,
                         no_resolve,
+                        enabled: true,
                     });
                 }
             }

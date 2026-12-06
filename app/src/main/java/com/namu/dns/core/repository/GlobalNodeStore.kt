@@ -204,13 +204,23 @@ class GlobalNodeStore internal constructor(private val directory: File) {
         if (loaded) return
         loaded = true
         if (!nodesFile.isFile) return
+        var nodesChanged = false
         val nodesOk = runCatching {
             val root = JSONObject(nodesFile.readText())
             val arr = root.optJSONArray("nodes") ?: JSONArray()
             val parsed = buildList {
                 for (i in 0 until arr.length()) add(NodeInfo.fromJson(arr.getJSONObject(i)))
             }
-            library = NodeIdentity.merge(emptyList(), parsed).nodes
+            val merged = NodeIdentity.merge(emptyList(), parsed).nodes
+            library = merged
+            // 只有加载/合并真的补了 nodeId/SID 或去重时才需要回写；
+            // 完整有效的快照直接使用，不能每次冷启动都强制重写。
+            nodesChanged = merged.size != parsed.size ||
+                merged.indices.any { i ->
+                    runCatching {
+                        NodeInfo.fromJson(arr.getJSONObject(i)) != merged[i]
+                    }.getOrDefault(true)
+                }
             subscription = root.optString("subscription", "")
             configJson = root.optJSONObject("config")?.toString()
                 ?: root.optString("config", "").takeIf { it.isNotBlank() }
@@ -247,7 +257,7 @@ class GlobalNodeStore internal constructor(private val directory: File) {
         }.getOrNull()
         if (embeddedSelections != null) {
             selections = embeddedSelections
-            selectionChanged = true
+            // 内嵌选择本来就在 nodes.json 里，不算“需要重写镜像”。
         } else if (selectionFile.isFile) {
             runCatching {
                 val obj = JSONObject(selectionFile.readText())
@@ -264,9 +274,21 @@ class GlobalNodeStore internal constructor(private val directory: File) {
                 selectionChanged = true
             }
         }
-        // 老全局文件可能尚无 nodeId/SID；加载后立刻补齐，后续不再随机变化。
-        persistNodes()
-        if (selectionChanged) persistSelections()
+        // 老全局文件可能尚无 nodeId/SID/内嵌 selections；只在确有升级需求时
+        // 回写。镜像修复失败单独记日志，绝不能打断冷启动初始化。
+        if (nodesChanged || embeddedSelections == null) {
+            runCatching { persistNodes() }
+                .onFailure { logMirrorFailure("节点库镜像修复失败", it) }
+        }
+        if (selectionChanged) {
+            runCatching { persistSelections() }
+                .onFailure { logMirrorFailure("选择镜像修复失败", it) }
+        }
+    }
+
+    /// 镜像修复失败只记日志；日志本身也不能把冷启动带走。
+    private fun logMirrorFailure(what: String, error: Throwable) {
+        runCatching { android.util.Log.w("NamuNodeStore", "$what: ${error.message}") }
     }
 
     private fun persistNodes() {

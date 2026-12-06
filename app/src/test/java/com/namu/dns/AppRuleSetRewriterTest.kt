@@ -55,4 +55,19 @@ class AppRuleSetRewriterTest {
         assertFalse(rules.getJSONObject(1).getBoolean("enabled"))
         assertEquals("a.com", rules.getJSONObject(2).getString("value"))
     }
+
+    @Test
+    fun `inline clash payload rewrites app rules and keeps domain rules`() {
+        val text = """
+            payload: ['PROCESS-NAME,com.example.app,DIRECT', 'DOMAIN-SUFFIX,cdn.example.com,PROXY']
+        """.trimIndent()
+        val out = AppRuleSetRewriter.rewrite(text) { pkg ->
+            if (pkg == "com.example.app") 10086 else null
+        }
+        assertTrue(out.changed)
+        assertEquals(1, out.resolved)
+        assertTrue(out.text.contains("UID,10086,DIRECT"))
+        assertTrue(out.text.contains("DOMAIN-SUFFIX,cdn.example.com,PROXY"))
+        assertFalse(out.text.contains("PROCESS-NAME,com.example.app"))
+    }
 }

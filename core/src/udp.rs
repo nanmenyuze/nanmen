@@ -389,17 +389,22 @@ async fn ss_udp(
     let mut last_target: Option<IpEndpoint> = None;
     let mut target_map: BoundedMap<String, IpEndpoint> = BoundedMap::new(1024);
     // connect() 只证明本地套接字绑定成功，服务端有没有回包完全未知。
-    // 首个有效回包前不记成功；协议没有独立探测，用 10s 等首包，超时记失败。
+    // 首个有效回包前不记成功；协议没有独立探测，用 10s 等首包做一次健康采样。
+    // 注意：这只影响健康统计，不能关闭会话——单向 UDP（只上行、对端不回包）
+    // 仍然是有效会话，SS 服务端已经正常收到持续上行包。
     let mut first_reply = Box::pin(tokio::time::sleep(Duration::from_secs(10)));
-    let mut marked = false;
+    let mut first_reply_done = false;
     loop {
         tokio::select! {
-            _ = &mut first_reply, if !marked => {
+            _ = &mut first_reply, if !first_reply_done => {
+                first_reply_done = true;
                 if let Some(h) = &health {
                     h.record(false);
                 }
-                crate::logging::warn("udp", format!("SS UDP 等待首个回包超时: {}", node.label()));
-                break;
+                crate::logging::warn(
+                    "udp",
+                    format!("SS UDP 10 秒内未收到回包，仅记健康失败，会话继续: {}", node.label()),
+                );
             }
             msg = rx.recv() => {
                 match msg {
@@ -424,11 +429,11 @@ async fn ss_udp(
                     Ok(n) => {
                         if let Ok((target, payload)) = cipher.open(&buf[..n]) {
                             // 只有解密成功的真实回包才能证明 UDP 通道可用。
-                            if !marked {
+                            if !first_reply_done {
                                 if let Some(h) = &health {
                                     h.record(true);
                                 }
-                                marked = true;
+                                first_reply_done = true;
                             }
                             // 优先还原成客户端原始请求的目标（Fake-IP），保证回包源地址一致。
                             let remote = target_map

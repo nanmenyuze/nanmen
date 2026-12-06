@@ -872,6 +872,9 @@ pub struct ScriptOptions {
     pub environment: HashMap<String, String>,
     /// `$notification` 系统通知队列（JSONL）；空 = 只保留诊断。
     pub notification_file: String,
+    /// 真正进入 QuickJS 工作线程前再核对一次触发规则是否仍存在/启用。
+    /// 只在 cron/事件入口设置；普通 MITM 脚本为 None。
+    pub validate: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -1093,10 +1096,23 @@ impl ScriptStore {
 
     pub fn remove(&self, key: &str) -> bool {
         let mut state = self.state.lock().unwrap();
+        self.remove_locked(&mut state, key)
+    }
+
+    /// 取得写锁后再检查截止/取消，避免「检查通过 → 等锁 → 超时 → 仍写入」。
+    pub fn remove_checked(&self, key: &str, can_mutate: impl FnOnce() -> bool) -> bool {
+        let mut state = self.state.lock().unwrap();
+        if !can_mutate() {
+            return false;
+        }
+        self.remove_locked(&mut state, key)
+    }
+
+    fn remove_locked(&self, state: &mut ScriptStoreState, key: &str) -> bool {
         let Some(previous) = state.map.remove(key) else {
             return false;
         };
-        if self.persist_locked(&mut state) {
+        if self.persist_locked(state) {
             true
         } else {
             state.map.insert(key.to_string(), previous);
@@ -1106,9 +1122,21 @@ impl ScriptStore {
 
     pub fn clear(&self) -> bool {
         let mut state = self.state.lock().unwrap();
+        self.clear_locked(&mut state)
+    }
+
+    pub fn clear_checked(&self, can_mutate: impl FnOnce() -> bool) -> bool {
+        let mut state = self.state.lock().unwrap();
+        if !can_mutate() {
+            return false;
+        }
+        self.clear_locked(&mut state)
+    }
+
+    fn clear_locked(&self, state: &mut ScriptStoreState) -> bool {
         let previous = state.map.clone();
         state.map.clear();
-        if self.persist_locked(&mut state) {
+        if self.persist_locked(state) {
             true
         } else {
             state.map = previous;
@@ -1118,6 +1146,24 @@ impl ScriptStore {
 
     pub fn write(&self, value: String, key: String) -> bool {
         let mut state = self.state.lock().unwrap();
+        self.write_locked(&mut state, value, key)
+    }
+
+    /// 取得写锁后复检截止/取消；超时脚本不能借排队窗口把数据落盘。
+    pub fn write_checked(
+        &self,
+        value: String,
+        key: String,
+        can_mutate: impl FnOnce() -> bool,
+    ) -> bool {
+        let mut state = self.state.lock().unwrap();
+        if !can_mutate() {
+            return false;
+        }
+        self.write_locked(&mut state, value, key)
+    }
+
+    fn write_locked(&self, state: &mut ScriptStoreState, value: String, key: String) -> bool {
         if !state.map.contains_key(&key) && state.map.len() >= STORE_MAX_KEYS {
             return false;
         }
@@ -1136,7 +1182,7 @@ impl ScriptStore {
             }
             return false;
         }
-        if self.persist_locked(&mut state) {
+        if self.persist_locked(state) {
             true
         } else {
             // 写盘失败必须回滚内存，避免脚本读到「写成功」但重启后丢失。
@@ -2312,9 +2358,13 @@ fn run_script_with_runtime(
                 }
                 let k = key.0.clone().unwrap_or_else(|| key_write.clone());
                 if value.is_undefined() || value.is_null() {
-                    st_write.remove(&k)
+                    st_write.remove_checked(&k, || {
+                        script_can_mutate(write_deadline, &write_cancel)
+                    })
                 } else if let Some(v) = value_string(&value) {
-                    st_write.write(v, k)
+                    st_write.write_checked(v, k, || {
+                        script_can_mutate(write_deadline, &write_cancel)
+                    })
                 } else {
                     false
                 }
@@ -2330,8 +2380,12 @@ fn run_script_with_runtime(
                     return false;
                 }
                 match key.0 {
-                    Some(k) => st_remove.remove(&k),
-                    None => st_remove.clear(),
+                    Some(k) => st_remove.remove_checked(&k, || {
+                        script_can_mutate(remove_deadline, &remove_cancel)
+                    }),
+                    None => st_remove.clear_checked(|| {
+                        script_can_mutate(remove_deadline, &remove_cancel)
+                    }),
                 }
             }),
         )?;
@@ -2341,7 +2395,10 @@ fn run_script_with_runtime(
         ps.set(
             "removeAll",
             Func::from(move || {
-                script_can_mutate(clear_deadline, &clear_cancel) && st_clear.clear()
+                if !script_can_mutate(clear_deadline, &clear_cancel) {
+                    return false;
+                }
+                st_clear.clear_checked(|| script_can_mutate(clear_deadline, &clear_cancel))
             }),
         )?;
         globals.set("$persistentStore", ps)?;
@@ -2595,6 +2652,19 @@ impl ScriptWorkerPool {
                                 ..Default::default()
                             });
                             continue;
+                        }
+                        // 最后一级工作队列才是真正执行点：规则可能在入队后、
+                        // 拿到线程前被删除/改写，必须在这里复核一次。
+                        if let Some(validate) = &job.options.validate {
+                            if !validate() {
+                                let _ = job.reply.send(ScriptOutcome {
+                                    message: job.message,
+                                    error: Some("触发任务已失效，脚本未执行".into()),
+                                    queued: true,
+                                    ..Default::default()
+                                });
+                                continue;
+                            }
                         }
                         let out = match &rt {
                             Ok(rt) => run_script_with_runtime(
@@ -3254,7 +3324,7 @@ mod tests {
                 source: "$done({});".into(),
                 enable: false,
                 ..Default::default()
-            },
+        },
             // 关掉的坏脚本不该报 unsupported：enable 优先级高于语法校验，
             // 否则界面会把「用户主动关掉」误显示成「语法不支持」。
             ScriptRuleConf {
@@ -4329,5 +4399,35 @@ mod request_body_for_response_tests {
             true,
         );
         assert!(unknown.is_empty(), "正文未读取时不能按空正文求值");
+    }
+
+    #[test]
+    fn checked_store_write_is_rejected_when_rule_already_deleted() {
+        let dir = std::env::temp_dir().join(format!("namu_store_checked_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("store.json");
+        let store = ScriptStore::new(path.to_str().unwrap());
+        assert!(store.write("v".into(), "k".into()));
+        assert!(!store.write_checked("new".into(), "k".into(), || false));
+        assert_eq!(store.read("k").as_deref(), Some("v"));
+        assert!(!store.remove_checked("k", || false));
+        assert_eq!(store.read("k").as_deref(), Some("v"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn worker_validator_runs_at_final_queue_and_blocks_script() {
+        let pool = ScriptWorkerPool::new(1);
+        let out = pool.run(
+            r#"$done({body:"should-not-run"});"#,
+            ScriptPhase::Response,
+            &msg(),
+            &ScriptOptions {
+                validate: Some(Arc::new(|| false)),
+                ..Default::default()
+            },
+        );
+        assert_ne!(out.message.body, "should-not-run");
+        assert!(out.error.as_deref().unwrap_or("").contains("失效"), "{out:?}");
     }
 }

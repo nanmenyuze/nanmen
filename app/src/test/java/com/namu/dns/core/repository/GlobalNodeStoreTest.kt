@@ -106,4 +106,18 @@ class GlobalNodeStoreTest {
         assertTrue(updated.identityWarnings.any { it.contains("重复 SID") })
         assertEquals(updated.nodes.first().nodeId, updated.selectionIds[NodeIdentity.DEFAULT_GROUP])
     }
+
+    @Test
+    fun `mirror write failure never aborts cold start with a complete library`() {
+        val dir = File(tmp.root, "nodes").apply { mkdirs() }
+        val root = JSONObject()
+            .put("version", 1)
+            .put("nodes", org.json.JSONArray().put(node("A").toJson()))
+        File(dir, "nodes.json").writeText(root.toString())
+        // 让兼容镜像的临时文件无法写入，模拟镜像修复失败。
+        File(dir, "nodes.json.tmp").mkdirs()
+
+        val restarted = store().initialize(AppConfig())
+        assertEquals(listOf("A"), restarted.nodes.map { it.name })
+    }
 }

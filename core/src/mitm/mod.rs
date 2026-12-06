@@ -412,6 +412,14 @@ impl MitmState {
     /// 定时/事件触发脚本：只执行指定规则，不走 URL `hits`，避免把其它
     /// `.*` 脚本在同一时刻重复跑一遍。阻塞调用，调度器放在 spawn_blocking 中。
     pub fn run_trigger_rule(&self, rule: &crate::script::CompiledScriptRule) -> Vec<String> {
+        self.run_trigger_rule_checked(rule, None)
+    }
+
+    pub fn run_trigger_rule_checked(
+        &self,
+        rule: &crate::script::CompiledScriptRule,
+        validate: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+    ) -> Vec<String> {
         let mut msg = crate::script::ScriptMessage::default();
         msg.url = format!("cron://{}", rule.name);
         msg.method = "CRON".to_string();
@@ -428,6 +436,7 @@ impl MitmState {
             binary_body_mode: rule.binary_body_mode,
             environment: self.engine.environment.clone(),
             notification_file: self.engine.notification_file.clone(),
+            validate,
         };
         let out = self.script_pool.run(&rule.source, rule.phase, &msg, &opts);
         let mut errors = Vec::new();
@@ -620,6 +629,7 @@ impl MitmState {
                     binary_body_mode: rule.binary_body_mode,
                     environment: environment.clone(),
                     notification_file: notification_file.clone(),
+                    validate: None,
                 };
                 out.entered += 1;
                 let r = pool.run(&rule.source, phase, &current, &opts);

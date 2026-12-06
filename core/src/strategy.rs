@@ -1440,6 +1440,14 @@ pub struct TransportHealth {
     pub consecutive_successes: u32,
     pub latency_ms: Option<u64>,
     pub last_check_ms: u64,
+    /// 各阈值组自己的稳定状态。原始成功/失败计数仍共享，但低阈值组
+    /// 不能替高阈值组宣布恢复/失败。
+    pub groups: std::collections::HashMap<(u32, u32), GroupHealth>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct GroupHealth {
+    pub healthy: Option<bool>,
 }
 
 pub struct HealthRegistry {
@@ -1576,14 +1584,21 @@ impl HealthRegistry {
             Transport::Udp => &mut entry.udp,
         };
         state.last_check_ms = now_ms;
+        let group_key = (failure_threshold.max(1), recovery_threshold.max(1));
+        let group = state.groups.entry(group_key).or_default();
         if ok {
             state.consecutive_successes = state.consecutive_successes.saturating_add(1);
             state.consecutive_failures = 0;
             if latency_ms.is_some() {
                 state.latency_ms = latency_ms;
             }
+            if group.healthy != Some(true)
+                && state.consecutive_successes >= group_key.1
+            {
+                group.healthy = Some(true);
+            }
             if state.healthy != Some(true)
-                && state.consecutive_successes >= recovery_threshold.max(1)
+                && state.consecutive_successes >= group_key.1
             {
                 state.healthy = Some(true);
                 state.failed_threshold = 0;
@@ -1591,10 +1606,11 @@ impl HealthRegistry {
         } else {
             state.consecutive_failures = state.consecutive_failures.saturating_add(1);
             state.consecutive_successes = 0;
-            if state.consecutive_failures >= failure_threshold.max(1) {
+            if state.consecutive_failures >= group_key.0 {
                 // 记录每次达到阈值的组；后续更高阈值的组达到自己的阈值时
                 // 取最大值，避免低阈值组的结论覆盖高阈值组。
-                state.failed_threshold = state.failed_threshold.max(failure_threshold.max(1));
+                group.healthy = Some(false);
+                state.failed_threshold = state.failed_threshold.max(group_key.0);
                 state.healthy = Some(false);
             }
         }
@@ -1645,10 +1661,25 @@ impl HealthRegistry {
             Transport::Udp => &h.udp,
         };
         // 计数与最终健康分开：记录时使用的阈值可能来自别的组/旧配置，
-        // 这里必须按当前组自己的阈值重新判定，不能只信历史 healthy 快照。
+        // 这里必须按当前组自己的阈值重新判定。优先读本组的稳定状态；
+        // 没有本组记录时才退回共享状态（兼容旧快照）。
         let fail_need = failure_threshold.max(1);
         let recover_need = recovery_threshold.max(1);
-        match s.healthy {
+        let group_state = s
+            .groups
+            .get(&(fail_need, recover_need))
+            .and_then(|g| g.healthy);
+        // 没有本组记录时不能把别的组（尤其低阈值组）的 false 直接当成
+        // 本组结论；只有共享失败计数已达到本组阈值才继承 Unhealthy。
+        let status = match group_state {
+            Some(v) => Some(v),
+            None => match s.healthy {
+                Some(false) if s.consecutive_failures >= fail_need => Some(false),
+                Some(false) => None,
+                other => other,
+            },
+        };
+        match status {
             Some(true) => {
                 if s.consecutive_failures >= fail_need {
                     Availability::Unhealthy
@@ -1657,20 +1688,9 @@ impl HealthRegistry {
                 }
             }
             Some(false) => {
-                // 共享原始计数、各组按自己的阈值判定：低阈值组记录的一次失败
-                // 不能把高阈值组也立即判死。
-                if s.consecutive_failures < fail_need && s.failed_threshold < fail_need {
-                    if s.consecutive_successes >= recover_need {
-                        Availability::Healthy
-                    } else {
-                        Availability::Unknown
-                    }
-                } else if s.consecutive_successes >= recover_need {
+                if s.consecutive_successes >= recover_need {
                     Availability::Healthy
                 } else {
-                    // 已明确判死：只有连续成功达到恢复阈值才恢复。失败次数已在
-                    // record 时按所属组阈值计入，这里不能再用旧快照放宽。
-                    //
                     // UDP 例外：后台主动测速只写 TCP，节点被自动组排除后不会再有
                     // 业务包，恢复阈值永远达不到。冷却满 5 分钟或已收到一次成功回包时
                     // 返回 Unknown，让自动组把它重新纳入候选，由真实 UDP 流量复试。
@@ -2477,6 +2497,7 @@ mod tests {
                 source: Some("测试".into()),
                 meta: None,
                 no_resolve: false,
+                enabled: true,
             },
             RuleConf {
                 kind: "DOMAIN".into(),
@@ -2485,6 +2506,7 @@ mod tests {
                 source: Some("测试".into()),
                 meta: None,
                 no_resolve: false,
+                enabled: true,
             },
         ];
         let engine = RuleEngine::from_config(&cfg);
@@ -2756,5 +2778,29 @@ mod tests {
         assert_eq!(r.node, "n2");
         assert_eq!(r.latency_ms, Some(10));
         assert!(r.leaf_available, "父组明确健康时应覆盖子组可用性");
+    }
+
+    #[test]
+    fn low_recovery_group_cannot_clear_high_recovery_group() {
+        let h = HealthRegistry::new();
+        let now = crate::stats::now_ms();
+        // 高阈值组先恢复过一次，再连续失败 3 次判死。
+        h.record("n1", Transport::Tcp, true, Some(5), 3, 1, now);
+        for i in 0..3 {
+            h.record("n1", Transport::Tcp, false, None, 3, 3, now + i);
+        }
+        assert_eq!(
+            h.availability("n1", Transport::Tcp, 3, 3),
+            Availability::Unhealthy
+        );
+        // 低恢复阈值组只成功 1 次：它自己可以恢复，但不能把高阈值组
+        // 的恢复计数也清零。
+        h.record("n1", Transport::Tcp, true, Some(4), 3, 1, now + 10);
+        let high = h.availability("n1", Transport::Tcp, 3, 3);
+        assert_ne!(
+            high,
+            Availability::Healthy,
+            "高阈值组只看到 1 次成功，不能被低阈值组提前判恢复"
+        );
     }
 }

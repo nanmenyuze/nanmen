@@ -97,11 +97,30 @@ struct PendingEvent {
 struct EventState {
     running: bool,
     pending: Option<PendingEvent>,
+    /// 事件队列所属的调度会话。runtime 重建后旧 worker 可能被 abort，
+    /// 但 EventState 仍留着 running=true；新会话必须能接管，而不是一直返回 0。
+    session: u64,
 }
 
 static EVENT_STATES: Lazy<Mutex<HashMap<String, EventState>>> =
     Lazy::new(|| Mutex::new(HashMap::new()));
 static EVENT_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static EVENT_SESSION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// 明确停止（nativeStop/用户断开）为 true；切网重建为 false。
+/// spawn 出来的延迟任务醒来时据此决定是丢弃补跑记录还是留给接手方。
+static EXPLICIT_STOP: AtomicBool = AtomicBool::new(false);
+
+pub fn mark_explicit_stop() {
+    EXPLICIT_STOP.store(true, Ordering::SeqCst);
+}
+
+pub fn mark_transient_stop() {
+    EXPLICIT_STOP.store(false, Ordering::SeqCst);
+}
+
+fn is_explicit_stop() -> bool {
+    EXPLICIT_STOP.load(Ordering::SeqCst)
+}
 
 fn load_current_rule(
     mitm: &Arc<RwLock<Arc<crate::mitm::MitmState>>>,
@@ -182,6 +201,9 @@ pub async fn run_cron_loop(
     let loop_generation = CRON_LOOP_GENERATION
         .fetch_add(1, Ordering::Relaxed)
         .wrapping_add(1);
+    // 新 runtime 的事件会话：旧 worker 的 EVENT_STATES 由新事件入队时接管。
+    EVENT_SESSION.fetch_add(1, Ordering::SeqCst);
+    EXPLICIT_STOP.store(false, Ordering::SeqCst);
     loop {
         if shutdown.load(Ordering::Relaxed) {
             break;
@@ -366,6 +388,16 @@ pub async fn run_cron_loop(
 
 /// network-changed / generic 共用入口：选择 trigger 匹配的脚本，串行执行。
 /// 同一脚本已有任务在跑或去抖时，只保留最新事件，等工作线程结束后继续处理。
+/// 空 trigger 只表示「没有显式事件类型」：有 cron 的归 cron，其余普通
+/// request/response 脚本不得被 generic 入口误跑。
+fn trigger_matches(trigger: &str, cron: &str, kind: &str) -> bool {
+    if trigger.is_empty() {
+        !cron.is_empty() && kind.eq_ignore_ascii_case("cron")
+    } else {
+        trigger.eq_ignore_ascii_case(kind)
+    }
+}
+
 pub fn trigger_scripts(
     kind: &str,
     mitm: &Arc<RwLock<Arc<crate::mitm::MitmState>>>,
@@ -378,18 +410,7 @@ pub fn trigger_scripts(
         .scripts
         .rules
         .iter()
-        .filter(|r| {
-            let t = if r.trigger.is_empty() {
-                if !r.cron.is_empty() {
-                    "cron"
-                } else {
-                    "generic"
-                }
-            } else {
-                r.trigger.as_str()
-            };
-            t.eq_ignore_ascii_case(kind)
-        })
+        .filter(|r| trigger_matches(&r.trigger, &r.cron, kind))
         .filter(|r| state.engine.scripts.rule_enabled(r))
         .cloned()
         .collect();
@@ -402,6 +423,15 @@ pub fn trigger_scripts(
     started
 }
 
+/// 新会话接管旧 runtime 留下的事件状态。旧 worker 之后看到 session 不符会退出。
+fn take_over_event_session(state: &mut EventState, session: u64) {
+    if state.session != session {
+        state.session = session;
+        state.running = false;
+        state.pending = None;
+    }
+}
+
 fn enqueue_event(
     rule: crate::script::CompiledScriptRule,
     shutdown: Arc<AtomicBool>,
@@ -409,6 +439,7 @@ fn enqueue_event(
     mitm: Arc<RwLock<Arc<crate::mitm::MitmState>>>,
 ) -> bool {
     let key = rule.key.clone();
+    let session = EVENT_SESSION.load(Ordering::SeqCst);
     let event = PendingEvent {
         rule,
         at: Instant::now(),
@@ -418,7 +449,11 @@ fn enqueue_event(
     let state = states.entry(key.clone()).or_insert_with(|| EventState {
         running: false,
         pending: None,
+        session,
     });
+    // 旧 runtime 的 worker 已随 runtime 销毁，但状态可能仍是 running=true。
+    // 新会话接管时清掉旧状态；旧 worker 若还活着，看到 session 不符会自行退出。
+    take_over_event_session(state, session);
     state.pending = Some(event);
     if state.running {
         return false;
@@ -427,6 +462,7 @@ fn enqueue_event(
     drop(states);
     tokio::spawn(event_worker(
         key,
+        session,
         shutdown,
         debounce_secs,
         mitm,
@@ -436,6 +472,7 @@ fn enqueue_event(
 
 async fn event_worker(
     key: String,
+    session: u64,
     shutdown: Arc<AtomicBool>,
     debounce_secs: u64,
     mitm: Arc<RwLock<Arc<crate::mitm::MitmState>>>,
@@ -446,6 +483,9 @@ async fn event_worker(
             let Some(state) = states.get_mut(&key) else {
                 return;
             };
+            if state.session != session {
+                return;
+            }
             match state.pending.take() {
                 Some(event) => event,
                 None => {
@@ -464,12 +504,24 @@ async fn event_worker(
             }
             if shutdown.load(Ordering::Relaxed) {
                 let mut states = EVENT_STATES.lock().unwrap_or_else(|p| p.into_inner());
-                states.remove(&key);
+                if states
+                    .get(&key)
+                    .map(|s| s.session == session)
+                    .unwrap_or(false)
+                {
+                    states.remove(&key);
+                }
                 return;
             }
             let newer = {
                 let mut states = EVENT_STATES.lock().unwrap_or_else(|p| p.into_inner());
-                states.get_mut(&key).and_then(|s| s.pending.take())
+                let Some(state) = states.get_mut(&key) else {
+                    return;
+                };
+                if state.session != session {
+                    return;
+                }
+                state.pending.take()
             };
             if let Some(next) = newer {
                 if next.seq > event.seq {
@@ -482,6 +534,11 @@ async fn event_worker(
 
         let expected = event.rule;
         let mitm_for_run = mitm.clone();
+        let validate: Arc<dyn Fn() -> bool + Send + Sync> = {
+            let m = mitm_for_run.clone();
+            let e = expected.clone();
+            Arc::new(move || load_current_rule(&m, &e).is_some())
+        };
         let result = tokio::task::spawn_blocking(move || {
             // 延迟结束到工作线程真正开始之间还有排队窗口；进入脚本前再按
             // 当前规则表核对一次，删除/改写后的旧规则不能继续执行。
@@ -491,7 +548,7 @@ async fn event_worker(
                     expected.name, expected.key
                 )];
             };
-            latest.run_trigger_rule(&current)
+            latest.run_trigger_rule_checked(&current, Some(validate))
         })
         .await;
         match result {
@@ -545,8 +602,12 @@ fn spawn_trigger_inner(
         let _inflight = guard;
         tokio::time::sleep(Duration::from_secs(delay_secs.max(1))).await;
         if shutdown.load(Ordering::Relaxed) {
-            if let Some(due) = due_at {
-                discard_cron_due(&schedule_key, due, loop_generation);
+            // 临时重建（切网）只退出 runtime，补跑记录留给新循环接手；
+            // 只有用户明确停止才丢弃，否则旧任务会把新循环的待补跑记录删掉。
+            if is_explicit_stop() {
+                if let Some(due) = due_at {
+                    discard_cron_due(&schedule_key, due, loop_generation);
+                }
             }
             return;
         }
@@ -564,6 +625,11 @@ fn spawn_trigger_inner(
         };
         let expected = current;
         let mitm_for_run = mitm.clone();
+        let validate: Arc<dyn Fn() -> bool + Send + Sync> = {
+            let m = mitm_for_run.clone();
+            let e = expected.clone();
+            Arc::new(move || load_current_rule(&m, &e).is_some())
+        };
         let result = tokio::task::spawn_blocking(move || {
             // 真正进入脚本前的最后一道核对：排队窗口内规则被换掉也不能执行。
             if let Some(due) = due_at {
@@ -577,7 +643,7 @@ fn spawn_trigger_inner(
                     expected.name, expected.key
                 )];
             };
-            latest2.run_trigger_rule(&current2)
+            latest2.run_trigger_rule_checked(&current2, Some(validate))
         })
         .await;
         match result {
@@ -864,5 +930,30 @@ mod tests {
         assert!(spec.matches_local(local_epoch(2026, 12, 7, 9, 0)));
         // 12-08 周二且不是 1 号。
         assert!(!spec.matches_local(local_epoch(2026, 12, 8, 9, 0)));
+    }
+
+    #[test]
+    fn generic_trigger_only_accepts_explicit_generic() {
+        assert!(!trigger_matches("", "", "generic"));
+        assert!(!trigger_matches("", "0 9 * * *", "generic"));
+        assert!(trigger_matches("generic", "", "generic"));
+        assert!(trigger_matches("", "0 9 * * *", "cron"));
+        assert!(!trigger_matches("network-changed", "", "cron"));
+    }
+
+    #[test]
+    fn new_event_session_takes_over_stale_running_state() {
+        let mut state = EventState {
+            running: true,
+            pending: None,
+            session: 7,
+        };
+        take_over_event_session(&mut state, 8);
+        assert_eq!(state.session, 8);
+        assert!(!state.running, "新会话必须能接管旧 runtime 的 running 状态");
+        // 同一会话再次入队不能被清掉运行标记。
+        state.running = true;
+        take_over_event_session(&mut state, 8);
+        assert!(state.running);
     }
 }

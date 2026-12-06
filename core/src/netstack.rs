@@ -6515,6 +6515,7 @@ mod tests {
                 source: Some("广告模块".into()),
                 meta: None,
                 no_resolve: false,
+                enabled: true,
             }],
             ..Config::default()
         };

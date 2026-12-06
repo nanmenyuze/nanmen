@@ -41,32 +41,125 @@ internal object AppRuleSetRewriter {
         var resolved = 0
         val lines = text.trimEnd('\n', '\r').lineSequence().toList()
         lines.forEachIndexed { index, raw ->
-            val parsed = parseAppLine(raw)
-            if (parsed == null) {
+            val line = rewriteLine(raw, resolve, unresolved)
+            if (line == null) {
                 out.append(raw)
             } else {
-                val uid = resolve(parsed.packageName)
-                if (uid == null) {
-                    unresolved += parsed.packageName
-                    out.append(raw)
-                } else {
-                    out.append(parsed.render(uid))
-                    changed = true
-                    resolved++
-                }
+                out.append(line.text)
+                resolved += line.resolved
+                if (line.resolved > 0) changed = true
             }
             if (index != lines.lastIndex || hadTrailingNewline) out.append('\n')
         }
         return Result(out.toString(), changed, resolved, unresolved.toList())
     }
 
+    private data class LineRewrite(val text: String, val resolved: Int)
+
+    /** 单行或 Clash 行内 `payload: [...]` 列表；没有可改写条目时返回 null。 */
+    private fun rewriteLine(
+        raw: String,
+        resolve: (String) -> Int?,
+        unresolved: MutableSet<String>,
+    ): LineRewrite? {
+        val trimmed = raw.trimStart()
+        if (trimmed.isEmpty() || trimmed.startsWith('#') || trimmed.startsWith("//") || trimmed.startsWith(';')) {
+            return null
+        }
+        val body = trimmed.removePrefix("- ").trimStart()
+        val inline = body.startsWith('[') || body.startsWith("payload", ignoreCase = true)
+        if (inline) {
+            val open = raw.indexOf('[')
+            val close = raw.lastIndexOf(']')
+            if (open >= 0 && close > open) {
+                val parts = splitTopLevel(raw.substring(open + 1, close))
+                var resolved = 0
+                val rebuilt = parts.map { part ->
+                    val leading = part.takeWhile { it.isWhitespace() }
+                    val trailing = part.takeLastWhile { it.isWhitespace() }
+                    val core = part.trim()
+                    val parsed = parseRuleBody("", "", core) ?: return@map part
+                    val uid = resolve(parsed.packageName)
+                    if (uid == null) {
+                        unresolved += parsed.packageName
+                        part
+                    } else {
+                        resolved++
+                        leading + parsed.render(uid) + trailing
+                    }
+                }
+                if (resolved == 0) return null
+                return LineRewrite(
+                    raw.substring(0, open + 1) + rebuilt.joinToString(",") + raw.substring(close),
+                    resolved,
+                )
+            }
+        }
+        val parsed = parseAppLine(raw) ?: return null
+        val uid = resolve(parsed.packageName)
+        if (uid == null) {
+            unresolved += parsed.packageName
+            return null
+        }
+        return LineRewrite(parsed.render(uid), 1)
+    }
+
+    /** 只按顶层逗号拆，保留每段前后的空白与引号，拼回去不改变原格式。 */
+    private fun splitTopLevel(text: String): List<String> {
+        val out = mutableListOf<String>()
+        var quote: Char? = null
+        var escaped = false
+        var depth = 0
+        var start = 0
+        for (i in text.indices) {
+            val c = text[i]
+            if (quote != null) {
+                if (escaped) {
+                    escaped = false
+                } else if (c == '\\') {
+                    escaped = true
+                } else if (c == quote) {
+                    quote = null
+                }
+                continue
+            }
+            when (c) {
+                '\'', '"' -> quote = c
+                '[', '{', '(' -> depth++
+                ']', '}', ')' -> if (depth > 0) depth--
+                ',' -> if (depth == 0) {
+                    out += text.substring(start, i)
+                    start = i + 1
+                }
+            }
+        }
+        out += text.substring(start)
+        return out
+    }
+
     /**
      * 读取并在需要时原地改写规则集缓存。返回内核应当读取的正文；
      * 文件不可读时返回 null。写失败时保留原文件并返回原正文。
+     *
+     * `.orig` 保存下载到的原始规则集，`.uid` 保存上次生成的 UID 副本指纹：
+     * 缓存被 304/重装复用时始终从原文重新展开，不会丢掉原包名；
+     * 正常加载只在镜像损坏时独立修复，不阻断冷启动。
      */
     fun prepareFile(context: Context, file: File): String? {
-        val text = runCatching { file.readText() }.getOrNull() ?: return null
-        val result = rewrite(context, text)
+        val fileText = runCatching { file.readText() }.getOrNull() ?: return null
+        val originalFile = File(file.parentFile, file.name + ".orig")
+        val markerFile = File(file.parentFile, file.name + ".uid")
+        val marker = runCatching { markerFile.readText() }.getOrNull()
+        val sourceText = if (marker != null && fileText == marker && originalFile.isFile) {
+            runCatching { originalFile.readText() }.getOrNull() ?: fileText
+        } else {
+            // 当前文件是刚下载的原文（或首轮缓存）：先把原文留档。
+            if (hasAppRule(fileText)) {
+                runCatching { ConfigStore.writeAtomicPublic(originalFile, fileText) }
+            }
+            fileText
+        }
+        val result = rewrite(context, sourceText)
         if (result.unresolved.isNotEmpty()) {
             Log.w(
                 "NamuRules",
@@ -74,12 +167,40 @@ internal object AppRuleSetRewriter {
                     result.unresolved.take(4).joinToString(","),
             )
         }
-        if (!result.changed) return text
-        return if (ConfigStore.writeAtomicPublic(file, result.text)) {
-            result.text
+        val needsWrite = result.changed || sourceText != fileText
+        if (!needsWrite) {
+            if (!hasAppRule(fileText)) {
+                runCatching { markerFile.delete() }
+                runCatching { originalFile.delete() }
+            }
+            return sourceText
+        }
+        val target = if (result.changed) result.text else sourceText
+        return if (ConfigStore.writeAtomicPublic(file, target)) {
+            if (result.changed) {
+                runCatching { ConfigStore.writeAtomicPublic(markerFile, target) }
+            } else {
+                runCatching { markerFile.delete() }
+            }
+            target
         } else {
             Log.w("NamuRules", "${file.name} 包名规则展开后写回失败，继续使用原文件")
-            text
+            sourceText
+        }
+    }
+
+    private fun hasAppRule(text: String): Boolean {
+        val types = APP_TYPES.map { it.uppercase() }
+        return text.lineSequence().any { raw ->
+            var body = raw.trimStart()
+            body = body.removePrefix("- ").trimStart()
+            if (body.startsWith('#') || body.startsWith("//") || body.startsWith(';')) return@any false
+            if (body.startsWith('[') || body.startsWith("payload", ignoreCase = true)) {
+                // 行内 payload：只认「类型,」边界，避免把域名里的 app 当成应用规则。
+                types.any { body.contains("$it,", ignoreCase = true) }
+            } else {
+                types.any { body.startsWith("$it,", ignoreCase = true) }
+            }
         }
     }
 
@@ -107,8 +228,14 @@ internal object AppRuleSetRewriter {
         val listPrefix = if (body.startsWith("- ")) "- " else ""
         body = body.removePrefix(listPrefix).trimStart()
         if (body.isEmpty() || body.startsWith('#') || body.startsWith("//") || body.startsWith(';')) return null
-        // 行内多条目（payload: ['A','B']）不在这里拆；保持原行，避免改坏格式。
+        // 行内多条目（payload: ['A','B']）由 rewriteLine 拆开逐条转换。
         if (body.startsWith('[') || body.startsWith("payload", ignoreCase = true)) return null
+        return parseRuleBody(indent, listPrefix, body)
+    }
+
+    private fun parseRuleBody(indent: String, listPrefix: String, bodyRaw: String): ParsedLine? {
+        var body = bodyRaw.trim()
+        if (body.isEmpty()) return null
         val quote = body.firstOrNull()?.takeIf { it == '\'' || it == '"' }
         if (quote != null) body = body.removePrefix(quote.toString()).trimStart()
         val parts = body.split(',')

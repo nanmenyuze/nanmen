@@ -47,7 +47,14 @@ struct Engine {
 
 static ENGINE: Lazy<Mutex<Option<Engine>>> = Lazy::new(|| Mutex::new(None));
 
-fn stop_engine() {
+fn stop_engine(explicit: bool) {
+    // 明确停止与切网重建共用停止路径，但 cron 补跑语义不同：
+    // 明确停止丢弃待补跑任务，重建必须留给新 runtime 接手。
+    if explicit {
+        crate::cron::mark_explicit_stop();
+    } else {
+        crate::cron::mark_transient_stop();
+    }
     // 会话换代、待应用表、引擎安装/提交共用一把门锁：检查与提交之间
     // 不允许插进一次 stop/start，否则旧会话的检查通过后仍能写进新会话。
     let _gate = UID_GATE.lock().unwrap_or_else(|p| p.into_inner());
@@ -299,7 +306,7 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeStart<'local>(
             set_start_error("MITM 证书加载失败：请重新生成或导入 CA");
             return false;
         }
-        stop_engine();
+        stop_engine(false);
 
         let t_build = std::time::Instant::now();
         let filter: Arc<FilterEngine> = Arc::new(build_filter(&cfg));
@@ -588,7 +595,7 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeStop<'local>(
     _env: JNIEnv<'local>,
     _class: JClass<'local>,
 ) {
-    let _ = catch_unwind(AssertUnwindSafe(|| stop_engine()));
+    let _ = catch_unwind(AssertUnwindSafe(|| stop_engine(true)));
 }
 
 /// 统计快照。`include_groups=false` 时跳过策略组健康表：那部分一次约 119 KiB
@@ -2285,13 +2292,13 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeVersion<'local>(
     mut env: JNIEnv<'local>,
     _class: JClass<'local>,
 ) -> jstring {
-    to_jstring(&mut env, "1.20.23".into())
+    to_jstring(&mut env, "1.20.24".into())
 }
 
 /// 给发布产物做独立校验用：即使 JNI 入口被裁剪，`llvm-strings` 仍能在
-/// libnanmen_core.so 里读到 `nanmen_core-1.18.2`，不必只信清单文件。
+/// libnanmen_core.so 里读到 `nanmen_core-1.20.24`，不必只信清单文件。
 #[no_mangle]
-pub static NAMU_CORE_VERSION: [u8; 19] = *b"nanmen_core-1.20.23";
+pub static NAMU_CORE_VERSION: [u8; 19] = *b"nanmen_core-1.20.24";
 
 #[cfg(test)]
 mod rule_test_transport_tests {

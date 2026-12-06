@@ -112,9 +112,6 @@ fn default_mode() -> String {
 fn default_final() -> String {
     "proxy".into()
 }
-fn default_true() -> bool {
-    true
-}
 fn default_block_mode() -> String {
     "nxdomain".into()
 }
@@ -573,6 +570,13 @@ pub struct RuleConf {
         skip_serializing_if = "std::ops::Not::not"
     )]
     pub no_resolve: bool,
+    /// 回滚/降级时保留的停用标记。旧配置缺省视为启用。
+    #[serde(default = "default_true", skip_serializing_if = "std::ops::Not::not")]
+    pub enabled: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 #[derive(Debug, Clone)]

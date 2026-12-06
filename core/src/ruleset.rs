@@ -362,6 +362,7 @@ impl<'a> Builder<'a> {
             source: self.source.clone(),
             meta: Some(meta_for(self.base_meta, kind, value, &action, order)),
             no_resolve,
+            enabled: true,
         });
     }
 }
@@ -544,39 +545,35 @@ pub fn load_shared(
     slot: i64,
     no_resolve: bool,
 ) -> LoadReport {
-    // 缓存键必须能反映「内容换过了」：只绑 mtime 时，替换方保留原修改时间
-    // （拷贝/打包/同步工具的常见行为）会命中旧条目，文件从 1 条变 2 条仍按 1 条走。
-    // 这里补上文件大小与 inode（替换通常换 inode），成本只有一次 stat。
-    let (stamp, size, identity) = match std::fs::metadata(path) {
-        Ok(m) => (
-            m.modified()
-                .ok()
-                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                .map(|d| d.as_nanos())
-                .unwrap_or(0),
-            m.len(),
-            {
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::MetadataExt;
-                    format!("{}:{}", m.dev(), m.ino())
-                }
-                #[cfg(not(unix))]
-                {
-                    String::new()
-                }
-            },
-        ),
-        Err(_) => (0, 0, String::new()),
+    // 缓存键必须直接绑定已读到的正文：等长原地修改且保留 mtime 时，
+    // 仅靠 stat 会命中旧条目。这里读一次文件算 SHA-256，未命中再用同一份
+    // 字节解析，避免为了指纹多读一遍十万行规则集。
+    let bytes = match std::fs::read(path) {
+        Ok(b) => b,
+        Err(e) => {
+            crate::logging::warn(
+                "rule",
+                format!(
+                    "规则集直读失败 {}：{}（该规则集本次不生效）",
+                    file_name(path),
+                    e
+                ),
+            );
+            return LoadReport {
+                rules: Vec::new(),
+                format: "missing",
+                skipped: 1,
+            };
+        }
     };
+    use sha2::{Digest, Sha256};
+    let digest = format!("{:x}", Sha256::digest(&bytes));
     // 缓存键必须绑定来源身份（source_id/类型），否则同一份文件换绑来源后
     // 会命中旧条目、把旧 source_id 带回给规则诊断。
     let key = format!(
-        "{}\u{0}{}\u{0}{}\u{0}{}\u{0}{}\u{0}{}\u{0}{}\u{0}{}\u{0}{}\u{0}{}\u{0}{}\u{0}{}",
+        "{}\u{0}{}\u{0}{}\u{0}{}\u{0}{}\u{0}{}\u{0}{}\u{0}{}\u{0}{}\u{0}{}",
         path,
-        stamp,
-        size,
-        identity,
+        digest,
         domain_set as u8,
         action,
         source.as_deref().unwrap_or(""),
@@ -595,9 +592,25 @@ pub fn load_shared(
             return rebind(hit.clone(), action, source, base_meta, slot);
         }
     }
-    let report = load(
-        path, domain_set, action, source, base_meta, slot, no_resolve,
-    );
+    let text = match String::from_utf8(bytes) {
+        Ok(t) => t,
+        Err(e) => {
+            crate::logging::warn(
+                "rule",
+                format!(
+                    "规则集直读失败 {}：{}（该规则集本次不生效）",
+                    file_name(path),
+                    e
+                ),
+            );
+            return LoadReport {
+                rules: Vec::new(),
+                format: "missing",
+                skipped: 1,
+            };
+        }
+    };
+    let report = load_text(path, &text, domain_set, action, source, base_meta, slot, no_resolve);
     if report.format == "missing" {
         // 读取失败（权限/文件暂不可读）不写缓存：恢复可读后必须能重新加载，
         // 不能一直返回 0 条。
@@ -697,6 +710,22 @@ pub fn load(
             };
         }
     };
+    load_text(
+        path, &text, domain_set, action, source, base_meta, slot, no_resolve,
+    )
+}
+
+fn load_text(
+    path: &str,
+    text: &str,
+    domain_set: bool,
+    action: &str,
+    source: Option<String>,
+    base_meta: Option<&RuleMeta>,
+    slot: i64,
+    no_resolve: bool,
+) -> LoadReport {
+    let text = text.to_string();
     // UTF-8 BOM 会让首行（可能是 `# NAME` 或第一条规则）识别不到，读入即去掉。
     let text = text
         .strip_prefix('\u{feff}')
@@ -1107,5 +1136,27 @@ DOMAIN-SUFFIX,ext.example,PROXY,extended-matching
         assert_eq!(r.rules.len(), 2);
         assert_eq!(r.rules[0].kind, "DOMAIN");
         assert_eq!(r.rules[1].kind, "DOMAIN-SUFFIX");
+    }
+
+    #[test]
+    fn cache_key_tracks_content_when_size_and_mtime_are_preserved() {
+        let dir = std::env::temp_dir().join(format!("nm-ruleset-content-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("set.txt");
+        std::fs::write(&path, "a.example\n").unwrap();
+        let mtime = std::fs::metadata(&path).unwrap().modified().unwrap();
+        let p = path.to_str().unwrap();
+        let first = load_shared(p, false, "direct", None, None, 0, false);
+        assert_eq!(first.rules.len(), 1);
+        assert_eq!(first.rules[0].value, "a.example");
+
+        // 等长正文 + 保留 mtime：stat 完全没变，但缓存必须按新正文失效。
+        std::fs::write(&path, "b.example\n").unwrap();
+        let f = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        f.set_times(std::fs::FileTimes::new().set_modified(mtime)).unwrap();
+        let second = load_shared(p, false, "direct", None, None, 0, false);
+        assert_eq!(second.rules.len(), 1);
+        assert_eq!(second.rules[0].value, "b.example");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
