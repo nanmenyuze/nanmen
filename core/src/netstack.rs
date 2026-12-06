@@ -430,7 +430,9 @@ impl Ctx {
             nodes: self.nodes_snapshot(),
             selected: self.selected_snapshot(),
             generation: if matches!(action, Action::Direct) {
-                0
+                // 直连复用键必须跟 DNS/Host 配置代次走：同域名/同 Fake-IP
+                // 在 Host 映射或 DNS 上游变更后不能继续复用旧上游。
+                self.dns().generation()
             } else {
                 self.mitm_route_generation.load(Ordering::Relaxed)
             },
@@ -579,11 +581,19 @@ impl Ctx {
     }
 
     pub fn replace_mitm(&self, state: Arc<crate::mitm::MitmState>) {
-        let mut current = self.mitm.write().unwrap_or_else(|p| p.into_inner());
-        if !Arc::ptr_eq(&current, &state) {
-            *current = state;
-            self.mitm_changed.send_replace(());
-        }
+        let old = {
+            let mut current = self.mitm.write().unwrap_or_else(|p| p.into_inner());
+            if Arc::ptr_eq(&current, &state) {
+                return;
+            }
+            std::mem::replace(&mut *current, state)
+        };
+        // 旧 MitmState 可能仍被在途请求/任务持有，仅替换 Arc 不会触发 Drop，
+        // 旧池也收不到新池的 sweep。显式让旧池退场：空闲 h2 立即关，
+        // 活跃 h2 退租后关闭，h1 空闲连接清空。
+        old.pool.retire_all();
+        drop(old);
+        self.mitm_changed.send_replace(());
     }
 
     pub(crate) async fn wait_for_mitm_reload(&self, state: &Arc<crate::mitm::MitmState>) {

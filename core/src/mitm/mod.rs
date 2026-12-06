@@ -3029,9 +3029,7 @@ where
     let framing = http1::response_framing(&head, &req.method);
     let upstream_keep = state.pool.enabled()
         && framing != Framing::Eof
-        && !http1::get_header(&head.headers, "connection")
-            .map(|v| v.to_ascii_lowercase().contains("close"))
-            .unwrap_or(false);
+        && http1::response_keep_alive(head.version, &head.headers);
     // 客户端明确拒绝 identity（`identity;q=0` 或 `*;q=0`）时，源站仍回
     // 明文 200 不能原样下发；重压只发生在正文改写路径，这里按最终响应
     // 再核一次原始偏好，违规直接 406。

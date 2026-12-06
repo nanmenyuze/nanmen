@@ -103,6 +103,9 @@ pub struct MitmPool {
     enabled: bool,
     idle_secs: u64,
     h1: Mutex<HashMap<String, Vec<H1Conn>>>,
+    /// 已借出但尚未归还的 h1 租约数。列表为空并不等于「从没建过」：
+    /// 连接被并发请求借走时列表也为空，没有这份计数会把 Busy 误记成 New。
+    h1_in_use: Mutex<HashMap<String, usize>>,
     h2: Mutex<HashMap<String, Vec<Arc<H2Entry>>>>,
     stats: Option<Arc<crate::stats::Stats>>,
 }
@@ -113,6 +116,7 @@ impl MitmPool {
             enabled,
             idle_secs: idle_secs.max(5),
             h1: Mutex::new(HashMap::new()),
+            h1_in_use: Mutex::new(HashMap::new()),
             h2: Mutex::new(HashMap::new()),
             stats,
         }
@@ -141,11 +145,14 @@ impl MitmPool {
         let mut h2_idle_evicted = 0usize;
         {
             let mut g = self.h1.lock().unwrap_or_else(|p| p.into_inner());
-            g.retain(|_, list| {
+            let in_use = self.h1_in_use.lock().unwrap_or_else(|p| p.into_inner());
+            g.retain(|key, list| {
                 let before = list.len();
                 list.retain(|c| c.last_used.elapsed() <= idle);
                 h1_evicted += before - list.len();
-                !list.is_empty()
+                // 借出期间列表为空但租约仍活着：保留 key，让后续查池继续
+                // 归因为 Busy，而不是误删后变成 New。
+                !list.is_empty() || in_use.get(key).copied().unwrap_or(0) > 0
             });
         }
         {
@@ -183,14 +190,23 @@ impl MitmPool {
             return None;
         }
         let mut g = self.h1.lock().unwrap_or_else(|p| p.into_inner());
+        let in_use = self.h1_in_use.lock().unwrap_or_else(|p| p.into_inner());
         let Some(list) = g.get_mut(key) else {
-            self.bump_miss(MissKind::New);
+            self.bump_miss(if in_use.get(key).copied().unwrap_or(0) > 0 {
+                MissKind::Busy
+            } else {
+                MissKind::New
+            });
             return None;
         };
         // 列表为空但 key 还在：连接已被并发请求取走，重新建连不可避免。
         if list.is_empty() {
+            if in_use.get(key).copied().unwrap_or(0) > 0 {
+                self.bump_miss(MissKind::Busy);
+                return None;
+            }
             g.remove(key);
-            self.bump_miss(MissKind::Busy);
+            self.bump_miss(MissKind::New);
             return None;
         }
         while let Some(conn) = list.pop() {
@@ -206,9 +222,29 @@ impl MitmPool {
             }
             self.bump_evict();
         }
+        if in_use.get(key).copied().unwrap_or(0) > 0 {
+            self.bump_miss(MissKind::Idle);
+            return None;
+        }
         g.remove(key);
         self.bump_miss(MissKind::Idle);
         None
+    }
+
+    fn begin_h1_use(&self, key: &str) {
+        let mut g = self.h1_in_use.lock().unwrap_or_else(|p| p.into_inner());
+        *g.entry(key.to_string()).or_insert(0) += 1;
+    }
+
+    fn end_h1_use(&self, key: &str) {
+        let mut g = self.h1_in_use.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(count) = g.get_mut(key) else {
+            return;
+        };
+        *count = count.saturating_sub(1);
+        if *count == 0 {
+            g.remove(key);
+        }
     }
 
     /// 完整消费响应后放回；调用方必须在确认可复用时才调用。
@@ -293,15 +329,51 @@ pub struct H2Entry {
     pub send: ::h2::client::SendRequest<Bytes>,
     /// 对端当前允许的并发流上限。h2 握手返回时对端 SETTINGS 往往还没到，
     /// 初始值按 1 保守处理；连接任务会把 `Connection::max_concurrent_send_streams`
-    /// 的实时值写回来，避免按「无限」把短请求排到长流后面。
-    max_streams: AtomicUsize,
+    /// 的实时值写回来，避免按「无限」把短请求排到长流后面。0 是合法值：
+    /// 对端明确关闭并发流后，本地不能把它抬成 1。
+    max_streams: Arc<AtomicUsize>,
     /// 建连时实际拨到的叶子节点（池化后同一连接上的所有流共享）。
     route_node: Option<String>,
     state: Mutex<H2State>,
-    /// 空闲回收信号：上游连接任务 select 它。只把条目从池里摘掉时，
+    /// 关闭信号：上游连接任务 select 它。只把条目从池里摘掉时，
     /// 本地连接槽还持有同一个 Arc，引用计数不会归零，连接会一直挂到下游断开；
     /// 有了这个信号，确认空闲的条目可以立刻关掉真正的上游连接。
-    close: Arc<tokio::sync::Notify>,
+    close: Arc<H2Close>,
+}
+
+/// 可重复读取的 H2 关闭通知。`Notify::notify_waiters()` 不保存许可：
+/// 驱动任务还没执行到 `notified()` 时发出的关闭信号会直接丢掉。这里用
+/// `AtomicBool` 记录状态，并用 `notify_one()` 保存一次许可，确保先关后等也能醒。
+pub struct H2Close {
+    closed: std::sync::atomic::AtomicBool,
+    notify: tokio::sync::Notify,
+}
+
+impl H2Close {
+    fn new() -> Self {
+        Self {
+            closed: std::sync::atomic::AtomicBool::new(false),
+            notify: tokio::sync::Notify::new(),
+        }
+    }
+
+    fn close(&self) {
+        self.closed.store(true, Ordering::Release);
+        self.notify.notify_one();
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
+    }
+
+    pub async fn wait(&self) {
+        loop {
+            if self.is_closed() {
+                return;
+            }
+            self.notify.notified().await;
+        }
+    }
 }
 
 impl H2Entry {
@@ -320,7 +392,7 @@ impl H2Entry {
     ) -> Self {
         Self {
             send,
-            max_streams: AtomicUsize::new(max_streams.max(1)),
+            max_streams: Arc::new(AtomicUsize::new(max_streams.max(1))),
             route_node,
             state: Mutex::new(H2State {
                 active: 0,
@@ -328,17 +400,23 @@ impl H2Entry {
                 retire: false,
                 idle_since: Instant::now(),
             }),
-            close: Arc::new(tokio::sync::Notify::new()),
+            close: Arc::new(H2Close::new()),
         }
     }
 
-    /// 上游连接任务用它与条目同一生命周期地等待关闭信号。
-    pub fn close_signal(&self) -> Arc<tokio::sync::Notify> {
+    /// 上游连接任务只持有容量与关闭句柄，不再持有整个 H2Entry。
+    /// 否则驱动任务自己的 Arc 会让 `send` 永远活着，下游释放连接槽后
+    /// `conn` future 也不会因引用归零而退出。
+    pub fn close_signal(&self) -> Arc<H2Close> {
         self.close.clone()
     }
 
+    pub fn capacity_handle(&self) -> Arc<AtomicUsize> {
+        self.max_streams.clone()
+    }
+
     fn signal_close(&self) {
-        self.close.notify_waiters();
+        self.close.close();
     }
 
     pub fn mark_closed(&self) {
@@ -355,13 +433,30 @@ impl H2Entry {
     }
 
     pub fn reserve(self: &Arc<Self>) -> Option<H2Lease> {
-        let limit = self.max_streams.load(Ordering::Relaxed).max(1);
+        let limit = self.max_streams.load(Ordering::Relaxed);
         self.reserve_with_limit(limit)
+    }
+
+    /// 满流时在明确期限内等一个租约归还。只用于池化模式：非池化路径
+    /// 仍由 h2 客户端自己排队，不能在这里无限占住请求。
+    pub async fn reserve_wait(self: &Arc<Self>, timeout: Duration) -> Option<H2Lease> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if let Some(lease) = self.reserve() {
+                return Some(lease);
+            }
+            if self.is_closed() || Instant::now() >= deadline {
+                return None;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
     }
 
     /// 连接任务把对端最新的 SETTINGS_MAX_CONCURRENT_STREAMS 写回来。
     pub fn set_capacity(&self, limit: usize) {
-        self.max_streams.store(limit.max(1), Ordering::Relaxed);
+        // 不能 `.max(1)`：对端 SETTINGS 明确给 0 时，抬成 1 会让同批
+        // 请求绕过并发配额挤进这条连接。
+        self.max_streams.store(limit, Ordering::Relaxed);
     }
 
     fn reserve_with_limit(self: &Arc<Self>, limit: usize) -> Option<H2Lease> {
@@ -446,6 +541,14 @@ impl Drop for H2Lease {
         if close {
             self.entry.signal_close();
         }
+    }
+}
+
+impl Drop for H2Entry {
+    fn drop(&mut self) {
+        // 最后一个 Arc（池、连接槽、租约）都释放后，让驱动任务立即退出，
+        // 不再等 conn future 因 send 句柄归零而自行结束。
+        self.signal_close();
     }
 }
 
@@ -616,6 +719,7 @@ pub struct H1Lease {
 
 impl H1Lease {
     pub fn new(pool: Arc<MitmPool>, key: String, conn: H1Conn) -> Self {
+        pool.begin_h1_use(&key);
         Self {
             pool,
             key,
@@ -652,11 +756,13 @@ impl H1Lease {
 
 impl Drop for H1Lease {
     fn drop(&mut self) {
+        let key = std::mem::take(&mut self.key);
         if self.reusable {
             if let Some(conn) = self.up.take() {
-                self.pool.release_h1(std::mem::take(&mut self.key), conn);
+                self.pool.release_h1(key.clone(), conn);
             }
         }
+        self.pool.end_h1_use(&key);
     }
 }
 
@@ -713,16 +819,35 @@ mod tests {
     #[tokio::test]
     async fn h1_miss_is_attributed() {
         let stats = Arc::new(crate::stats::Stats::new());
-        let pool = MitmPool::new(true, 30, Some(stats.clone()));
+        let pool = Arc::new(MitmPool::new(true, 30, Some(stats.clone())));
         // 未建过连接：首连
         assert!(pool.take_h1("k1").is_none());
         assert_eq!(stats.mitm_pool_h1_miss_new.load(Ordering::Relaxed), 1);
-        // 放回后被取走：同一 key 第二次取必然空列表，归为并发
+        // 放回后被借走：列表为空但租约还在，归为并发而不是首连。
         let stream = Box::new(tokio::io::duplex(16).0) as BoxStream;
         pool.release_h1("k1".into(), H1Conn::new(Buffered::new(stream)));
-        assert!(pool.take_h1("k1").is_some());
+        let conn = pool.take_h1("k1").expect("池中应有一条空闲连接");
+        let mut lease = H1Lease::new(pool.clone(), "k1".into(), conn);
         assert!(pool.take_h1("k1").is_none());
         assert_eq!(stats.mitm_pool_h1_miss_busy.load(Ordering::Relaxed), 1);
+        assert_eq!(stats.mitm_pool_h1_miss_new.load(Ordering::Relaxed), 1);
+        lease.mark_reusable();
+    }
+
+    #[tokio::test]
+    async fn h1_busy_key_survives_idle_sweep() {
+        let stats = Arc::new(crate::stats::Stats::new());
+        let pool = Arc::new(MitmPool::new(true, 30, Some(stats.clone())));
+        let stream = Box::new(tokio::io::duplex(16).0) as BoxStream;
+        pool.release_h1("k1".into(), H1Conn::new(Buffered::new(stream)));
+        let conn = pool.take_h1("k1").unwrap();
+        let lease = H1Lease::new(pool.clone(), "k1".into(), conn);
+        // 借出期间列表为空；sweep 不能把 key 删掉，否则下一次查询
+        // 会把并发占用误记成首连。
+        pool.sweep_idle();
+        assert!(pool.take_h1("k1").is_none());
+        assert_eq!(stats.mitm_pool_h1_miss_busy.load(Ordering::Relaxed), 1);
+        drop(lease);
     }
 
     async fn h2_entry() -> Arc<H2Entry> {
@@ -797,6 +922,44 @@ mod tests {
             "活跃连接摘池后仍可被原 slot 借用"
         );
         drop(held);
+    }
+
+    #[tokio::test]
+    async fn h2_zero_peer_capacity_is_not_raised() {
+        let entry = h2_entry().await;
+        entry.set_capacity(0);
+        assert!(entry.reserve().is_none(), "对端 0 配额必须保持 0");
+        entry.set_capacity(1);
+        assert!(entry.reserve().is_some(), "SETTINGS 放宽后才能取流");
+    }
+
+    #[tokio::test]
+    async fn h2_reserve_wait_gets_released_quota() {
+        let entry = h2_entry().await;
+        entry.set_capacity(1);
+        let first = entry.reserve().expect("容量 1");
+        let release = entry.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            drop(first);
+            let _ = release;
+        });
+        let lease = entry
+            .reserve_wait(Duration::from_millis(500))
+            .await
+            .expect("租约归还后应拿到配额");
+        drop(lease);
+    }
+
+    #[tokio::test]
+    async fn h2_close_signal_remains_readable_after_close() {
+        let entry = h2_entry().await;
+        let close = entry.close_signal();
+        entry.mark_closed();
+        assert!(close.is_closed());
+        tokio::time::timeout(Duration::from_millis(50), close.wait())
+            .await
+            .expect("先关后等不能丢信号");
     }
 
     #[tokio::test]

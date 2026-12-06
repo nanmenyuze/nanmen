@@ -621,6 +621,38 @@ pub struct ResponseHead {
     pub status: u16,
     pub reason: String,
     pub headers: Headers,
+    /// httparse 的版本位：0=HTTP/1.0，1=HTTP/1.1。H1 复用判断必须
+    /// 区分协议默认值：1.1 默认长连接，1.0 默认关闭。
+    pub version: u8,
+}
+
+/// 按响应版本和**全部** `Connection` 头值判断能否回池。
+///
+/// 旧实现只看第一条 `Connection` 且用 `contains("close")`：
+/// - `Connection: keep-alive, close` 会因整串不等于 "close" 被误判为可复用；
+/// - 多个 `Connection` 头只看到第一条；
+/// - HTTP/1.0 源站没写 keep-alive 时也会被当成默认长连接。
+pub fn response_keep_alive(version: u8, headers: &Headers) -> bool {
+    let mut close = false;
+    let mut keep_alive = false;
+    for (name, value) in headers {
+        if !name.eq_ignore_ascii_case("connection") {
+            continue;
+        }
+        for token in value.split(',') {
+            let token = token.trim();
+            if token.eq_ignore_ascii_case("close") {
+                close = true;
+            } else if token.eq_ignore_ascii_case("keep-alive") {
+                keep_alive = true;
+            }
+        }
+    }
+    if close {
+        return false;
+    }
+    // HTTP/1.0 必须显式 keep-alive；1.1 默认长连接。
+    version != 0 || keep_alive
 }
 
 #[derive(Debug, PartialEq)]
@@ -697,6 +729,7 @@ pub async fn read_response_head<S: AsyncRead + Unpin>(
         status: resp.code.unwrap_or(200),
         reason: resp.reason.unwrap_or("OK").to_string(),
         headers: parse_headers(resp.headers),
+        version: resp.version.unwrap_or(1),
     })
 }
 
@@ -1160,6 +1193,53 @@ mod tests {
         assert!(decode_content(body, "br").is_none());
     }
 
+    #[test]
+    fn response_keepalive_honors_version_and_all_tokens() {
+        let h = |pairs: &[(&str, &str)]| -> Headers {
+            pairs
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect()
+        };
+        assert!(response_keep_alive(1, &h(&[])));
+        assert!(!response_keep_alive(1, &h(&[("Connection", "close")])));
+        assert!(!response_keep_alive(
+            1,
+            &h(&[("Connection", "keep-alive, close")])
+        ));
+        assert!(!response_keep_alive(
+            1,
+            &h(&[
+                ("Connection", "keep-alive"),
+                ("Connection", "close"),
+            ])
+        ));
+        assert!(!response_keep_alive(0, &h(&[])), "HTTP/1.0 默认关闭");
+        assert!(response_keep_alive(
+            0,
+            &h(&[("Connection", "keep-alive")])
+        ));
+        assert!(!response_keep_alive(
+            0,
+            &h(&[("Connection", "keep-alive, close")])
+        ));
+    }
+
+    #[tokio::test]
+    async fn response_parse_preserves_http_version() {
+        let raw = b"HTTP/1.0 200 OK\r\nConnection: keep-alive\r\n\r\n";
+        let mut io = Buffered::new(std::io::Cursor::new(raw.to_vec()));
+        let head = read_response_head(&mut io).await.unwrap();
+        assert_eq!(head.version, 0);
+        assert!(response_keep_alive(head.version, &head.headers));
+
+        let raw = b"HTTP/1.1 200 OK\r\nConnection: keep-alive, close\r\n\r\n";
+        let mut io = Buffered::new(std::io::Cursor::new(raw.to_vec()));
+        let head = read_response_head(&mut io).await.unwrap();
+        assert_eq!(head.version, 1);
+        assert!(!response_keep_alive(head.version, &head.headers));
+    }
+
     #[tokio::test]
     async fn request_parse_keepalive_and_leftover() {
         let data = b"GET /a HTTP/1.1\r\nHost: x.com\r\nContent-Length: 3\r\n\r\nabcGET /b HTTP/1.1\r\nHost: x.com\r\nConnection: close\r\n\r\n";
@@ -1196,6 +1276,7 @@ mod tests {
     #[test]
     fn framing_rules() {
         let mk = |status: u16, hs: Headers| ResponseHead {
+            version: 1,
             status,
             reason: "OK".into(),
             headers: hs,

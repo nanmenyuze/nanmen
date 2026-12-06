@@ -1103,7 +1103,13 @@ class NamuVpnService : VpnService() {
             } catch (_: Exception) {
             }
         }
-        return builder.establish()
+        val fd = builder.establish()
+        if (fd != null) {
+            // 记录真正传给系统的底层网络，供网络状态页读取；UI 不再自行
+            // 从 allNetworks 另挑一个，避免切网后显示与实际绑定不一致。
+            NetworkStatus.recordUnderlying(network)
+        }
+        return fd
     }
 
     @Suppress("DEPRECATION")
@@ -1693,6 +1699,9 @@ class NamuVpnService : VpnService() {
             stopNetworkMonitor()
             stopNotifUpdates()
             stopStackWatch()
+            // 停止后不再有 VPN 实际绑定的底层网络；清掉记录，状态页回退到
+            // 系统当前网络，避免下次看 Wi-Fi/移动数据时显示上一个会话的旧网络。
+            NetworkStatus.recordUnderlying(null)
             mainHandler.removeCallbacks(rebuildRunnable)
             if (owner === this) {
                 UidTablePublisher.setVpnRunning(false)

@@ -6,6 +6,18 @@ import android.net.NetworkCapabilities
 
 /** M7 网络状态：只读取底层网络，不把 VPN 自身当成"网络"。 */
 object NetworkStatus {
+    /**
+     * VPN 实际传给 `Builder.setUnderlyingNetworks()` 的网络。
+     * 不能只在 UI 侧从 allNetworks 里另挑一个：挑出来的网络与实际
+     * 声明的底层网络可能不是同一个，切网后就会显示错。
+     */
+    @Volatile
+    private var boundUnderlying: android.net.Network? = null
+
+    fun recordUnderlying(network: android.net.Network?) {
+        boundUnderlying = network
+    }
+
     data class Snapshot(
         val label: String,
         val detail: String,
@@ -20,7 +32,20 @@ object NetworkStatus {
         val activeCaps = active?.let { cm.getNetworkCapabilities(it) }
         val vpnUp = activeCaps?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true ||
             App.container.runtime.current().connected
-        val underlying = cm?.allNetworks?.mapNotNull { n ->
+        // 优先使用 VPN 实际声明的底层网络；它失效时才回退到系统当前网络。
+        val bound = boundUnderlying
+        val boundPair = bound?.let { n ->
+            cm?.getNetworkCapabilities(n)?.let { c ->
+                if (c.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+                    !c.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
+                ) {
+                    n to c
+                } else {
+                    null
+                }
+            }
+        }
+        val underlying = boundPair ?: cm?.allNetworks?.mapNotNull { n ->
             val c = cm.getNetworkCapabilities(n) ?: return@mapNotNull null
             if (c.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) return@mapNotNull null
             if (!c.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) return@mapNotNull null
@@ -57,6 +82,7 @@ object NetworkStatus {
                 append(" · 下行约 ").append(caps.linkDownstreamBandwidthKbps / 1000).append(" Mbps")
             }
             if (vpnUp) append(" · VPN 隧道已建立")
+            if (boundPair != null) append(" · VPN 实际绑定")
         }
         return Snapshot(label, detail, metered, vpnUp)
     }

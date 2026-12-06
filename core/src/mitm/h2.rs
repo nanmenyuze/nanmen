@@ -15,7 +15,7 @@ use bytes::Bytes;
 use http::{HeaderMap, HeaderName, HeaderValue, Request, Response, Version};
 use std::future::Future;
 use std::io;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -217,8 +217,10 @@ async fn connect_upstream(
         max,
         routed.node,
     ));
+    // 驱动任务只拿容量与关闭句柄，不拿 H2Entry / SendRequest：
+    // 否则任务自己的引用会让 send 永远活着，连接无法在空闲回收时退出。
     let close = entry.close_signal();
-    let driver_entry = entry.clone();
+    let capacity = entry.capacity_handle();
     tokio::spawn(async move {
         // 空闲回收时直接丢掉连接任务（socket 随之关闭），不等所有 Arc 归零：
         // 本地连接槽还持有条目时，仅靠引用计数会挂到下游断开才释放。
@@ -228,7 +230,7 @@ async fn connect_upstream(
         // 空闲时也不会周期性唤醒事件循环。
         let mut conn_done = std::future::poll_fn(|cx| {
             let result = conn.as_mut().poll(cx);
-            driver_entry.set_capacity(conn.as_ref().get_ref().max_concurrent_send_streams());
+            capacity.store(conn.as_ref().get_ref().max_concurrent_send_streams(), Ordering::Relaxed);
             result
         });
         tokio::select! {
@@ -237,7 +239,7 @@ async fn connect_upstream(
                     logging::warn("mitm", format!("#{} h2 上游连接结束: {}", conn_id, e));
                 }
             }
-            _ = close.notified() => {
+            _ = close.wait() => {
                 logging::info(
                     "mitm",
                     format!("#{} h2 上游连接按空闲回收关闭", conn_id),
@@ -252,10 +254,18 @@ struct UpstreamSlot {
     entry: Option<(Arc<super::pool::H2Entry>, u64)>,
     generation: u64,
     key: Option<String>,
+    /// 每次发起建连都分配新序号。拨号返回时必须确认槽仍属于本次请求，
+    /// 否则切节点后旧拨号结果会覆盖新出口。
+    request_seq: u64,
+    connecting_id: u64,
     /// 同一 key 的建连单飞：后来流共享同一个 watch 结果，不再各自拿锁重拨。
     connecting: Option<tokio::sync::watch::Receiver<Option<Arc<ConnectOutcome>>>>,
     /// 短期失败缓存：同批请求在冷却期内直接拿到同一个失败，不再逐个重拨。
     failure: Option<(std::time::Instant, String)>,
+}
+
+fn slot_accepts(slot_key: Option<&str>, connecting_id: u64, key: &str, request_id: u64) -> bool {
+    slot_key == Some(key) && connecting_id == request_id
 }
 
 #[derive(Clone)]
@@ -283,6 +293,8 @@ impl UpstreamHandle {
                 entry: None,
                 generation: 0,
                 key: None,
+                request_seq: 0,
+                connecting_id: 0,
                 connecting: None,
                 failure: None,
             })),
@@ -307,9 +319,12 @@ impl UpstreamHandle {
             route.generation,
         );
         enum Step {
-            Leader(tokio::sync::watch::Sender<Option<Arc<ConnectOutcome>>>),
-            Wait(tokio::sync::watch::Receiver<Option<Arc<ConnectOutcome>>>),
+            Leader(tokio::sync::watch::Sender<Option<Arc<ConnectOutcome>>>, u64),
+            Wait(tokio::sync::watch::Receiver<Option<Arc<ConnectOutcome>>>, u64),
         }
+        // 同一批请求里已有流拿满配额时，最多让一条等待流重新发起一次建连；
+        // 仍拿不到容量就在明确期限内等租约归还，绝不改拿 unbounded 租约。
+        let mut quota_retries = 0u8;
         loop {
             let step = {
                 let mut slot = self.slot.lock().await;
@@ -318,6 +333,7 @@ impl UpstreamHandle {
                     slot.entry = None;
                     slot.key = Some(key.clone());
                     slot.connecting = None;
+                    slot.connecting_id = 0;
                     slot.failure = None;
                 }
                 if let Some((entry, generation)) = slot.entry.as_ref() {
@@ -353,15 +369,18 @@ impl UpstreamHandle {
                     }
                 }
                 if let Some(rx) = slot.connecting.as_ref() {
-                    Step::Wait(rx.clone())
+                    Step::Wait(rx.clone(), slot.connecting_id)
                 } else {
+                    let request_id = slot.request_seq.wrapping_add(1);
+                    slot.request_seq = request_id;
+                    slot.connecting_id = request_id;
                     let (tx, rx) = tokio::sync::watch::channel::<Option<Arc<ConnectOutcome>>>(None);
                     slot.connecting = Some(rx);
-                    Step::Leader(tx)
+                    Step::Leader(tx, request_id)
                 }
             };
             match step {
-                Step::Wait(mut rx) => {
+                Step::Wait(mut rx, wait_id) => {
                     // 总时限必须盖住 leader 的两次拨号 + TLS + 150ms 退避；
                     // 超时或 leader 发送端异常关闭后立即退出，绝不在死通道上空转重试。
                     let wait = H2_CONNECT_TIMEOUT + Duration::from_secs(1);
@@ -369,12 +388,14 @@ impl UpstreamHandle {
                         Ok(Ok(())) => {}
                         Ok(Err(_)) => {
                             let mut slot = self.slot.lock().await;
-                            if slot
-                                .connecting
-                                .as_ref()
-                                .is_some_and(|cur| cur.has_changed().is_err())
+                            if slot.connecting_id == wait_id
+                                && slot
+                                    .connecting
+                                    .as_ref()
+                                    .is_some_and(|cur| cur.has_changed().is_err())
                             {
                                 slot.connecting = None;
+                                slot.connecting_id = 0;
                             }
                             return Err("h2 同批建连已取消".into());
                         }
@@ -388,31 +409,60 @@ impl UpstreamHandle {
                     };
                     match &outcome.entry {
                         Ok(entry) => {
-                            // 同批请求共享这次建连结果；新连接初始配额按 1 保守入池，
-                            // 等 SETTINGS 写回前允许并发流排队，不因配额占位再拨一条。
-                            if let Some(lease) = entry
-                                .reserve()
-                                .or_else(|| entry.reserve_unbounded())
+                            if let Some(lease) = entry.reserve() {
+                                ctx.stats
+                                    .mitm_pool_h2_local_hit
+                                    .fetch_add(1, Ordering::Relaxed);
+                                return Ok((lease, outcome.generation));
+                            }
+                            if !state.pool.enabled() {
+                                // 非池化保持既有行为：由 h2 客户端内部排队。
+                                if let Some(lease) = entry.reserve_unbounded() {
+                                    ctx.stats
+                                        .mitm_pool_h2_local_hit
+                                        .fetch_add(1, Ordering::Relaxed);
+                                    return Ok((lease, outcome.generation));
+                                }
+                                return Err("h2 新连接无可用流配额".into());
+                            }
+                            if quota_retries == 0 {
+                                quota_retries += 1;
+                                // 回到槽顶重新看：先试同键池中其他连接，没有
+                                // 就由本流发起一条新连接，不再绕过并发配额。
+                                continue;
+                            }
+                            if let Some(lease) =
+                                entry.reserve_wait(H2_CONNECT_TIMEOUT).await
                             {
                                 ctx.stats
                                     .mitm_pool_h2_local_hit
                                     .fetch_add(1, Ordering::Relaxed);
                                 return Ok((lease, outcome.generation));
                             }
-                            return Err("h2 新连接无可用流配额".into());
+                            return Err("h2 并发流配额等待超时".into());
                         }
                         Err(message) => return Err(message.clone()),
                     }
                 }
-                Step::Leader(tx) => {
+                Step::Leader(tx, request_id) => {
                     return self
-                        .connect_leader(host, ctx, state, conn_id, key, route, tx)
+                        .connect_leader(
+                            host,
+                            ctx,
+                            state,
+                            conn_id,
+                            key,
+                            route,
+                            tx,
+                            request_id,
+                        )
                         .await;
                 }
             }
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn connect_leader(
         &self,
         host: &str,
@@ -422,10 +472,12 @@ impl UpstreamHandle {
         key: String,
         route: crate::netstack::MitmRouteSnapshot,
         tx: tokio::sync::watch::Sender<Option<Arc<ConnectOutcome>>>,
+        request_id: u64,
     ) -> Result<(super::pool::H2Lease, u64), String> {
         struct LeaderGuard {
             slot: Arc<tokio::sync::Mutex<UpstreamSlot>>,
             tx: Option<tokio::sync::watch::Sender<Option<Arc<ConnectOutcome>>>>,
+            request_id: u64,
             armed: bool,
         }
         impl Drop for LeaderGuard {
@@ -436,22 +488,29 @@ impl UpstreamHandle {
                 // 先释放 Sender，确保 has_changed().is_err() 立即成立并唤醒所有等待者。
                 self.tx.take();
                 if let Ok(mut slot) = self.slot.try_lock() {
-                    if slot
-                        .connecting
-                        .as_ref()
-                        .is_some_and(|cur| cur.has_changed().is_err())
+                    // 只清理自己这一轮建连；新请求已经换了 key/序号时，
+                    // 不能把新的 connecting 清掉。
+                    if slot.connecting_id == self.request_id
+                        && slot
+                            .connecting
+                            .as_ref()
+                            .is_some_and(|cur| cur.has_changed().is_err())
                     {
                         slot.connecting = None;
+                        slot.connecting_id = 0;
                     }
                 } else if let Ok(handle) = tokio::runtime::Handle::try_current() {
                     let slot = self.slot.clone();
+                    let request_id = self.request_id;
                     handle.spawn(async move {
                         let mut s = slot.lock().await;
-                        if s.connecting
-                            .as_ref()
-                            .is_some_and(|cur| cur.has_changed().is_err())
+                        if s.connecting_id == request_id
+                            && s.connecting
+                                .as_ref()
+                                .is_some_and(|cur| cur.has_changed().is_err())
                         {
                             s.connecting = None;
+                            s.connecting_id = 0;
                         }
                     });
                 }
@@ -460,6 +519,7 @@ impl UpstreamHandle {
         let mut leader_guard = LeaderGuard {
             slot: self.slot.clone(),
             tx: Some(tx),
+            request_id,
             armed: true,
         };
         let started = std::time::Instant::now();
@@ -491,23 +551,17 @@ impl UpstreamHandle {
                 }
             }
         }
-        if let Some(actual) = success.as_ref().and_then(|e| e.route_node()) {
-            let (label, _, _, _) = ctx.describe_route(
-                &route.action,
-                crate::ConnKind::Tcp,
-                Some(host),
-            );
-            ctx.conns
-                .write()
-                .unwrap_or_else(|p| p.into_inner())
-                .update_route(conn_id, label, actual, None);
-        }
         let Some(entry) = success else {
             let message = format!("h2 上游连接失败（已重试 1 次）: {}", last_error);
             {
                 let mut slot = self.slot.lock().await;
-                slot.connecting = None;
-                slot.failure = Some((std::time::Instant::now(), message.clone()));
+                // 失败也只写回仍在等本轮结果的槽：旧出口拨号失败不能
+                // 挂到已经切到新出口的 slot 上，更不能污染新 key。
+                if slot_accepts(slot.key.as_deref(), slot.connecting_id, &key, request_id) {
+                    slot.connecting = None;
+                    slot.connecting_id = 0;
+                    slot.failure = Some((std::time::Instant::now(), message.clone()));
+                }
             }
             leader_guard.armed = false;
             if let Some(tx) = leader_guard.tx.take() {
@@ -518,29 +572,75 @@ impl UpstreamHandle {
             }
             return Err(message);
         };
-        let outcome = {
+        let (accepted, generation) = {
             let mut slot = self.slot.lock().await;
-            slot.generation = slot.generation.wrapping_add(1);
-            let generation = slot.generation;
-            slot.entry = Some((entry.clone(), generation));
-            slot.connecting = None;
-            slot.failure = None;
-            leader_guard.armed = false;
-            if state.pool.enabled() {
-                state.pool.offer_h2(key, entry.clone());
+            if !slot_accepts(slot.key.as_deref(), slot.connecting_id, &key, request_id) {
+                (false, 0)
+            } else {
+                slot.generation = slot.generation.wrapping_add(1);
+                let generation = slot.generation;
+                slot.entry = Some((entry.clone(), generation));
+                slot.connecting = None;
+                slot.connecting_id = 0;
+                slot.failure = None;
+                (true, generation)
             }
-            Arc::new(ConnectOutcome {
-                entry: Ok(entry.clone()),
-                generation,
-            })
         };
+        if !accepted {
+            // 拨号期间出口/节点已切走：丢弃旧结果，不能把它装进新槽，
+            // 也不能改写实时连接里的出口显示。
+            entry.mark_closed();
+            let message = "h2 建连结果已过期（出口已切换）".to_string();
+            leader_guard.armed = false;
+            if let Some(tx) = leader_guard.tx.take() {
+                let _ = tx.send(Some(Arc::new(ConnectOutcome {
+                    entry: Err(message.clone()),
+                    generation: 0,
+                })));
+            }
+            return Err(message);
+        }
+        // 先给本次发起建连的流占住租约，再发布 outcome。否则同批等待者
+        // 会在 leader 之前抢走唯一配额，leader 反而要等 10s。
+        let lease = if state.pool.enabled() {
+            entry.reserve()
+        } else {
+            Some(
+                entry
+                    .reserve_unbounded()
+                    .ok_or_else(|| "h2 新连接无可用流配额".to_string())?,
+            )
+        };
+        if state.pool.enabled() {
+            state.pool.offer_h2(key.clone(), entry.clone());
+        }
+        if let Some(actual) = entry.route_node() {
+            let (label, _, _, _) = ctx.describe_route(
+                &route.action,
+                crate::ConnKind::Tcp,
+                Some(host),
+            );
+            ctx.conns
+                .write()
+                .unwrap_or_else(|p| p.into_inner())
+                .update_route(conn_id, label, actual, None);
+        }
+        let outcome = Arc::new(ConnectOutcome {
+            entry: Ok(entry.clone()),
+            generation,
+        });
+        leader_guard.armed = false;
         if let Some(tx) = leader_guard.tx.take() {
             let _ = tx.send(Some(outcome.clone()));
         }
-        let Some(lease) = entry.reserve() else {
-            return Err("h2 新连接无可用流配额".into());
+        let lease = match lease {
+            Some(lease) => lease,
+            None => match entry.reserve_wait(H2_CONNECT_TIMEOUT).await {
+                Some(lease) => lease,
+                None => return Err("h2 并发流配额等待超时".into()),
+            },
         };
-        Ok((lease, outcome.generation))
+        Ok((lease, generation))
     }
 
     async fn invalidate(&self, generation: u64) {
@@ -1623,10 +1723,15 @@ async fn handle_stream(
     // 并停止读正文，顺序写会卡在流控上。统一放进 upload task，与 response 并发。
     let body_known = request_body_known;
     let mut upload_done = false;
+    // 上传进度：每成功写出一段 DATA 就加一。响应头未到、上传又拿不到
+    // 发送窗口时，用它判断整条流是否真的「无进展」，而不是只在上传结束后
+    // 才开始算响应超时。
+    let upload_progress = Arc::new(AtomicU64::new(0));
+    let upload_progress_task = upload_progress.clone();
     let mut upload_task = Some(tokio::spawn(async move {
         if let Some(body) = pre_body {
             if !body.is_empty() {
-                send_chunked_upload(&mut upstream_body, body).await?;
+                send_chunked_upload(&mut upstream_body, body, &upload_progress_task).await?;
             }
             if let Some(trailers) = request_trailers {
                 upstream_body
@@ -1643,11 +1748,24 @@ async fn handle_stream(
         } else {
             // 即使 `end` 为 true 也必须转发：END_STREAM 可能和 DATA 同帧到达，
             // 正文还留在 RecvStream 里；由转发任务读到 EOF 后再结束上游流。
-            forward_request_body(request_body, upstream_body, prefetched_upload).await
+            forward_request_body(
+                request_body,
+                upstream_body,
+                prefetched_upload,
+                upload_progress_task,
+            )
+            .await
         }
     }));
     let response = {
         tokio::pin!(response_future);
+        // 上传与响应共用一个「无进展」期限：上传写出、收到窗口、收到响应
+        // 任一发生都算进展；两边同时停住时才结束当前流，不拆整个 H2 连接。
+        let mut stall_tick = tokio::time::interval(Duration::from_secs(1));
+        stall_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        stall_tick.tick().await;
+        let mut last_upload_bytes = upload_progress.load(Ordering::Relaxed);
+        let mut last_progress_at = std::time::Instant::now();
         loop {
             if upload_done {
                 let waited = tokio::select! {
@@ -1667,6 +1785,21 @@ async fn handle_stream(
                 .as_mut()
                 .ok_or_else(|| "h2 请求体转发任务丢失".to_string())?;
             tokio::select! {
+                _ = stall_tick.tick() => {
+                    let now_bytes = upload_progress.load(Ordering::Relaxed);
+                    if now_bytes != last_upload_bytes {
+                        last_upload_bytes = now_bytes;
+                        last_progress_at = std::time::Instant::now();
+                    } else if last_progress_at.elapsed() >= H2_STREAM_TIMEOUT {
+                        if let Some(t) = upload_task.take() {
+                            t.abort();
+                        }
+                        return Err(format!(
+                            "{}h2 上传与响应无进展超时",
+                            UPSTREAM_ERROR
+                        ));
+                    }
+                }
                 reset = responder.wait_reset() => {
                     if let Some(t) = upload_task.take() {
                         t.abort();
@@ -1786,6 +1919,7 @@ fn classify_upload_error(e: ::h2::Error, what: &str) -> ForwardBodyError {
 async fn send_chunked_upload(
     send: &mut SendStream<Bytes>,
     data: Bytes,
+    progress: &AtomicU64,
 ) -> Result<(), ForwardBodyError> {
     let mut remaining = data;
     while !remaining.is_empty() {
@@ -1804,6 +1938,7 @@ async fn send_chunked_upload(
         let n = capacity.min(remaining.len());
         send.send_data(remaining.slice(..n), false)
             .map_err(|e| classify_upload_error(e, "h2 上传 DATA 发送失败"))?;
+        progress.fetch_add(n as u64, Ordering::Relaxed);
         remaining = remaining.slice(n..);
     }
     Ok(())
@@ -1821,14 +1956,15 @@ async fn forward_request_body(
     mut body: RecvStream,
     mut send: SendStream<Bytes>,
     prefetched: Vec<Bytes>,
+    progress: Arc<AtomicU64>,
 ) -> Result<(), ForwardBodyError> {
     for chunk in prefetched {
-        send_chunked_upload(&mut send, chunk).await?;
+        send_chunked_upload(&mut send, chunk, &progress).await?;
     }
     while let Some(chunk) = body.data().await {
         let chunk = chunk.map_err(forward_body_read_error)?;
         let len = chunk.len();
-        send_chunked_upload(&mut send, chunk).await?;
+        send_chunked_upload(&mut send, chunk, &progress).await?;
         body.flow_control()
             .release_capacity(len)
             .map_err(|e| ForwardBodyError::Fatal(format!("h2 请求体流控失败: {}", e)))?;
@@ -3652,4 +3788,13 @@ mod tests {
         sanitize_te(&mut h);
         assert_eq!(h.get("te").unwrap(), "trailers");
     }
+
+    #[test]
+    fn h2_stale_dial_result_is_rejected() {
+        assert!(slot_accepts(Some("node-a"), 7, "node-a", 7));
+        assert!(!slot_accepts(Some("node-a"), 7, "node-b", 7), "切节点后旧结果必须丢弃");
+        assert!(!slot_accepts(Some("node-a"), 7, "node-a", 8), "新一轮建连后旧结果必须丢弃");
+        assert!(!slot_accepts(None, 0, "node-a", 1));
+    }
+
 }
