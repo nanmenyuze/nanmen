@@ -35,9 +35,12 @@ object ModuleGeneral {
             .distinct()
 
         val timeout = options["test-timeout"]?.toIntOrNull()?.takeIf { it in 1..60 } ?: 0
+        val ssidRaw = listOf("ssid-trigger", "ssid-trigger-names")
+            .mapNotNull { options[it] }
+            .joinToString(",")
         return ModuleGeneralEffects(
             skipHosts = split("skip-proxy", "bypass"),
-            ssidTriggers = split("ssid-trigger", "ssid-trigger-names"),
+            ssidTriggers = SsidTrigger.parseModuleNames(ssidRaw),
             testUrl = options["proxy-test-url"].orEmpty().ifBlank { options["internet-test-url"].orEmpty() },
             testTimeout = timeout,
             forceCloseConnections = options["force-close-connections"]

@@ -36,6 +36,8 @@ object AutoConnect {
 
     /** 自动启动请求的发出时刻，服务用它拒绝「停止之前发出、停止之后才到」的请求。 */
     const val EXTRA_AUTO_ISSUED_AT = "com.namu.dns.extra.AUTO_ISSUED_AT"
+    /** 与发出时刻同批冻结的代次；服务启动时两者必须是同一份请求的值。 */
+    const val EXTRA_AUTO_GENERATION = "com.namu.dns.extra.AUTO_GENERATION"
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     @Volatile private var installed = false
@@ -63,6 +65,26 @@ object AutoConnect {
 
     fun onBoot(context: Context) {
         schedule(context.applicationContext, BOOT_DECISION_DELAY_MS)
+    }
+
+    fun isGenerationCurrent(generation: Long): Boolean = generation == intentGeneration.get()
+
+    /**
+     * 服务真正启动前的二次校验。请求发出后用户可能已经离开匹配 Wi-Fi、
+     * 撤销 VPN 授权或关掉触发开关；只在入队时检查一次不够。
+     */
+    fun revalidate(context: Context, generation: Long): Boolean {
+        if (!isGenerationCurrent(generation)) return false
+        val app = context.applicationContext
+        val cfg = runCatching { App.container.settings.current() }.getOrNull() ?: return false
+        if (!cfg.autoConnect && !cfg.ssidTriggerEnabled) return false
+        if (VpnService.prepare(app) != null) return false
+        if (!cfg.autoConnect) {
+            val names = runCatching { ConfigStore.effectiveSsidTriggers(app, cfg) }
+                .getOrDefault(cfg.ssidTriggerNames)
+            if (!SsidTrigger.active(app, cfg, names)) return false
+        }
+        return cfg.canRunWithoutNodes()
     }
 
     /**
@@ -177,7 +199,8 @@ object AutoConnect {
                 app,
                 Intent(app, NamuVpnService::class.java)
                     .setAction(NamuVpnService.ACTION_START)
-                    .putExtra(EXTRA_AUTO_ISSUED_AT, issuedAt),
+                    .putExtra(EXTRA_AUTO_ISSUED_AT, issuedAt)
+                    .putExtra(EXTRA_AUTO_GENERATION, generation),
             )
         } catch (t: Throwable) {
             notify(app, "自动连接失败", t.message ?: "系统限制了后台启动，请手动打开 App 连接。")

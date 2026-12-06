@@ -139,6 +139,15 @@ class ProfileModelTest {
     }
 
     @Test
+    fun `ssid keeps leading and trailing spaces from quotes and lists`() {
+        assertEquals(" Home ", SsidTrigger.normalizeSsid("\" Home \""))
+        assertTrue(SsidTrigger.matches(" Home ", listOf(" Home ")))
+        assertFalse(SsidTrigger.matches("Home", listOf(" Home ")))
+        assertEquals(listOf("Home", " Office "), SsidTrigger.parseNames("\"Home\", \" Office \""))
+        assertEquals(listOf(" Home ", "Office"), SsidTrigger.parseModuleNames("\" Home \",Office"))
+    }
+
+    @Test
     fun `ssid permission follows sdk and keeps location for ssid`() {
         assertEquals("android.permission.NEARBY_WIFI_DEVICES", SsidTrigger.permissionName(33))
         assertEquals("android.permission.ACCESS_FINE_LOCATION", SsidTrigger.permissionName(32))

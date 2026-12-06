@@ -2,6 +2,7 @@ package com.namu.dns.ui
 
 import android.content.Context
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.height
 import androidx.compose.material3.Text
@@ -23,6 +24,8 @@ import com.namu.dns.GlobalRuleStore
 import com.namu.dns.App
 import com.namu.dns.AppConfig
 import com.namu.dns.MitmManager
+import com.namu.dns.NamuVpnService
+import com.namu.dns.NativeCore
 import com.namu.dns.RootCaManager
 import com.namu.dns.core.AppContainer
 import com.namu.dns.core.LocalAppContainer
@@ -169,7 +172,28 @@ internal fun ConfigScriptsScreen(editor: ProfileEditor) {
         moduleScripts = withContext(Dispatchers.IO) { collectModuleScripts(context) }
     }
     DetailList {
-        SectionHeader("脚本", trailing = { TextAction("参数") { showArgs = true } })
+        SectionHeader("脚本", trailing = {
+            Row {
+                TextAction("参数") { showArgs = true }
+                TextAction("运行 generic") {
+                    if (!NamuVpnService.isRunning()) {
+                        App.container.messages.show("请先连接 VPN 再运行 generic 脚本")
+                    } else {
+                        scope.launch {
+                            val started = runCatching {
+                                withContext(Dispatchers.IO) {
+                                    NativeCore.nativeTriggerScripts("generic")
+                                }
+                            }.getOrDefault(-1)
+                            App.container.messages.show(
+                                if (started >= 0) "已触发 $started 条 generic 脚本"
+                                else "generic 脚本触发失败：内核未运行",
+                            )
+                        }
+                    }
+                }
+            }
+        })
         GroupCard {
             if (scripts.isEmpty()) {
                 SettingsRow(

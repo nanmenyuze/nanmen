@@ -8,8 +8,7 @@ use once_cell::sync::Lazy;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::Duration;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// 停止信号：调度循环平时可以睡到下一个 cron 时刻，停机时必须立刻醒，
 /// 否则 `shutdown_timeout(3s)` 会一直等到超时。`notify_one` 会保留 permit，
@@ -29,6 +28,103 @@ pub fn wake_scheduler() {
 /// cron 与 network-changed/generic 共用的串行闸：同一脚本上一轮未完成时跳过。
 static INFLIGHT: Lazy<Mutex<std::collections::HashSet<String>>> =
     Lazy::new(|| Mutex::new(std::collections::HashSet::new()));
+
+/// 已经到点、但可能还没真正开始执行的 cron 任务。
+///
+/// VPN 重建会销毁旧 tokio runtime，延迟队列里的任务随之消失；新调度循环如果
+/// 只从当前时间算下一次，就会跳过刚刚到点的这一分钟。这里按 schedule_key
+/// 保留到期时刻，新循环接手后只补跑一次；真正开始执行时原子领取并移除，
+/// 新旧任务同时存在也只有一个能跑。
+#[derive(Clone)]
+struct PendingCron {
+    due_at: u64,
+    loop_generation: u64,
+    scheduled: bool,
+}
+
+static PENDING_CRON: Lazy<Mutex<HashMap<String, PendingCron>>> =
+    Lazy::new(|| Mutex::new(HashMap::new()));
+static CRON_LOOP_GENERATION: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+const CRON_CATCHUP_MAX_SECS: u64 = 120;
+
+fn next_cron_after(spec: &CronSpec, now: u64) -> CronNext {
+    match spec.next_after(now) {
+        Some(mut following) => {
+            if following < now + 30 {
+                following = now + 30;
+            }
+            CronNext::At(following)
+        }
+        None => CronNext::Recheck(now + UNSOLVABLE_RECHECK_SECS),
+    }
+}
+
+fn claim_cron_due(key: &str, due_at: u64, loop_generation: u64) -> bool {
+    let mut pending = PENDING_CRON.lock().unwrap_or_else(|p| p.into_inner());
+    if pending
+        .get(key)
+        .map(|p| (p.due_at, p.loop_generation))
+        == Some((due_at, loop_generation))
+    {
+        pending.remove(key);
+        true
+    } else {
+        false
+    }
+}
+
+fn discard_cron_due(key: &str, due_at: u64, loop_generation: u64) {
+    let mut pending = PENDING_CRON.lock().unwrap_or_else(|p| p.into_inner());
+    if pending
+        .get(key)
+        .map(|p| (p.due_at, p.loop_generation))
+        == Some((due_at, loop_generation))
+    {
+        pending.remove(key);
+    }
+}
+
+/// 事件触发（network-changed / generic）的合并队列。
+/// 同一脚本执行中/去抖中再收到事件时只保留最新一条，执行完继续处理，
+/// 不能像旧实现那样直接返回 0 把后续事件丢掉。
+struct PendingEvent {
+    rule: crate::script::CompiledScriptRule,
+    at: Instant,
+    seq: u64,
+}
+
+struct EventState {
+    running: bool,
+    pending: Option<PendingEvent>,
+}
+
+static EVENT_STATES: Lazy<Mutex<HashMap<String, EventState>>> =
+    Lazy::new(|| Mutex::new(HashMap::new()));
+static EVENT_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn load_current_rule(
+    mitm: &Arc<RwLock<Arc<crate::mitm::MitmState>>>,
+    expected: &crate::script::CompiledScriptRule,
+) -> Option<(Arc<crate::mitm::MitmState>, crate::script::CompiledScriptRule)> {
+    let latest = mitm.read().unwrap_or_else(|p| p.into_inner()).clone();
+    let current = latest
+        .engine
+        .scripts
+        .rules
+        .iter()
+        .find(|r| {
+            r.key == expected.key
+                && r.cron == expected.cron
+                && r.trigger == expected.trigger
+                && r.source == expected.source
+        })
+        .cloned()?;
+    if !latest.engine.scripts.rule_enabled(&current) {
+        return None;
+    }
+    Some((latest, current))
+}
 
 /// 串行闸的 RAII 持有者：任务被取消（VPN 重建、停机 abort）时 future 直接被 drop，
 /// 之前靠任务尾部手动 remove，取消路径永远不会执行，同一脚本会被旧标记永久挡在门外。
@@ -83,6 +179,9 @@ pub async fn run_cron_loop(
 ) {
     let mut next: HashMap<String, CronNext> = HashMap::new();
     let mut wake = SCHED_WAKE.subscribe();
+    let loop_generation = CRON_LOOP_GENERATION
+        .fetch_add(1, Ordering::Relaxed)
+        .wrapping_add(1);
     loop {
         if shutdown.load(Ordering::Relaxed) {
             break;
@@ -97,14 +196,87 @@ pub async fn run_cron_loop(
             .cloned()
             .collect();
         let now = now_secs();
+        let valid_keys: std::collections::HashSet<String> =
+            rules.iter().map(|r| r.schedule_key()).collect();
         // cron 表达式变更后 schedule_key 会变；清掉不再对应任何规则的旧键，
         // 避免旧时间在下一轮继续命中。
-        next.retain(|key, _| rules.iter().any(|r| r.schedule_key() == *key));
+        next.retain(|key, _| valid_keys.contains(key));
+        PENDING_CRON
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .retain(|key, pending| {
+                valid_keys.contains(key)
+                    && (pending.loop_generation == loop_generation
+                        || now.saturating_sub(pending.due_at) <= CRON_CATCHUP_MAX_SECS
+                        || pending.due_at > now)
+            });
         for rule in rules {
             let Some(spec) = rule.cron_spec.as_ref() else {
                 continue;
             };
             let schedule_key = rule.schedule_key();
+
+            // 上一轮 runtime 留下的到期任务：新循环接手时只补跑一次。
+            // 同一 loop_generation 内已经排队的任务不重复 spawn。
+            let inherited = PENDING_CRON
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .get(&schedule_key)
+                .cloned();
+            if let Some(mut pending) = inherited {
+                if pending.loop_generation == loop_generation {
+                    if pending.scheduled {
+                        // 已在本轮队列里；如果执行前被取消，靠下一次重建接手。
+                        next.insert(schedule_key, next_cron_after(spec, now));
+                        continue;
+                    }
+                } else if pending.due_at > now {
+                    // 新循环接手一个尚未到点的旧任务：重新按剩余延迟排队。
+                    pending.loop_generation = loop_generation;
+                    pending.scheduled = true;
+                    let due_at = pending.due_at;
+                    PENDING_CRON
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .insert(schedule_key.clone(), pending);
+                    next.insert(schedule_key.clone(), next_cron_after(spec, due_at));
+                    spawn_trigger(
+                        rule,
+                        shutdown.clone(),
+                        due_at.saturating_sub(now).max(1),
+                        mitm.clone(),
+                        Some(due_at),
+                        loop_generation,
+                    );
+                    continue;
+                } else if now.saturating_sub(pending.due_at) <= CRON_CATCHUP_MAX_SECS {
+                    // 到点后 5-30 秒内重建：保留这一分钟，立即补跑。
+                    pending.loop_generation = loop_generation;
+                    pending.scheduled = true;
+                    let due_at = pending.due_at;
+                    PENDING_CRON
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .insert(schedule_key.clone(), pending);
+                    next.insert(schedule_key.clone(), next_cron_after(spec, now));
+                    spawn_trigger(
+                        rule,
+                        shutdown.clone(),
+                        1,
+                        mitm.clone(),
+                        Some(due_at),
+                        loop_generation,
+                    );
+                    continue;
+                } else {
+                    // 停机太久：旧任务已经失效，不能补跑。
+                    PENDING_CRON
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .remove(&schedule_key);
+                }
+            }
+
             let due_at = match next.get(&schedule_key).copied() {
                 Some(CronNext::At(v)) => v,
                 Some(CronNext::Recheck(v)) => {
@@ -144,26 +316,29 @@ pub async fn run_cron_loop(
             if due_at > now {
                 continue;
             }
-            // 已经到期的这一分钟必须先触发，再安排下一次。闰日表达式在下一次
-            // 触发超过一年时 `next_after` 会返回 None；旧实现先算下一次，
-            // 把本次已经到期的任务一起跳过。先更新表项再 spawn，避免同一分钟
-            // 被下一轮循环重复入队。
-            match spec.next_after(now) {
-                Some(mut following) => {
-                    if following < now + 30 {
-                        following = now + 30;
-                    }
-                    next.insert(schedule_key, CronNext::At(following));
-                }
-                None => {
-                    next.insert(
-                        schedule_key,
-                        CronNext::Recheck(now + UNSOLVABLE_RECHECK_SECS),
-                    );
-                }
-            }
+            // 已经到期的这一分钟必须先触发，再安排下一次。先写 pending 和 next，
+            // 再 spawn：下一次循环不会重复入队，runtime 被销毁时 pending 仍在。
+            next.insert(schedule_key.clone(), next_cron_after(spec, now));
+            PENDING_CRON
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .insert(
+                    schedule_key,
+                    PendingCron {
+                        due_at,
+                        loop_generation,
+                        scheduled: true,
+                    },
+                );
             let jitter = 5 + (now % 26);
-            spawn_trigger(rule, shutdown.clone(), jitter as u64, mitm.clone());
+            spawn_trigger(
+                rule,
+                shutdown.clone(),
+                jitter as u64,
+                mitm.clone(),
+                Some(due_at),
+                loop_generation,
+            );
         }
         // 后台省电：原来固定 1s 醒一次，空闲时等于每秒把 CPU 从 idle 拉出来。
         // 有 cron 脚本时按最近到期时间醒（上限 30s），没有时 30s 扫一次即可；
@@ -190,6 +365,7 @@ pub async fn run_cron_loop(
 }
 
 /// network-changed / generic 共用入口：选择 trigger 匹配的脚本，串行执行。
+/// 同一脚本已有任务在跑或去抖时，只保留最新事件，等工作线程结束后继续处理。
 pub fn trigger_scripts(
     kind: &str,
     mitm: &Arc<RwLock<Arc<crate::mitm::MitmState>>>,
@@ -219,12 +395,114 @@ pub fn trigger_scripts(
         .collect();
     let mut started = 0;
     for rule in rules {
-        if let Some(guard) = InflightGuard::claim(rule.key.clone()) {
-            spawn_trigger_inner(rule, shutdown.clone(), debounce_secs, mitm.clone(), guard);
+        if enqueue_event(rule, shutdown.clone(), debounce_secs, mitm.clone()) {
             started += 1;
         }
     }
     started
+}
+
+fn enqueue_event(
+    rule: crate::script::CompiledScriptRule,
+    shutdown: Arc<AtomicBool>,
+    debounce_secs: u64,
+    mitm: Arc<RwLock<Arc<crate::mitm::MitmState>>>,
+) -> bool {
+    let key = rule.key.clone();
+    let event = PendingEvent {
+        rule,
+        at: Instant::now(),
+        seq: EVENT_SEQ.fetch_add(1, Ordering::Relaxed),
+    };
+    let mut states = EVENT_STATES.lock().unwrap_or_else(|p| p.into_inner());
+    let state = states.entry(key.clone()).or_insert_with(|| EventState {
+        running: false,
+        pending: None,
+    });
+    state.pending = Some(event);
+    if state.running {
+        return false;
+    }
+    state.running = true;
+    drop(states);
+    tokio::spawn(event_worker(
+        key,
+        shutdown,
+        debounce_secs,
+        mitm,
+    ));
+    true
+}
+
+async fn event_worker(
+    key: String,
+    shutdown: Arc<AtomicBool>,
+    debounce_secs: u64,
+    mitm: Arc<RwLock<Arc<crate::mitm::MitmState>>>,
+) {
+    loop {
+        let mut event = {
+            let mut states = EVENT_STATES.lock().unwrap_or_else(|p| p.into_inner());
+            let Some(state) = states.get_mut(&key) else {
+                return;
+            };
+            match state.pending.take() {
+                Some(event) => event,
+                None => {
+                    state.running = false;
+                    states.remove(&key);
+                    return;
+                }
+            }
+        };
+        // 去抖期间如果又有事件到达，用最新的触发时间重新等，不能丢掉后一条。
+        loop {
+            let due = event.at + Duration::from_secs(debounce_secs.max(1));
+            let now = Instant::now();
+            if due > now {
+                tokio::time::sleep(due - now).await;
+            }
+            if shutdown.load(Ordering::Relaxed) {
+                let mut states = EVENT_STATES.lock().unwrap_or_else(|p| p.into_inner());
+                states.remove(&key);
+                return;
+            }
+            let newer = {
+                let mut states = EVENT_STATES.lock().unwrap_or_else(|p| p.into_inner());
+                states.get_mut(&key).and_then(|s| s.pending.take())
+            };
+            if let Some(next) = newer {
+                if next.seq > event.seq {
+                    event = next;
+                    continue;
+                }
+            }
+            break;
+        }
+
+        let expected = event.rule;
+        let mitm_for_run = mitm.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            // 延迟结束到工作线程真正开始之间还有排队窗口；进入脚本前再按
+            // 当前规则表核对一次，删除/改写后的旧规则不能继续执行。
+            let Some((latest, current)) = load_current_rule(&mitm_for_run, &expected) else {
+                return vec![format!(
+                    "触发任务已过期，跳过: {} ({})",
+                    expected.name, expected.key
+                )];
+            };
+            latest.run_trigger_rule(&current)
+        })
+        .await;
+        match result {
+            Ok(errors) => {
+                for e in errors {
+                    crate::logging::warn("cron", e);
+                }
+            }
+            Err(e) => crate::logging::warn("cron", format!("触发任务 join 失败: {}", e)),
+        }
+    }
 }
 
 fn spawn_trigger(
@@ -232,9 +510,22 @@ fn spawn_trigger(
     shutdown: Arc<AtomicBool>,
     delay_secs: u64,
     mitm: Arc<RwLock<Arc<crate::mitm::MitmState>>>,
+    due_at: Option<u64>,
+    loop_generation: u64,
 ) {
     if let Some(guard) = InflightGuard::claim(rule.key.clone()) {
-        spawn_trigger_inner(rule, shutdown, delay_secs, mitm, guard);
+        spawn_trigger_inner(
+            rule,
+            shutdown,
+            delay_secs,
+            mitm,
+            guard,
+            due_at,
+            loop_generation,
+        );
+    } else if let Some(due) = due_at {
+        // 同一脚本已经被别的触发占用：本次不补跑，移除 pending 防止每秒重试。
+        discard_cron_due(&rule.schedule_key(), due, loop_generation);
     }
 }
 
@@ -244,45 +535,51 @@ fn spawn_trigger_inner(
     delay_secs: u64,
     mitm: Arc<RwLock<Arc<crate::mitm::MitmState>>>,
     guard: InflightGuard,
+    due_at: Option<u64>,
+    loop_generation: u64,
 ) {
+    let schedule_key = rule.schedule_key();
     tokio::spawn(async move {
         // 标记与任务同生命周期：正常结束、提前返回、被取消（含首次 poll 前）
         // 都由 Drop 释放。
         let _inflight = guard;
         tokio::time::sleep(Duration::from_secs(delay_secs.max(1))).await;
         if shutdown.load(Ordering::Relaxed) {
+            if let Some(due) = due_at {
+                discard_cron_due(&schedule_key, due, loop_generation);
+            }
             return;
         }
         // 延迟队列里持有的是入队时的脚本快照。执行前必须回到当前脚本表校验：
         // 脚本被删除/停用、cron 改写或正文被热替换时，旧任务不能按旧时间再跑一次。
-        let latest = mitm.read().unwrap_or_else(|p| p.into_inner()).clone();
-        let Some(current) = latest
-            .engine
-            .scripts
-            .rules
-            .iter()
-            .find(|r| {
-                r.key == rule.key
-                    && r.cron == rule.cron
-                    && r.trigger == rule.trigger
-                    && r.source == rule.source
-            })
-            .cloned()
-        else {
+        let Some((_latest, current)) = load_current_rule(&mitm, &rule) else {
+            if let Some(due) = due_at {
+                discard_cron_due(&schedule_key, due, loop_generation);
+            }
             crate::logging::warn(
                 "cron",
                 format!("触发任务已过期，跳过: {} ({})", rule.name, rule.key),
             );
             return;
         };
-        // 入队时开启、延迟期间被关掉（enable 开关）的脚本，实际执行前再拦一次。
-        if !latest.engine.scripts.rule_enabled(&current) {
-            crate::logging::info("cron", format!("脚本已关闭，跳过: {}", current.name));
-            return;
-        }
-        let state2 = latest;
-        let rule2 = current;
-        let result = tokio::task::spawn_blocking(move || state2.run_trigger_rule(&rule2)).await;
+        let expected = current;
+        let mitm_for_run = mitm.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            // 真正进入脚本前的最后一道核对：排队窗口内规则被换掉也不能执行。
+            if let Some(due) = due_at {
+                if !claim_cron_due(&schedule_key, due, loop_generation) {
+                    return Vec::new();
+                }
+            }
+            let Some((latest2, current2)) = load_current_rule(&mitm_for_run, &expected) else {
+                return vec![format!(
+                    "触发任务已过期，跳过: {} ({})",
+                    expected.name, expected.key
+                )];
+            };
+            latest2.run_trigger_rule(&current2)
+        })
+        .await;
         match result {
             Ok(errors) => {
                 for e in errors {
@@ -537,6 +834,25 @@ mod tests {
             spec.next_after(local_epoch(2026, 12, 2, 9, 0)),
             Some(local_epoch(2026, 12, 3, 9, 0))
         );
+    }
+
+    #[test]
+    fn cron_due_claim_is_atomic_across_rebuilds() {
+        let key = format!("test|atomic|{}", now_secs());
+        let due = now_secs();
+        PENDING_CRON
+            .lock()
+            .unwrap()
+            .insert(
+                key.clone(),
+                PendingCron {
+                    due_at: due,
+                    loop_generation: 1,
+                    scheduled: true,
+                },
+            );
+        assert!(claim_cron_due(&key, due, 1));
+        assert!(!claim_cron_due(&key, due, 1));
     }
 
     #[test]

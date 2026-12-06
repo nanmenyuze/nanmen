@@ -77,24 +77,81 @@ object SsidTrigger {
     }
 
     /**
-     * 只剥掉系统返回值最外层的一对引号，其余字符原样保留：
-     * Android 会给 SSID 加一层引号，但 SSID 本身允许大小写与空格，
-     * 不能再做忽略大小写或反复去引号，否则 HomeWiFi 与 homewifi 会被当成同一个。
+     * 只剥掉最外层的一对引号，其余字符原样保留：
+     * Android 会给 SSID 加一层引号，但 SSID 本身允许大小写与首尾空格，
+     * 不能再 trim 或反复去引号，否则 `Home` 与 ` Home ` 会被当成同一个。
      */
-    fun normalizeSsid(raw: String): String {
-        val text = raw.trim()
-        return if (text.length >= 2 && text.startsWith('"') && text.endsWith('"')) {
-            text.substring(1, text.length - 1)
+    fun normalizeSsid(raw: String): String =
+        if (raw.length >= 2 && raw.startsWith('"') && raw.endsWith('"')) {
+            raw.substring(1, raw.length - 1)
         } else {
-            text
+            raw
         }
-    }
 
     /** 纯函数：空 SSID、占位符 `<unknown ssid>`、空名单一律不命中；按原名精确匹配。 */
     fun matches(currentSsid: String, names: List<String>): Boolean {
         val ssid = normalizeSsid(currentSsid)
-        if (ssid.isBlank() || ssid.equals("<unknown ssid>", ignoreCase = true)) return false
+        if (ssid.isEmpty() || ssid.equals("<unknown ssid>", ignoreCase = true)) return false
         return names.any { normalizeSsid(it) == ssid }
+    }
+
+    /**
+     * 名单输入：每行一个名称；行内逗号/分号仅在引号外作为分隔符。
+     * 单行没有分隔符时整行原样保留（包括首尾空格），避免用户无法表达
+     * 首尾带空格的 SSID；有分隔符时只去掉分隔用的外层空白。
+     */
+    fun parseNames(text: String): List<String> {
+        val out = LinkedHashSet<String>()
+        text.split('\n').forEach { rawLine ->
+            val line = rawLine.removeSuffix("\r")
+            if (line.isEmpty()) return@forEach
+            val tokens = splitOutsideQuotes(line, ",;")
+            if (tokens.size <= 1) {
+                out.add(normalizeSsid(line))
+            } else {
+                tokens.forEach { token ->
+                    val name = normalizeSsid(token.trim())
+                    if (name.isNotEmpty()) out.add(name)
+                }
+            }
+        }
+        return out.filter { it.isNotEmpty() }.toList()
+    }
+
+    /**
+     * 模块 [General] 的 ssid-trigger：逗号/分号分隔；带引号的值保留内部空格。
+     * 没有分隔符且没有引号时兼容旧的空格分隔写法。
+     */
+    fun parseModuleNames(raw: String): List<String> {
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty()) return emptyList()
+        val quoted = trimmed.contains('"')
+        val tokens = splitOutsideQuotes(trimmed, ",;")
+        if (tokens.size <= 1 && !quoted && trimmed.any { it.isWhitespace() }) {
+            return trimmed.split(Regex("\\s+")).filter { it.isNotEmpty() }
+        }
+        return tokens.map { normalizeSsid(it.trim()) }.filter { it.isNotEmpty() }.distinct()
+    }
+
+    private fun splitOutsideQuotes(text: String, delimiters: String): List<String> {
+        val out = mutableListOf<String>()
+        val current = StringBuilder()
+        var quoted = false
+        for (ch in text) {
+            when {
+                ch == '"' -> {
+                    quoted = !quoted
+                    current.append(ch)
+                }
+                !quoted && ch in delimiters -> {
+                    out.add(current.toString())
+                    current.clear()
+                }
+                else -> current.append(ch)
+            }
+        }
+        out.add(current.toString())
+        return out
     }
 
     /**

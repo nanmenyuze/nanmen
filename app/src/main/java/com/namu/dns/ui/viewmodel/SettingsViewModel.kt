@@ -5,6 +5,7 @@ import androidx.lifecycle.viewModelScope
 import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
 import com.namu.dns.AppConfig
+import com.namu.dns.core.config.SsidTrigger
 import com.namu.dns.core.AppContainer
 import com.namu.dns.core.repository.SettingsRepository
 import com.namu.dns.core.runtime.MessageRepository
@@ -56,10 +57,7 @@ class SettingsViewModel(
     }
 
     fun setSsidNames(text: String) {
-        val names = text.split(',', ';', '\n')
-            .map { it.trim().trim('"') }
-            .filter { it.isNotBlank() && it != "*" }
-            .distinct()
+        val names = SsidTrigger.parseNames(text).filter { it != "*" }
         settings.update { it.copy(ssidTriggerNames = names) }
     }
 

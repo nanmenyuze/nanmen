@@ -117,7 +117,7 @@ class NamuVpnService : VpnService() {
         }
 
         internal fun restoreStalePrivateDns(context: android.content.Context) = synchronized(privateDnsLock) {
-            if (privateDnsOwner == null) PrivateDnsController.restore(context)
+            if (privateDnsOwner == null) PrivateDnsController.restoreWithRetry(context)
         }
 
         fun reload(context: android.content.Context) {
@@ -356,7 +356,7 @@ class NamuVpnService : VpnService() {
             // 没开「私人 DNS 接管」，且本会话也没有显式接管：恢复系统原值。
             // 若用户刚在首页/数据页点过「关闭私人 DNS」，privateDnsOwner 已是本会话，
             // 这里必须保持接管，否则一次重载就把刚关掉的 DoT 又打开。
-            PrivateDnsController.restore(this)
+            PrivateDnsController.restoreWithRetry(this)
             privateDnsOwner = null
             if (PrivateDnsController.bypassing(this)) messages.show("系统私人 DNS 已开启，DNS 会被 DoT 绕过")
         }
@@ -428,9 +428,16 @@ class NamuVpnService : VpnService() {
         // Android 12+ 经由 startForegroundService 启动后，无论后续是否提前退出都必须先调用 startForeground。
         startForegroundNow()
         val autoIssuedAt = intent?.getLongExtra(AutoConnect.EXTRA_AUTO_ISSUED_AT, 0L) ?: 0L
+        val autoGeneration = intent?.getLongExtra(AutoConnect.EXTRA_AUTO_GENERATION, -1L) ?: -1L
         if (autoIssuedAt > 0L) {
             val cfg = settings.current()
-            if (shouldRejectAutoStart(autoIssuedAt, lastStopAt, cfg.autoConnect, cfg.ssidTriggerEnabled)) {
+            val stale = shouldRejectAutoStart(
+                autoIssuedAt,
+                lastStopAt,
+                cfg.autoConnect,
+                cfg.ssidTriggerEnabled,
+            ) || !AutoConnect.revalidate(this, autoGeneration)
+            if (stale) {
                 if (!running && !starting) {
                     ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
                     stopSelf(startId)
@@ -1702,7 +1709,7 @@ class NamuVpnService : VpnService() {
             runCatching { oldTun?.close() }
             synchronized(privateDnsLock) {
                 if (privateDnsOwner === this) {
-                    runCatching { PrivateDnsController.restore(this) }
+                    runCatching { PrivateDnsController.restoreWithRetry(this) }
                     privateDnsOwner = null
                 }
             }

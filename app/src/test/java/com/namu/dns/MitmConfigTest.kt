@@ -4,6 +4,7 @@ import com.namu.dns.core.config.ConfigFile
 import com.namu.dns.core.config.MitmConfig
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -322,5 +323,36 @@ class MitmConfigTest {
         val back = com.namu.dns.core.config.ScriptConfig.fromJsonObject(cfg.toJsonObject())
         assertEquals("enabled", back.enableParam)
         assertTrue(back.enabled)
+    }
+}
+
+class ScriptIdentityTest {
+    private fun script(cron: String, trigger: String) = com.namu.dns.core.config.ScriptConfig(
+        name = "定时",
+        phase = "cron",
+        pattern = "",
+        condition = "",
+        cron = cron,
+        trigger = trigger,
+        scriptPath = "https://cdn.example.com/a.js",
+        source = "\$done({});",
+    )
+
+    @Test
+    fun `same module same name and path keep different cron schedules`() {
+        val morning = script("0 8 * * *", "cron")
+        val evening = script("0 20 * * *", "cron")
+        assertNotEquals(ConfigStore.scriptKey(morning), ConfigStore.scriptKey(evening))
+    }
+
+    @Test
+    fun `4_8_3 argument key migrates to cron aware stable id`() {
+        val rule = script("0 8 * * *", "cron").copy(
+            id = "mod|cron|||https://cdn.example.com/a.js|0 8 * * *|cron|定时",
+        )
+        val old = "mod|cron|||https://cdn.example.com/a.js|定时"
+        val saved = mapOf(old to mapOf("region" to "cn"))
+        val migrated = ConfigStore.migrateScriptArguments(saved, listOf(rule), rule)
+        assertEquals("cn", migrated["region"])
     }
 }

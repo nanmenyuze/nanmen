@@ -21,6 +21,9 @@ class FakeSettingsRepository(initial: AppConfig = AppConfig()) : SettingsReposit
     private var pending = false
     private var mode = "opportunistic"
     private var host = ""
+    private var modePresent = false
+    private var specifierPresent = false
+    private var txn = 0L
 
     override fun current(): AppConfig = _config.value
 
@@ -67,10 +70,24 @@ class FakeSettingsRepository(initial: AppConfig = AppConfig()) : SettingsReposit
 
     override fun privateDnsHost(): String = host
 
-    override fun setPrivateDnsSnapshot(mode: String, host: String, pending: Boolean) {
+    override fun privateDnsModePresent(): Boolean = modePresent
+
+    override fun privateDnsSpecifierPresent(): Boolean = specifierPresent
+
+    override fun setPrivateDnsSnapshot(
+        mode: String,
+        host: String,
+        modePresent: Boolean,
+        specifierPresent: Boolean,
+        pending: Boolean,
+    ): Long {
         this.mode = mode
         this.host = host
+        this.modePresent = modePresent
+        this.specifierPresent = specifierPresent
         this.pending = pending
+        txn += 1
+        return txn
     }
 
     override fun setPrivateDnsPending(pending: Boolean) {

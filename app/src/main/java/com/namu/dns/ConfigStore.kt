@@ -5,6 +5,7 @@ import com.namu.dns.core.config.REMOTE_RULE_SOURCE
 import android.content.Context
 import android.os.Build
 import com.namu.dns.core.config.ScriptConfig
+import com.namu.dns.core.config.SsidTrigger
 import com.namu.dns.core.config.normalizeMitmAppMode
 import com.namu.dns.core.repository.NodeIdentity
 import org.json.JSONArray
@@ -1197,12 +1198,20 @@ object ConfigStore {
 
     /** S6：Profile 名单 + 模块 [General] 的 ssid-trigger 合并；仍要求本地 opt-in。 */
     fun effectiveSsidTriggers(context: Context, cfg: AppConfig): List<String> {
-        val out = LinkedHashSet(cfg.ssidTriggerNames.map { it.trim() }.filter { it.isNotBlank() })
+        // Profile 名单是逐项字符串，不能 trim：SSID 允许首尾空格。
+        val out = LinkedHashSet(
+            cfg.ssidTriggerNames.map { SsidTrigger.normalizeSsid(it) }.filter { it.isNotEmpty() },
+        )
         runCatching { JSONObject(moduleMitmFile(context).readText()) }
             .getOrNull()
             ?.optJSONObject("generalEffects")
             ?.optJSONArray("ssidTriggers")
-            ?.let { a -> for (i in 0 until a.length()) a.optString(i, "").trim().takeIf { it.isNotBlank() }?.let { out.add(it) } }
+            ?.let { a ->
+                for (i in 0 until a.length()) {
+                    val name = SsidTrigger.normalizeSsid(a.optString(i, ""))
+                    if (name.isNotEmpty()) out.add(name)
+                }
+            }
         return out.toList()
     }
 
@@ -1327,9 +1336,10 @@ object ConfigStore {
     }
 
     fun scriptKey(rule: ScriptConfig): String {
-        // 完整条件参与去重：两条 Script v2 引用同一脚本、URL 预筛相同但条件不同时，
-        // 是两条独立规则，不能后一条吃掉前一条（用户表第 6 项）。
-        val base = "${rule.phase}|${rule.pattern}|${rule.name}|${rule.scriptPath}|${rule.condition}"
+        // 完整条件、cron 表达式和触发类型都参与去重：同一模块下同名同路径的脚本
+        // 可以分别设在早/晚执行（或 network-changed/generic），不能只留下第一条。
+        val base = "${rule.phase}|${rule.pattern}|${rule.name}|${rule.scriptPath}|" +
+            "${rule.condition}|${rule.cron}|${rule.trigger}"
         return if (rule.id.isBlank()) base else "${rule.id}|$base"
     }
 
@@ -1348,6 +1358,15 @@ object ConfigStore {
         // 4.5.5 及更早的稳定键：模块 ID|phase|pattern|name，本次补上了条件与脚本路径。
         val srcId = rule.id.substringBefore('|')
         val oldStable = "$srcId|$legacy"
+        // 4.8.3 的稳定键含条件/脚本路径，但不含 cron/trigger；升级后先把旧键
+        // 上的参数迁移过来，避免定时脚本一改身份就丢用户参数。
+        val previousStable = "$srcId|${rule.phase.trim().lowercase()}|${rule.pattern.trim()}|" +
+            "${rule.condition.trim()}|${rule.scriptPath.trim()}|${rule.name}"
+        if (previousStable != rule.id) {
+            // 4.8.3 时这几条规则共用同一个键，参数本来就是共享的：升级后即使
+            // 拆成早/晚两条，也把旧参数复制给每一条，不能因为“不唯一”全丢掉。
+            saved[previousStable]?.let { return it }
+        }
         if (oldStable != rule.id) {
             val owners = scripts.count {
                 "${it.id.substringBefore('|')}|${it.phase.trim().lowercase()}|${it.pattern.trim()}|${it.name}" == oldStable
@@ -1529,7 +1548,9 @@ object ConfigStore {
                 } else {
                     // 稳定 ID = 模块 ID + 完整规则身份（条件、脚本路径也要纳入）：
                     // 同模块 GET/POST 两条同名脚本预筛相同但条件不同，不能共用一个键。
-                    val stableId = "${src.id}|${rule.phase.trim().lowercase()}|${rule.pattern.trim()}|${rule.condition.trim()}|${rule.scriptPath.trim()}|${rule.name}"
+                    val stableId = "${src.id}|${rule.phase.trim().lowercase()}|${rule.pattern.trim()}|" +
+                        "${rule.condition.trim()}|${rule.scriptPath.trim()}|${rule.cron.trim()}|" +
+                        "${rule.trigger.trim()}|${rule.name}"
                     val identified = rule.copy(id = stableId)
                     val key = scriptKey(identified)
                     if (!scripts.containsKey(key)) {

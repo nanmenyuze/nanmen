@@ -1,3 +1,31 @@
+# 南门 DNS 4.8.4（内核 1.20.23，versionCode 284）
+
+> **最新版下载**：[APK](https://github.com/nanmenyuze/nanmen/releases/download/v4.8.4/NanmenDNS-4.8.4-official.apk) · [完整源码](https://github.com/nanmenyuze/nanmen/releases/download/v4.8.4/NanmenDNS-4.8.4-source.zip) · [mapping](https://github.com/nanmenyuze/nanmen/releases/download/v4.8.4/NanmenDNS-4.8.4-mapping.zip) · [Release 说明](https://github.com/nanmenyuze/nanmen/releases/tag/v4.8.4)
+> **历史版本**：[4.8.3](https://github.com/nanmenyuze/nanmen/releases/tag/v4.8.3) · [4.8.2](https://github.com/nanmenyuze/nanmen/releases/tag/v4.8.2) · [全部 Release](https://github.com/nanmenyuze/nanmen/releases)
+
+>
+> 2026-12-06 4.8.4 正式版。4.8.3 两批实机审计共 14 项：
+>
+> **私人 DNS、自动连接与 SSID**
+> ① **私人 DNS 备份超时后重试跳过落盘确认**（`SettingsRepository.kt`、`DataStoreSettingsRepository.kt`、`PrivateDnsController.kt`）：快照写入改为带回事务号的五参数接口，新增 mode/specifier 的 presence 标记和单调事务号；`awaitPrivateDnsSnapshot(txn)` 在写锁内循环回读磁盘，只有磁盘事务号等于本次且 pending 仍为 true 才认为落盘成功。`disable()` 每次重试都生成新事务并等待该事务，不再相信遗留内存 pending。
+> ② **手动断开后旧网络回调仍能重启 VPN**（`AutoConnect.kt`、`NamuVpnService.kt`）：自动连接 Intent 同时携带 `issuedAt` 和 `generation`；服务 `onStartCommand` 在做完旧请求过滤后，再调用 `AutoConnect.revalidate()` 复核代次、开关、VPN 授权、SSID 命中和无节点直连条件，任何一项变化都拒绝启动。
+> ③ **断开 VPN 覆盖用户后来改的私人 DNS**（`PrivateDnsController.kt`）：恢复改为返回 `RestoreResult`（NOT_PENDING/RESTORED/USER_MODIFIED/FAILED）；恢复前对比当前 mode 与 specifier，用户改成其他值或改了 specifier 时保留用户设置并清 pending，不再无条件写回旧快照。
+> ④ **私人 DNS 恢复失败界面仍显示已断开**（`PrivateDnsController.kt`、`NamuVpnService.kt`）：新增 `restoreWithRetry()`，失败先提示“正在重试（1/3）”，后台按 1.5s/3s/4.5s 最多补试 3 次，每次更新进度，最终失败提示手动检查；服务启动、停止接管和断开 VPN 三处统一走该入口。新增 `operationEpoch` 同步失效旧补试，避免重连后旧补试覆盖新设置。
+> ⑤ **仅启用 SSID 触发时切网后 VPN 仍可能启动**（`AutoConnect.kt`、`NamuVpnService.kt`）：服务启动前重新校验当前 SSID、授权状态和触发条件，不再只信入队时的快照。
+> ⑥ **系统未显式设定私人 DNS 时显示/恢复默认值不一致**（`PrivateDnsController.kt`、`SettingsRepository.kt`）：界面缺省值改为 `opportunistic`，与接管保存口径一致；快照额外记录键是否存在，原本不存在的键恢复时执行 `settings delete`，并回读校验；存在但值为空时按空字符串恢复，不再拼接空参数。
+> ⑦ **SSID 比较丢空格**（`SsidTrigger.kt`、`ModuleGeneral.kt`、`ConfigStore.kt`、`Models.kt`、`SettingsViewModel.kt`）：规范化只剥一层外层引号，不再 `trim()`；比较改为空串判断加原名精确比较；解析支持每行一个、引号外 `,;` 分隔，模块参数兼容旧空格分隔，同时保留名称首尾空格。
+>
+> **脚本、Cron 与模块**
+> ⑧ **热重载可能丢掉已成功写入的脚本数据**（`script.rs`）：同一存储路径复用同一个 `Arc<ScriptStore>`，热重载前后的引擎共用内存状态和写入锁；空路径仍独立创建，避免测试互相污染。
+> ⑨ **脚本超时后仍可能执行写入**（`script.rs`）：执行入口接收绝对截止时间和取消标记，排队时间计入预算，进入脚本时只使用剩余时间；`$persistentStore.write/remove/removeAll` 在真正写盘前再次检查截止时间和取消状态，调用方超时后置位取消，脚本不能再落盘。
+> ⑩ **热重载已删除的脚本仍可能执行**（`cron.rs`）：真正执行前在 blocking 线程内重新读取当前规则表，核对 key/cron/trigger/source 和启用状态；事件触发同样在执行前复核，排队窗口内换掉规则不会跑旧脚本。
+> ⑪ **同一脚本的第二个时间表可能被去掉**（`ConfigStore.kt`、`MitmConfigTest.kt`）：脚本稳定键和模块聚合 `stableId` 都纳入 cron 与触发类型；新增 4.8.3 旧键迁移，同名同路径不同时间表的规则不再互相去重。
+> ⑫ **切网重建内核可能漏掉已经到点的 Cron**（`cron.rs`）：新增跨调度代次的 `PendingCron` 和代次校验；新循环接手上一代未完成任务，未到点按剩余延迟重排，到点 120 秒内补跑，超窗丢弃；执行前原子领取，旧循环退出不会清掉新循环的 pending。
+> ⑬ **同一脚本排队期间，后来的切网事件会被丢掉**（`cron.rs`）：同一脚本维护 `running/pending` 状态，执行期间新事件只覆盖最新待处理事件；worker 结束后继续取 pending，直到没有新事件才释放状态，不再出现第二次事件返回 0 且无后续。
+> ⑭ **generic 脚本能导入，但当前 Android 界面没有执行入口**（`ProfileEditor.kt`、`NamuVpnService.kt`）：脚本页新增“运行 generic”按钮；未连接 VPN 时提示先连接，运行中调用内核 `nativeTriggerScripts("generic")` 并回显触发条数。
+>
+> 构建验证：Rust 670、Android 449 全过；内核 1.20.23，JNI 36 符号 × 2 ABI；lintVitalRelease/assembleRelease/M0 通过。
+
 # 南门 DNS 4.8.3（内核 1.20.22，versionCode 283）
 
 > **最新版下载**：[APK](https://github.com/nanmenyuze/nanmen/releases/download/v4.8.3/NanmenDNS-4.8.3-official.apk) · [完整源码](https://github.com/nanmenyuze/nanmen/releases/download/v4.8.3/NanmenDNS-4.8.3-source.zip) · [mapping](https://github.com/nanmenyuze/nanmen/releases/download/v4.8.3/NanmenDNS-4.8.3-mapping.zip) · [Release 说明](https://github.com/nanmenyuze/nanmen/releases/tag/v4.8.3)

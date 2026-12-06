@@ -392,7 +392,7 @@ impl ScriptEngine {
             rules,
             unsupported,
             disabled,
-            store: Arc::new(ScriptStore::new(store_file)),
+            store: shared_script_store(store_file),
             argument_overrides: Arc::new(Mutex::new(overrides)),
         }
     }
@@ -1023,8 +1023,32 @@ impl RuntimeStats {
     }
 }
 
-/// 进程内 + 可选文件落盘的脚本存储。每个 MitmEngine 持有独立实例，
-/// 避免测试/多实例互相污染；写入后立即原子落盘。
+/// 同一 store 路径在进程内只能有一个 ScriptStore。
+///
+/// 热重载会构造新的 MitmEngine/ScriptEngine，但旧实例可能还在处理请求。
+/// 若新旧实例各持一份内存 map，却写同一个 store.json，后写者会把先写者
+/// 刚写入的键从磁盘覆盖掉。按绝对路径复用同一实例，内存与写锁一起共享。
+static SCRIPT_STORES: once_cell::sync::Lazy<Mutex<HashMap<String, Arc<ScriptStore>>>> =
+    once_cell::sync::Lazy::new(|| Mutex::new(HashMap::new()));
+
+fn shared_script_store(path: &str) -> Arc<ScriptStore> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return Arc::new(ScriptStore::new(""));
+    }
+    let key = std::fs::canonicalize(trimmed)
+        .unwrap_or_else(|_| PathBuf::from(trimmed))
+        .to_string_lossy()
+        .into_owned();
+    let mut stores = SCRIPT_STORES.lock().unwrap_or_else(|p| p.into_inner());
+    stores
+        .entry(key)
+        .or_insert_with(|| Arc::new(ScriptStore::new(trimmed)))
+        .clone()
+}
+
+/// 进程内 + 可选文件落盘的脚本存储。同一路径由 `shared_script_store`
+/// 复用实例；写入后立即原子落盘。
 struct ScriptStoreState {
     map: HashMap<String, String>,
     /// 单调递增的临时文件名后缀：并发/连续写入不能共用同一个 tmp。
@@ -1995,7 +2019,20 @@ pub fn run_script(
             };
         }
     };
-    run_script_with_runtime(&rt, source, phase, message, options)
+    let deadline = Instant::now()
+        + Duration::from_millis(options.timeout_ms.max(50).min(MAX_TIMEOUT_MS));
+    run_script_with_runtime(&rt, source, phase, message, options, deadline, None)
+}
+
+/// 超时/调用方已放弃后，脚本不得再产生持久化副作用。
+fn script_can_mutate(deadline: Instant, cancelled: &Option<Arc<AtomicBool>>) -> bool {
+    if Instant::now() >= deadline {
+        return false;
+    }
+    !cancelled
+        .as_ref()
+        .map(|flag| flag.load(Ordering::Relaxed))
+        .unwrap_or(false)
 }
 
 /// 在 ctx.with 之外驱动 QuickJS 微任务队列（Promise/async 续体）。
@@ -2019,23 +2056,61 @@ fn run_script_with_runtime(
     phase: ScriptPhase,
     message: &ScriptMessage,
     options: &ScriptOptions,
+    deadline: Instant,
+    cancelled: Option<Arc<AtomicBool>>,
 ) -> ScriptOutcome {
+    let now = Instant::now();
+    if now >= deadline {
+        return ScriptOutcome {
+            message: message.clone(),
+            error: Some("脚本排队超时，任务已丢弃".into()),
+            timed_out: true,
+            queued: true,
+            ..Default::default()
+        };
+    }
+    // 排队时间也计入脚本预算：只把剩余时间交给本次执行，不能重新拿整段 timeout。
+    let remaining = deadline.saturating_duration_since(now);
+    if remaining < Duration::from_millis(5) {
+        return ScriptOutcome {
+            message: message.clone(),
+            error: Some("脚本排队超时，任务已丢弃".into()),
+            timed_out: true,
+            queued: true,
+            ..Default::default()
+        };
+    }
+    let mut budget_options = options.clone();
+    budget_options.timeout_ms = remaining
+        .as_millis()
+        .clamp(1, MAX_TIMEOUT_MS as u128) as u64;
+    let options = &budget_options;
+    let started = now;
+    let timeout = remaining;
     let mut out = ScriptOutcome {
         message: message.clone(),
         ..Default::default()
     };
-    let timeout = Duration::from_millis(options.timeout_ms.max(50).min(MAX_TIMEOUT_MS));
-    let started = Instant::now();
     rt.set_memory_limit(MEMORY_LIMIT);
     rt.set_max_stack_size(STACK_LIMIT);
     let timers: Arc<Mutex<Vec<TimerEntry>>> = Arc::new(Mutex::new(Vec::new()));
-    let deadline = started + timeout;
     let finished = Arc::new(AtomicBool::new(false));
     let interrupted = Arc::new(AtomicBool::new(false));
     let finished_flag = finished.clone();
     let interrupted_flag = interrupted.clone();
+    let cancel_interrupt = cancelled.clone();
     rt.set_interrupt_handler(Some(Box::new(move || {
-        if !finished_flag.load(Ordering::Relaxed) && Instant::now() >= deadline {
+        let cancelled = cancel_interrupt
+            .as_ref()
+            .map(|flag| flag.load(Ordering::Relaxed))
+            .unwrap_or(false);
+        if !cancelled
+            && !finished_flag.load(Ordering::Relaxed)
+            && Instant::now() >= deadline
+        {
+            interrupted_flag.store(true, Ordering::Relaxed);
+            true
+        } else if cancelled && !finished_flag.load(Ordering::Relaxed) {
             interrupted_flag.store(true, Ordering::Relaxed);
             true
         } else {
@@ -2227,9 +2302,14 @@ fn run_script_with_runtime(
         )?;
         let st_write = store.clone();
         let key_write = default_key.clone();
+        let write_deadline = deadline;
+        let write_cancel = cancelled.clone();
         ps.set(
             "write",
             Func::from(move |value: Value, key: Opt<String>| {
+                if !script_can_mutate(write_deadline, &write_cancel) {
+                    return false;
+                }
                 let k = key.0.clone().unwrap_or_else(|| key_write.clone());
                 if value.is_undefined() || value.is_null() {
                     st_write.remove(&k)
@@ -2241,15 +2321,29 @@ fn run_script_with_runtime(
             }),
         )?;
         let st_remove = store.clone();
+        let remove_deadline = deadline;
+        let remove_cancel = cancelled.clone();
         ps.set(
             "remove",
-            Func::from(move |key: Opt<String>| match key.0 {
-                Some(k) => st_remove.remove(&k),
-                None => st_remove.clear(),
+            Func::from(move |key: Opt<String>| {
+                if !script_can_mutate(remove_deadline, &remove_cancel) {
+                    return false;
+                }
+                match key.0 {
+                    Some(k) => st_remove.remove(&k),
+                    None => st_remove.clear(),
+                }
             }),
         )?;
         let st_clear = store.clone();
-        ps.set("removeAll", Func::from(move || st_clear.clear()))?;
+        let clear_deadline = deadline;
+        let clear_cancel = cancelled.clone();
+        ps.set(
+            "removeAll",
+            Func::from(move || {
+                script_can_mutate(clear_deadline, &clear_cancel) && st_clear.clear()
+            }),
+        )?;
         globals.set("$persistentStore", ps)?;
         let timer_q = timers.clone();
         let set_timer = Function::new(ctx.clone(), move |cb: Function, delay: Opt<u32>| {
@@ -2449,6 +2543,8 @@ struct ScriptJob {
     /// 绝对截止时间：排队时间计入脚本超时，过期任务直接丢弃，不能等排到后
     /// 才重新拿一整段执行时间，把后续请求堵在过期任务后面。
     deadline: std::time::Instant,
+    /// 调用方已超时/放弃时置位；工作线程在持久化入口也会检查，避免超时后写盘。
+    cancelled: Arc<AtomicBool>,
     reply: std::sync::mpsc::SyncSender<ScriptOutcome>,
 }
 
@@ -2507,6 +2603,8 @@ impl ScriptWorkerPool {
                                 job.phase,
                                 &job.message,
                                 &job.options,
+                                job.deadline,
+                                Some(job.cancelled.clone()),
                             ),
                             Err(e) => ScriptOutcome {
                                 message: job.message.clone(),
@@ -2545,13 +2643,16 @@ impl ScriptWorkerPool {
         let idx = self.next.fetch_add(1, Ordering::Relaxed) % self.senders.len();
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
         let timeout_ms = options.timeout_ms.max(50).min(MAX_TIMEOUT_MS);
+        let cancelled = Arc::new(AtomicBool::new(false));
         let job = ScriptJob {
             source: source.to_string(),
             phase,
             message: message.clone(),
             options: options.clone(),
-            deadline: std::time::Instant::now()
-                + Duration::from_millis(timeout_ms + SCRIPT_QUEUE_DEADLINE_GRACE_MS),
+            // 排队与执行共用同一个绝对截止时间；调用方多等的 250ms 只是
+            // 结果回传余量，不能变成脚本的额外执行预算。
+            deadline: std::time::Instant::now() + Duration::from_millis(timeout_ms),
+            cancelled: cancelled.clone(),
             reply: tx,
         };
         if let Err(e) = self.senders[idx].send(job) {
@@ -2576,6 +2677,8 @@ impl ScriptWorkerPool {
                 out
             }
             Err(_) => {
+                // 调用方已经放弃：工作线程即使还在 JS 宿主函数里，也不能再落盘。
+                cancelled.store(true, Ordering::Relaxed);
                 self.stats.timed_out.fetch_add(1, Ordering::Relaxed);
                 ScriptOutcome {
                     message: message.clone(),
@@ -3870,6 +3973,41 @@ mod tests {
         );
     }
 }
+
+    #[test]
+    fn hot_reload_reuses_store_by_path_without_losing_keys() {
+        let dir = std::env::temp_dir().join(format!("namu_store_shared_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("store.json");
+        let _ = std::fs::remove_file(&path);
+        let path_str = path.to_string_lossy().to_string();
+        let first = ScriptEngine::from_config(&[], &path_str);
+        assert!(first.store.write("v1".into(), "k1".into()));
+        // 模拟热重载：第二个引擎必须拿到同一实例，否则它写 k2 时会把 k1 覆盖掉。
+        let second = ScriptEngine::from_config(&[], &path_str);
+        assert!(second.store.write("v2".into(), "k2".into()));
+        let reopened = ScriptStore::new(&path_str);
+        assert_eq!(reopened.read("k1"), Some("v1".into()));
+        assert_eq!(reopened.read("k2"), Some("v2".into()));
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_dir(&dir);
+    }
+
+    #[test]
+    fn timed_out_or_cancelled_script_cannot_mutate_store() {
+        let past = Instant::now() - Duration::from_millis(1);
+        assert!(!script_can_mutate(past, &None));
+        let cancel = Arc::new(AtomicBool::new(true));
+        assert!(!script_can_mutate(
+            Instant::now() + Duration::from_secs(1),
+            &Some(cancel),
+        ));
+        let live = Arc::new(AtomicBool::new(false));
+        assert!(script_can_mutate(
+            Instant::now() + Duration::from_secs(1),
+            &Some(live),
+        ));
+    }
 
 #[cfg(test)]
 mod body_known_tests {

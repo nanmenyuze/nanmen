@@ -47,12 +47,30 @@ interface SettingsRepository {
     fun privateDnsPending(): Boolean
     fun privateDnsMode(): String
     fun privateDnsHost(): String
-    fun setPrivateDnsSnapshot(mode: String, host: String, pending: Boolean)
+
+    /** 原设置键是否存在：缺省值不能当成用户显式写入的值再恢复回去。 */
+    fun privateDnsModePresent(): Boolean = true
+    fun privateDnsSpecifierPresent(): Boolean = privateDnsHost().isNotEmpty()
+
+    /**
+     * 写入本次接管快照并返回事务编号。每次调用都必须产生新编号：
+     * 上一次等待超时但内存 pending 仍为真时，不能复用旧事务跳过落盘确认。
+     */
+    fun setPrivateDnsSnapshot(
+        mode: String,
+        host: String,
+        modePresent: Boolean,
+        specifierPresent: Boolean,
+        pending: Boolean,
+    ): Long
     fun setPrivateDnsPending(pending: Boolean)
 
     /**
-     * 等本次私人 DNS 备份真正落到磁盘。默认实现供测试替身使用；
-     * DataStore 实现会排在写锁之后，返回时 pending 已持久化。
+     * 等指定事务的快照真正落到磁盘。默认实现供测试替身使用；
+     * DataStore 实现会排在写锁之后，并核对磁盘上的事务编号。
      */
-    suspend fun awaitPrivateDnsPending(): Boolean = privateDnsPending()
+    suspend fun awaitPrivateDnsSnapshot(transaction: Long): Boolean =
+        if (transaction == 0L) privateDnsPending() else privateDnsPending()
+
+    suspend fun awaitPrivateDnsPending(): Boolean = awaitPrivateDnsSnapshot(0L)
 }

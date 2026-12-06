@@ -1456,7 +1456,8 @@ data class AppConfig(
                     hitHistoryEnabled = o.optBoolean("hitHistoryEnabled", true),
                     ssidTriggerEnabled = o.optBoolean("ssidTriggerEnabled", false),
                     ssidTriggerNames = o.optJSONArray("ssidTriggerNames")?.let { a ->
-                        (0 until a.length()).mapNotNull { i -> a.optString(i, "").trim().takeIf { it.isNotBlank() } }
+                        // SSID 允许首尾空格；逐项读取时不能 trim。
+                        (0 until a.length()).map { i -> a.optString(i, "") }.filter { it.isNotEmpty() }
                     } ?: emptyList(),
                     ssidLocationOptIn = o.optBoolean("ssidLocationOptIn", false),
                     caLastRemovalAt = o.optLong("caLastRemovalAt", 0L),

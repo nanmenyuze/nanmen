@@ -6,6 +6,7 @@ import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.intPreferencesKey
+import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.namu.dns.Actions
@@ -38,6 +39,9 @@ private object Keys {
     val PRIVATE_DNS_PENDING = booleanPreferencesKey("private_dns_pending")
     val PRIVATE_DNS_MODE = stringPreferencesKey("private_dns_mode")
     val PRIVATE_DNS_HOST = stringPreferencesKey("private_dns_host")
+    val PRIVATE_DNS_MODE_PRESENT = booleanPreferencesKey("private_dns_mode_present")
+    val PRIVATE_DNS_SPECIFIER_PRESENT = booleanPreferencesKey("private_dns_specifier_present")
+    val PRIVATE_DNS_TXN = longPreferencesKey("private_dns_txn")
     val PROFILE_DEVICE_PREFS = booleanPreferencesKey("profile_device_prefs_migrated")
     val LEGACY_MIGRATED = booleanPreferencesKey("legacy_migrated")
 }
@@ -67,6 +71,9 @@ class DataStoreSettingsRepository(private val context: Context) : SettingsReposi
     @Volatile private var privateDnsPendingCache = false
     @Volatile private var privateDnsModeCache = "opportunistic"
     @Volatile private var privateDnsHostCache = ""
+    @Volatile private var privateDnsModePresentCache = false
+    @Volatile private var privateDnsSpecifierPresentCache = false
+    @Volatile private var privateDnsTxnCache = 0L
 
     init {
         // 只在首次启动读一次磁盘；之后全部走内存 StateFlow + DataStore 异步落盘。
@@ -80,6 +87,13 @@ class DataStoreSettingsRepository(private val context: Context) : SettingsReposi
             privateDnsPendingCache = p[Keys.PRIVATE_DNS_PENDING] ?: false
             privateDnsModeCache = p[Keys.PRIVATE_DNS_MODE] ?: "opportunistic"
             privateDnsHostCache = p[Keys.PRIVATE_DNS_HOST] ?: ""
+            // 4.8.3 及更早的快照没有 presence 字段。旧快照只能按“显式写入”
+            // 处理，避免升级后第一次恢复误删用户已设置的值。
+            privateDnsModePresentCache = p[Keys.PRIVATE_DNS_MODE_PRESENT]
+                ?: (p[Keys.PRIVATE_DNS_PENDING] == true)
+            privateDnsSpecifierPresentCache = p[Keys.PRIVATE_DNS_SPECIFIER_PRESENT]
+                ?: privateDnsHostCache.isNotEmpty()
+            privateDnsTxnCache = p[Keys.PRIVATE_DNS_TXN] ?: 0L
             val text = p[Keys.CONFIG]
                 ?: ConfigStore.baseConfigFile(context).takeIf { it.exists() && it.length() > 0 }?.readText()
                 // 首次安装：ensureAssets 还没跑，baseConfigFile 可能不存在。
@@ -272,20 +286,37 @@ class DataStoreSettingsRepository(private val context: Context) : SettingsReposi
     override fun privateDnsPending(): Boolean = privateDnsPendingCache
     override fun privateDnsMode(): String = privateDnsModeCache
     override fun privateDnsHost(): String = privateDnsHostCache
+    override fun privateDnsModePresent(): Boolean = privateDnsModePresentCache
+    override fun privateDnsSpecifierPresent(): Boolean = privateDnsSpecifierPresentCache
 
-    override fun setPrivateDnsSnapshot(mode: String, host: String, pending: Boolean) {
-        synchronized(stateLock) {
+    override fun setPrivateDnsSnapshot(
+        mode: String,
+        host: String,
+        modePresent: Boolean,
+        specifierPresent: Boolean,
+        pending: Boolean,
+    ): Long {
+        val transaction = synchronized(stateLock) {
             privateDnsModeCache = mode
             privateDnsHostCache = host
+            privateDnsModePresentCache = modePresent
+            privateDnsSpecifierPresentCache = specifierPresent
             privateDnsPendingCache = pending
+            // 墙钟只用于跨进程保持单调；同一毫秒内多次尝试靠 +1 分开。
+            privateDnsTxnCache = maxOf(privateDnsTxnCache + 1, System.currentTimeMillis())
+            privateDnsTxnCache
         }
         enqueue(startUndispatched = true) {
             dataStore.edit {
                 it[Keys.PRIVATE_DNS_MODE] = mode
                 it[Keys.PRIVATE_DNS_HOST] = host
+                it[Keys.PRIVATE_DNS_MODE_PRESENT] = modePresent
+                it[Keys.PRIVATE_DNS_SPECIFIER_PRESENT] = specifierPresent
                 it[Keys.PRIVATE_DNS_PENDING] = pending
+                it[Keys.PRIVATE_DNS_TXN] = transaction
             }
         }
+        return transaction
     }
 
     override fun setPrivateDnsPending(pending: Boolean) {
@@ -299,11 +330,28 @@ class DataStoreSettingsRepository(private val context: Context) : SettingsReposi
 
     /**
      * 写锁与所有 DataStore 写入共用：拿到锁说明先前的快照写入已经落盘。
-     * 再从磁盘读一次 pending，确认备份确实存在后才允许改系统设置。
+     * 这里必须核对磁盘上的事务编号，不能只看 pending：上一次超时的写入
+     * 可能在本轮检查之后才落盘，旧 pending=true 会把新事务误判成已备份。
      */
-    override suspend fun awaitPrivateDnsPending(): Boolean = writeLock.withLock {
-        dataStore.data.first()[Keys.PRIVATE_DNS_PENDING] == true
+    override suspend fun awaitPrivateDnsSnapshot(transaction: Long): Boolean {
+        if (transaction <= 0L) return privateDnsPending()
+        while (true) {
+            val state = writeLock.withLock {
+                val p = dataStore.data.first()
+                val diskTxn = p[Keys.PRIVATE_DNS_TXN] ?: 0L
+                when {
+                    diskTxn == transaction -> p[Keys.PRIVATE_DNS_PENDING] == true
+                    diskTxn > transaction -> false
+                    else -> null
+                }
+            }
+            if (state != null) return state
+            delay(10)
+        }
     }
+
+    override suspend fun awaitPrivateDnsPending(): Boolean =
+        awaitPrivateDnsSnapshot(privateDnsTxnCache)
 
     /** 旧 SharedPreferences 一次性迁移；有 marker，重复启动不会覆盖新值。 */
     private suspend fun migrateLegacyOnce() {
