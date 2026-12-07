@@ -1,6 +1,33 @@
+# 南门 DNS 4.9.0（内核 1.20.30，versionCode 291）
+
+> **最新版下载**：[APK](https://github.com/nanmenyuze/nanmen/releases/download/v4.9.0/NanmenDNS-4.9.0-official.apk) · [完整源码](https://github.com/nanmenyuze/nanmen/releases/download/v4.9.0/NanmenDNS-4.9.0-source.zip) · [mapping](https://github.com/nanmenyuze/nanmen/releases/download/v4.9.0/NanmenDNS-4.9.0-mapping.zip) · [验收说明](https://github.com/nanmenyuze/nanmen/releases/download/v4.9.0/NanmenDNS-4.9.0-acceptance.md) · [Release 说明](https://github.com/nanmenyuze/nanmen/releases/tag/v4.9.0)
+> **历史版本**：[4.8.10](https://github.com/nanmenyuze/nanmen/releases/tag/v4.8.10) · [4.8.9](https://github.com/nanmenyuze/nanmen/releases/tag/v4.8.9) · [4.8.4](https://github.com/nanmenyuze/nanmen/releases/tag/v4.8.4) · [全部 Release](https://github.com/nanmenyuze/nanmen/releases)
+>
+> 2026-12-07 4.9.0 正式版。第九批 12 项：
+>
+> **模块、规则集与备份**
+> ① **模块聚合失败覆盖最新 `$persistentStore`**（`ConfigStore.kt`）：版本快照原先整体复制 `scripts/`，含 `scripts/store.json`；聚合失败回滚时旧副本覆盖聚合期间脚本写入的新存储。现在快照和回滚的 `scripts` 复制都排除 `store.json`，只还原本次事务修改的文件。
+> ② **规则集导入/换源清单写入失败仍报成功**（`Actions.kt`）：备份失败直接中止；规则缓存写入校验 `writeAtomicPublic && readText()==text`，失败回滚；检查 `GlobalRuleStore.update()` 返回值，失败回滚缓存并抛错；换源改为先写清单成功再迁移引用。
+> ③ **手动重导入把正在工作的脚本换没**（`Actions.kt`）：新增 `missingNewScripts()`，对比新正文声明的脚本、已下载脚本与旧模块脚本集合，只拦截“新出现且无正文”的依赖；缺正文时保留上一版模块。预览确认改为重新 `hydrateScripts(refresh=true)` 后再保存。
+> ④ **慢到的后台同步覆盖较新的手动导入**（`Actions.kt`）：`StagedModule` 增加 `baseBodyHash`，提交前比对当前正文 SHA-256，不一致即放弃提交；正文变化时清空 `etag`/`lastModified`，强制下次全量下载。
+> ⑤ **备份混入旧清单和新正文**（`M7Backup.kt`）：导出只接受读前读后相同且为偶数的模块发布代次，发布事务进行中的奇数代次不再放行。
+> ⑥ **Clash 规则集换类型后零条旧缓存仍通过**（`ClashRuleSets.kt`）：缓存按当前 `behavior` 预展开并校验有效规则数，不匹配则丢弃缓存与条件请求头强制全量拉取；最终零条有效规则时状态改为 `pending`。
+>
+> **DNS 缓存与热重载**
+> ⑦ **Fake-IP 定期保存误判路由变化**（`core/src/lib.rs`）：`external_rule_stamp()` 移除 `fake_ip_file`，状态落盘不再改变外部规则指纹；Fake-IP 开关与路径仍单独比较。
+> ⑧ **CNAME 后无所查类型记录负缓存过长**（`core/src/dns.rs`）：`cache_and_reverse()` 增加 `qtype`，只有应答含所查类型记录才算正应答；仅 CNAME、末端无 AAAA 的 NoError 按 NODATA 处理，负缓存取 SOA 与 CNAME 链 TTL 的较小值。
+> ⑨ **手动 LAN DNS 切网读上一张网缓存**（`ConfigStore.kt`、`SystemDns.kt`、`NamuVpnService.kt`）：新增 `usesLanResolver()`/`isLanResolver()` 识别本地主机名与私有地址；手动局域网解析器也纳入 `cache_network` 与 DNS 签名作用域，网络回调同步刷新。
+> ⑩ **撤销 DNS 重绑定白名单后旧缓存仍返回**（`core/src/dns.rs`）：缓存恢复和命中路径都补做 `is_rebind()` 复查；命中旧的重绑定答案时计入 `dns_rebind`、删除缓存并跳过 IP 反查映射。
+> ⑪ **定时保存和热重载并发写同一缓存临时文件**（`core/src/dns.rs`）：新增按目标路径的串行锁与独立临时文件 `<path>.<pid>.<seq>.tmp`；两处保存共用同一路径锁，保留脏序号校验，失败清理临时文件。
+> ⑫ **缓存命中 TTL 长于内核剩余有效期**（`core/src/dns.rs`）：`Cache::get_for()` 计算条目剩余寿命，命中 TTL 收缩为 `min(原递减TTL, 剩余寿命)`，客户端不再拿到内核已过期的地址。
+>
+> 构建验证：Rust 918、Android 471 全过；lint 0 errors / 0 warnings；内核 1.20.30，JNI 38 符号 × 2 ABI；M0、lintVitalRelease、assembleRelease 通过。
+>
+> 4.8.5–4.8.10 为连续审计修复批次，逐项明细见对应 Release。
+
 # 南门 DNS 4.8.4（内核 1.20.23，versionCode 284）
 
-> **最新版下载**：[APK](https://github.com/nanmenyuze/nanmen/releases/download/v4.8.4/NanmenDNS-4.8.4-official.apk) · [完整源码](https://github.com/nanmenyuze/nanmen/releases/download/v4.8.4/NanmenDNS-4.8.4-source.zip) · [mapping](https://github.com/nanmenyuze/nanmen/releases/download/v4.8.4/NanmenDNS-4.8.4-mapping.zip) · [Release 说明](https://github.com/nanmenyuze/nanmen/releases/tag/v4.8.4)
+> **4.8.4 下载**：[APK](https://github.com/nanmenyuze/nanmen/releases/download/v4.8.4/NanmenDNS-4.8.4-official.apk) · [完整源码](https://github.com/nanmenyuze/nanmen/releases/download/v4.8.4/NanmenDNS-4.8.4-source.zip) · [mapping](https://github.com/nanmenyuze/nanmen/releases/download/v4.8.4/NanmenDNS-4.8.4-mapping.zip) · [Release 说明](https://github.com/nanmenyuze/nanmen/releases/tag/v4.8.4)
 > **历史版本**：[4.8.3](https://github.com/nanmenyuze/nanmen/releases/tag/v4.8.3) · [4.8.2](https://github.com/nanmenyuze/nanmen/releases/tag/v4.8.2) · [全部 Release](https://github.com/nanmenyuze/nanmen/releases)
 
 >
