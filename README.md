@@ -23,7 +23,7 @@
 > ⑪ **共享测速把后加入的组测得更快**（`outbound.rs`、`strategy.rs`）：共享探测返回 leader 统一计时的 `ProbeReport`，等待组复用真实拨号耗时；各组仍独立控制自己的等待超时，自动组不再据此选错节点。
 > ⑫ **策略组已因拨号失败避开 A，页面仍给 A 打勾**（`strategy.rs`）：诊断合并改为实际连接健康优先；有 conn 记录时用其 `healthy`/失败计数，探测只补延迟和最近时间，页面状态与选路可用性同源。
 >
-> 构建验证：Rust 920、Android 476 全过；lint 0 errors / 0 warnings；内核 1.3.0，JNI 40 符号 × 2 ABI；M0、lintVitalRelease、assembleRelease 通过。
+> 构建验证：Rust 920、Android 476 全过；lint 0 errors / 0 warnings；内核 1.3.0，JNI 42 符号 × 2 ABI；M0、lintVitalRelease、assembleRelease 通过。
 >
 > 4.9.0 及更早批次逐项明细见对应 Release。
 
