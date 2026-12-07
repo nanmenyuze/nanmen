@@ -81,6 +81,10 @@ object ApplyCoordinator {
     fun kernelStateSummary(context: Context): List<String> {
         val out = mutableListOf<String>()
         val json = runCatching { JSONObject(lastAppliedJson ?: "") }.getOrNull()
+        val appliedModuleIds = linkedSetOf<String>()
+        val appliedRuleSetIds = linkedSetOf<String>()
+        val hasModuleMeta = json?.optJSONObject("applied_modules") != null
+        val hasRuleSetMeta = json?.optJSONArray("applied_rule_sets") != null
         if (json != null && json.length() > 0) {
             val dns = json.optJSONObject("dns")
             val appliedUpstream = dns?.optString("upstream").orEmpty()
@@ -96,28 +100,61 @@ object ApplyCoordinator {
             out.add("生效 hijack：${dns?.optBoolean("hijack", true)}，block_aaaa：${dns?.optBoolean("block_aaaa", false)}")
             out.add("生效 ipv6：${json.optBoolean("ipv6", true)}，prefer_ipv6：${json.optBoolean("prefer_ipv6", false)}")
             out.add("生效 Fake-IP 排除：${dns?.optJSONArray("fake_ip_filter")?.length() ?: 0} 条，按域名策略：${dns?.optJSONArray("policies")?.length() ?: 0} 条")
-            // 顶层 cfg.rules 只有十几行（RULE-SET 是引用行），直接报它的条数会误导成
-            // 「规则没加载」。真实条数以内核 ruleSources 展开统计为准，两项都给出。
-            val top = json.optJSONArray("rules")?.length() ?: 0
-            val expanded = runCatching {
-                val st = JSONObject(if (NativeCore.available) NativeCore.nativeStats() else "{}")
-                val rs = st.optJSONObject("ruleSources")
-                if (rs == null) -1 else {
-                    var total = 0
-                    val keys = rs.keys()
-                    while (keys.hasNext()) total += rs.optInt(keys.next())
-                    total
+            // 构建配置时已把规则集展开后写入顶层 rules；这里只数快照自己的数组，
+            // 不再为主线程的一次重绘去拿内核全局锁、序列化整份统计。
+            val rules = json.optJSONArray("rules")?.length() ?: 0
+            out.add("内核已加载分流规则：$rules 条（下发展开后，含规则集）")
+            val am = json.optJSONObject("applied_modules")
+            if (am != null) {
+                am.optJSONArray("ids")?.let { a ->
+                    for (i in 0 until a.length()) a.optString(i).takeIf { it.isNotBlank() }?.let { appliedModuleIds.add(it) }
                 }
-            }.getOrDefault(-1)
-            out.add(
-                if (expanded > 0) "内核已加载分流规则：$expanded 条（展开后，含规则集；顶层引用行 $top 条）"
-                else "内核已加载分流规则：$top 条（顶层引用行，展开统计不可用）",
-            )
+                val names = mutableListOf<String>()
+                am.optJSONArray("names")?.let { a ->
+                    for (i in 0 until a.length()) a.optString(i).takeIf { it.isNotBlank() }?.let { names.add(it) }
+                }
+                val version = am.optString("version").ifBlank { "未知版本" }
+                out.add(
+                    if (am.optBoolean("enabled", appliedModuleIds.isNotEmpty())) {
+                        "生效模块：${appliedModuleIds.size} 个（版本 $version）" +
+                            if (names.isNotEmpty()) "：${names.joinToString("、")}" else ""
+                    } else {
+                        "生效模块：已停用（版本 $version）"
+                    },
+                )
+            } else {
+                out.add("生效模块：未记录（旧快照）")
+            }
+            json.optJSONArray("applied_rule_sets")?.let { a ->
+                for (i in 0 until a.length()) {
+                    a.optJSONObject(i)?.optString("id")?.takeIf { it.isNotBlank() }?.let { appliedRuleSetIds.add(it) }
+                }
+                out.add("生效规则集：${a.length()} 个")
+            } ?: out.add("生效规则集：未记录（旧快照）")
         } else {
             out.add("内核生效配置：尚未连接或尚未应用")
         }
+
+        // 当前保存值只作为「待应用」展示，不能与上面的已生效快照混在一起。
+        val currentModuleIds = GlobalRuleStore.enabledModules().map { it.id }.toSet()
+        val currentRuleSetIds = GlobalRuleStore.enabledRuleSets().map { it.id }.toSet()
+        out.add(
+            "待应用模块：${currentModuleIds.size} 个" +
+                if (json != null && json.length() > 0) {
+                    if (!hasModuleMeta) "（旧快照未记录）"
+                    else if (currentModuleIds == appliedModuleIds) "（与生效一致）"
+                    else "（与生效不一致，等待应用）"
+                } else "",
+        )
+        out.add(
+            "待应用规则集：${currentRuleSetIds.size} 个" +
+                if (json != null && json.length() > 0) {
+                    if (!hasRuleSetMeta) "（旧快照未记录）"
+                    else if (currentRuleSetIds == appliedRuleSetIds) "（与生效一致）"
+                    else "（与生效不一致，等待应用）"
+                } else "",
+        )
         val g = GlobalRuleStore.state
-        out.add("启用模块：${GlobalRuleStore.enabledModules().size} 个，启用规则集：${GlobalRuleStore.enabledRuleSets().size} 个")
         out.add("本地规则：${g.localRules.size} 条（启用=${g.localRulesEnabled}），本地拦截域名：${g.localAds.size} 条")
         out.add("本地重写与脚本：${GlobalRuleStore.mitmCount(g.localMitm)} 条（启用=${g.localMitmEnabled}），来源方案重写项：${g.extraMitm.size} 个")
         val r = lastResult

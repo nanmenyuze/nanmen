@@ -35,6 +35,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import org.json.JSONObject
 
 /** 单配置编辑器：始终读写当前唯一配置，不再保留非激活快照分支。 */
 internal class ProfileEditor(val name: String, private val container: AppContainer) {
@@ -180,15 +181,22 @@ internal fun ConfigScriptsScreen(editor: ProfileEditor) {
                         App.container.messages.show("请先连接 VPN 再运行 generic 脚本")
                     } else {
                         scope.launch {
-                            val started = runCatching {
+                            val result = runCatching {
                                 withContext(Dispatchers.IO) {
                                     NativeCore.nativeTriggerScripts("generic")
                                 }
-                            }.getOrDefault(-1)
-                            App.container.messages.show(
-                                if (started >= 0) "已触发 $started 条 generic 脚本"
-                                else "generic 脚本触发失败：内核未运行",
-                            )
+                            }.getOrNull()
+                            val obj = result?.let { runCatching { JSONObject(it) }.getOrNull() }
+                            val started = obj?.optInt("started", -1) ?: -1
+                            val queued = obj?.optInt("queued", 0) ?: 0
+                            val message = when {
+                                started < 0 -> "generic 脚本触发失败：内核未运行"
+                                started > 0 && queued > 0 -> "已启动 $started 条，已排队 $queued 条 generic 脚本"
+                                started > 0 -> "已触发 $started 条 generic 脚本"
+                                queued > 0 -> "已排队 $queued 条 generic 脚本，等待当前任务结束"
+                                else -> "没有匹配当前配置的 generic 脚本"
+                            }
+                            App.container.messages.show(message)
                         }
                     }
                 }

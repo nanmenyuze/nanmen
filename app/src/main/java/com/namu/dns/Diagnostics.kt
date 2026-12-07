@@ -230,6 +230,7 @@ object Diagnostics {
             )
             sb.appendLine(
                 "上游查询平均耗时：${statsJson.optLong("dnsAvgMs")} ms；" +
+                    "ANY 端到端平均：${statsJson.optLong("dnsAnyAvgMs")} ms；" +
                     "本地拦截/缓存平均：${statsJson.optLong("dnsLocalAvgMs")} ms",
             )
             sb.appendLine("DoT/DoQ 拦截：${statsJson.optLong("dotBlocked")} 次")

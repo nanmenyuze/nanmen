@@ -254,10 +254,11 @@ class NamuVpnService : VpnService() {
     private var lastScriptedNetwork: Network? = null
     private val networkTriggerRunnable = Runnable {
         if (running && !stopping) {
-            // -1 = JNI/运行时上下文失败；不能静默吞掉，否则切网脚本永远不跑也无从诊断。
-            val started = NativeCore.nativeTriggerScripts("network-changed")
+            // started=-1 = JNI/运行时上下文失败；不能静默吞掉，否则切网脚本永远不跑也无从诊断。
+            val raw = NativeCore.nativeTriggerScripts("network-changed")
+            val started = runCatching { JSONObject(raw).optInt("started", -1) }.getOrDefault(-1)
             if (started < 0) {
-                android.util.Log.w("NamuVpn", "network-changed 脚本触发失败（native 返回 -1）")
+                android.util.Log.w("NamuVpn", "network-changed 脚本触发失败（native 返回 $raw）")
             }
         }
     }
@@ -595,34 +596,53 @@ class NamuVpnService : VpnService() {
     }
 
     /** 读取内核脚本写出的 JSONL 队列，转成真实系统通知。
-     *  写入与「rename + 批量取出」必须共用内核那把队列锁：否则写端已打开旧文件时，
-     * 读端改名删除，写端随后追加会落进已删除的 inode，最后一条通知丢失。
-     *  取出后立刻释放锁，再把文本逐条投递系统通知，避免通知耗时阻塞脚本写队列。 */
+     *  队列文件只负责「收」，drain 文件负责「待投递 backlog」：投递成功后才从
+     *  drain 移除。中途退出、权限未授予或 notify 抛错时 backlog 保留，下一轮补投；
+     *  不再「先删副本再逐条通知」，也不会让同一批通知共用八个固定 ID。
+     */
     private fun drainScriptNotifications() {
         if (!NativeCore.available) return
+        if (Build.VERSION.SDK_INT >= 33 &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) !=
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            // 没有通知权限时不要动队列；授予后仍能补投，不能静默丢弃。
+            return
+        }
         val queue = File(filesDir, "script_notifications.jsonl")
         val drain = File(filesDir, "script_notifications.drain")
         val lines = ArrayList<String>()
         NativeCore.nativeLockScriptNotifications()
         try {
-            if (!queue.exists() || queue.length() == 0L) return
-            runCatching { drain.delete() }
-            if (!queue.renameTo(drain)) return
-            if (Build.VERSION.SDK_INT >= 33 &&
-                ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) !=
-                PackageManager.PERMISSION_GRANTED
-            ) {
-                drain.delete()
-                return
+            if (queue.exists() && queue.length() > 0L) {
+                val incoming = runCatching { queue.readText() }.getOrNull()
+                if (incoming != null) {
+                    val appended = runCatching {
+                        if (drain.exists() && drain.length() > 0L) drain.appendText("\n")
+                        drain.appendText(incoming)
+                    }.isSuccess
+                    // 只有成功并入 backlog 才删源；删除失败最多下一轮重复，
+                    // 不会出现「源已删、目标没写成」的丢失。
+                    if (appended) runCatching { queue.delete() }
+                }
             }
-            runCatching { drain.forEachLine { lines.add(it) } }
-            drain.delete()
+            if (drain.exists()) {
+                runCatching { drain.forEachLine { if (it.isNotBlank()) lines.add(it) } }
+            }
         } finally {
             NativeCore.nativeUnlockScriptNotifications()
         }
+        if (lines.isEmpty()) return
+
+        val remaining = ArrayList<String>()
+        val nm = NotificationManagerCompat.from(this)
         for (line in lines) {
-            runCatching {
-                val o = JSONObject(line)
+            val o = runCatching { JSONObject(line) }.getOrNull()
+            if (o == null) {
+                // 坏行无法投递，丢弃避免堵住后面的 backlog；其余行继续。
+                continue
+            }
+            val ok = runCatching {
                 val title = o.optString("title").ifBlank { "脚本通知" }
                 val subtitle = o.optString("subtitle")
                 val body = o.optString("body")
@@ -638,9 +658,22 @@ class NamuVpnService : VpnService() {
                     .setPriority(NotificationCompat.PRIORITY_DEFAULT)
                     .setSubText(script.ifBlank { "南门DNS 脚本" })
                     .build()
-                val id = SCRIPT_NOTIF_ID + ((line.hashCode() and Int.MAX_VALUE) % 8)
-                NotificationManagerCompat.from(this).notify(id, notif)
-            }
+                // 完整 hash 作为通知 ID；同一条重试覆盖自己，不同条不再撞八个槽。
+                nm.notify(SCRIPT_NOTIF_ID + (line.hashCode() and 0x0FFFFFFF), notif)
+            }.isSuccess
+            if (!ok) remaining.add(line)
+        }
+
+        // 只移除已成功投递的行；写临时文件再原子替换，崩溃时最多重复、不丢。
+        runCatching {
+            val tmp = File(filesDir, "script_notifications.drain.tmp")
+            tmp.writeText(if (remaining.isEmpty()) "" else remaining.joinToString("\n", postfix = "\n"))
+            java.nio.file.Files.move(
+                tmp.toPath(),
+                drain.toPath(),
+                java.nio.file.StandardCopyOption.REPLACE_EXISTING,
+                java.nio.file.StandardCopyOption.ATOMIC_MOVE,
+            )
         }
     }
 

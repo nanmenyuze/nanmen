@@ -59,20 +59,50 @@ object Actions {
         mimeType: String = "application/octet-stream",
     ): String =
         withContext(Dispatchers.IO) {
-            deleteExistingDownload(context, fileName)
+            val resolver = context.contentResolver
+            val collection = android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI
+            // 先以 pending 状态写入新条目；旧文件在新文件真正写完并发布前绝不动。
             val values = android.content.ContentValues().apply {
                 put(android.provider.MediaStore.MediaColumns.DISPLAY_NAME, fileName)
                 put(android.provider.MediaStore.MediaColumns.MIME_TYPE, mimeType)
                 put(android.provider.MediaStore.MediaColumns.RELATIVE_PATH, "Download/NamuDNS")
+                put(android.provider.MediaStore.MediaColumns.IS_PENDING, 1)
             }
-            val resolver = context.contentResolver
-            val uri = resolver.insert(
-                android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI,
-                values,
-            ) ?: throw RuntimeException("无法创建导出文件")
-            resolver.openOutputStream(uri)?.use { it.write(bytes) }
-                ?: throw RuntimeException("写入导出文件失败")
-            "下载/NamuDNS/$fileName"
+            val uri = resolver.insert(collection, values)
+                ?: throw RuntimeException("无法创建导出文件")
+            try {
+                val out = resolver.openOutputStream(uri)
+                    ?: throw RuntimeException("写入导出文件失败")
+                out.use { it.write(bytes) }
+                val publish = android.content.ContentValues().apply {
+                    put(android.provider.MediaStore.MediaColumns.IS_PENDING, 0)
+                }
+                if (resolver.update(uri, publish, null, null) <= 0) {
+                    throw RuntimeException("发布导出文件失败")
+                }
+            } catch (t: Throwable) {
+                // 新条目失败就清掉；旧文件此时仍在，不会出现两份都保不住。
+                runCatching { resolver.delete(uri, null, null) }
+                throw t
+            }
+            val newId = runCatching { android.content.ContentUris.parseId(uri) }.getOrNull()
+            // 发布成功后再删同名旧条目；删除失败最多留下重复文件，不会丢数据。
+            if (newId != null) runCatching { deleteOtherDownloads(context, fileName, newId) }
+            // 系统可能因同名冲突给文件改名；尽量改回原文件名并回报实际名称。
+            if (downloadDisplayName(context, uri) != fileName) {
+                runCatching {
+                    resolver.update(
+                        uri,
+                        android.content.ContentValues().apply {
+                            put(android.provider.MediaStore.MediaColumns.DISPLAY_NAME, fileName)
+                        },
+                        null,
+                        null,
+                    )
+                }
+            }
+            val actual = downloadDisplayName(context, uri) ?: fileName
+            "下载/NamuDNS/$actual"
         }
 
     /** MITM 的 PEM/DER 也落公共下载目录，和模块 zip 使用同一出口径。 */
@@ -89,28 +119,44 @@ object Actions {
         }.getOrDefault("")
     }
 
-    private fun deleteExistingDownload(context: android.content.Context, fileName: String) {
+    private fun deleteOtherDownloads(context: android.content.Context, fileName: String, keepId: Long) {
         runCatching {
             val collection = android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI
             val projection = arrayOf(android.provider.MediaStore.MediaColumns._ID)
             context.contentResolver.query(
                 collection,
                 projection,
-                "${android.provider.MediaStore.MediaColumns.DISPLAY_NAME}=?",
-                arrayOf(fileName),
+                "${android.provider.MediaStore.MediaColumns.DISPLAY_NAME}=? AND ${android.provider.MediaStore.MediaColumns._ID}!=?",
+                arrayOf(fileName, keepId.toString()),
                 null,
             )?.use { c ->
                 val idCol = c.getColumnIndexOrThrow(android.provider.MediaStore.MediaColumns._ID)
                 while (c.moveToNext()) {
-                    context.contentResolver.delete(
-                        android.content.ContentUris.withAppendedId(collection, c.getLong(idCol)),
-                        null,
-                        null,
-                    )
+                    val id = c.getLong(idCol)
+                    if (id != keepId) {
+                        context.contentResolver.delete(
+                            android.content.ContentUris.withAppendedId(collection, id),
+                            null,
+                            null,
+                        )
+                    }
                 }
             }
         }
     }
+
+    private fun downloadDisplayName(context: android.content.Context, uri: android.net.Uri): String? =
+        runCatching {
+            context.contentResolver.query(
+                uri,
+                arrayOf(android.provider.MediaStore.MediaColumns.DISPLAY_NAME),
+                null,
+                null,
+                null,
+            )?.use { c ->
+                if (c.moveToFirst()) c.getString(0) else null
+            }
+        }.getOrNull()
 
     data class NodeDiagnostic(
         val line: Int,

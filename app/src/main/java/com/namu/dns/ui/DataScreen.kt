@@ -306,7 +306,7 @@ fun DataAnalyticsScreen(
                     modifier = Modifier.padding(horizontal = 16.dp, vertical = 2.dp),
                 )
                 Text(
-                    "本地拦截/缓存平均：${stats.dnsLocalAvgMs} ms · DoT/DoQ 853 拦截：${stats.dotBlocked} 次 · AAAA 拦截：${stats.dnsAaaaBlocked}",
+                    "本地拦截/缓存平均：${stats.dnsLocalAvgMs} ms · ANY 端到端平均：${stats.dnsAnyAvgMs} ms · DoT/DoQ 853 拦截：${stats.dotBlocked} 次 · AAAA 拦截：${stats.dnsAaaaBlocked}",
                     fontSize = 11.sp,
                     color = NamuColors.TextSub,
                     modifier = Modifier.padding(horizontal = 16.dp, vertical = 2.dp),

@@ -2599,12 +2599,6 @@ fn run_script_with_runtime(
     if out.timed_out {
         out.error.get_or_insert_with(|| "脚本超时".into());
     }
-    out.done_calls = done.lock().unwrap().calls;
-    out.http_calls = stats.http_calls.load(Ordering::Relaxed);
-    out.notifications = stats.notifications.lock().unwrap().clone();
-    out.notification_items = stats.notification_items.lock().unwrap().clone();
-    append_notification_queue(options, &out.notification_items);
-    out.logs = stats.logs.lock().unwrap().clone();
     if !out.timed_out
         && out
             .error
@@ -2615,6 +2609,19 @@ fn run_script_with_runtime(
         out.timed_out = true;
         out.error = Some("脚本超时".into());
     }
+    out.done_calls = done.lock().unwrap().calls;
+    out.http_calls = stats.http_calls.load(Ordering::Relaxed);
+    out.notifications = stats.notifications.lock().unwrap().clone();
+    out.notification_items = stats.notification_items.lock().unwrap().clone();
+    // 通知也是持久化副作用：调用方已放弃/已超时/工作线程被取消时，
+    // 此前收集到的通知不能继续入队，否则用户会收到一条已被判超时任务的提醒。
+    if !out.timed_out && script_can_mutate(deadline, &cancelled) && !interrupted.load(Ordering::Relaxed) {
+        append_notification_queue(options, &out.notification_items);
+    } else {
+        out.notifications.clear();
+        out.notification_items.clear();
+    }
+    out.logs = stats.logs.lock().unwrap().clone();
 
     if out.error.is_some() {
         stats.pending_http.lock().unwrap().clear();

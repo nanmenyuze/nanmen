@@ -443,6 +443,29 @@ object ConfigStore {
             if (key.isNotBlank()) hostMeta[key] = configMeta("host", key, hostMetaOrder++)
         }
         root.put("mode", cfg.mode)
+        // 诊断必须展示「这一次内核实际加载的模块/规则集」，不能拿当前保存值冒充。
+        // 把构建这份 JSON 时的模块版本、启用名单一并写进快照；回滚重放旧 JSON 时
+        // 诊断仍能看到旧版本，而不是页面切回新配置后的复选框。
+        root.put("applied_modules", JSONObject().apply {
+            put("version", moduleVersion?.name.orEmpty())
+            put("enabled", modules.enabled)
+            put("ids", JSONArray().apply {
+                GlobalRuleStore.enabledModules().forEach { put(it.id) }
+            })
+            put("names", JSONArray().apply {
+                GlobalRuleStore.enabledModules().forEach { put(it.name) }
+            })
+        })
+        root.put("applied_rule_sets", JSONArray().apply {
+            GlobalRuleStore.enabledRuleSets().forEach { src ->
+                put(JSONObject().apply {
+                    put("id", src.id)
+                    put("name", src.name)
+                    put("url", src.url)
+                    put("routing_only", src.routingOnly)
+                })
+            }
+        })
         // 仅过滤/DNS-only 全部直连，节点不参与转发：不下发节点表，
         // 节点表的问题（重名、坏字段、订阅残留）不再拖累这两种模式的启动。
         val nodelessMode = cfg.mode == "filter_only" || cfg.mode == "dns_only"

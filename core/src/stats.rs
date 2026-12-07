@@ -1,11 +1,7 @@
-use once_cell::sync::Lazy;
 use serde_json::json;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::Mutex;
-
-/// UDP 截断转 TCP 次数（无引擎上下文的全局计数）
-pub static STATS_TCP: Lazy<AtomicU64> = Lazy::new(|| AtomicU64::new(0));
 
 #[derive(Default)]
 pub struct Stats {
@@ -54,6 +50,11 @@ pub struct Stats {
     pub dns_aaaa_blocked: AtomicU64,
     pub dns_ms_sum: AtomicU64,
     pub dns_ms_count: AtomicU64,
+    /// ANY 合并后的端到端耗时：不进入上游样本，避免父查询与 A/AAAA 子查询重复计时。
+    pub dns_any_ms_sum: AtomicU64,
+    pub dns_any_ms_count: AtomicU64,
+    /// UDP 截断后转 TCP 的重试次数；必须归当前 Stats，断开重连后不能带上一会话的数。
+    pub dns_tcp_retry: AtomicU64,
     /// TCP 首包嗅探：等待样本（微秒，最多 2048 个）及成功/超时计数。
     pub sniff_wait_us: Mutex<VecDeque<u64>>,
     pub sniff_success: AtomicU64,
@@ -235,6 +236,12 @@ impl Stats {
         }
     }
 
+    /// ANY 端到端耗时，仅用于独立的 ANY 指标，不能混进上游平均。
+    pub fn record_dns_any_ms(&self, ms: u64) {
+        self.dns_any_ms_sum.fetch_add(ms, Ordering::Relaxed);
+        self.dns_any_ms_count.fetch_add(1, Ordering::Relaxed);
+    }
+
     /// 记录一次上游往返耗时，用于界面显示平均 DNS 延迟。
     pub fn record_dns_ms(&self, ms: u64) {
         self.dns_ms_sum.fetch_add(ms, Ordering::Relaxed);
@@ -333,6 +340,12 @@ impl Stats {
         } else {
             self.dns_ms_sum.load(Ordering::Relaxed) / n
         };
+        let any_n = self.dns_any_ms_count.load(Ordering::Relaxed);
+        let any_avg = if any_n == 0 {
+            0
+        } else {
+            self.dns_any_ms_sum.load(Ordering::Relaxed) / any_n
+        };
         let local_n = self.dns_local_ms_count.load(Ordering::Relaxed);
         let local_avg = if local_n == 0 {
             0
@@ -366,9 +379,10 @@ impl Stats {
             "dnsFallbackBreaker": self.dns_fallback_breaker.load(Ordering::Relaxed),
             "dnsFallbackRace": self.dns_fallback_race.load(Ordering::Relaxed),
             "dnsFallbackReview": self.dns_fallback_review.load(Ordering::Relaxed),
-            "dnsTcpRetry": STATS_TCP.load(Ordering::Relaxed),
+            "dnsTcpRetry": self.dns_tcp_retry.load(Ordering::Relaxed),
             "dnsAaaaBlocked": self.dns_aaaa_blocked.load(Ordering::Relaxed),
             "dnsAvgMs": avg,
+            "dnsAnyAvgMs": any_avg,
             "dnsLocalAvgMs": local_avg,
             "sniffSuccess": self.sniff_success.load(Ordering::Relaxed),
             "sniffTimeout": self.sniff_timeout.load(Ordering::Relaxed),

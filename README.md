@@ -1,6 +1,33 @@
+# 南门 DNS 4.9.4（内核 1.3.2，versionCode 295）
+
+> **最新版下载**：[APK](https://github.com/nanmenyuze/nanmen/releases/download/v4.9.4/NanmenDNS-4.9.4-official.apk) · [完整源码](https://github.com/nanmenyuze/nanmen/releases/download/v4.9.4/NanmenDNS-4.9.4-source.zip) · [mapping](https://github.com/nanmenyuze/nanmen/releases/download/v4.9.4/NanmenDNS-4.9.4-mapping.zip) · [Release 说明](https://github.com/nanmenyuze/nanmen/releases/tag/v4.9.4)
+> **历史版本**：[4.9.3](https://github.com/nanmenyuze/nanmen/releases/tag/v4.9.3) · [4.9.2](https://github.com/nanmenyuze/nanmen/releases/tag/v4.9.2) · [全部 Release](https://github.com/nanmenyuze/nanmen/releases)
+>
+> 2026-12-07 4.9.4 正式版。4.9.3 后 14 项审计：
+>
+> **诊断、统计与日志**
+> ① **诊断混用已生效与当前保存值**（`ConfigStore.kt`、`ApplyCoordinator.kt`、`DiagnosticsScreen.kt`）：配置快照记录模块版本/启用名单/规则集名单；诊断分别显示已生效与待应用，旧快照明确标注未记录，热重载失败不再把新模块显示成已生效。
+> ② **诊断在主线程反复读取全量内核统计**（`ApplyCoordinator.kt`、`DiagnosticsScreen.kt`）：摘要改到 IO 计算并缓存，规则数直接取配置快照的展开数组，不再为一次重绘调用全量 JNI。
+> ③ **ANY 合并耗时混入上游平均**（`dns.rs`、`stats.rs`）：上游只在实际发出查询时计样本；ANY 端到端耗时单独记录为 `dnsAnyAvgMs`。
+> ④ **DNS 转 TCP 重试跨会话累加**（`dns.rs`、`stats.rs`）：`dnsTcpRetry` 收入当前 `Stats`，与其他计数同快照，断开重连后从零开始。
+> ⑤ **导出 DNS 日志卡界面和日志写入**（`dns_log.rs`、`DnsLogsScreen.kt`）：锁内只复制快照，排序和序列化移到锁外；页面读取与格式化改到后台。
+> ⑥ **日志满后「跟随最新」失效**（`DnsLogsScreen.kt`、`LogsScreen.kt`）：自动滚动改由最后一条可见日志 ID 触发，替换旧记录时列表长度不变也能继续跟随。
+> ⑦ **同名导出可能两份都保不住**（`Actions.kt`）：MediaStore 先以 `IS_PENDING` 写入并发布新条目，成功后才删除同名旧文件；写入或发布失败清理新条目，保留原文件。
+>
+> **调度与脚本**
+> ⑧ **手动断开后重新连接补跑旧任务**（`cron.rs`）：手动停止同步清空待执行记录，并递增调度与事件代次；切网重建仍保留有效期内的任务。
+> ⑨ **已入队脚本在旧会话停止后仍执行**（`cron.rs`、`lib.rs`）：延迟任务捕获内核会话，进入脚本线程前与最终 `validate` 双重校验，旧会话任务直接失效。
+> ⑩ **函数式 Cron 导入静默丢参数**（`ModuleParser.kt`）：保留并解析 `script("...", {...})` 的参数对象与尾部 `enable`/`timeout`/`tag` 等选项；无法识别的内容在导入预览标出。
+> ⑪ **同一会话过期 Cron 无补跑时限**（`cron.rs`）：普通调度与切网接手共用 120 秒窗口，超窗只计算下一次触发。
+> ⑫ **脚本已超时仍发布排队通知**（`script.rs`）：通知入队前复用截止时间与取消检查，已判超时或调用方放弃的任务不再产生通知。
+> ⑬ **通知先删队列副本且 ID 撞号**（`NamuVpnService.kt`）：改为持久 backlog，投递成功后才移除；临时失败/中途退出保留补投，每条独立通知使用独立 ID。
+> ⑭ **「已触发 0 条 generic」实际已排队**（`cron.rs`、`lib.rs`、`NativeCore.kt`、`ProfileEditor.kt`）：触发接口分别返回已启动/已排队数量，界面按真实结果提示。
+>
+> 构建验证：Rust 930、Android 489 全过；lintDebug / lintVitalRelease 0 issues；内核 1.3.2，JNI 40 符号 × 2 ABI；M0 清洁构建、assembleRelease 通过。
+>
 # 南门 DNS 4.9.3（内核 1.3.1，versionCode 294）
 
-> **最新版下载**：[APK](https://github.com/nanmenyuze/nanmen/releases/download/v4.9.3/NanmenDNS-4.9.3-official.apk) · [完整源码](https://github.com/nanmenyuze/nanmen/releases/download/v4.9.3/NanmenDNS-4.9.3-source.zip) · [mapping](https://github.com/nanmenyuze/nanmen/releases/download/v4.9.3/NanmenDNS-4.9.3-mapping.zip) · [Release 说明](https://github.com/nanmenyuze/nanmen/releases/tag/v4.9.3)
+> **4.9.3 下载**：[APK](https://github.com/nanmenyuze/nanmen/releases/download/v4.9.3/NanmenDNS-4.9.3-official.apk) · [完整源码](https://github.com/nanmenyuze/nanmen/releases/download/v4.9.3/NanmenDNS-4.9.3-source.zip) · [mapping](https://github.com/nanmenyuze/nanmen/releases/download/v4.9.3/NanmenDNS-4.9.3-mapping.zip) · [Release 说明](https://github.com/nanmenyuze/nanmen/releases/tag/v4.9.3)
 > **历史版本**：[4.9.2](https://github.com/nanmenyuze/nanmen/releases/tag/v4.9.2) · [4.9.1](https://github.com/nanmenyuze/nanmen/releases/tag/v4.9.1) · [4.9.0](https://github.com/nanmenyuze/nanmen/releases/tag/v4.9.0) · [全部 Release](https://github.com/nanmenyuze/nanmen/releases)
 >
 > 2026-12-07 4.9.3 正式版。4.9.2 后 11 项审计：

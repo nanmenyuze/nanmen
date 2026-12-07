@@ -45,7 +45,9 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.namu.dns.core.LocalAppContainer
 import com.namu.dns.Actions
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import com.namu.dns.LogEntry
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -79,7 +81,7 @@ fun LogsScreen() {
     val newestId = filtered.lastOrNull()?.id ?: 0L
     // 列表满 300 条后新日志会挤掉最旧一条，size 不变；只用 size 触发
     // 会让自动跟随永久停住。最新一条的 id 变化才是「有新日志」的可靠信号。
-    LaunchedEffect(newestId, filtered.size, autoScroll) {
+    LaunchedEffect(newestId, autoScroll) {
         if (autoScroll && filtered.isNotEmpty()) {
             programmaticScroll = true
             try {
@@ -110,7 +112,9 @@ fun LogsScreen() {
                 scope.launch {
                     try {
                         val ts = java.text.SimpleDateFormat("yyyyMMdd-HHmmss", java.util.Locale.US).format(java.util.Date())
-                        val body = logs.joinToString("\n") { "${timeFmt.format(Date(it.ts))} [${it.level}] ${it.tag}: ${it.msg}" }
+                        val body = withContext(Dispatchers.Default) {
+                            logs.joinToString("\n") { "${timeFmt.format(Date(it.ts))} [${it.level}] ${it.tag}: ${it.msg}" }
+                        }
                         val where = Actions.exportText(ctx, "namu_runtime_log_$ts.txt", body)
                         messages.show("已导出：$where")
                     } catch (e: Exception) {

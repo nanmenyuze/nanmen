@@ -18,6 +18,7 @@ class StatsDataTest {
               "dnsRebind": 6,
               "dnsAaaaBlocked": 8,
               "dnsTcpRetry": 9,
+              "dnsAnyAvgMs": 17,
               "dnsLatency": {"lt10": 10, "lt50": 20, "lt100": 30, "lt300": 40, "lt1000": 50, "ge1000": 60}
             }
             """.trimIndent(),
@@ -31,6 +32,7 @@ class StatsDataTest {
         assertEquals(6L, data.dnsRebind)
         assertEquals(8L, data.dnsAaaaBlocked)
         assertEquals(9L, data.dnsTcpRetry)
+        assertEquals(17L, data.dnsAnyAvgMs)
         assertEquals(10L, data.dnsLatLt10)
         assertEquals(20L, data.dnsLatLt50)
         assertEquals(30L, data.dnsLatLt100)

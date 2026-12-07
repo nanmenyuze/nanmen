@@ -542,6 +542,8 @@ data class StatsData(
     val dnsAaaaBlocked: Long = 0,
     val dnsTcpRetry: Long = 0,
     val dnsAvgMs: Long = 0,
+    /** ANY 合并请求的端到端耗时，独立于上游往返平均。 */
+    val dnsAnyAvgMs: Long = 0,
     val dnsLocalAvgMs: Long = 0,
     val dnsLatLt10: Long = 0,
     val dnsLatLt50: Long = 0,
@@ -633,6 +635,7 @@ data class StatsData(
                     dnsAaaaBlocked = o.optLong("dnsAaaaBlocked"),
                     dnsTcpRetry = o.optLong("dnsTcpRetry"),
                     dnsAvgMs = o.optLong("dnsAvgMs"),
+                    dnsAnyAvgMs = o.optLong("dnsAnyAvgMs"),
                     dnsLocalAvgMs = o.optLong("dnsLocalAvgMs"),
                     dnsLatLt10 = o.optJSONObject("dnsLatency")?.optLong("lt10") ?: 0L,
                     dnsLatLt50 = o.optJSONObject("dnsLatency")?.optLong("lt50") ?: 0L,

@@ -324,6 +324,8 @@ object ModuleParser {
                     if (parsed.first != null) {
                         scripts.add(parsed.first!!)
                         acc(section).ok++
+                        // 规则能导入但存在未知参数时也要在预览里标出来，不能静默丢。
+                        parsed.second?.let { scriptIssues.add(it) }
                     } else if (parsed.second != null) {
                         ignore("script_rule_invalid")
                         scriptIssues.add(parsed.second!!)
@@ -341,9 +343,13 @@ object ModuleParser {
         scripts.replaceAll { rule ->
             val merged = LinkedHashMap(rule.arguments)
             arguments.forEach { (k, v) -> if (!merged.containsKey(k)) merged[k] = v }
+            // 保留函数式 script(..., {...}) 自己声明的 number/boolean 类型；
+            // [Argument] 的类型声明仍优先覆盖同名键，但不能再把调用点参数类型整表清空。
+            val mergedTypes = LinkedHashMap(rule.argumentTypes)
+            argumentTypes.forEach { (k, v) -> if (merged.containsKey(k)) mergedTypes[k] = v }
             rule.copy(
                 arguments = merged,
-                argumentTypes = argumentTypes.filterKeys { merged.containsKey(it) },
+                argumentTypes = mergedTypes.filterKeys { merged.containsKey(it) },
             )
         }
         val statuses = sectionAcc.map { (key, a) ->
@@ -998,6 +1004,172 @@ object ModuleParser {
         return regexLiteral(literal) ?: ".*"
     }
 
+    private data class ScriptCall(
+        val path: String,
+        val arguments: LinkedHashMap<String, String>,
+        val argumentTypes: LinkedHashMap<String, String>,
+        val options: List<String>,
+        val warning: String?,
+    )
+
+    /**
+     * 解析 `script("url", {k: v}, ...) with ...`：不能只抓 URL，否则参数对象和
+     * 尾部 enable/timeout/tag 会被静默丢掉，原本停用的任务甚至会按默认启用。
+     */
+    private fun parseScriptCall(raw: String): ScriptCall? {
+        val s = raw.trim()
+        if (!s.startsWith("script", ignoreCase = true)) return null
+        var i = "script".length
+        while (i < s.length && s[i].isWhitespace()) i++
+        if (i >= s.length || s[i] != '(') return null
+        i++
+        while (i < s.length && s[i].isWhitespace()) i++
+        if (i >= s.length || s[i] != '"') return null
+        val path = StringBuilder()
+        i++
+        var closed = false
+        while (i < s.length) {
+            val c = s[i]
+            if (c == '\\' && i + 1 < s.length) {
+                path.append(s[i + 1])
+                i += 2
+                continue
+            }
+            if (c == '"') {
+                i++
+                closed = true
+                break
+            }
+            path.append(c)
+            i++
+        }
+        if (!closed) return null
+        while (i < s.length && s[i].isWhitespace()) i++
+        if (i < s.length && s[i] == ',') {
+            i++
+            while (i < s.length && s[i].isWhitespace()) i++
+        }
+        val args = LinkedHashMap<String, String>()
+        val types = LinkedHashMap<String, String>()
+        val unknown = mutableListOf<String>()
+        if (i < s.length && s[i] == '{') {
+            val end = matchingBracket(s, i, '{', '}')
+            if (end < 0) {
+                return ScriptCall(path.toString(), args, types, emptyList(), "cron script 参数对象括号不匹配: ${raw.take(120)}")
+            }
+            val body = s.substring(i + 1, end)
+            for (entry in splitTopLevel(body)) {
+                val item = entry.trim()
+                if (item.isBlank()) continue
+                val sep = topLevelSeparator(item)
+                if (sep <= 0) {
+                    unknown.add(item)
+                    continue
+                }
+                val key = item.substring(0, sep).trim().trim('"', '\'')
+                val value = item.substring(sep + 1).trim().trim('"', '\'')
+                if (key.isBlank()) {
+                    unknown.add(item)
+                } else {
+                    args[key] = value
+                    types[key] = when (value.lowercase()) {
+                        "true", "false" -> "boolean"
+                        else -> if (value.toDoubleOrNull() != null) "number" else "string"
+                    }
+                }
+            }
+            i = end + 1
+        }
+        while (i < s.length && s[i].isWhitespace()) i++
+        if (i >= s.length || s[i] != ')') {
+            return ScriptCall(path.toString(), args, types, emptyList(), "cron script 调用缺少右括号: ${raw.take(120)}")
+        }
+        i++
+        var tail = s.substring(i).trim()
+        tail = tail.replace(Regex("""(?i)^with\s*"""), "").trim().trimStart(',').trim()
+        val options = mutableListOf<String>()
+        for (entry in splitTopLevel(tail)) {
+            val item = entry.trim().trimStart(',').trim()
+            if (item.isBlank()) continue
+            val sep = item.indexOf('=')
+            if (sep <= 0) {
+                unknown.add(item)
+                continue
+            }
+            val key = item.substring(0, sep).trim()
+            val value = item.substring(sep + 1).trim().trim('"', '\'')
+            if (key.lowercase() !in SCRIPT_OPTION_KEYS) {
+                unknown.add(item)
+                continue
+            }
+            options.add("$key=${quoteScriptOption(value)}")
+        }
+        val warning = if (unknown.isEmpty()) null
+        else "cron script 参数未识别：${unknown.joinToString("；").take(120)}（${raw.take(120)}）"
+        return ScriptCall(path.toString(), args, types, options, warning)
+    }
+
+    private val SCRIPT_OPTION_KEYS = setOf(
+        "requires_body", "requires-body", "binary_body_mode", "binary-body-mode",
+        "timeout", "tag", "name", "enable", "enabled", "max-size", "maxsize",
+    )
+
+    private fun quoteScriptOption(value: String): String =
+        if (value.any { it.isWhitespace() } && !value.startsWith("\"") && !value.endsWith("\"")) {
+            "\"" + value.replace("\"", "\\\"") + "\""
+        } else {
+            value
+        }
+
+    private fun matchingBracket(s: String, start: Int, open: Char, close: Char): Int {
+        var depth = 0
+        var quote = false
+        var i = start
+        while (i < s.length) {
+            val c = s[i]
+            if (quote) {
+                if (c == '\\') i++ else if (c == '"') quote = false
+            } else {
+                when (c) {
+                    '"' -> quote = true
+                    open -> depth++
+                    close -> {
+                        depth--
+                        if (depth == 0) return i
+                    }
+                }
+            }
+            i++
+        }
+        return -1
+    }
+
+    private fun topLevelSeparator(s: String): Int {
+        var quote = false
+        var round = 0
+        var square = 0
+        var curly = 0
+        for (i in s.indices) {
+            val c = s[i]
+            if (quote) {
+                if (c == '\\') continue
+                if (c == '"') quote = false
+            } else {
+                when (c) {
+                    '"' -> quote = true
+                    '(' -> round++
+                    ')' -> round--
+                    '[' -> square++
+                    ']' -> square--
+                    '{' -> curly++
+                    '}' -> curly--
+                    ':', '=' -> if (round == 0 && square == 0 && curly == 0) return i
+                }
+            }
+        }
+        return -1
+    }
+
     /**
      * Loon 3.5.1 Script v2：
      * `request if ${url} ~= /re/ then script("a.js", {${x}}) with requires_body=true, timeout=5, tag="x"`
@@ -1024,12 +1196,31 @@ object ModuleParser {
             val cronIssue = validateCronExpr(expr)
             if (cronIssue != null) return null to "cron 表达式$cronIssue: $expr"
             val rest = m.groupValues[2].trim()
-            // 同时接受 cron "expr" script-path=... 与 cron "expr" script("url") 两种写法。
-            val call = Regex("""^script\s*\(\s*"([^"]+)"\s*(?:,\s*\{[^)]*\})?\s*\)""").find(rest)
-            val normalized = if (call != null) "type=cron script-path=${call.groupValues[1]}" else "type=cron $rest"
+            // 同时接受 cron "expr" script-path=... 与 cron "expr" script("url", {...}) 两种写法。
+            val call = parseScriptCall(rest)
+            val normalized = if (call != null) {
+                buildString {
+                    append("type=cron script-path=").append(call.path)
+                    for (opt in call.options) append(' ').append(opt)
+                }
+            } else {
+                "type=cron $rest"
+            }
             val parsed = parseScriptLine(normalized, moduleArgs, moduleTypes)
             val rule = parsed.first ?: return parsed
-            return rule.copy(phase = "cron", pattern = ".*", cron = expr, trigger = "cron") to null
+            if (call == null) {
+                return rule.copy(phase = "cron", pattern = ".*", cron = expr, trigger = "cron") to null
+            }
+            val mergedArgs = LinkedHashMap(rule.arguments).apply { putAll(call.arguments) }
+            val mergedTypes = LinkedHashMap(rule.argumentTypes).apply { putAll(call.argumentTypes) }
+            return rule.copy(
+                phase = "cron",
+                pattern = ".*",
+                cron = expr,
+                trigger = "cron",
+                arguments = mergedArgs,
+                argumentTypes = mergedTypes,
+            ) to call.warning
         }
         if (lower.startsWith("network-changed ") || lower.startsWith("generic ")) {
             val kind = if (lower.startsWith("network-changed ")) "network-changed" else "generic"

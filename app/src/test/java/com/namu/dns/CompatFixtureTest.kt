@@ -2,6 +2,7 @@ package com.namu.dns
 
 import com.namu.dns.core.config.ConfigFile
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
@@ -258,6 +259,23 @@ class CompatFixtureTest {
         val script = parsed.scripts.first { it.phase == "request" }
         assertTrue(script.pattern.startsWith("^https"))
         assertTrue(script.condition.contains("request.header['X']"))
+    }
+
+    @Test
+    fun `cron script call preserves argument object and trailing options`() {
+        val parsed = ModuleParser.parse(
+            """
+            [Script]
+            cron "0 8 * * *" script("https://cdn.example.com/daily.js", {token: "abc", retries: 2}) with timeout=9, tag="daily", enable=false
+            """.trimIndent(),
+        )
+        assertEquals(0, parsed.scriptIssues.size)
+        val cron = parsed.scripts.single()
+        assertEquals("abc", cron.arguments["token"])
+        assertEquals("number", cron.argumentTypes["retries"])
+        assertEquals(9000, cron.timeoutMs)
+        assertEquals("daily", cron.name)
+        assertFalse(cron.enabled)
     }
 
     @Test

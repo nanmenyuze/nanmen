@@ -32,6 +32,7 @@ struct Pending {
     ts: u64,
 }
 
+#[derive(Clone)]
 struct Inner {
     seq: u64,
     items: VecDeque<DnsLogItem>,
@@ -141,14 +142,18 @@ pub fn add(domain: &str, qtype: &str, action: &str, detail: &str, ms: u64) {
 }
 
 pub fn json_since(since: u64) -> String {
-    let mut inner = match LOG.lock() {
-        Ok(g) => g,
-        Err(p) => p.into_inner(),
+    // 锁内只做「到期合并 + 复制引用数据」；序列化可能遍历数百条记录，
+    // 必须放到锁外，不能让持锁期间的新查询排队等日志格式化。
+    let items: Vec<DnsLogItem> = {
+        let mut inner = match LOG.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        // UI 每秒拉取一次；没有新查询时也要把到期窗口落盘，避免最后一条永远不出现。
+        // since=0 是首次加载/导出全量，先把还没到 5 秒的窗口也落盘，避免页面上暂时空白。
+        flush_due(&mut inner, Instant::now(), since == 0);
+        inner.items.iter().filter(|it| it.id > since).cloned().collect()
     };
-    // UI 每秒拉取一次；没有新查询时也要把到期窗口落盘，避免最后一条永远不出现。
-    // since=0 是首次加载/导出全量，先把还没到 5 秒的窗口也落盘，避免页面上暂时空白。
-    flush_due(&mut inner, Instant::now(), since == 0);
-    let items: Vec<&DnsLogItem> = inner.items.iter().filter(|it| it.id > since).collect();
     serde_json::to_string(&items).unwrap_or_else(|_| "[]".into())
 }
 
@@ -167,9 +172,13 @@ pub fn clear() {
 /// 刚发生、还在 pending 里的查询读不到。这里只在**副本**上物化 pending，
 /// 不改全局 seq / items / pending——页面的游标和合并周期完全不受影响。
 pub fn json_snapshot() -> String {
-    let inner = match LOG.lock() {
-        Ok(g) => g,
-        Err(p) => p.into_inner(),
+    // 快照在锁内只 clone 一份（500 条上限），排序与 JSON 序列化在锁外完成。
+    let inner = {
+        let guard = match LOG.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        guard.clone()
     };
     snapshot_of(&inner)
 }

@@ -7,6 +7,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
@@ -17,12 +18,15 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.namu.dns.ApplyCoordinator
 import com.namu.dns.Diagnostics
+import com.namu.dns.GlobalRuleStore
 import com.namu.dns.core.LocalAppContainer
 import com.namu.dns.core.LocalDockClearance
 import com.namu.dns.ui.viewmodel.DataViewModel
 import com.namu.dns.ui.viewmodel.MitmViewModel
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 @Composable
 fun DiagnosticsScreen(
@@ -40,14 +44,25 @@ fun DiagnosticsScreen(
     var clearScope by remember { mutableStateOf("all") }
 
     val cfg = state.config
+    // 诊断摘要只随「已生效快照/当前配置/规则存储」变化重算，不能跟着每秒统计重绘；
+    // 读取和拼接放到 IO，页面直接订阅缓存后的结果。
+    val kernelLines by produceState(
+        initialValue = emptyList<String>(),
+        ApplyCoordinator.lastAppliedJson,
+        ApplyCoordinator.applying,
+        state.config,
+        GlobalRuleStore.state,
+    ) {
+        value = withContext(Dispatchers.IO) { ApplyCoordinator.kernelStateSummary(ctx) }
+    }
     LaunchedEffect(Unit) { mitmVm.refresh() }
 
     DetailList {
         SectionHeader("内核实际状态")
         GroupCard {
-            val kernelLines = ApplyCoordinator.kernelStateSummary(LocalContext.current)
-            kernelLines.forEachIndexed { i, line ->
-                SettingsRow(line, showDivider = i != kernelLines.lastIndex)
+            val lines = kernelLines.ifEmpty { listOf("正在读取内核状态…") }
+            lines.forEachIndexed { i, line ->
+                SettingsRow(line, showDivider = i != lines.lastIndex)
             }
         }
         SectionHeader("日志与导出")

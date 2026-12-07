@@ -48,6 +48,12 @@ static CRON_LOOP_GENERATION: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 const CRON_CATCHUP_MAX_SECS: u64 = 120;
 
+/// 普通调度与切网接手共用：只有到期 120 秒内的任务才补跑；
+/// 休眠唤醒/时钟前跳后遇到的远古任务只计算下一次触发，不能排队执行。
+fn within_catchup_window(due_at: u64, now: u64) -> bool {
+    now.saturating_sub(due_at) <= CRON_CATCHUP_MAX_SECS
+}
+
 fn next_cron_after(spec: &CronSpec, now: u64) -> CronNext {
     match spec.next_after(now) {
         Some(mut following) => {
@@ -121,13 +127,19 @@ pub fn mark_transient_stop() {
 /// 手动断开：当前会话不会再被新 runtime 接手，待补跑记录与待处理事件
 /// 都必须丢弃；切网重建走 mark_transient_stop，不会调用这里。
 pub fn clear_pending_on_explicit_stop() {
+    // 先让旧代次失效，再清记录：延迟任务醒来时即使还没看到表为空，
+    // 也会因为代次/会话不匹配而放弃，不会把上一轮的手动停止当成切网接手。
+    CRON_LOOP_GENERATION.fetch_add(1, Ordering::SeqCst);
+    EVENT_SESSION.fetch_add(1, Ordering::SeqCst);
     PENDING_CRON
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .clear();
     let mut states = EVENT_STATES.lock().unwrap_or_else(|p| p.into_inner());
     for state in states.values_mut() {
+        // 手动停止没有「等旧 runtime 自己跑完」的必要；下一次连接应能立即接管。
         state.pending = None;
+        state.running = false;
     }
 }
 
@@ -351,6 +363,12 @@ pub async fn run_cron_loop(
             if due_at > now {
                 continue;
             }
+            if !within_catchup_window(due_at, now) {
+                // 超窗旧任务只推进到下一次，不写 pending、不 spawn；否则休眠唤醒
+                // 或时钟前跳会把上一次甚至上一天的任务全部补跑。
+                next.insert(schedule_key, next_cron_after(spec, now));
+                continue;
+            }
             // 已经到期的这一分钟必须先触发，再安排下一次。先写 pending 和 next，
             // 再 spawn：下一次循环不会重复入队，runtime 被销毁时 pending 仍在。
             next.insert(schedule_key.clone(), next_cron_after(spec, now));
@@ -416,7 +434,7 @@ pub fn trigger_scripts(
     mitm: &Arc<RwLock<Arc<crate::mitm::MitmState>>>,
     shutdown: &Arc<AtomicBool>,
     debounce_secs: u64,
-) -> usize {
+) -> (usize, usize) {
     let state = mitm.read().unwrap_or_else(|p| p.into_inner()).clone();
     let rules: Vec<_> = state
         .engine
@@ -427,13 +445,16 @@ pub fn trigger_scripts(
         .filter(|r| state.engine.scripts.rule_enabled(r))
         .cloned()
         .collect();
+    let total = rules.len();
     let mut started = 0;
     for rule in rules {
         if enqueue_event(rule, shutdown.clone(), debounce_secs, mitm.clone()) {
             started += 1;
         }
     }
-    started
+    // 已经有一条在跑时，其余命中脚本进入 pending；界面必须同时看到这两类结果，
+    // 不能把「已排队」当成「0 条触发」。
+    (started, total.saturating_sub(started))
 }
 
 /// 新会话接管旧 runtime 留下的事件状态。旧 worker 之后看到 session 不符会退出。
@@ -490,6 +511,7 @@ async fn event_worker(
     debounce_secs: u64,
     mitm: Arc<RwLock<Arc<crate::mitm::MitmState>>>,
 ) {
+    let engine_session = crate::ENGINE_SESSION.load(Ordering::SeqCst);
     loop {
         let mut event = {
             let mut states = EVENT_STATES.lock().unwrap_or_else(|p| p.into_inner());
@@ -514,6 +536,11 @@ async fn event_worker(
             let now = Instant::now();
             if due > now {
                 tokio::time::sleep(due - now).await;
+            }
+            if crate::ENGINE_SESSION.load(Ordering::SeqCst) != engine_session
+                || EVENT_SESSION.load(Ordering::SeqCst) != session
+            {
+                return;
             }
             if shutdown.load(Ordering::Relaxed) {
                 let mut states = EVENT_STATES.lock().unwrap_or_else(|p| p.into_inner());
@@ -550,9 +577,18 @@ async fn event_worker(
         let validate: Arc<dyn Fn() -> bool + Send + Sync> = {
             let m = mitm_for_run.clone();
             let e = expected.clone();
-            Arc::new(move || load_current_rule(&m, &e).is_some())
+            Arc::new(move || {
+                crate::ENGINE_SESSION.load(Ordering::SeqCst) == engine_session
+                    && EVENT_SESSION.load(Ordering::SeqCst) == session
+                    && load_current_rule(&m, &e).is_some()
+            })
         };
         let result = tokio::task::spawn_blocking(move || {
+            if crate::ENGINE_SESSION.load(Ordering::SeqCst) != engine_session
+                || EVENT_SESSION.load(Ordering::SeqCst) != session
+            {
+                return Vec::new();
+            }
             // 延迟结束到工作线程真正开始之间还有排队窗口；进入脚本前再按
             // 当前规则表核对一次，删除/改写后的旧规则不能继续执行。
             let Some((latest, current)) = load_current_rule(&mitm_for_run, &expected) else {
@@ -609,11 +645,17 @@ fn spawn_trigger_inner(
     loop_generation: u64,
 ) {
     let schedule_key = rule.schedule_key();
+    // 入队时捕获内核会话；停止/重建后旧任务即使还排在 runtime 队列里，
+    // 也不能进入下一会话的脚本线程池。
+    let engine_session = crate::ENGINE_SESSION.load(Ordering::SeqCst);
     tokio::spawn(async move {
         // 标记与任务同生命周期：正常结束、提前返回、被取消（含首次 poll 前）
         // 都由 Drop 释放。
         let _inflight = guard;
         tokio::time::sleep(Duration::from_secs(delay_secs.max(1))).await;
+        if crate::ENGINE_SESSION.load(Ordering::SeqCst) != engine_session {
+            return;
+        }
         if shutdown.load(Ordering::Relaxed) {
             // 临时重建（切网）只退出 runtime，补跑记录留给新循环接手；
             // 只有用户明确停止才丢弃，否则旧任务会把新循环的待补跑记录删掉。
@@ -641,10 +683,16 @@ fn spawn_trigger_inner(
         let validate: Arc<dyn Fn() -> bool + Send + Sync> = {
             let m = mitm_for_run.clone();
             let e = expected.clone();
-            Arc::new(move || load_current_rule(&m, &e).is_some())
+            Arc::new(move || {
+                crate::ENGINE_SESSION.load(Ordering::SeqCst) == engine_session
+                    && load_current_rule(&m, &e).is_some()
+            })
         };
         let result = tokio::task::spawn_blocking(move || {
-            // 真正进入脚本前的最后一道核对：排队窗口内规则被换掉也不能执行。
+            // 真正进入脚本前的最后一道核对：排队窗口内规则被换掉或会话已换代都不能执行。
+            if crate::ENGINE_SESSION.load(Ordering::SeqCst) != engine_session {
+                return Vec::new();
+            }
             if let Some(due) = due_at {
                 if !claim_cron_due(&schedule_key, due, loop_generation) {
                     return Vec::new();
@@ -892,6 +940,13 @@ mod tests {
         let v = unsafe { libc::mktime(&mut tm) };
         assert!(v > 0);
         v as u64
+    }
+
+    #[test]
+    fn overdue_cron_only_catches_up_within_window() {
+        assert!(within_catchup_window(1_000, 1_120));
+        assert!(!within_catchup_window(1_000, 1_121));
+        assert!(!within_catchup_window(1_000, 86_401));
     }
 
     #[test]

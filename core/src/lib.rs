@@ -1718,7 +1718,7 @@ static LAST_RELOAD: std::sync::Mutex<Option<(u64, std::time::Instant, u64)>> =
 /// 内核会话代际：每次启动/停止自增。
 /// 热重载去重必须绑定会话——否则「应用 A → 重启启用 B → 2 秒内再提交 A」
 /// 会命中上一会话的记录，返回成功但内核仍跑 B。
-static ENGINE_SESSION: AtomicU64 = AtomicU64::new(0);
+pub(crate) static ENGINE_SESSION: AtomicU64 = AtomicU64::new(0);
 
 /// 上一次实际加载成功的 UDP 路由指纹。热重载比较必须用“已加载”而不是
 /// 再读一次磁盘：同路径规则文件更新后，新旧配置都会读到新文件，直接比较
@@ -2113,10 +2113,10 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeTriggerScripts<'local>
     mut env: JNIEnv<'local>,
     _class: JClass<'local>,
     kind: JString<'local>,
-) -> jint {
-    let result = catch_unwind(AssertUnwindSafe(|| -> i32 {
+) -> jstring {
+    let result = catch_unwind(AssertUnwindSafe(|| -> String {
         let Some(kind) = read_string(&mut env, &kind) else {
-            return -1;
+            return "{\"started\":-1,\"queued\":0}".into();
         };
         let debounce = if kind.eq_ignore_ascii_case("network-changed") {
             4
@@ -2128,22 +2128,25 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeTriggerScripts<'local>
             Err(p) => p.into_inner(),
         };
         let Some(engine) = guard.as_ref() else {
-            return -1;
+            return "{\"started\":-1,\"queued\":0}".into();
         };
         // JNI 可能从 Android ConnectivityManager 回调线程进入，那里没有
         // Tokio 运行时上下文；直接 tokio::spawn 会 panic「no reactor running」。
         // 显式进入内核自己的 Handle，脚本任务仍落在随 VPN 生命周期存活的 runtime 上。
         let handle = engine.rt.handle().clone();
         let _enter = handle.enter();
-        let started =
+        let (started, queued) =
             cron::trigger_scripts(&kind, &engine.ctx.mitm, &engine.ctx.shutdown, debounce);
-        logging::info("cron", format!("触发 {}：启动 {} 条脚本", kind, started));
-        started as i32
+        logging::info(
+            "cron",
+            format!("触发 {}：启动 {} 条脚本，排队 {} 条", kind, started, queued),
+        );
+        format!("{{\"started\":{},\"queued\":{}}}", started, queued)
     }));
-    match result {
-        Ok(v) => v,
-        _ => -1,
-    }
+    to_jstring(
+        &mut env,
+        result.unwrap_or_else(|_| "{\"started\":-1,\"queued\":0}".into()),
+    )
 }
 
 /// 规则测试：与运行时完全同一套判定（含模块合并规则、CN 直连、模式覆盖、
@@ -2488,13 +2491,13 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeVersion<'local>(
     mut env: JNIEnv<'local>,
     _class: JClass<'local>,
 ) -> jstring {
-    to_jstring(&mut env, "1.3.1".into())
+    to_jstring(&mut env, "1.3.2".into())
 }
 
 /// 给发布产物做独立校验用：即使 JNI 入口被裁剪，`llvm-strings` 仍能在
 /// libnanmen_core.so 里读到 `nanmen_core-1.20.25`，不必只信清单文件。
 #[no_mangle]
-pub static NAMU_CORE_VERSION: [u8; 17] = *b"nanmen_core-1.3.1";
+pub static NAMU_CORE_VERSION: [u8; 17] = *b"nanmen_core-1.3.2";
 
 #[cfg(test)]
 mod rule_test_transport_tests {

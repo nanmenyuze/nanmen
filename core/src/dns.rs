@@ -2686,8 +2686,10 @@ impl DnsEngine {
         // UDP 载荷裁剪统一放到 netstack 的 fit_udp_response_for：那里才知道
         // 回包走 IPv4 还是 IPv6，不能在这里按 IPv4 的 28 字节一刀切。
         let bytes = out.to_vec().unwrap_or_default();
+        // ANY 是父查询的端到端耗时；A/AAAA 子查询已经各自走过上游计时，
+        // 这里再记一笔会让上游平均值被本地缓存命中的合并请求拉低/重复计数。
         self.stats
-            .record_dns_ms(started.elapsed().as_millis() as u64);
+            .record_dns_any_ms(started.elapsed().as_millis() as u64);
         if self.query_log {
             dns_log::add(
                 qname,
@@ -3146,7 +3148,7 @@ impl DnsEngine {
             }
             UpstreamKind::Udp(host, port) => {
                 let addr = resolve_host(host, *port, &self.bootstrap).await?;
-                udp_query(addr, req_bytes, req).await
+                udp_query(addr, req_bytes, req, &self.stats).await
             }
         }
     }
@@ -4281,7 +4283,7 @@ async fn dot_exchange(conn: &mut DotConn, req_bytes: &[u8]) -> std::io::Result<V
     Ok(resp)
 }
 
-async fn udp_query(addr: SocketAddr, req: &[u8], orig: &Message) -> Option<Vec<u8>> {
+async fn udp_query(addr: SocketAddr, req: &[u8], orig: &Message, stats: &Stats) -> Option<Vec<u8>> {
     let bind: SocketAddr = if addr.is_ipv4() {
         "0.0.0.0:0".parse().ok()?
     } else {
@@ -4299,7 +4301,7 @@ async fn udp_query(addr: SocketAddr, req: &[u8], orig: &Message) -> Option<Vec<u
     // TC 截断必须转 TCP 重查（sing-box/dnsproxy 同款），否则大应答被截断后缓存脏数据。
     if let Ok(msg) = Message::from_vec(&buf) {
         if msg.truncated() {
-            crate::stats::STATS_TCP.fetch_add(1, Ordering::Relaxed);
+            stats.dns_tcp_retry.fetch_add(1, Ordering::Relaxed);
             return tcp_query(addr, req, orig).await;
         }
     }

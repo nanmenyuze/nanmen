@@ -37,8 +37,8 @@ object NativeCore {
     @JvmStatic external fun nativeSelection(group: String): String
     /** 运行期修改脚本参数（只换 $argument 注入值，不重编译脚本）。 */
     @JvmStatic external fun nativeSetScriptArguments(payloadJson: String): Boolean
-    /** 手动/网络事件触发：network-changed / generic；返回启动的脚本条数。 */
-    @JvmStatic external fun nativeTriggerScripts(kind: String): Int
+    /** 手动/网络事件触发：network-changed / generic；返回 {"started":n,"queued":m}。 */
+    @JvmStatic external fun nativeTriggerScripts(kind: String): String
     /**
      * 整表下发「五元组 → 归属 UID」（第 6 项为 tcp/udp）。
      * [session] 为 [nativeUidSession] 取到的会话号：内核停止/重启后号会变，
