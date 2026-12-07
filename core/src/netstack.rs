@@ -46,6 +46,9 @@ pub struct Ctx {
     /// MITM 去广告状态（引擎 + CA），热重载整体替换。
     pub mitm: Arc<std::sync::RwLock<Arc<crate::mitm::MitmState>>>,
     pub mitm_changed: watch::Sender<()>,
+    /// 每次 MITM 状态替换递增。长连接循环用它推进「已观察版本」，
+    /// 避免拿连接建立时的旧状态反复判断，导致无关热重载后空转。
+    pub mitm_reload_version: AtomicU64,
     pub mitm_route_generation: AtomicU64,
     /// 规则/策略组/节点选择成功提交后的 UDP 路由代次。与 MITM 代次分开：
     /// 改 FINAL 或换组不能复用旧五元组的出口，但也不该扰动 MITM 长连接。
@@ -598,6 +601,7 @@ impl Ctx {
         // 活跃 h2 退租后关闭，h1 空闲连接清空。
         old.pool.retire_all();
         drop(old);
+        self.mitm_reload_version.fetch_add(1, Ordering::AcqRel);
         self.mitm_changed.send_replace(());
     }
 
@@ -605,6 +609,19 @@ impl Ctx {
         let mut changes = self.mitm_changed.subscribe();
         while Arc::ptr_eq(&self.mitm(), state) {
             // The sender lives in this same Ctx for the entire wait.
+            if changes.changed().await.is_err() {
+                return;
+            }
+        }
+    }
+
+    /// 等待「下一次」MITM 热重载，而不是等待某个旧状态退场。
+    /// WebSocket 长连接会反复调用；命中一次后自动推进到新版本，不能拿
+    /// 握手时的旧状态反复返回，否则一次无关重载会让转发循环空转。
+    pub async fn wait_for_next_mitm_reload(&self) {
+        let observed = self.mitm_reload_version.load(Ordering::Acquire);
+        let mut changes = self.mitm_changed.subscribe();
+        while self.mitm_reload_version.load(Ordering::Acquire) == observed {
             if changes.changed().await.is_err() {
                 return;
             }

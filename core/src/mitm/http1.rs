@@ -136,7 +136,17 @@ impl<S: AsyncRead + Unpin> Buffered<S> {
         }
         let rest = n - from_buf;
         if rest > 0 {
-            tokio::io::copy(&mut (&mut self.stream).take(rest), out).await?;
+            // tokio::io::copy 把上游提前 EOF 当成正常结束，只返回实际复制
+            // 字节数。定长正文少一个字节都不能算成功：否则下游会继续等
+            // 剩余正文，上游连接还会被标记为可复用，下一请求直接错位。
+            let copied = tokio::io::copy(&mut (&mut self.stream).take(rest), out).await?;
+            if copied != rest {
+                return Err(io_err(format!(
+                    "定长正文提前 EOF：期望 {} 字节，实际 {} 字节",
+                    n,
+                    from_buf + copied
+                )));
+            }
         }
         out.flush().await
     }
@@ -742,6 +752,112 @@ fn parse_chunk_size(line: &[u8]) -> io::Result<u64> {
         .map_err(|_| io_err(format!("非法 chunk 长度: {}", size_text)))
 }
 
+/// 从完整 chunked 原始字节里取出尾部字段（不含终止空行）。
+/// 解析失败或字段名非法时跳过该字段；调用方只在完整收到 chunked 时使用。
+pub fn chunked_trailers(raw: &[u8]) -> Vec<(String, String)> {
+    let mut p = 0usize;
+    loop {
+        let Some(eol) = raw
+            .get(p..)
+            .and_then(|s| s.windows(2).position(|w| w == b"\r\n"))
+            .map(|i| p + i)
+        else {
+            return Vec::new();
+        };
+        let Ok(line) = std::str::from_utf8(&raw[p..eol]) else {
+            return Vec::new();
+        };
+        let Ok(size) = usize::from_str_radix(line.split(';').next().unwrap_or("").trim(), 16)
+        else {
+            return Vec::new();
+        };
+        p = eol + 2;
+        if size == 0 {
+            break;
+        }
+        let Some(next) = size
+            .checked_add(2)
+            .and_then(|n| p.checked_add(n))
+            .filter(|&n| n <= raw.len())
+        else {
+            return Vec::new();
+        };
+        p = next;
+    }
+    let mut out = Vec::new();
+    loop {
+        let Some(eol) = raw
+            .get(p..)
+            .and_then(|s| s.windows(2).position(|w| w == b"\r\n"))
+            .map(|i| p + i)
+        else {
+            return Vec::new();
+        };
+        let line = &raw[p..eol];
+        p = eol + 2;
+        if line.is_empty() {
+            return out;
+        }
+        let Some(colon) = line.iter().position(|&b| b == b':') else {
+            continue;
+        };
+        let name = String::from_utf8_lossy(&line[..colon]).trim().to_string();
+        if !valid_trailer_name(&name) {
+            continue;
+        }
+        let value = String::from_utf8_lossy(&line[colon + 1..])
+            .trim()
+            .to_string();
+        if value.chars().any(|c| matches!(c, '\r' | '\n' | '\0')) {
+            continue;
+        }
+        out.push((name, value));
+    }
+}
+
+fn valid_trailer_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(
+                    b,
+                    b'!' | b'#'
+                        | b'$'
+                        | b'%'
+                        | b'&'
+                        | b'\''
+                        | b'*'
+                        | b'+'
+                        | b'-'
+                        | b'.'
+                        | b'^'
+                        | b'_'
+                        | b'`'
+                        | b'|'
+                        | b'~'
+                )
+        })
+}
+
+/// 用新正文重新组一个 chunked 响应，并原样带上保留下来的尾部字段。
+pub fn encode_chunked(body: &[u8], trailers: &[(String, String)]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(body.len() + 64);
+    if !body.is_empty() {
+        out.extend_from_slice(format!("{:X}\r\n", body.len()).as_bytes());
+        out.extend_from_slice(body);
+        out.extend_from_slice(b"\r\n");
+    }
+    out.extend_from_slice(b"0\r\n");
+    for (name, value) in trailers {
+        out.extend_from_slice(name.as_bytes());
+        out.extend_from_slice(b": ");
+        out.extend_from_slice(value.as_bytes());
+        out.extend_from_slice(b"\r\n");
+    }
+    out.extend_from_slice(b"\r\n");
+    out
+}
+
 /// 解码完整接收的 chunked 原始字节（改写路径用；不完整返回 None）。
 pub fn decode_chunked(raw: &[u8]) -> Option<Vec<u8>> {
     let mut out = Vec::new();
@@ -1182,6 +1298,33 @@ mod tests {
         let raw2 = b"3;ext=1\r\nabc\r\n0\r\nX-T: v\r\n\r\n";
         assert_eq!(decode_chunked(raw2).unwrap(), b"abc");
         assert!(decode_chunked(b"5\r\nab").is_none());
+    }
+
+    #[test]
+    fn chunked_trailers_survive_reencoding() {
+        let raw = b"3\r\nabc\r\n0\r\nX-T: v\r\nContent-MD5: old\r\n\r\n";
+        let trailers = chunked_trailers(raw);
+        assert_eq!(
+            trailers,
+            vec![
+                ("X-T".to_string(), "v".to_string()),
+                ("Content-MD5".to_string(), "old".to_string())
+            ]
+        );
+        let kept = vec![("X-T".to_string(), "v".to_string())];
+        let out = encode_chunked(b"xyz", &kept);
+        assert_eq!(decode_chunked(&out).unwrap(), b"xyz");
+        assert!(out.ends_with(b"0\r\nX-T: v\r\n\r\n"));
+    }
+
+    #[tokio::test]
+    async fn fixed_length_pipe_rejects_early_eof() {
+        let mut io = Buffered::new(std::io::Cursor::new(b"abc".to_vec()));
+        let err = io
+            .pipe_n(&mut tokio::io::sink(), 10)
+            .await
+            .expect_err("只收到 3/10 字节必须报错，不能当成功");
+        assert!(err.to_string().contains("提前 EOF"), "{err}");
     }
 
     #[test]

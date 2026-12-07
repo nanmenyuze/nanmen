@@ -76,7 +76,10 @@ fun LogsScreen() {
     val scope = rememberCoroutineScope()
     val timeFmt = remember { SimpleDateFormat("HH:mm:ss", Locale.getDefault()) }
 
-    LaunchedEffect(filtered.size, autoScroll) {
+    val newestId = filtered.lastOrNull()?.id ?: 0L
+    // 列表满 300 条后新日志会挤掉最旧一条，size 不变；只用 size 触发
+    // 会让自动跟随永久停住。最新一条的 id 变化才是「有新日志」的可靠信号。
+    LaunchedEffect(newestId, filtered.size, autoScroll) {
         if (autoScroll && filtered.isNotEmpty()) {
             programmaticScroll = true
             try {

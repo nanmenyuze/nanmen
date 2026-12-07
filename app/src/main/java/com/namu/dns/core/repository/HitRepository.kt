@@ -261,7 +261,15 @@ internal fun aggregate(snap: HitsSnapshot, hours: Int): HitsWindow {
     val hourSec = 3600L
     val nowHour = (snap.serverNowMs / 1000L / hourSec) * hourSec
     val take = hours.coerceIn(1, 168)
-    val from = nowHour - (take - 1) * hourSec
+    // 7 天图按设备本地自然日分组。若这里仍用「最近 168 个小时桶」，
+    // 跨时区/夏令时会把 8 个本地日期塞进图里，再被 takeLast(7) 截掉
+    // 一天，总数/峰值与图表必然对不上。改为从 6 天前的本地零点开始，
+    // 让总数、峰值、图表都基于同一批小时桶。
+    val from = if (take >= 168) {
+        localDayStartSec(snap.serverNowMs, daysBack = 6)
+    } else {
+        nowHour - (take - 1) * hourSec
+    }
     val points = snap.buckets.filter { it.hourTs in from..nowHour }
     val per = LinkedHashMap<String, Long>()
     points.forEach { b ->
@@ -286,6 +294,17 @@ internal fun aggregate(snap: HitsSnapshot, hours: Int): HitsWindow {
         perSource = rows,
         points = points,
     )
+}
+
+private fun localDayStartSec(nowMs: Long, daysBack: Int): Long {
+    val cal = java.util.Calendar.getInstance()
+    cal.timeInMillis = nowMs
+    cal.add(java.util.Calendar.DAY_OF_MONTH, -daysBack)
+    cal.set(java.util.Calendar.HOUR_OF_DAY, 0)
+    cal.set(java.util.Calendar.MINUTE, 0)
+    cal.set(java.util.Calendar.SECOND, 0)
+    cal.set(java.util.Calendar.MILLISECOND, 0)
+    return cal.timeInMillis / 1000L
 }
 
 internal data class HitModuleStat(val name: String, val hits: Long)

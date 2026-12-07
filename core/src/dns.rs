@@ -18,6 +18,15 @@ use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket};
 
+/// ANY 拆分时每个子查询单独记录「是否被拦截 / 首个命中身份」。
+/// 子查询仍走全部过滤路径并记内部统计，但客户端级的 dns_blocked /
+/// 命中历史必须由外层按合并后的最终结果记一次，避免 A、AAAA 各记一次。
+#[derive(Default)]
+struct QueryBlockAccounting {
+    blocked: AtomicBool,
+    hit: Mutex<Option<(crate::hits::RuleIdentity, String)>>,
+}
+
 #[derive(Clone)]
 struct CacheEntry {
     bytes: Vec<u8>,
@@ -2063,13 +2072,13 @@ impl DnsEngine {
     }
 
     pub async fn resolve(self: &Arc<Self>, req_bytes: &[u8]) -> Option<Vec<u8>> {
-        self.resolve_impl(req_bytes, true, false).await
+        self.resolve_impl(req_bytes, true, false, None).await
     }
 
     /// DNS over TCP 入口：不做 UDP 载荷裁剪，ANY 合并结果按 TCP 自己的
     /// 16 位长度上限返回。
     pub async fn resolve_tcp(self: &Arc<Self>, req_bytes: &[u8]) -> Option<Vec<u8>> {
-        self.resolve_impl(req_bytes, true, true).await
+        self.resolve_impl(req_bytes, true, true, None).await
     }
 
     /// 热重载跨越查询时，用当前引擎重新处理同一请求。
@@ -2079,7 +2088,7 @@ impl DnsEngine {
         req_bytes: &[u8],
         tcp: bool,
     ) -> Option<Vec<u8>> {
-        self.resolve_impl(req_bytes, false, tcp).await
+        self.resolve_impl(req_bytes, false, tcp, None).await
     }
 
     /// count_query=false 供 ANY 拆分的内部子查询使用：查询计数只在顶层记一次，
@@ -2089,6 +2098,7 @@ impl DnsEngine {
         req_bytes: &[u8],
         count_query: bool,
         tcp: bool,
+        accounting: Option<&QueryBlockAccounting>,
     ) -> Option<Vec<u8>> {
         let req = match Message::from_vec(req_bytes) {
             Ok(m) => m,
@@ -2135,11 +2145,12 @@ impl DnsEngine {
         // 广告开关只约束「广告订阅/模块」来源的拦截：用户显式写的分流 REJECT
         // 是明确指令，DNS-only 模式连接层不会再有拦截机会，必须继续生效。
         if filter_match.is_block() && (self.block_enabled || filter_match.route) {
-            self.stats.dns_blocked.fetch_add(1, Ordering::Relaxed);
-            self.stats.hits.record_blocked();
-            self.stats
-                .hits
-                .record_hit(&filter_match.meta.identity(), &qname, "block");
+            self.account_block(
+                count_query,
+                accounting,
+                Some(&filter_match.meta.identity()),
+                &qname,
+            );
             // 本地拦截应答缓存：规则命中的热门广告域在 TTL 内直接复用应答，
             // 不再每次构造报文/查规则；换规则时 swap_filter 会清空。
             let cached = self
@@ -2246,7 +2257,7 @@ impl DnsEngine {
                                 detail: "AAAA 已关闭".to_string(),
                             }
                         } else {
-                            self.host_alias_response(&req, qtype, &qname, &alias).await
+                            self.host_alias_response(&req, qtype, &qname, &alias, count_query, accounting).await
                         };
                         self.stats
                             .record_local_ms(started.elapsed().as_millis() as u64);
@@ -2525,12 +2536,12 @@ impl DnsEngine {
         // 每个真实客户端各记一次账：合并只省上游查询，不省客户端应答。
         // 后台刷新走 spawn_refresh，单独计数，不进这里。
         if !shared.reason.is_empty() {
-            self.stats.dns_blocked.fetch_add(1, Ordering::Relaxed);
-            self.stats.hits.record_blocked();
-            if let Some(identity) = &shared.identity {
-                let target = shared.target.as_deref().unwrap_or(&qname);
-                self.stats.hits.record_hit(identity, target, "block");
-            }
+            self.account_block(
+                count_query,
+                accounting,
+                shared.identity.as_ref(),
+                shared.target.as_deref().unwrap_or(&qname),
+            );
             if self.query_log {
                 let detail = match shared.reason {
                     "cname" => match &shared.identity {
@@ -2601,9 +2612,11 @@ impl DnsEngine {
         aaaa_req.queries_mut()[0].set_query_type(RecordType::AAAA);
         let a_bytes = a_req.to_vec().unwrap_or_default();
         let aaaa_bytes = aaaa_req.to_vec().unwrap_or_default();
+        let acct_a = QueryBlockAccounting::default();
+        let acct_b = QueryBlockAccounting::default();
         let (a, aaaa) = tokio::join!(
-            Box::pin(self.resolve_impl(&a_bytes, false, tcp)),
-            Box::pin(self.resolve_impl(&aaaa_bytes, false, tcp)),
+            Box::pin(self.resolve_impl(&a_bytes, false, tcp, Some(&acct_a))),
+            Box::pin(self.resolve_impl(&aaaa_bytes, false, tcp, Some(&acct_b))),
         );
         let ma = a.as_deref().and_then(|b| Message::from_vec(b).ok());
         let mb = aaaa.as_deref().and_then(|b| Message::from_vec(b).ok());
@@ -2628,6 +2641,22 @@ impl DnsEngine {
                 .as_ref()
                 .map(|m| m.response_code() == ResponseCode::NXDomain)
                 .unwrap_or(false);
+        let aaaa_enabled_for_block = !self.block_aaaa;
+        let blocked = acct_a.blocked.load(Ordering::Acquire)
+            && (acct_b.blocked.load(Ordering::Acquire) || !aaaa_enabled_for_block);
+        if blocked {
+            self.stats.dns_blocked.fetch_add(1, Ordering::Relaxed);
+            self.stats.hits.record_blocked();
+            let hit = acct_a
+                .hit
+                .lock()
+                .ok()
+                .and_then(|h| h.clone())
+                .or_else(|| acct_b.hit.lock().ok().and_then(|h| h.clone()));
+            if let Some((identity, target)) = hit {
+                self.stats.hits.record_hit(&identity, &target, "block");
+            }
+        }
         let mut out = Message::new();
         out.set_id(id);
         out.set_message_type(MessageType::Response);
@@ -2665,10 +2694,12 @@ impl DnsEngine {
                 "ANY",
                 if rcode == ResponseCode::ServFail {
                     "失败"
+                } else if blocked {
+                    "拦截"
                 } else {
                     "放行"
                 },
-                "本地拆分",
+                if blocked { "本地拆分·子查询拦截" } else { "本地拆分" },
                 started.elapsed().as_millis() as u64,
             );
         }
@@ -3326,6 +3357,8 @@ impl DnsEngine {
         qtype: RecordType,
         qname: &str,
         alias: &str,
+        count_query: bool,
+        accounting: Option<&QueryBlockAccounting>,
     ) -> HostAliasReply {
         let failed = || HostAliasReply {
             bytes: self.servfail_response(req),
@@ -3360,9 +3393,7 @@ impl DnsEngine {
                 }
             }
             if let Some(meta) = blocked {
-                self.stats.dns_blocked.fetch_add(1, Ordering::Relaxed);
-                self.stats.hits.record_blocked();
-                self.stats.hits.record_hit(&meta, qname, "block");
+                self.account_block(count_query, accounting, Some(&meta), qname);
                 logging::info(
                     "dns",
                     format!("Host 别名拦截 {} -> {}（别名链命中规则）", qname, current),
@@ -3456,11 +3487,12 @@ impl DnsEngine {
         if !filter.is_explicit_allow(qname) {
             if let Some((target, meta)) = blocked_cname_target(&upstream, &filter, qtype, qname) {
                 self.stats.dns_cname_blocked.fetch_add(1, Ordering::Relaxed);
-                self.stats.dns_blocked.fetch_add(1, Ordering::Relaxed);
-                self.stats.hits.record_blocked();
-                self.stats
-                    .hits
-                    .record_hit(&meta.identity(), &target, "block");
+                self.account_block(
+                    count_query,
+                    accounting,
+                    Some(&meta.identity()),
+                    &target,
+                );
                 logging::info(
                     "dns",
                     format!("CNAME 伪装拦截(Host 别名) {} -> {}", qname, target),
@@ -3561,6 +3593,34 @@ impl DnsEngine {
             resp.add_query(q.clone());
         }
         resp.to_vec().unwrap_or_default()
+    }
+
+    /// 客户端级拦截计数只由顶层查询记一次；ANY 子查询把结果交给外层合并，
+    /// 不再各自累加 dns_blocked / 命中历史，避免一次查询被记成两次拦截。
+    fn account_block(
+        &self,
+        count_query: bool,
+        accounting: Option<&QueryBlockAccounting>,
+        identity: Option<&crate::hits::RuleIdentity>,
+        target: &str,
+    ) {
+        if count_query {
+            self.stats.dns_blocked.fetch_add(1, Ordering::Relaxed);
+            self.stats.hits.record_blocked();
+            if let Some(identity) = identity {
+                self.stats.hits.record_hit(identity, target, "block");
+            }
+        }
+        if let Some(acc) = accounting {
+            acc.blocked.store(true, Ordering::Release);
+            if let Some(identity) = identity {
+                if let Ok(mut hit) = acc.hit.lock() {
+                    if hit.is_none() {
+                        *hit = Some((identity.clone(), target.to_string()));
+                    }
+                }
+            }
+        }
     }
 
     fn blocked_response(&self, req: &Message, qtype: RecordType) -> Vec<u8> {
@@ -5700,7 +5760,7 @@ mod tests {
         let mut req = query(31, "alias.example");
         req.queries_mut()[0].set_query_type(RecordType::A);
         let bytes = engine
-            .host_alias_response(&req, RecordType::A, "alias.example", "target.example")
+            .host_alias_response(&req, RecordType::A, "alias.example", "target.example", true, None)
             .await
             .bytes;
         let msg = Message::from_vec(&bytes).unwrap();
@@ -5723,7 +5783,7 @@ mod tests {
         let mut req = query(32, "multi.example");
         req.queries_mut()[0].set_query_type(RecordType::A);
         let bytes = engine
-            .host_alias_response(&req, RecordType::A, "multi.example", "mid.example")
+            .host_alias_response(&req, RecordType::A, "multi.example", "mid.example", true, None)
             .await
             .bytes;
         let msg = Message::from_vec(&bytes).unwrap();
@@ -5757,7 +5817,7 @@ mod tests {
         let mut req = query(33, "x.example");
         req.queries_mut()[0].set_query_type(RecordType::A);
         let bytes = engine
-            .host_alias_response(&req, RecordType::A, "x.example", "y.example")
+            .host_alias_response(&req, RecordType::A, "x.example", "y.example", true, None)
             .await
             .bytes;
         let msg = Message::from_vec(&bytes).unwrap();

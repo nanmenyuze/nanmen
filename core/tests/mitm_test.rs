@@ -63,8 +63,43 @@ fn grpc_frame(payload: &[u8]) -> Vec<u8> {
     out
 }
 
-fn test_ctx(state: Arc<MitmState>, stats: Arc<nanmen_core::stats::Stats>) -> Arc<Ctx> {
-    let cfg = nanmen_core::config::Config::default();
+#[tokio::test]
+async fn ws_reload_wait_advances_to_next_change() {
+    let state = Arc::new(MitmState::build(&MitmConfig::default()));
+    let stats = Arc::new(nanmen_core::stats::Stats::new());
+    let ctx = test_ctx(state, stats);
+    // 没有热重载时必须挂起，不能立刻返回导致 ws 循环空转。
+    assert!(
+        tokio::time::timeout(
+            std::time::Duration::from_millis(50),
+            ctx.wait_for_next_mitm_reload()
+        )
+        .await
+        .is_err()
+    );
+    let waiter = {
+        let ctx = ctx.clone();
+        tokio::spawn(async move { ctx.wait_for_next_mitm_reload().await })
+    };
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    ctx.mitm_reload_version.fetch_add(1, Ordering::Relaxed);
+    ctx.mitm_changed.send_replace(());
+    tokio::time::timeout(std::time::Duration::from_secs(1), waiter)
+        .await
+        .expect("本轮重载必须唤醒等待者")
+        .expect("等待任务不应 panic");
+    // 同一次通知已被消费；下一次调用必须等新的代次，不能再拿旧通知返回。
+    assert!(
+        tokio::time::timeout(
+            std::time::Duration::from_millis(50),
+            ctx.wait_for_next_mitm_reload()
+        )
+        .await
+        .is_err()
+    );
+}
+
+fn test_ctx(state: Arc<MitmState>, stats: Arc<nanmen_core::stats::Stats>) -> Arc<Ctx> {    let cfg = nanmen_core::config::Config::default();
     let filter = Arc::new(nanmen_core::engine::build_filter(&cfg));
     let rules = Arc::new(RwLock::new(Arc::new(
         nanmen_core::engine::RuleEngine::from_config(&cfg),
@@ -92,6 +127,7 @@ fn test_ctx(state: Arc<MitmState>, stats: Arc<nanmen_core::stats::Stats>) -> Arc
         decision: Arc::new(RwLock::new(())),
         mitm: Arc::new(RwLock::new(state)),
         mitm_changed: tokio::sync::watch::channel(()).0,
+        mitm_reload_version: std::sync::atomic::AtomicU64::new(1),
         mitm_route_generation: std::sync::atomic::AtomicU64::new(1),
         udp_route_generation: std::sync::atomic::AtomicU64::new(1),
         uid_map: Arc::new(RwLock::new(nanmen_core::uidmap::UidMap::default())),

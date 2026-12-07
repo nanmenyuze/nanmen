@@ -1,7 +1,7 @@
 use once_cell::sync::Lazy;
 use serde_json::json;
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::Mutex;
 
 /// UDP 截断转 TCP 次数（无引擎上下文的全局计数）
@@ -14,6 +14,10 @@ pub struct Stats {
     pub started_at: AtomicI64,
     /// 停止时点（0 = 仍在运行）：停止后 uptime 冻结，不再随墙钟增长。
     pub stopped_at: AtomicI64,
+    /// 内核会话号：新会话从新统计基线开始，壳层不能拿上一会话的最终快照差分。
+    pub session: AtomicU64,
+    /// 当前快照是否来自仍在运行的内核。停止后的最终统计为 false。
+    pub running: AtomicBool,
     pub up_bytes: AtomicU64,
     pub down_bytes: AtomicU64,
     pub dns_queries: AtomicU64,
@@ -332,6 +336,8 @@ impl Stats {
             self.dns_local_ms_sum.load(Ordering::Relaxed) / local_n
         };
         let mut v = json!({
+            "session": self.session.load(Ordering::Relaxed),
+            "running": self.running.load(Ordering::Relaxed),
             "up": self.up_bytes.load(Ordering::Relaxed),
             "down": self.down_bytes.load(Ordering::Relaxed),
             "dnsQueries": self.dns_queries.load(Ordering::Relaxed),

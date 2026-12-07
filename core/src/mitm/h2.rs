@@ -2103,6 +2103,13 @@ async fn copy_response(
         request_body_for_rules,
         None,
     );
+    // 流式判定必须用源站原始媒体类型：头规则可以把 SSE 的
+    // text/event-stream 改成 text/plain/JSON，改写后的头只能下发，
+    // 不能反过来把实时事件流当成可整包缓冲的普通正文。
+    let origin_ctype = header_str(&parts.headers, "content-type")
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
     if !header_ops.is_empty() {
         let mut headers = input_headers.clone();
         loon::apply_header_ops(&mut headers, &header_ops);
@@ -2122,7 +2129,7 @@ async fn copy_response(
     // 若仍删 content-encoding 再写原始压缩正文，下游就解不开。
     let grpc_outer_encoding =
         grpc_body && !encoding.is_empty() && !encoding.eq_ignore_ascii_case("identity");
-    let streaming = !grpc_body && super::is_streaming_content_type(&ctype);
+    let streaming = !grpc_body && super::is_streaming_content_type(&origin_ctype);
     let text_like = !streaming
         && !grpc_body
         && (ctype.is_empty()
@@ -3144,7 +3151,29 @@ async fn stream_response_body(
     mut body: RecvStream,
     send: &mut SendStream<Bytes>,
 ) -> Result<(), String> {
-    while let Some(chunk) = body.data().await {
+    loop {
+        let next = tokio::select! {
+            reset = std::future::poll_fn(|cx| send.poll_reset(cx)) => {
+                match reset {
+                    Ok(reason) => logging::info(
+                        "mitm",
+                        format!("客户端取消 h2 响应流，停止读取上游并释放流（reason={:?}）", reason),
+                    ),
+                    Err(e) => logging::info(
+                        "mitm",
+                        format!("客户端断开 h2 响应连接，停止读取上游并释放流: {}", e),
+                    ),
+                }
+                // 响应头已发出后，poll_reset 是唯一还能观察下游 CANCEL 的入口。
+                // 直接返回让 RecvStream/lease 一起释放；若上传任务仍在跑，
+                // handle_stream 会在 copy_response 返回后立即 abort。
+                return Ok(());
+            }
+            chunk = body.data() => chunk,
+        };
+        let Some(chunk) = next else {
+            break;
+        };
         let chunk = chunk.map_err(|e| format!("{}h2 响应体读取失败: {}", UPSTREAM_ERROR, e))?;
         let len = chunk.len();
         send_chunked(send, chunk).await?;
@@ -3152,9 +3181,23 @@ async fn stream_response_body(
             .release_capacity(len)
             .map_err(|e| format!("{}h2 响应体流控失败: {}", UPSTREAM_ERROR, e))?;
     }
-    let trailers = body
-        .trailers()
-        .await
+    let trailers = tokio::select! {
+        reset = std::future::poll_fn(|cx| send.poll_reset(cx)) => {
+            match reset {
+                Ok(reason) => logging::info(
+                    "mitm",
+                    format!("客户端在 h2 响应 trailers 前取消，停止读取上游（reason={:?}）", reason),
+                ),
+                Err(e) => logging::info(
+                    "mitm",
+                    format!("客户端在 h2 响应 trailers 前断开连接: {}", e),
+                ),
+            }
+            return Ok(());
+        }
+        trailers = body.trailers() => trailers,
+    };
+    let trailers = trailers
         .map_err(|e| format!("{}h2 响应 trailers 读取失败: {}", UPSTREAM_ERROR, e))?;
     send_buffered(send, Bytes::new(), trailers).await
 }
@@ -3189,7 +3232,28 @@ async fn stream_grpc_frames(
     // 消费完整帧后必须恢复逐帧解析：一条大消息不能让后续小消息也失去改写。
     let mut skip_remaining = 0usize;
     let mut rewritten_any = false;
-    while let Some(chunk) = body.data().await {
+    loop {
+        let next = tokio::select! {
+            reset = std::future::poll_fn(|cx| send.poll_reset(cx)) => {
+                match reset {
+                    Ok(reason) => logging::info(
+                        "mitm",
+                        format!("客户端取消 h2 gRPC 响应流，停止读取上游（reason={:?}）", reason),
+                    ),
+                    Err(e) => logging::info(
+                        "mitm",
+                        format!("客户端断开 h2 gRPC 响应连接，停止读取上游: {}", e),
+                    ),
+                }
+                // gRPC 也是响应头先发、正文逐帧转发；同样要在发送侧监听
+                // RST_STREAM。返回后 body 与流租约一起释放，上传任务由调用方 abort。
+                return Ok(());
+            }
+            chunk = body.data() => chunk,
+        };
+        let Some(chunk) = next else {
+            break;
+        };
         let chunk =
             chunk.map_err(|e| format!("{}h2 gRPC 响应体读取失败: {}", UPSTREAM_ERROR, e))?;
         let len = chunk.len();
@@ -3272,10 +3336,24 @@ async fn stream_grpc_frames(
     if !pending.is_empty() {
         send_chunked(&mut send, Bytes::from(std::mem::take(&mut pending))).await?;
     }
-    let mut trailers = body
-        .trailers()
-        .await
-        .map_err(|e| format!("{}h2 响应 trailers 读取失败: {}", UPSTREAM_ERROR, e))?;
+    let trailers = tokio::select! {
+        reset = std::future::poll_fn(|cx| send.poll_reset(cx)) => {
+            match reset {
+                Ok(reason) => logging::info(
+                    "mitm",
+                    format!("客户端在 h2 gRPC trailers 前取消（reason={:?}）", reason),
+                ),
+                Err(e) => logging::info(
+                    "mitm",
+                    format!("客户端在 h2 gRPC trailers 前断开连接: {}", e),
+                ),
+            }
+            return Ok(());
+        }
+        trailers = body.trailers() => trailers,
+    };
+    let mut trailers =
+        trailers.map_err(|e| format!("{}h2 响应 trailers 读取失败: {}", UPSTREAM_ERROR, e))?;
     if rewritten_any {
         // 帧内容已被替换：尾部摘要描述的是改写前的字节，必须移除；
         // grpc-status / grpc-message 等业务字段原样保留。

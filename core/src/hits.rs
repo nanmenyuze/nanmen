@@ -211,6 +211,10 @@ pub struct HitStore {
     history_dirty: AtomicBool,
     /// 待落盘状态的变更序号：写盘期间有新命中时，不能被旧快照清掉 dirty。
     history_seq: AtomicU64,
+    /// 最后一次成功写盘覆盖到的变更序号。与 `history_dirty` 双保险：
+    /// 写盘成功后若新命中的「比较序号 / 清标记」两步之间被调度，
+    /// 下一次保存仍能靠 seq != saved 发现漏写。
+    history_saved_seq: AtomicU64,
     history_error: AtomicBool,
     last_error: Mutex<String>,
     /// 落盘串行化：定期落盘与「清空」不能交叉，否则清空成功后旧快照可能
@@ -231,6 +235,7 @@ impl Default for HitStore {
             history_path: Mutex::new(None),
             history_dirty: AtomicBool::new(false),
             history_seq: AtomicU64::new(0),
+            history_saved_seq: AtomicU64::new(0),
             history_error: AtomicBool::new(false),
             last_error: Mutex::new(String::new()),
             io_lock: Mutex::new(()),
@@ -242,7 +247,7 @@ impl Default for HitStore {
 impl HitStore {
     pub fn set_persist_enabled(&self, enabled: bool) {
         self.persist_enabled.store(enabled, Ordering::Relaxed);
-        if enabled && self.history_dirty.load(Ordering::Relaxed) {
+        if enabled && self.history_needs_save() {
             let _ = self.persist();
         }
     }
@@ -408,9 +413,14 @@ impl HitStore {
         };
         match write_atomic(&path, &text) {
             Ok(()) => {
-                if self.history_seq.load(Ordering::Relaxed) == seq_at_start {
-                    self.history_dirty.store(false, Ordering::Relaxed);
-                }
+                // 这次写盘只覆盖到 seq_at_start。先记下已保存序号，再按
+                // 当前序号决定 dirty：即使新命中恰好发生在两步之间，
+                // 只要 seq != saved，下一轮 flush_if_dirty 仍会补写。
+                self.history_saved_seq
+                    .store(seq_at_start, Ordering::Release);
+                let current = self.history_seq.load(Ordering::Acquire);
+                self.history_dirty
+                    .store(current != seq_at_start, Ordering::Release);
                 true
             }
             Err(e) => {
@@ -420,8 +430,14 @@ impl HitStore {
         }
     }
 
+    fn history_needs_save(&self) -> bool {
+        self.history_dirty.load(Ordering::Acquire)
+            || self.history_seq.load(Ordering::Acquire)
+                != self.history_saved_seq.load(Ordering::Acquire)
+    }
+
     pub fn flush_if_dirty(&self) {
-        if self.history_dirty.load(Ordering::Relaxed) {
+        if self.history_needs_save() {
             let _ = self.persist();
         }
     }
@@ -483,6 +499,8 @@ impl HitStore {
             .clear();
         self.total_hits.store(0, Ordering::Relaxed);
         self.seq.store(0, Ordering::Relaxed);
+        self.history_seq.store(0, Ordering::Relaxed);
+        self.history_saved_seq.store(0, Ordering::Relaxed);
         self.history_dirty.store(false, Ordering::Relaxed);
         self.history_error.store(false, Ordering::Relaxed);
         self.last_error
@@ -866,6 +884,18 @@ mod tests {
             store.history_seq.load(Ordering::Relaxed) > before,
             "每次标脏都必须推进变更序号，写盘结束才能判断快照是否过期"
         );
+    }
+
+    #[test]
+    fn saved_seq_closes_dirty_clear_race() {
+        let store = HitStore::default();
+        store.history_seq.store(7, Ordering::Relaxed);
+        store.history_saved_seq.store(7, Ordering::Relaxed);
+        store.history_dirty.store(false, Ordering::Relaxed);
+        // 写盘成功、比较序号和清 dirty 之间又落进一条新命中：
+        // 即使 dirty 被错误清掉，seq != saved 仍会让下一轮补写。
+        store.history_seq.fetch_add(1, Ordering::Relaxed);
+        assert!(store.history_needs_save());
     }
 
     #[test]

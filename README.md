@@ -1,6 +1,34 @@
+# 南门 DNS 4.9.2（内核 1.3.0，versionCode 293）
+
+> **最新版下载**：[APK](https://github.com/nanmenyuze/nanmen/releases/download/v4.9.2/NanmenDNS-4.9.2-official.apk) · [完整源码](https://github.com/nanmenyuze/nanmen/releases/download/v4.9.2/NanmenDNS-4.9.2-source.zip) · [mapping](https://github.com/nanmenyuze/nanmen/releases/download/v4.9.2/NanmenDNS-4.9.2-mapping.zip) · [Release 说明](https://github.com/nanmenyuze/nanmen/releases/tag/v4.9.2)
+> **历史版本**：[4.9.1](https://github.com/nanmenyuze/nanmen/releases/tag/v4.9.1) · [4.9.0](https://github.com/nanmenyuze/nanmen/releases/tag/v4.9.0) · [4.8.10](https://github.com/nanmenyuze/nanmen/releases/tag/v4.8.10) · [全部 Release](https://github.com/nanmenyuze/nanmen/releases)
+>
+> 2026-12-07 4.9.2 正式版。4.9.1 后 13 项审计：
+>
+> **MITM 与长连接**
+> ① **一次无关热重载让 WebSocket 持续空转**（`netstack.rs`、`mitm/mod.rs`）：新增 MITM 重载代次，WS 循环等待“下一次变化”而不是反复拿握手时的旧状态比较；只改无关 HTTP 规则时连接继续转发，当前 URL 的有效规则变化才安排关闭重连。
+> ② **客户端取消 H2 响应后上游空闲流仍挂住**（`mitm/h2.rs`）：普通流式响应与 gRPC 逐帧转发在响应头发出后同时监听 `poll_reset`；收到下游 RST/CANCEL 立即停止读取上游并释放流租约，上传任务随响应转发结束一并 abort。
+> ③ **H1 定长正文提前断流仍报成功**（`mitm/http1.rs`）：`pipe_n()` 比较实际复制字节数；少于声明长度返回提前 EOF 错误，本次响应结束且上游连接不再标记可复用。
+> ④ **响应头改写把 SSE 实时推送变成缓冲**（`mitm/mod.rs`、`mitm/h2.rs`）：流式判定改用源站原始 `Content-Type`；改写后的头只用于下发，`text/event-stream` 被改成普通文本或 JSON 后正文仍逐块转发。
+> ⑤ **H1 改写 chunked 正文后丢失有效尾字段**（`mitm/http1.rs`、`mitm/mod.rs`）：从原始组帧单独解析 trailer，正文变化后按单块重新组帧并保留有效字段；过滤因正文变化失效的 `Content-Digest`/`Digest`/`Content-MD5`，同步 `Trailer` 声明，转定长或 204/205/304 时删除声明。
+> ⑥ **WebSocket 握手首批残留数据绕过关闭监听**（`mitm/ws.rs`、`mitm/mod.rs`）：新增 `PrefixedIo` 把握手已读字节放回读路径，首帧进入与后续数据相同的可取消转发循环；纯透传由 `copy_bidirectional` 统一搬运双向残留字节，客户端暂不读时热重载和关闭期限不再被预写拖住。
+>
+> **连接、统计与 DNS**
+> ⑦ **实时连接增量漏掉关闭事件**（`conns.rs`）：先追加本轮变更，再判断游标是否落在有效窗口内；追加动作本身挤掉游标后的关闭记录时立即回全量快照，页面不会带着新游标永久漏行。
+> ⑧ **命中历史落盘存在漏写窗口**（`hits.rs`）：新增最后成功写入序号；写盘成功后按当前序号与已保存序号决定 dirty，即使新命中落在“比较序号/清标记”两步之间，下一轮仍会补写。
+> ⑨ **UID 补查成功不触发连接增量**（`conns.rs`）：增量基线同时记录上次下发的 UID；补查后即使流量与出口不变也重发该行，后续轮次不重复。
+> ⑩ **切网重建把上一会话流量当新基线**（`stats.rs`、`lib.rs`、`StatsRepository.kt`）：统计快照新增会话号与运行状态；新内核启动分配新会话号，壳层用新会话首个有效快照建立采样基线，`running=false` 的冻结统计只清零速率、不参与差分。
+> ⑪ **一次 DNS ANY 查询被计成两次拦截**（`dns.rs`）：拆分的 A/AAAA 子查询单独记录是否拦截及首个命中身份，仍保留内部统计；外层按合并后的最终结果只累加一次 `dns_blocked`、拦截总数和命中历史，ANY 日志显示“本地拆分·子查询拦截”。
+> ⑫ **“近 7 天”图表与总数口径不一致**（`HitRepository.kt`）：7 天窗口改为从 6 天前的本地零点开始，总数、峰值和按本地自然日聚合的图表共用同一批小时桶，不再出现总数 168 条、图表只加 158 条。
+> ⑬ **日志列表满后自动跟随停住**（`LogsScreen.kt`、`DnsLogsScreen.kt`）：DNS 日志与运行日志都用最新一条的 ID 触发滚动；列表满 300 条后新日志挤掉旧日志、长度不变时仍能跟随，手动暂停逻辑保留。
+>
+> 构建验证：Rust 928、Android 479 全过；lint 0 errors / 0 warnings；内核 1.3.0，JNI 42 符号 × 2 ABI；M0、lintVitalRelease、assembleRelease 通过。
+>
+> 4.9.1 及更早批次逐项明细见对应 Release。
+
 # 南门 DNS 4.9.1（内核 1.3.0，versionCode 292）
 
-> **最新版下载**：[APK](https://github.com/nanmenyuze/nanmen/releases/download/v4.9.1/NanmenDNS-4.9.1-official.apk) · [完整源码](https://github.com/nanmenyuze/nanmen/releases/download/v4.9.1/NanmenDNS-4.9.1-source.zip) · [mapping](https://github.com/nanmenyuze/nanmen/releases/download/v4.9.1/NanmenDNS-4.9.1-mapping.zip) · [验收说明](https://github.com/nanmenyuze/nanmen/releases/download/v4.9.1/NanmenDNS-4.9.1-acceptance.md) · [Release 说明](https://github.com/nanmenyuze/nanmen/releases/tag/v4.9.1)
+> **4.9.1 下载**：[APK](https://github.com/nanmenyuze/nanmen/releases/download/v4.9.1/NanmenDNS-4.9.1-official.apk) · [完整源码](https://github.com/nanmenyuze/nanmen/releases/download/v4.9.1/NanmenDNS-4.9.1-source.zip) · [mapping](https://github.com/nanmenyuze/nanmen/releases/download/v4.9.1/NanmenDNS-4.9.1-mapping.zip) · [验收说明](https://github.com/nanmenyuze/nanmen/releases/download/v4.9.1/NanmenDNS-4.9.1-acceptance.md) · [Release 说明](https://github.com/nanmenyuze/nanmen/releases/tag/v4.9.1)
 > **历史版本**：[4.9.0](https://github.com/nanmenyuze/nanmen/releases/tag/v4.9.0) · [4.8.10](https://github.com/nanmenyuze/nanmen/releases/tag/v4.8.10) · [4.8.9](https://github.com/nanmenyuze/nanmen/releases/tag/v4.8.9) · [全部 Release](https://github.com/nanmenyuze/nanmen/releases)
 >
 > 2026-12-07 4.9.1 正式版。4.9.0 后两批 12 项审计：

@@ -83,6 +83,30 @@ pub(crate) fn strip_body_digest_headers(headers: &mut Headers) {
     }
 }
 
+fn is_digest_trailer_name(name: &str) -> bool {
+    name.eq_ignore_ascii_case("content-digest")
+        || name.eq_ignore_ascii_case("digest")
+        || name.eq_ignore_ascii_case("content-md5")
+}
+
+/// 尾字段保留时，Trailer 声明也必须只列实际发得出来的字段；
+/// 转成定长响应时由调用方直接删除整条 Trailer。
+fn sync_trailer_header(headers: &mut Headers, trailers: &[(String, String)]) {
+    if http1::get_header(headers, "trailer").is_none() {
+        return;
+    }
+    if trailers.is_empty() {
+        http1::remove_header(headers, "Trailer");
+        return;
+    }
+    let names = trailers
+        .iter()
+        .map(|(name, _)| name.as_str())
+        .collect::<Vec<_>>()
+        .join(", ");
+    http1::set_header(headers, "Trailer", &names);
+}
+
 pub fn is_streaming_content_type(ctype: &str) -> bool {
     let ctype = ctype.trim().to_ascii_lowercase();
     ctype.contains("text/event-stream")
@@ -2925,7 +2949,7 @@ where
                 &client_early,
                 &upstream_early,
                 ws_plan.clone(),
-                || ctx.wait_for_mitm_reload(state),
+                || ctx.wait_for_next_mitm_reload(),
                 || {
                     ctx.mitm()
                         .engine
@@ -2955,7 +2979,7 @@ where
                     &client_early,
                     &upstream_early,
                     ws_plan.clone(),
-                    || ctx.wait_for_mitm_reload(state),
+                    || ctx.wait_for_next_mitm_reload(),
                     || {
                         ctx.mitm()
                             .engine
@@ -2971,14 +2995,11 @@ where
                 format!("#{} WebSocket 帧改写并发已满，本次降级为纯透传", conn_id),
             );
         }
-        if !upstream_early.is_empty() {
-            cio.stream.write_all(&upstream_early).await?;
-        }
-        if !client_early.is_empty() {
-            up.stream.write_all(&client_early).await?;
-        }
-        cio.stream.flush().await?;
-        up.stream.flush().await?;
+        // 纯透传也要跟热重载：规则对该 URL 从「透传」变成「改写/拦截」时，
+        // 旧隧道不能继续按原文搬运，必须断开让客户端重连后重新协商。
+        let ws_host = host.to_string();
+        let ws_path = req.path.clone();
+        let ws_port = target.port;
         logging::info(
             "mitm",
             format!(
@@ -2988,18 +3009,15 @@ where
                 http1::redact_path(&req.path)
             ),
         );
-        // 纯透传也要跟热重载：规则对该 URL 从「透传」变成「改写/拦截」时，
-        // 旧隧道不能继续按原文搬运，必须断开让客户端重连后重新协商。
-        let ws_host = host.to_string();
-        let ws_path = req.path.clone();
-        let ws_port = target.port;
         // 走到这里时生效形态就是「纯透传」：没命中改写规则，或改写名额已满降级。
         // 用空的当前形态比较，热重载后一旦该 URL 变成改写/拦截就断开重连。
         ws::relay_passthrough(
             &mut cio.stream,
             &mut up.stream,
+            &client_early,
+            &upstream_early,
             ws::WsPlan::default(),
-            || ctx.wait_for_mitm_reload(state),
+            || ctx.wait_for_next_mitm_reload(),
             || ctx.mitm().engine.ws_rules.plan(&ws_host, ws_port, &ws_path),
             ws_confirmed,
         )
@@ -3087,6 +3105,10 @@ where
     }
     let (header_ops, mut response_body_ops, deferred_rules) =
         plan.response_ops(req, head.status, &head.headers, known_body, None);
+    // 事件流判定必须用源站原始响应头。头规则可能把 text/event-stream
+    // 改成 text/plain/JSON；改写后的头只用于下发，若拿它判断流式，
+    // 正文会被整包缓冲，首条事件直到连接结束才吐出。
+    let origin_ctype = http1::get_header(&head.headers, "content-type").unwrap_or("");
     let mut resp_headers = head.headers.clone();
     loon::apply_header_ops(&mut resp_headers, &header_ops);
     let limit = state.engine.body_limit;
@@ -3156,7 +3178,7 @@ where
     };
     // 事件流必须逐块转发：把 SSE 正文缓冲到连接结束，等于让客户端到最后才
     // 收到第一条消息（只加响应头的脚本也会命中这条路径）。
-    let event_stream = is_streaming_content_type(&ctype);
+    let event_stream = is_streaming_content_type(origin_ctype);
     // 206 的正文与 Content-Range 绑定：改字节数会让分段/续传拼错，
     // 只保留原始字节，头脚本仍可跑。
     let partial_content = head.status == 206;
@@ -3380,6 +3402,13 @@ where
             }
             return Ok(false);
         }
+        // chunked 的尾字段不是正文的一部分，decode_chunked 会把它丢掉。
+        // 正文改写后若要保留有效尾字段，必须从原始组帧里单独取出来。
+        let mut chunked_trailers = if framing == Framing::Chunked {
+            http1::chunked_trailers(&raw_body)
+        } else {
+            Vec::new()
+        };
         let decoded = if framing == Framing::Chunked {
             match http1::decode_chunked(&raw_body) {
                 Some(d) => d,
@@ -3688,6 +3717,8 @@ where
                         for k in ["content-length", "transfer-encoding", "content-encoding"] {
                             http1::remove_header(&mut h, k);
                         }
+                        // 正文都不发了，尾字段和 Trailer 声明也不能留着。
+                        http1::remove_header(&mut h, "Trailer");
                         // 即使脚本只改了状态、没改正文，204/304 也不再发送
                         // 源站 Content-Digest/Digest，否则客户端会校验失败。
                         strip_body_digest_headers(&mut h);
@@ -3760,18 +3791,43 @@ where
                                 ),
                             }
                         } else {
-                            http1::set_header(
-                                &mut h,
-                                "Content-Length",
-                                &body_out.len().to_string(),
-                            );
+                            // 正文真的被替换了。源站分块里的有效尾字段要跟着
+                            // 重新组帧下发；只有因正文变化而失效的摘要类字段
+                            // 需要移除。没有任何有效尾字段时才允许转定长，
+                            // 且必须同步删除 Trailer 声明。
+                            let wire_body_changed = body_changed
+                                && !matches!(reencoded, Some("original"));
+                            chunked_trailers.retain(|(name, _)| !is_digest_trailer_name(name));
+                            if wire_body_changed
+                                && !client_head
+                                && framing == Framing::Chunked
+                                && !chunked_trailers.is_empty()
+                            {
+                                body_out =
+                                    http1::encode_chunked(&body_out, &chunked_trailers);
+                                http1::remove_header(&mut h, "Content-Length");
+                                http1::set_header(&mut h, "Transfer-Encoding", "chunked");
+                                sync_trailer_header(&mut h, &chunked_trailers);
+                            } else {
+                                http1::set_header(
+                                    &mut h,
+                                    "Content-Length",
+                                    &body_out.len().to_string(),
+                                );
+                                if framing == Framing::Chunked {
+                                    http1::remove_header(&mut h, "Trailer");
+                                }
+                            }
                         }
                     } else {
                         http1::set_header(&mut h, "Content-Length", "0");
+                        if framing == Framing::Chunked {
+                            http1::remove_header(&mut h, "Trailer");
+                        }
                     }
                     // 正文实际变了，原来的 ETag/Last-Modified 不再代表这份内容，
                     // 留着会让客户端拿旧校验值换回旧正文。
-                    if body_changed {
+                    if body_changed && !matches!(reencoded, Some("original")) {
                         http1::remove_header(&mut h, "ETag");
                         http1::remove_header(&mut h, "Last-Modified");
                         // Content-Digest / Digest 描述的是源站原始字节，

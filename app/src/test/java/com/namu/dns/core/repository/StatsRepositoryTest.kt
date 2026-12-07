@@ -18,14 +18,14 @@ class StatsRepositoryTest {
         @Volatile var reads = 0
         override fun read(): StatsData {
             reads++
-            return StatsData(up = reads.toLong(), down = reads.toLong())
+            return StatsData(up = reads.toLong(), down = reads.toLong(), session = 1, running = true)
         }
     }
 
     @Test
     fun `rates use frame delta and survive disconnect`() {
         val runtime = DefaultRuntimeRepository()
-        val source = FakeSource(StatsData(up = 100, down = 200))
+        val source = FakeSource(StatsData(up = 100, down = 200, session = 1, running = true))
         var clock = 1_000L
         val repo = DefaultStatsRepository(runtime, source, now = { clock }, pollIntervalMs = 3_600_000L, autoPoll = false)
 
@@ -35,7 +35,7 @@ class StatsRepositoryTest {
         assertEquals(0L, repo.current().upRate)
 
         clock += 1_000L
-        source.next = StatsData(up = 300, down = 600)
+        source.next = StatsData(up = 300, down = 600, session = 1, running = true)
         repo.poll()
         assertEquals(200L, repo.current().upRate)
         assertEquals(400L, repo.current().downRate)
@@ -57,7 +57,7 @@ class StatsRepositoryTest {
     fun `resetSession drops counters and rebuilds baseline`() {
         val runtime = DefaultRuntimeRepository()
         runtime.markConnected(0)
-        val source = FakeSource(StatsData(up = 10, down = 10))
+        val source = FakeSource(StatsData(up = 10, down = 10, session = 1, running = true))
         var clock = 0L
         val repo = DefaultStatsRepository(runtime, source, now = { clock }, pollIntervalMs = 3_600_000L, autoPoll = false)
         repo.poll()
@@ -92,5 +92,56 @@ class StatsRepositoryTest {
         } finally {
             AppForeground.state.value = prevFg
         }
+    }
+
+    @Test
+    fun `new kernel session rebuilds baseline instead of diffing old totals`() {
+        val runtime = DefaultRuntimeRepository()
+        val source = FakeSource(StatsData(up = 100, down = 200, session = 1, running = true))
+        var clock = 0L
+        val repo = DefaultStatsRepository(runtime, source, now = { clock }, pollIntervalMs = 3_600_000L, autoPoll = false)
+        runtime.markConnected(0)
+        repo.poll()
+        clock += 1_000L
+        source.next = StatsData(up = 300, down = 600, session = 1, running = true)
+        repo.poll()
+        assertEquals(200L, repo.current().upRate)
+
+        // 切网重建：新内核会话从 0 开始，绝不能拿上一会话的最终值做差。
+        clock += 1_000L
+        source.next = StatsData(up = 5, down = 7, session = 2, running = true)
+        repo.poll()
+        assertEquals(0L, repo.current().upRate)
+        assertEquals(0L, repo.current().downRate)
+        assertEquals(5L, repo.current().stats.up)
+        assertTrue(repo.current().sessionActive)
+
+        // 建立基线后的下一帧才按新会话内部的增量计算。
+        clock += 1_000L
+        source.next = StatsData(up = 25, down = 47, session = 2, running = true)
+        repo.poll()
+        assertEquals(20L, repo.current().upRate)
+        assertEquals(40L, repo.current().downRate)
+    }
+
+    @Test
+    fun `frozen stats from stopped kernel do not overwrite live session`() {
+        val runtime = DefaultRuntimeRepository()
+        val source = FakeSource(StatsData(up = 100, down = 200, session = 1, running = true))
+        var clock = 0L
+        val repo = DefaultStatsRepository(runtime, source, now = { clock }, pollIntervalMs = 3_600_000L, autoPoll = false)
+        runtime.markConnected(0)
+        repo.poll()
+        clock += 1_000L
+        source.next = StatsData(up = 300, down = 600, session = 1, running = true)
+        repo.poll()
+
+        // runtime 仍报告 connected，但内核已经停下：冻结快照不能建立新基线。
+        clock += 1_000L
+        source.next = StatsData(up = 300, down = 600, session = 1, running = false)
+        repo.poll()
+        assertFalse(repo.current().sessionActive)
+        assertEquals(0L, repo.current().upRate)
+        assertEquals(300L, repo.current().stats.up)
     }
 }

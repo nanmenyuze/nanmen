@@ -50,6 +50,7 @@ pub struct ConnInfo {
     pub up_bps: u64,
     pub down_bps: u64,
     /// 上一次增量快照已下发的值；只有变化过的活跃连接才需要重发。
+    last_emit_uid: Option<u32>,
     last_emit_up: u64,
     last_emit_down: u64,
     last_emit_up_bps: u64,
@@ -263,6 +264,7 @@ impl ConnTable {
                 meter: meter.clone(),
                 up_bps: 0,
                 down_bps: 0,
+                last_emit_uid: uid,
                 last_emit_up: 0,
                 last_emit_down: 0,
                 last_emit_up_bps: 0,
@@ -372,6 +374,7 @@ impl ConnTable {
     /// 全量基线：记录已下发值，避免下一轮把整表当成「字节变化」重发。
     fn baseline_all(&mut self) {
         for c in self.items.values_mut() {
+            c.last_emit_uid = c.uid;
             c.last_emit_up = c.meter.up.load(Ordering::Relaxed);
             c.last_emit_down = c.meter.down.load(Ordering::Relaxed);
             c.last_emit_up_bps = c.up_bps;
@@ -387,7 +390,8 @@ impl ConnTable {
         for c in self.items.values_mut() {
             let up = c.meter.up.load(Ordering::Relaxed);
             let down = c.meter.down.load(Ordering::Relaxed);
-            if up == c.last_emit_up
+            if c.uid == c.last_emit_uid
+                && up == c.last_emit_up
                 && down == c.last_emit_down
                 && c.up_bps == c.last_emit_up_bps
                 && c.down_bps == c.last_emit_down_bps
@@ -395,6 +399,7 @@ impl ConnTable {
             {
                 continue;
             }
+            c.last_emit_uid = c.uid;
             c.last_emit_up = up;
             c.last_emit_down = down;
             c.last_emit_up_bps = c.up_bps;
@@ -412,6 +417,11 @@ impl ConnTable {
     /// 壳层清空列表后从新游标继续，不会永远漏掉关闭事件。
     pub fn json_since(&mut self, since: u64) -> String {
         let now = Instant::now();
+        if since != 0 {
+            // 必须先追加本轮变更，再判断游标是否还在有效窗口内。若反过来，
+            // 追加时挤掉最早的关闭记录后仍会推进游标，页面永远收不到那条关闭。
+            self.emit_changed();
+        }
         let current = self.next_event.saturating_sub(1);
         let oldest = self.events.front().map(|e| e.seq).unwrap_or(self.next_event);
         let reset = since != 0 && (since > current || since.saturating_add(1) < oldest);
@@ -429,7 +439,6 @@ impl ConnTable {
             self.events.clear();
             self.event_overflow = false;
         } else {
-            self.emit_changed();
             let mut replay: std::collections::BTreeMap<u64, Option<ConnOut>> =
                 std::collections::BTreeMap::new();
             for entry in self.events.iter().filter(|e| e.seq > since) {
@@ -762,6 +771,55 @@ mod tests {
         let json = a.json_since(0);
         assert!(json.contains(&format!("\"session\":{}", a.session())));
         assert!(json.contains("\"overflow\":false"));
+    }
+
+    /// 追加本轮变更后才检查游标窗口：若追加动作本身挤掉了游标之后的
+    /// 一条关闭记录，必须立刻回全量，不能让页面带着新游标永久漏掉它。
+    #[test]
+    fn overflow_caused_by_this_round_forces_full_snapshot() {
+        let mut t = ConnTable::new();
+        let keep = add(&mut t, 1, "keep.test", "直连");
+        let base = t.json_since(0);
+        let _ = keep;
+        for i in 0..EVENT_CAP {
+            t.push_event(ConnEvent::Closed(10_000 + i as u64));
+        }
+        let oldest = t.events.front().expect("window").seq;
+        // 游标停在窗口第一帧之前：旧逻辑在追加前看到 since+1 >= oldest，
+        // 会误判为不需要全量；追加后 oldest 被挤掉，正好漏掉这一帧。
+        let cursor = oldest.saturating_sub(1);
+        t.push_event(ConnEvent::Closed(99_999));
+        let json = t.json_since(cursor);
+        assert!(json.contains("\"reset\":true"), "{}", json);
+        assert!(json.contains("\"overflow\":true"), "{}", json);
+        assert!(json.contains("keep.test"));
+    }
+
+    #[test]
+    fn uid_backfill_is_included_in_delta_condition() {
+        let mut t = ConnTable::new();
+        let (id, _) = t.insert(
+            None,
+            Some("idle.example.com".into()),
+            "1.1.1.1".into(),
+            443,
+            "直连".into(),
+            String::new(),
+            "DIRECT".into(),
+            String::new(),
+            String::new(),
+            false,
+        );
+        let base = t.json_since(0);
+        let cursor = json_num(&base, "last");
+        // 流量与出口都没变，只有 UID 补查成功；增量必须重发这一行。
+        t.refresh_uids(|_| Some(10086));
+        let delta = t.json_since(cursor);
+        assert!(delta.contains(&format!("\"id\":{}", id)), "{}", delta);
+        assert!(delta.contains("\"uid\":10086"), "{}", delta);
+        // 下一轮已确认，不再重复。
+        let next = t.json_since(json_num(&delta, "last"));
+        assert!(!next.contains(&format!("\"id\":{}", id)), "{}", next);
     }
 
     /// 关闭事件超过上限时丢最早的，同时必须置溢出标记让壳层整表重读；

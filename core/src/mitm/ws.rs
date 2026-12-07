@@ -16,8 +16,10 @@
 use crate::logging;
 use regex::bytes::Regex;
 use std::io;
+use std::pin::Pin;
+use std::task::{Context, Poll};
 use std::time::Duration;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::sync::watch;
 
 /// 单条聚合消息上限，与 MITM 的 body_limit 对齐。
@@ -361,6 +363,61 @@ pub enum WsFlow {
     Closed,
 }
 
+/// 把握手读取时残留的首批字节放回读路径最前面。
+/// 这样首帧不是「先写完再进监听循环」，而是和后续数据一样经过
+/// reload/close 可打断的转发循环；否则客户端暂时不读时，热重载和
+/// 关闭期限都会被这批预写数据拖住。
+struct PrefixedIo<R> {
+    inner: R,
+    prefix: Vec<u8>,
+    pos: usize,
+}
+
+impl<R> PrefixedIo<R> {
+    fn new(inner: R, prefix: &[u8]) -> Self {
+        Self {
+            inner,
+            prefix: prefix.to_vec(),
+            pos: 0,
+        }
+    }
+}
+
+impl<R: AsyncRead + Unpin> AsyncRead for PrefixedIo<R> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = &mut *self;
+        if this.pos < this.prefix.len() {
+            let n = (this.prefix.len() - this.pos).min(buf.remaining());
+            buf.put_slice(&this.prefix[this.pos..this.pos + n]);
+            this.pos += n;
+            return Poll::Ready(Ok(()));
+        }
+        Pin::new(&mut this.inner).poll_read(cx, buf)
+    }
+}
+
+impl<R: AsyncWrite + Unpin> AsyncWrite for PrefixedIo<R> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
 struct Message {
     opcode: u8,
     payload: Vec<u8>,
@@ -551,7 +608,7 @@ impl CloseLink {
 /// 上行写缓冲满时只回压本方向，不会把另一方向的下行卡住。
 #[allow(clippy::too_many_arguments)]
 async fn pump<R, W, RL, RF, RP>(
-    mut src: R,
+    src: R,
     mut dst: W,
     mut relay: Relay,
     early: &[u8],
@@ -568,17 +625,13 @@ where
     RF: std::future::Future<Output = ()>,
     RP: Fn() -> WsPlan,
 {
+    // 把握手残留的首批字节放回读端，让它们和正常数据走同一条
+    // reload/close 可打断的路径，而不是先阻塞写完第一批再进循环。
+    let mut src = PrefixedIo::new(src, early);
     let mut closed_self = false;
     let mut deadline: Option<tokio::time::Instant> = None;
     let mut close_rx = link.tx.subscribe();
     let mut reload_fut = Box::pin(reload());
-
-    if !early.is_empty() && relay.feed(early, &mut dst, plan).await? == WsFlow::Closed {
-        closed_self = true;
-        link.mark(side);
-        deadline = Some(tokio::time::Instant::now() + CLOSE_TIMEOUT);
-        let _ = dst.flush().await;
-    }
 
     let mut buf = vec![0u8; 16 * 1024];
     loop {
@@ -762,6 +815,8 @@ where
 pub async fn relay_passthrough<C, U, RL, RF, RP>(
     client: &mut C,
     upstream: &mut U,
+    early_client: &[u8],
+    early_upstream: &[u8],
     plan: WsPlan,
     reload: RL,
     replan: RP,
@@ -774,12 +829,20 @@ where
     RF: std::future::Future<Output = ()>,
     RP: Fn() -> WsPlan,
 {
+    // 握手残留的首批字节必须由 copy_bidirectional 自己的读写循环搬运。
+    // 若在这里先写一遍，客户端暂时不读时会在进入 reload 监听前卡住，
+    // 首批帧就绕过了热重载/关闭期限。
+    let mut client = PrefixedIo::new(client, early_client);
+    let mut upstream = PrefixedIo::new(upstream, early_upstream);
     // 当前生效形态：透传=false/block=false；只要它变成改写或拦截，就必须断开重来。
     let mut current = plan;
     // 复制 future 必须跨 reload 保留：每次 reload 重建 copy 会把已读进内部缓冲、
     // 还没写出的字节丢掉，表现为「无关热重载也丢字节」。
     let close_ws = {
-        let mut copy = Box::pin(tokio::io::copy_bidirectional(client, upstream));
+        let mut copy = Box::pin(tokio::io::copy_bidirectional(
+            &mut client,
+            &mut upstream,
+        ));
         let mut wait = Box::pin(reload());
         loop {
             let mut reloaded = false;
@@ -807,12 +870,12 @@ where
     if close_ws {
         let _ = tokio::time::timeout(
             CLOSE_TIMEOUT,
-            send_close(client, 1001, false, b"rules reloaded"),
+            send_close(&mut client, 1001, false, b"rules reloaded"),
         )
         .await;
         let _ = tokio::time::timeout(
             CLOSE_TIMEOUT,
-            send_close(upstream, 1001, true, b"rules reloaded"),
+            send_close(&mut upstream, 1001, true, b"rules reloaded"),
         )
         .await;
     }
@@ -827,7 +890,7 @@ mod tests {
     use std::sync::Mutex;
 
     #[derive(Default)]
-    struct VecWriter(Mutex<Vec<u8>>);
+    struct VecWriter(std::sync::Arc<Mutex<Vec<u8>>>);
 
     impl AsyncWrite for VecWriter {
         fn poll_write(
@@ -1193,6 +1256,8 @@ mod tests {
             relay_passthrough(
                 &mut c,
                 &mut u,
+                &[],
+                &[],
                 WsPlan::default(),
                 || {
                     let notify = trigger.clone();
@@ -1235,6 +1300,8 @@ mod tests {
             relay_passthrough(
                 &mut c,
                 &mut u,
+                &[],
+                &[],
                 WsPlan::default(),
                 || {
                     let notify = trigger.clone();
@@ -1353,6 +1420,73 @@ mod tests {
         assert_eq!(frames[0].opcode, 0x1);
         assert_eq!(frames[0].payload, b"bar");
         assert_eq!(frames[1].opcode, 0x8);
+    }
+
+    #[tokio::test]
+    async fn early_handshake_frame_goes_through_pump() {
+        let (_peer, src) = tokio::io::duplex(64 * 1024);
+        let dst = VecWriter::default();
+        let data = dst.0.clone();
+        let early = encode_frame(true, 0x1, b"hello", false);
+        let plan = WsPlan::default();
+        let link = CloseLink::new();
+        let handle = tokio::spawn(async move {
+            pump(
+                src,
+                dst,
+                Relay::new(false, false),
+                &early,
+                &plan,
+                Side::Upstream,
+                &link,
+                || std::future::pending::<()>(),
+                || WsPlan::default(),
+            )
+            .await
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            loop {
+                if !data.lock().unwrap().is_empty() {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("handshake 首批帧必须进入转发循环");
+        handle.abort();
+        let bytes = data.lock().unwrap().clone();
+        let frames = decode_all(&bytes);
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0].payload, b"hello");
+    }
+
+    #[tokio::test]
+    async fn passthrough_forwards_early_bytes_in_both_directions() {
+        let (mut client, proxy_c) = tokio::io::duplex(64 * 1024);
+        let (proxy_u, mut server) = tokio::io::duplex(64 * 1024);
+        let handle = tokio::spawn(async move {
+            let mut c = proxy_c;
+            let mut u = proxy_u;
+            relay_passthrough(
+                &mut c,
+                &mut u,
+                b"early-client",
+                b"early-server",
+                WsPlan::default(),
+                || std::future::pending::<()>(),
+                || WsPlan::default(),
+                true,
+            )
+            .await
+        });
+        let mut to_client = [0u8; 12];
+        client.read_exact(&mut to_client).await.unwrap();
+        assert_eq!(&to_client, b"early-server");
+        let mut to_server = [0u8; 12];
+        server.read_exact(&mut to_server).await.unwrap();
+        assert_eq!(&to_server, b"early-client");
+        handle.abort();
     }
 }
 

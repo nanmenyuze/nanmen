@@ -567,6 +567,10 @@ data class StatsData(
     val ruleSources: Map<String, Long> = emptyMap(),
     val adsSources: Map<String, Long> = emptyMap(),
     val uptime: Long = 0,
+    /** 内核会话号；变化时统计基线必须重建。 */
+    val session: Long = 0,
+    /** 快照是否来自仍在运行的内核；false 表示上一会话的冻结统计。 */
+    val running: Boolean = false,
     /** 协议栈在非停机状态下退出；壳层应重建 TUN。 */
     val stackFailed: Boolean = false,
     val needsRebuild: Boolean = false,
@@ -655,6 +659,8 @@ data class StatsData(
                         jo.keys().asSequence().associateWith { jo.optLong(it) }
                     } ?: emptyMap(),
                     uptime = o.optLong("uptime"),
+                    session = o.optLong("session"),
+                    running = o.optBoolean("running", false),
                     stackFailed = o.optBoolean("stackFailed", false),
                     needsRebuild = o.optBoolean("needsRebuild", false),
                     mitmConns = o.optLong("mitmConns"),

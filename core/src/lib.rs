@@ -118,6 +118,7 @@ fn stop_engine(explicit: bool) {
             .stats
             .stopped_at
             .store(crate::stats::now_ms() as i64, Ordering::Relaxed);
+        engine.stats.running.store(false, Ordering::Release);
         ENGINE_STATS
             .lock()
             .unwrap_or_else(|p| p.into_inner())
@@ -502,6 +503,7 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeStart<'local>(
             decision: Arc::new(std::sync::RwLock::new(())),
             mitm: mitm_state,
             mitm_changed: tokio::sync::watch::channel(()).0,
+            mitm_reload_version: std::sync::atomic::AtomicU64::new(1),
             mitm_route_generation: std::sync::atomic::AtomicU64::new(1),
             udp_route_generation: std::sync::atomic::AtomicU64::new(1),
             uid_map: uid_map.clone(),
@@ -636,8 +638,10 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeStart<'local>(
             stats: stats.clone(),
             ctx: ctx.clone(),
         });
+        let session = ENGINE_SESSION.fetch_add(1, Ordering::Relaxed) + 1;
+        stats.session.store(session, Ordering::Release);
+        stats.running.store(true, Ordering::Release);
         *ENGINE_STATS.lock().unwrap_or_else(|p| p.into_inner()) = stats;
-        ENGINE_SESSION.fetch_add(1, Ordering::Relaxed);
         LAST_UDP_ROUTE_STAMP.store(started_udp_route_stamp, Ordering::Relaxed);
         logging::info("core", "服务已启动");
         true

@@ -64,6 +64,7 @@ class DefaultStatsRepository(
 
     private var lastStats: StatsData? = null
     private var lastAtMs: Long = 0L
+    private var lastSession: Long = 0L
     private val sampler = SpeedSampler()
 
     init {
@@ -102,16 +103,40 @@ class DefaultStatsRepository(
                 return
             }
             val at = now()
-            if (!_state.value.sessionActive) {
-                // 新连接刚开始：先清掉上一次会话，再按第一帧建立基线。
-                lastStats = null
-                lastAtMs = 0L
+            // 内核停止后的冻结统计不是新会话的流量。重建窗口里 runtime 可能
+            // 仍是 connected，但 running=false 的旧快照不能拿来建立基线。
+            if (!raw.running) {
+                if (_state.value.sessionActive) {
+                    _state.value = _state.value.copy(
+                        upRate = 0,
+                        downRate = 0,
+                        sessionActive = false,
+                    )
+                }
+                return
+            }
+            if (!_state.value.sessionActive || raw.session != lastSession) {
+                // 新会话的第一个有效快照只建立基线：清零旧速率与采样点，
+                // 绝不拿上一会话的最终 up/down 做差。
+                lastStats = raw
+                lastAtMs = at
+                lastSession = raw.session
                 sampler.reset()
+                // 首个快照本身作为速率采样基线，但不出点；下一帧才有增量可算。
+                sampler.add(raw.up, raw.down, at)
+                _state.value = StatsUiState(
+                    stats = raw,
+                    upRate = 0,
+                    downRate = 0,
+                    sessionActive = true,
+                    speedSamples = emptyList(),
+                )
+                return
             }
             val previous = lastStats
             val upRate: Long
             val downRate: Long
-            if (previous != null && lastAtMs > 0L) {
+            if (previous != null) {
                 val dt = (at - lastAtMs).coerceAtLeast(1L)
                 upRate = ((raw.up - previous.up).coerceAtLeast(0L) * 1000L) / dt
                 downRate = ((raw.down - previous.down).coerceAtLeast(0L) * 1000L) / dt
@@ -135,6 +160,7 @@ class DefaultStatsRepository(
         synchronized(lock) {
             lastStats = null
             lastAtMs = 0L
+            lastSession = 0L
             sampler.reset()
             _state.value = StatsUiState(
                 stats = StatsData(),
