@@ -1437,6 +1437,8 @@ fn udp_route_stamp_changed(loaded: u64, candidate: &Config) -> bool {
 
 /// 外部规则文件版本戳：CNIP / GEOIP / ASN / 域名库 / 广告源 / 规则集路径。
 /// 内容替换但配置 JSON 不变时，热重载去重必须看见文件版本变化。
+/// Fake-IP 状态文件只是运行期映射快照，定期落盘会改 mtime/inode，不能算规则变化；
+/// Fake-IP 开关与路径本身已由 dns_config_reusable 单独比较。
 fn external_rule_stamp(cfg: &Config) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -1446,7 +1448,6 @@ fn external_rule_stamp(cfg: &Config) -> u64 {
         cfg.cn_domains_file.as_deref(),
         cfg.geoip_db_file.as_deref(),
         cfg.asn_db_file.as_deref(),
-        cfg.fake_ip_file.as_deref(),
     ]
     .into_iter()
     .flatten()
@@ -2337,13 +2338,13 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeVersion<'local>(
     mut env: JNIEnv<'local>,
     _class: JClass<'local>,
 ) -> jstring {
-    to_jstring(&mut env, "1.20.29".into())
+    to_jstring(&mut env, "1.20.30".into())
 }
 
 /// 给发布产物做独立校验用：即使 JNI 入口被裁剪，`llvm-strings` 仍能在
 /// libnanmen_core.so 里读到 `nanmen_core-1.20.25`，不必只信清单文件。
 #[no_mangle]
-pub static NAMU_CORE_VERSION: [u8; 19] = *b"nanmen_core-1.20.29";
+pub static NAMU_CORE_VERSION: [u8; 19] = *b"nanmen_core-1.20.30";
 
 #[cfg(test)]
 mod rule_test_transport_tests {
@@ -2399,6 +2400,26 @@ mod rule_test_transport_tests {
         let mut log_only = loaded_cfg.clone();
         log_only.dns.query_log = !loaded_cfg.dns.query_log;
         assert!(!udp_route_stamp_changed(loaded, &log_only));
+    }
+
+    #[test]
+    fn fake_ip_state_save_does_not_change_external_rule_stamp() {
+        let dir = std::env::temp_dir().join(format!("namu-fake-stamp-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("fakeip.json");
+        std::fs::write(&path, b"v1").unwrap();
+        let mut cfg = Config::default();
+        cfg.fake_ip = true;
+        cfg.fake_ip_file = Some(path.to_string_lossy().to_string());
+        let loaded = external_rule_stamp(&cfg);
+        // 定期落盘只改运行期映射快照，不能把路由指纹一起改掉。
+        std::fs::write(&path, b"version-two-larger").unwrap();
+        assert_eq!(
+            loaded,
+            external_rule_stamp(&cfg),
+            "Fake-IP 状态文件变化不应触发 DNS 引擎重建"
+        );
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

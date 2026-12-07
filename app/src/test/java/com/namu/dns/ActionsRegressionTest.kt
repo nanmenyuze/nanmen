@@ -44,6 +44,32 @@ class ActionsRegressionTest {
     }
 
     @Test
+    fun newScriptWithoutBodyBlocksReplacingExistingModule() {
+        val oldText = """
+            #!name=旧模块
+            [Script]
+            http-request ^https://api\.example\.com/v1 script-path=https://cdn.example.com/a.js tag=A
+        """.trimIndent()
+        val newText = oldText + "\n" +
+            "http-request ^https://api\\.example\\.com/v2 script-path=https://cdn.example.com/b.js tag=B"
+        val file = java.io.File.createTempFile("module", ".sgmodule")
+        try {
+            file.writeText(oldText)
+            val base = ModuleParser.parse(newText)
+            val hydrated = base.copy(
+                scripts = base.scripts.map {
+                    if (it.scriptPath.endsWith("/a.js")) it.copy(source = "console.log(1)") else it
+                },
+            )
+            assertEquals(listOf("B"), Actions.missingNewScripts(file, newText, hydrated))
+            val complete = base.copy(scripts = base.scripts.map { it.copy(source = "console.log(1)") })
+            assertTrue(Actions.missingNewScripts(file, newText, complete).isEmpty())
+        } finally {
+            file.delete()
+        }
+    }
+
+    @Test
     fun importedPortStaysNumericForDialingAndStringInScriptEnvironment() {
         val node = NodeInfo("测试节点", "ss", "example.test", 16648)
         val environment = JSONObject(ConfigStore.scriptNodeEnvironment(node))

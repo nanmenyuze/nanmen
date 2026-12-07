@@ -163,6 +163,25 @@ class ClashRuleSetsTest {
     }
 
     @Test
+    fun cachedDomainBodyIsPendingAfterBehaviorChangesToIpcidr() = runBlocking {
+        val cache = MemoryCache()
+        cache.entries["https://example.com/cnip.txt"] =
+            ClashRuleSets.CachedProvider("cached.example\n", etag = "\"v1\"")
+        val exp = ClashRuleSets.expand(
+            rules = listOf(ref("cnip")),
+            defs = listOf(def("cnip", "ipcidr")),
+            cache = cache,
+        ) { _, headers ->
+            // 旧缓存按新类型展开为 0 条，不能带条件请求冒充 cached。
+            assertTrue(headers["If-None-Match"] == null)
+            Actions.FetchResult("", emptyMap(), status = 304)
+        }
+        assertTrue(exp.rules.isEmpty())
+        assertEquals("pending", exp.statuses.single().state)
+        assertTrue(exp.warnings.any { it.contains("展开 0 条有效规则") })
+    }
+
+    @Test
     fun missingAndUnsupportedProvidersAreReportedWithoutCrashing() = runBlocking {
         val exp = ClashRuleSets.expand(
             rules = listOf(ref("missing"), ref("bad")),

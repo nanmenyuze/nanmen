@@ -21,6 +21,23 @@ class SystemDnsTest {
     }
 
     @Test
+    fun manualLanResolverIsDetectedForCacheScope() {
+        assertTrue(SystemDns.isLanResolver("192.168.1.1"))
+        assertTrue(SystemDns.isLanResolver("udp://192.168.1.1:53"))
+        assertTrue(SystemDns.isLanResolver("10.0.0.53"))
+        assertTrue(SystemDns.isLanResolver("172.20.0.1"))
+        assertTrue(SystemDns.isLanResolver("169.254.1.1"))
+        assertTrue(SystemDns.isLanResolver("fe80::1%wlan0"))
+        assertTrue(SystemDns.isLanResolver("router.local"))
+        assertTrue(SystemDns.isLanResolver("router"))
+        assertFalse(SystemDns.isLanResolver("223.5.5.5"))
+        assertFalse(SystemDns.isLanResolver("https://dns.alidns.com/dns-query"))
+        assertFalse(SystemDns.isLanResolver("system"))
+        assertTrue(SystemDns.usesLanResolver("223.5.5.5", "192.168.1.1"))
+        assertFalse(SystemDns.usesLanResolver("223.5.5.5", null))
+    }
+
+    @Test
     fun linkLocalV6CarriesInterfaceScope() {
         val addr = Inet6Address.getByAddress(
             null,

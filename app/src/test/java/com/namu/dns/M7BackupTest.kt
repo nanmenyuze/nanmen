@@ -44,6 +44,14 @@ class M7BackupTest {
     }.toString()
 
     @Test
+    fun `only even module publish tokens are stable`() {
+        assertTrue(ConfigStore.isStableModulePublishToken(0L))
+        assertFalse(ConfigStore.isStableModulePublishToken(1L))
+        assertTrue(ConfigStore.isStableModulePublishToken(2L))
+        assertFalse(ConfigStore.isStableModulePublishToken(7L))
+    }
+
+    @Test
     fun `inspect parses app and config files without writing`() {
         val info = M7Backup.inspect(backup())
         assertEquals("2.3.7", info.appVersion)

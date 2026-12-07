@@ -82,6 +82,32 @@ fn cache_key(
     )
 }
 
+/// 同一目标文件的保存/发布串行锁：定时保存与热重载可能同时落盘，
+/// 固定 `.tmp` 会让两个写者互相覆盖，甚至用已打开的句柄把正式文件写坏。
+static CACHE_SAVE_LOCKS: Lazy<Mutex<HashMap<String, Arc<Mutex<()>>>>> =
+    Lazy::new(|| Mutex::new(HashMap::new()));
+static CACHE_SAVE_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn cache_save_lock(path: &str) -> Arc<Mutex<()>> {
+    let mut locks = CACHE_SAVE_LOCKS
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    locks
+        .entry(path.to_string())
+        .or_insert_with(|| Arc::new(Mutex::new(())))
+        .clone()
+}
+
+/// 每次保存用独立临时文件，避免并发写者共用同一个 `.tmp`。
+fn cache_temp_path(path: &str) -> String {
+    format!(
+        "{}.{}.{}.tmp",
+        path,
+        std::process::id(),
+        CACHE_SAVE_TMP_SEQ.fetch_add(1, Ordering::Relaxed),
+    )
+}
+
 /// Persist only answers from the same resolver settings. Old cache files without a
 /// scope are cold-started once, since their upstream cannot be inferred.
 fn dns_cache_scope(cfg: &DnsConfig) -> String {
@@ -151,6 +177,10 @@ impl Cache {
         let now = Instant::now();
         let entry = self.map.get(key)?;
         let stale = entry.expire <= now;
+        // 条目剩余有效期可能短于报文里的原始 TTL（max_ttl 截断、恢复时压过 TTL）。
+        // 命中必须把应答 TTL 再压到剩余有效期，否则内核只剩 60s，客户端却按
+        // 报文里的 600s 继续使用旧地址。
+        let remaining = entry.expire.saturating_duration_since(now).as_secs() as u32;
         // 0/1/2 秒级短 TTL 不允许走 serve-stale，否则等于把 2 秒延长到一小时。
         if stale && (entry.orig_ttl <= 2 || now.duration_since(entry.expire) > self.stale_window) {
             // 短 TTL/超窗条目在这里被清掉，必须标脏：如果它是最后一条，
@@ -188,7 +218,7 @@ impl Cache {
                 let ttl = if stale {
                     5
                 } else {
-                    r.ttl().saturating_sub(elapsed)
+                    r.ttl().saturating_sub(elapsed).min(remaining)
                 };
                 r.set_ttl(ttl);
             };
@@ -650,6 +680,8 @@ impl FakeIpPool {
 
     /// mihomo/sing-box cache_file 同款：Fake-IP 映射落盘，重启后连接层仍能反查域名。
     fn save(&mut self, path: &str) {
+        let lock = cache_save_lock(path);
+        let _guard = lock.lock().unwrap_or_else(|p| p.into_inner());
         if !self.dirty {
             return;
         }
@@ -685,7 +717,7 @@ impl FakeIpPool {
             "next4": self.next4,
             "next6": self.next6,
         });
-        let tmp = format!("{}.tmp", path);
+        let tmp = cache_temp_path(path);
         let result = std::fs::write(&tmp, json.to_string())
             .and_then(|_| std::fs::rename(&tmp, path));
         match result {
@@ -1537,6 +1569,7 @@ impl DnsEngine {
                 .clone();
             if filter.is_blocked(&qname)
                 || blocked_cname_target(&bytes, &filter, qtype, &qname).is_some()
+                || (self.rebind_protection && is_rebind(&bytes, &qname, &filter))
             {
                 continue;
             }
@@ -1564,6 +1597,10 @@ impl DnsEngine {
 
     pub fn save_cache(&self) {
         let Some(p) = &self.cache_path else { return };
+        // 定时保存与热重载的旧引擎可能同时保存同一个路径：必须串行，
+        // 否则一个写者的 rename 会把另一个还在写的句柄/临时文件踩掉。
+        let lock = cache_save_lock(p);
+        let _guard = lock.lock().unwrap_or_else(|p| p.into_inner());
         let now = Instant::now();
         let now_unix = crate::stats::now_ms() / 1000;
         let (seq, entries): (u64, Vec<serde_json::Value>) = {
@@ -1590,7 +1627,7 @@ impl DnsEngine {
         };
         let body =
             serde_json::json!({"v": 2, "scope": self.cache_scope, "entries": entries}).to_string();
-        let tmp = format!("{}.tmp", p);
+        let tmp = cache_temp_path(p);
         let saved = std::fs::write(&tmp, body).and_then(|_| std::fs::rename(&tmp, p));
         match saved {
             Ok(()) => {
@@ -1602,6 +1639,8 @@ impl DnsEngine {
                 }
             }
             Err(e) => {
+                // 独立临时文件失败时也要清掉，避免目录恢复后留下永远不生效的 .tmp。
+                let _ = std::fs::remove_file(&tmp);
                 // 目录暂不可写/磁盘满：保留 dirty，目录恢复后的下一次保存必须重试。
                 if let Ok(mut c) = self.cache.lock() {
                     c.dirty = true;
@@ -2281,6 +2320,21 @@ impl DnsEngine {
         // 旧规则下写入的缓存可能包含现在已被拦截的 CNAME 目标。
         // 放行前用当前规则复查答案链，命中就作废该键、重新解析，
         // 不能让旧地址在规则热加载后继续生效。
+        let cached_rebind = cached
+            .as_ref()
+            .map(|(resp, _)| self.rebind_protection && is_rebind(resp, &qname, &filter))
+            .unwrap_or(false);
+        if cached_rebind {
+            logging::info(
+                "dns",
+                format!("重绑定防护拦截(缓存复查) {}", qname),
+            );
+            self.stats.dns_rebind.fetch_add(1, Ordering::Relaxed);
+            if let Ok(mut c) = self.cache.lock() {
+                c.remove(&key);
+            }
+            cached = None;
+        }
         let cached_blocked = cached
             .as_ref()
             .and_then(|(resp, _)| blocked_cname_target(resp, &filter, qtype, &qname));
@@ -2431,7 +2485,7 @@ impl DnsEngine {
                             let rcode = Message::from_vec(&r)
                                 .map(|m| rcode_label(m.response_code()))
                                 .unwrap_or("INVALID");
-                            engine.cache_and_reverse(&key3, &qname2, &r);
+                            engine.cache_and_reverse(&key3, &qname2, qtype, &r);
                             Some(SharedDnsAnswer {
                                 bytes: r,
                                 reason: "",
@@ -2670,7 +2724,7 @@ impl DnsEngine {
                         c.remove(&key2);
                     }
                 } else {
-                    engine.cache_and_reverse(&key2, &qname2, &r);
+                    engine.cache_and_reverse(&key2, &qname2, qt, &r);
                 }
             }
             if let Ok(mut c) = engine.cache.lock() {
@@ -2832,7 +2886,7 @@ impl DnsEngine {
 
     /// 主/备并发竞速（dnsproxy parallel / sing-box race 同款）：先回先用，输家取消。
     /// 写缓存并建立 Fake-IP 反向映射；NXDOMAIN/空 NOERROR 走负缓存（sing-box 同款）。
-    fn cache_and_reverse(&self, key: &str, qname: &str, resp: &[u8]) {
+    fn cache_and_reverse(&self, key: &str, qname: &str, qtype: RecordType, resp: &[u8]) {
         let Ok(msg) = Message::from_vec(resp) else {
             return;
         };
@@ -2840,6 +2894,13 @@ impl DnsEngine {
         // 时这是合规行为），若从应答反推就会和查询键不一致，导致永远不命中。
         let key = key.to_string();
         let rcode = msg.response_code();
+        // RFC 2308：NoError 但答案里没有「所查类型」的记录就是 NODATA。
+        // 只判断 answers().is_empty() 会把「仅 CNAME、末端没有 A/AAAA」当成
+        // 正常应答，按 CNAME TTL 缓存 300s，而 SOA 已给出 2s 负缓存。
+        let has_qtype_answer = msg
+            .answers()
+            .iter()
+            .any(|a| qtype == RecordType::ANY || a.record_type() == qtype);
         let cname_ttl = msg
             .answers()
             .iter()
@@ -2847,8 +2908,7 @@ impl DnsEngine {
             .map(|a| a.ttl())
             .min();
         let negative = rcode == hickory_proto::op::ResponseCode::NXDomain
-            || (rcode == hickory_proto::op::ResponseCode::NoError
-                && msg.answers().is_empty());
+            || (rcode == hickory_proto::op::ResponseCode::NoError && !has_qtype_answer);
         if negative {
             // RFC 2308：严格按 SOA 的 min(TTL, MINIMUM)，且不能超过 CNAME 链
             // 的有效期。带 CNAME 的 NXDOMAIN 若按别名 120s 缓存，会在别名过期后
@@ -4555,6 +4615,29 @@ mod tests {
     }
 
     #[test]
+    fn cache_hit_caps_answer_ttl_to_remaining_lifetime() {
+        let mut c = Cache::new(8, 60);
+        let req = query(1, "cap.example.com");
+        let mut resp = response_of(&req);
+        resp.add_answer(Record::from_rdata(
+            Name::from_str("cap.example.com").unwrap(),
+            600,
+            RData::A(hickory_proto::rr::rdata::A(Ipv4Addr::new(
+                203, 0, 113, 30,
+            ))),
+        ));
+        c.put("cap".into(), resp.to_vec().unwrap(), 600);
+        let (bytes, stale) = c.get("cap", 1).expect("cache hit");
+        assert!(!stale);
+        let msg = Message::from_vec(&bytes).unwrap();
+        let ttl = msg.answers()[0].ttl();
+        assert!(
+            ttl <= 60,
+            "命中 TTL {ttl}s 不能超过条目剩余有效期（max_ttl=60s）"
+        );
+    }
+
+    #[test]
     fn cname_check_exempts_whitelisted_query_name() {
         // @@ 白名单是「明确放行」：首次匹配已放行，链上目标不能再用普通广告规则拦回去。
         let mut filter = FilterEngine::new();
@@ -5073,6 +5156,58 @@ mod tests {
     }
 
     #[test]
+    fn cache_restore_skips_rebind_answers_and_reverse_mapping() {
+        use base64::Engine as _;
+        let mut engine = DnsEngine::new(
+            &crate::config::DnsConfig::default(),
+            Arc::new(FilterEngine::new()),
+            Arc::new(Stats::new()),
+            "nxdomain",
+            true,
+            false,
+            false,
+        );
+        let req = query(31, "pub.example.com");
+        let mut resp = response_of(&req);
+        resp.add_answer(Record::from_rdata(
+            Name::from_str("pub.example.com").unwrap(),
+            300,
+            RData::A(hickory_proto::rr::rdata::A(Ipv4Addr::new(
+                10, 0, 0, 1,
+            ))),
+        ));
+        let now = crate::stats::now_ms() / 1000;
+        let path = std::env::temp_dir().join(format!(
+            "namu-rebind-cache-{}-{}.json",
+            std::process::id(),
+            now
+        ));
+        std::fs::write(
+            &path,
+            serde_json::json!({
+                "v": 2,
+                "scope": engine.cache_scope,
+                "entries": [{
+                    "k": "pub.example.com|1",
+                    "b": base64::engine::general_purpose::STANDARD.encode(resp.to_vec().unwrap()),
+                    "e": now + 60,
+                }],
+            })
+            .to_string(),
+        )
+        .unwrap();
+        engine.set_cache_path(Some(path.to_string_lossy().to_string()));
+        let cache = engine.cache.lock().unwrap();
+        assert!(!cache.map.contains_key("pub.example.com|1"), "重绑定答案不能从磁盘恢复");
+        drop(cache);
+        assert!(
+            engine.reverse.lock().unwrap().lookup(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1))).is_none(),
+            "失效缓存不能补建 IP 反查映射"
+        );
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
     fn cache_reload_does_not_inflate_ttl() {
         // 手工构造落盘文件：剩余有效期 10s，但报文内 TTL 是 600s。
         let mut msg = Message::new();
@@ -5277,7 +5412,7 @@ mod tests {
         rec.set_record_type(RecordType::SOA);
         resp.add_name_server(rec);
         let key = cache_key("nx.example.com", RecordType::A, DNSClass::IN, false, false);
-        engine.cache_and_reverse(&key, "nx.example.com", &resp.to_vec().unwrap());
+        engine.cache_and_reverse(&key, "nx.example.com", RecordType::A, &resp.to_vec().unwrap());
         let c = engine.cache.lock().unwrap();
         let key = cache_key("nx.example.com", RecordType::A, DNSClass::IN, false, false);
         let entry = c.map.get(&key).expect("negative cached");
@@ -5319,7 +5454,7 @@ mod tests {
             false,
             false,
         );
-        engine.cache_and_reverse(&key, "zero.example.com", &resp.to_vec().unwrap());
+        engine.cache_and_reverse(&key, "zero.example.com", RecordType::A, &resp.to_vec().unwrap());
         let c = engine.cache.lock().unwrap();
         assert!(!c.map.contains_key(&key), "TTL=0 must not be cached");
     }
@@ -5794,7 +5929,7 @@ mod tests {
             0,
             RData::A(A(Ipv4Addr::new(203, 0, 113, 22))),
         ));
-        engine.cache_and_reverse(key, "zero-refresh.example", &msg.to_vec().unwrap());
+        engine.cache_and_reverse(key, "zero-refresh.example", RecordType::A, &msg.to_vec().unwrap());
         assert!(!engine.cache.lock().unwrap().map.contains_key(key));
     }
 
@@ -5836,10 +5971,62 @@ mod tests {
                 1, 3600, 600, 86400, 1,
             )),
         ));
-        engine.cache_and_reverse(key, "nx-cname.example", &msg.to_vec().unwrap());
+        engine.cache_and_reverse(key, "nx-cname.example", RecordType::A, &msg.to_vec().unwrap());
         let c = engine.cache.lock().unwrap();
         let e = c.map.get(key).expect("negative cached");
         assert!(e.orig_ttl <= 1, "NXDOMAIN 必须取 SOA 负缓存 TTL，并受 CNAME 链约束");
+    }
+
+    #[test]
+    fn cname_only_answer_is_negative_for_queried_type() {
+        use super::*;
+        use std::str::FromStr;
+        use crate::config::DnsConfig;
+        use crate::engine::FilterEngine;
+        use crate::stats::Stats;
+        let engine = DnsEngine::new(
+            &DnsConfig::default(),
+            Arc::new(FilterEngine::new()),
+            Arc::new(Stats::new()),
+            "nxdomain",
+            true,
+            false,
+            false,
+        );
+        let key = cache_key("cname-only.example", RecordType::AAAA, DNSClass::IN, false, false);
+        let mut msg = Message::new();
+        msg.set_message_type(MessageType::Response);
+        msg.set_response_code(ResponseCode::NoError);
+        msg.add_query(Query::query(
+            Name::from_str("cname-only.example").unwrap(),
+            RecordType::AAAA,
+        ));
+        msg.add_answer(Record::from_rdata(
+            Name::from_str("cname-only.example").unwrap(),
+            300,
+            RData::CNAME(CNAME(Name::from_str("alias.example").unwrap())),
+        ));
+        msg.add_name_server(Record::from_rdata(
+            Name::from_str("example").unwrap(),
+            120,
+            RData::SOA(SOA::new(
+                Name::from_str("ns.example").unwrap(),
+                Name::from_str("hostmaster.example").unwrap(),
+                1, 3600, 600, 86400, 2,
+            )),
+        ));
+        engine.cache_and_reverse(
+            &key,
+            "cname-only.example",
+            RecordType::AAAA,
+            &msg.to_vec().unwrap(),
+        );
+        let c = engine.cache.lock().unwrap();
+        let e = c.map.get(&key).expect("NODATA cached");
+        assert!(
+            e.orig_ttl <= 2,
+            "仅 CNAME、末端无 AAAA 的 NoError 应答必须按 SOA 负缓存 2s，而不是 CNAME 的 300s"
+        );
     }
 
     #[test]

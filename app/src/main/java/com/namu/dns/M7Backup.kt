@@ -82,7 +82,9 @@ object M7Backup {
         for (attempt in 0 until 6) {
             val token = ConfigStore.modulePublishToken()
             raw = buildExportJson(context, includeScriptStore)
-            if (token == ConfigStore.modulePublishToken()) {
+            // 代次相等还不够：发布事务进行中时前后都可能读到同一个奇数代次，
+            // 此时正文已换、清单/聚合还没完成。只接受事务之间的偶数代次。
+            if (token == ConfigStore.modulePublishToken() && ConfigStore.isStableModulePublishToken(token)) {
                 stable = true
                 break
             }

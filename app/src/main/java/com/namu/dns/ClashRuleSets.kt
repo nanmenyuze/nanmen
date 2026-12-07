@@ -180,7 +180,18 @@ object ClashRuleSets {
                 return (emptyList<RuleItem>() to ProviderStatus(name, "pending", 0, why))
                     .also { resolved[name] = it }
             }
-            val cached = cache.read(def.url)
+            val cachedRaw = cache.read(def.url)
+            // 缓存只按 URL 命中，behavior 可能已被用户改掉：旧域名正文放到
+            // ipcidr 下会展开成 0 条。先用当前类型校验缓存，不匹配就当没有缓存，
+            // 且不再带 If-None-Match/If-Modified-Since，强制拉一份可用的新正文。
+            val cached = cachedRaw?.takeIf { cp ->
+                runCatching {
+                    RuleContentGuard.validRuleCount(
+                        expandPayload(def, cp.text, "规则集 ${def.name}"),
+                    ) > 0
+                }.getOrDefault(false)
+            }
+            val cacheRejected = cachedRaw != null && cached == null
             val headers = buildMap {
                 if (cached != null && cached.etag.isNotBlank()) put("If-None-Match", cached.etag)
                 if (cached != null && cached.lastModified.isNotBlank()) put("If-Modified-Since", cached.lastModified)
@@ -251,7 +262,22 @@ object ClashRuleSets {
             val expanded = if (text == null) emptyList() else {
                 expandPayload(def, text, "规则集 ${def.name}")
             }
-            return (expanded to status.copy(rules = expanded.size)).also { resolved[name] = it }
+            val usable = RuleContentGuard.validRuleCount(expanded)
+            val finalStatus = if (usable == 0 && status.state != "pending" && status.state != "missing" && status.state != "unsupported") {
+                warnings += "规则集 $name 按 behavior=${def.behavior} 展开 0 条有效规则，按依赖未就绪处理"
+                ProviderStatus(
+                    name,
+                    "pending",
+                    0,
+                    "按当前类型 behavior=${def.behavior} 展开 0 条有效规则，等待重新下载",
+                )
+            } else {
+                status
+            }
+            if (usable == 0 && cacheRejected) {
+                warnings += "规则集 $name 的旧缓存按 behavior=${def.behavior} 展开 0 条有效规则，已按依赖未就绪处理"
+            }
+            return (expanded to finalStatus.copy(rules = expanded.size)).also { resolved[name] = it }
         }
 
 

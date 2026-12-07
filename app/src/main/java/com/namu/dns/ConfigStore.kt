@@ -19,11 +19,16 @@ object ConfigStore {
     private val modulePublishEpoch = java.util.concurrent.atomic.AtomicLong(0L)
     private const val MODULE_VERSION_PREFIX = "modules-build-"
     private const val MODULE_VERSION_POINTER = "modules-current.txt"
+    /** 脚本运行时持久化存储；不能进入模块快照，也不能被回滚覆盖。 */
+    private const val SCRIPT_STORE_FILE = "store.json"
 
     /** 模块正文写入与版本抓取共用一把锁，避免快照复制到写了一半的模块文件。 */
     internal fun <T> withModuleBuildLock(block: () -> T): T = synchronized(moduleBuildLock) { block() }
 
     internal fun modulePublishToken(): Long = modulePublishEpoch.get()
+
+    /** 只有偶数代次代表发布事务之间；奇数表示正文已换、清单/聚合尚未完成。 */
+    internal fun isStableModulePublishToken(token: Long): Boolean = token % 2L == 0L
 
     /**
      * 把「正文提交 → 清单写入 → 聚合重建 → seal」包成一个发布事务。
@@ -562,7 +567,10 @@ object ConfigStore {
                 put("cache_file", File(context.filesDir, "namu_cache.json").absolutePath)
                 put(
                     "cache_network",
-                    if (SystemDns.usesSystem(cfg.dnsUpstream) || SystemDns.usesSystem(cfg.dnsFallback)) {
+                    if (SystemDns.usesSystem(cfg.dnsUpstream) ||
+                        SystemDns.usesSystem(cfg.dnsFallback) ||
+                        SystemDns.usesLanResolver(cfg.dnsUpstream, cfg.dnsFallback)
+                    ) {
                         sysDns.networkKey
                     } else {
                         ""
@@ -572,13 +580,16 @@ object ConfigStore {
         )
         // 回滚/冷启动重放时要按新网络重新解析「跟随系统」的 DNS。内核配置里
         // 只有解析后的地址，必须额外保存原始表达式，不能拿旧网络地址硬套。
+        if (SystemDns.usesSystem(cfg.dnsUpstream) ||
+            SystemDns.usesSystem(cfg.dnsFallback) ||
+            SystemDns.usesLanResolver(cfg.dnsUpstream, cfg.dnsFallback)
+        ) {
+            root.put("_dns_signature", SystemDns.signature(sysDns))
+        }
         if (SystemDns.usesSystem(cfg.dnsUpstream) || SystemDns.usesSystem(cfg.dnsFallback)) {
             root.put("_raw_dns_upstream", cfg.dnsUpstream)
             root.put("_raw_dns_fallback", cfg.dnsFallback)
             root.put("_raw_allow_dns_fallback", cfg.allowDnsFallback)
-            // 保存生成这份候选配置时实际读到的系统 DNS 签名；提交时不能再读一次
-            // 系统 DNS 来当“已应用”，否则提交瞬间系统切到 B 会把内核实际使用的 A 记成 B。
-            root.put("_dns_signature", SystemDns.signature(sysDns))
         }
         root.put("nodes", JSONArray().apply {
             if (!nodelessMode) cfg.nodes.forEach { put(it.toJson(includeSource = false)) }
@@ -1125,28 +1136,38 @@ object ConfigStore {
     fun refreshFollowedDns(context: Context, json: String, network: android.net.Network?): String {
         return runCatching {
             val root = JSONObject(json)
+            val dnsObj = root.optJSONObject("dns")
+            val followsSystem = root.has("_raw_dns_upstream") || root.has("_raw_dns_fallback")
+            // 手动填写的局域网 DNS 同样是“网络相关解析器”：两台路由器的
+            // 192.168.1.1 地址相同但答案不同，切网重放时必须更新缓存作用域。
+            val manualLan = SystemDns.usesLanResolver(
+                dnsObj?.optString("upstream"),
+                dnsObj?.optString("fallback"),
+            )
             // 跟随系统的 DNS 只在原配置确实写了 follow 时才重解析；包名→UID
             // 的重解析则每次回滚/切网都要做，不能因为 DNS 不是 follow 就跳过。
-            if (root.has("_raw_dns_upstream") || root.has("_raw_dns_fallback")) {
-                val rawUp = root.optString("_raw_dns_upstream", "")
-                val rawFallback = root.optString("_raw_dns_fallback", "")
-                val allowFallback = root.optBoolean("_raw_allow_dns_fallback", true)
+            if (followsSystem || manualLan) {
                 val sys = SystemDns.selection(context, network)
-                fun resolve(raw: String, systemValue: String?): String = raw.split(',', '\n')
-                    .map { it.trim() }.filter { it.isNotBlank() }
-                    .joinToString(",") { value ->
-                        if (SystemDns.isFollow(value)) systemValue.orEmpty() else value
+                if (followsSystem) {
+                    val rawUp = root.optString("_raw_dns_upstream", "")
+                    val rawFallback = root.optString("_raw_dns_fallback", "")
+                    val allowFallback = root.optBoolean("_raw_allow_dns_fallback", true)
+                    fun resolve(raw: String, systemValue: String?): String = raw.split(',', '\n')
+                        .map { it.trim() }.filter { it.isNotBlank() }
+                        .joinToString(",") { value ->
+                            if (SystemDns.isFollow(value)) systemValue.orEmpty() else value
+                        }
+                    val upstream = resolve(
+                        rawUp,
+                        sys.primaryUpstream ?: SystemDns.FAIL_CLOSED,
+                    ).ifBlank { sys.primaryUpstream ?: SystemDns.FAIL_CLOSED }
+                    val fallback = resolve(rawFallback, sys.secondaryUpstream)
+                    dnsObj?.apply {
+                        put("upstream", upstream)
+                        put("fallback", if (allowFallback) fallback else "")
                     }
-                val upstream = resolve(
-                    rawUp,
-                    sys.primaryUpstream ?: SystemDns.FAIL_CLOSED,
-                ).ifBlank { sys.primaryUpstream ?: SystemDns.FAIL_CLOSED }
-                val fallback = resolve(rawFallback, sys.secondaryUpstream)
-                root.optJSONObject("dns")?.apply {
-                    put("upstream", upstream)
-                    put("fallback", if (allowFallback) fallback else "")
-                    put("cache_network", sys.networkKey)
                 }
+                dnsObj?.put("cache_network", sys.networkKey)
                 // 同一份返回值里更新签名，内核实际用的地址与提交记录必须同源。
                 root.put("_dns_signature", SystemDns.signature(sys))
             }
@@ -1767,7 +1788,13 @@ object ConfigStore {
         if (previous == null || !previous.isDirectory) return
         runCatching {
             copyFiles(File(previous, "modules"), File(context.filesDir, "modules"))
-            copyFiles(File(previous, "scripts"), File(context.filesDir, "scripts"))
+            // scripts/store.json 是运行时 $persistentStore，不属于模块版本资产。
+            // 聚合失败时若把旧副本盖回去，会把运行期间脚本刚写入的新值回退。
+            copyFiles(
+                File(previous, "scripts"),
+                File(context.filesDir, "scripts"),
+                skipNames = setOf(SCRIPT_STORE_FILE),
+            )
             previous.listFiles()?.forEach { f ->
                 if (f.isFile && f.name.matches(Regex("ruleset_[0-9a-f]{16}\\.txt"))) {
                     f.copyTo(File(context.filesDir, f.name), overwrite = true)
@@ -1806,7 +1833,13 @@ object ConfigStore {
     /** 把当前模块正文、脚本缓存和规则集依赖整体复制进新版本目录。 */
     private fun snapshotModuleAssets(context: Context, version: File): Boolean = runCatching {
         copyFiles(File(context.filesDir, "modules"), File(version, "modules"))
-        copyFiles(File(context.filesDir, "scripts"), File(version, "scripts"))
+        // store.json 是脚本运行时状态，不是模块正文；复制进快照会在聚合失败时
+        // 用旧副本覆盖新值，造成 $persistentStore 数据回退。
+        copyFiles(
+            File(context.filesDir, "scripts"),
+            File(version, "scripts"),
+            skipNames = setOf(SCRIPT_STORE_FILE),
+        )
         context.filesDir.listFiles()?.forEach { f ->
             if (f.isFile && f.name.matches(Regex("ruleset_[0-9a-f]{16}\\.txt"))) {
                 f.copyTo(File(version, f.name), overwrite = true)
@@ -1815,11 +1848,11 @@ object ConfigStore {
         true
     }.getOrDefault(false)
 
-    private fun copyFiles(src: File, dst: File) {
+    private fun copyFiles(src: File, dst: File, skipNames: Set<String> = emptySet()) {
         if (!src.isDirectory) return
         if (!dst.isDirectory && !dst.mkdirs()) error("创建模块版本目录失败")
         src.listFiles()?.forEach { f ->
-            if (f.isFile) f.copyTo(File(dst, f.name), overwrite = true)
+            if (f.isFile && f.name !in skipNames) f.copyTo(File(dst, f.name), overwrite = true)
         }
     }
 

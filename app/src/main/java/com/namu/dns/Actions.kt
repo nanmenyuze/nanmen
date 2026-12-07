@@ -1695,6 +1695,16 @@ object Actions {
             parsed.copy(scripts = rules, scriptIssues = issues.distinct(), dependencies = deps.distinct())
         }
 
+    /** 模块正文哈希；文件不存在用固定标记，保证“开始/提交”两侧可比。 */
+    private fun moduleBodyHash(file: File): String {
+        if (!file.isFile || file.length() == 0L) return "-"
+        return runCatching {
+            java.security.MessageDigest.getInstance("SHA-256")
+                .digest(file.readBytes())
+                .joinToString("") { "%02x".format(it) }
+        }.getOrDefault("-")
+    }
+
     private fun moduleId(url: String): String {
         val digest = java.security.MessageDigest.getInstance("SHA-256")
             .digest(url.toByteArray())
@@ -1716,6 +1726,34 @@ object Actions {
         if (missing.isEmpty()) return emptyList()
         val old = oldModuleRuleSetUrls(moduleFile)
         return missing.filterNot { it in old }
+    }
+
+    /**
+     * 新版正文声明了、但 hydrateScripts 没拿到正文的新脚本。
+     * 旧模块里原本就缺正文的脚本不算新变更，避免把历史坏模块永久卡死；
+     * 新出现的 script-path 没有正文时必须保留上一版，不能只因为还有其他规则就提交。
+     */
+    internal fun missingNewScripts(moduleFile: File, text: String, parsed: ParsedModule): List<String> {
+        val declared = runCatching { ModuleParser.parse(text).scripts }
+            .getOrDefault(emptyList())
+            .filter { it.scriptPath.isNotBlank() }
+            .take(64)
+        if (declared.isEmpty()) return emptyList()
+        val hydrated = parsed.scripts.asSequence()
+            .filter { it.source.isNotBlank() }
+            .map { it.scriptPath }
+            .toHashSet()
+        val old = if (moduleFile.exists() && moduleFile.length() > 0L) {
+            runCatching { ModuleParser.parse(moduleFile.readText()).scripts.map { it.scriptPath }.toHashSet() }
+                .getOrDefault(emptySet())
+        } else {
+            emptySet()
+        }
+        return declared.asSequence()
+            .filter { it.scriptPath !in hydrated && it.scriptPath !in old }
+            .map { it.name.ifBlank { it.scriptPath } }
+            .distinct()
+            .toList()
     }
 
     /**
@@ -2085,21 +2123,18 @@ object Actions {
         )
     }
 
-    /** 预览确认后直接落盘导入，不再重复下载。 */
+    /** 预览确认后落盘导入；正文复用，脚本正文在确认时补下载。 */
     suspend fun importPreview(preview: ModulePreview, approveDns: Boolean = false): ModuleResult {
         ModuleWriteTx().use { tx ->
-            // 预览阶段脚本只保存在内存里；确认导入时才和正文、规则集一起暂存。
-            preview.parsed.scripts.forEach { rule ->
-                if (rule.source.isNotBlank()) {
-                    tx.stage(ConfigStore.scriptCacheFile(App.context, rule.scriptPath), rule.source)
-                }
-            }
-            val sets = fetchRuleSets(preview.parsed, tx = tx)
+            // 预览阶段为了不写缓存只读取已有脚本；确认导入时补下载缺失正文，
+            // 否则替换已有模块时会把新脚本静默丢掉。
+            val parsed = hydrateScripts(ModuleParser.parse(preview.text), refresh = true, tx = tx)
+            val sets = fetchRuleSets(parsed, tx = tx)
             saveParsedModule(
                 preview.url,
                 preview.name,
                 preview.text,
-                preview.parsed,
+                parsed,
                 dnsApproved = approveDns,
                 tx = tx,
                 depsFetched = true,
@@ -2141,8 +2176,20 @@ object Actions {
                         if (missingNew.size > 3) " 等 ${missingNew.size} 个" else "",
                 )
             }
+            val missingScripts = missingNewScripts(moduleFile, text, parsed)
+            if (missingScripts.isNotEmpty()) {
+                throw RuntimeException(
+                    "新脚本无可用正文，保留上一版模块：" +
+                        missingScripts.take(3).joinToString("、") +
+                        if (missingScripts.size > 3) " 等 ${missingScripts.size} 个" else "",
+                )
+            }
         }
         val transaction = tx
+        // 手动导入没有服务器响应校验字段：正文一变就必须清空 ETag/Last-Modified，
+        // 否则下一次后台同步会拿旧校验字段发条件请求，304 后继续用旧正文。
+        val bodyChanged = !moduleFile.isFile ||
+            runCatching { moduleFile.readText() != text }.getOrDefault(true)
         transaction.stage(moduleFile, text)
         if (!depsFetched) {
             parsed.scripts.forEach { rule ->
@@ -2168,8 +2215,8 @@ object Actions {
             error = dependencyErrors.firstOrNull().orEmpty(),
             intervalSeconds = existing?.intervalSeconds ?: 21600L,
             lastAttemptAt = System.currentTimeMillis(),
-            etag = existing?.etag ?: "",
-            lastModified = existing?.lastModified ?: "",
+            etag = if (bodyChanged) "" else existing?.etag ?: "",
+            lastModified = if (bodyChanged) "" else existing?.lastModified ?: "",
             stale = dependencyErrors.isNotEmpty(),
             cacheBytes = text.toByteArray().size.toLong(),
             dnsApproved = dnsApproved ?: existing?.dnsApproved ?: false,
@@ -2219,6 +2266,8 @@ object Actions {
         val url: String,
         val etag: String,
         val lastModified: String,
+        /** 下载开始时的本地正文哈希；提交前必须仍一致，防止慢同步覆盖手动导入。 */
+        val baseBodyHash: String,
         val tx: ModuleWriteTx,
         /** true=含模块正文；false=仅依赖（304/本地模块刷新脚本或规则集）。 */
         val hasBody: Boolean,
@@ -2327,6 +2376,7 @@ object Actions {
         GlobalRuleStore.state.modules.filter(matches).forEach { src ->
             val now = System.currentTimeMillis()
             val file = ConfigStore.moduleFile(App.context, src.id)
+            val baseBodyHash = moduleBodyHash(file)
             // 本地模块不重新下载自身：读取已落盘的模块正文，只刷新其中引用的远程 RULE-SET。
             // 依赖失败时保留旧缓存，不把 local:// 当成非 HTTPS 远程源报错。
             if (src.url.startsWith("local://")) {
@@ -2351,7 +2401,7 @@ object Actions {
                     val changed = parsed.scriptIssues.isEmpty() && dependencyFingerprint(parsed, tx) != before
                     if (changed) {
                         contentChanged.add(src.id)
-                        stagedModules[src.id] = StagedModule(src.url, src.etag, src.lastModified, tx, hasBody = false)
+                        stagedModules[src.id] = StagedModule(src.url, src.etag, src.lastModified, baseBodyHash, tx, hasBody = false)
                         keep = true
                     }
                     results[src.id] = src.copy(
@@ -2421,7 +2471,7 @@ object Actions {
                     if (changed) {
                         contentChanged.add(src.id)
                         updated++
-                        stagedModules[src.id] = StagedModule(src.url, src.etag, src.lastModified, tx, hasBody = false)
+                        stagedModules[src.id] = StagedModule(src.url, src.etag, src.lastModified, baseBodyHash, tx, hasBody = false)
                         keep = true
                     }
                     results[src.id] = src.copy(
@@ -2464,6 +2514,7 @@ object Actions {
                     src.url,
                     src.etag,
                     src.lastModified,
+                    baseBodyHash,
                     tx,
                     hasBody = true,
                 )
@@ -2518,10 +2569,14 @@ object Actions {
                 val committedTxs = mutableListOf<ModuleWriteTx>()
                 stagedModules.forEach { (id, staged) ->
                     val current = currentModules.firstOrNull { it.id == id }
+                    val currentBodyHash = moduleBodyHash(ConfigStore.moduleFile(App.context, id))
                     if (current == null ||
                         current.url != staged.url ||
                         current.etag != staged.etag ||
-                        current.lastModified != staged.lastModified
+                        current.lastModified != staged.lastModified ||
+                        // 手动导入可能沿用旧 ETag/Last-Modified 但已换正文；
+                        // 只比校验字段会让慢到的后台结果覆盖新正文，必须比正文哈希。
+                        currentBodyHash != staged.baseBodyHash
                     ) {
                         // 下载期间模块被删除/换址，或已有更新版本：本笔不能提交，
                         // 也不能让 results 里的新 ETag 覆盖当前状态。
@@ -3064,17 +3119,25 @@ object Actions {
         }
         val file = ConfigStore.globalRuleSetFile(App.context, target)
         val hadPrev = file.exists()
-        val prevBackup = if (hadPrev) java.io.File(file.parentFile, "${file.name}.txbak").also { b ->
-            runCatching { file.copyTo(b, overwrite = true) }
+        val prevBackup = if (hadPrev) {
+            val backup = java.io.File(file.parentFile, "${file.name}.txbak")
+            check(runCatching { file.copyTo(backup, overwrite = true); true }.getOrDefault(false)) {
+                "原规则缓存备份失败，本次规则集导入已取消"
+            }
+            backup
         } else null
-        ConfigStore.writeAtomicPublic(file, text)
-        check(file.readText() == text) { "规则缓存写入失败" }
+        val cacheWritten = ConfigStore.writeAtomicPublic(file, text) &&
+            runCatching { file.readText() == text }.getOrDefault(false)
+        if (!cacheWritten) {
+            restoreRuleSetCache(file, hadPrev, prevBackup)
+            throw IllegalStateException("规则缓存写入失败")
+        }
         val routing = !isBlockAction(action)
         withContext(Dispatchers.Main) {
             // 3.8.9：一个 URL 只保留一条源（id 是 URL 哈希，同 URL 异策略复用并切换 routingOnly）。
             val rulesBefore = GlobalRuleStore.state
             val cfgBefore = settings.current()
-            GlobalRuleStore.update(App.context) { st ->
+            val manifestWritten = GlobalRuleStore.update(App.context) { st ->
                 st.copy(
                     ruleSets = RuleSetImport.mergeSource(
                         st.ruleSets,
@@ -3091,18 +3154,15 @@ object Actions {
                     ),
                 )
             }
+            if (!manifestWritten) {
+                withContext(Dispatchers.IO) { restoreRuleSetCache(file, hadPrev, prevBackup) }
+                throw IllegalStateException("规则清单写入失败，本次规则集导入未生效")
+            }
             settings.update { cfg ->
                 cfg.copy(rules = RuleSetImport.syncReference(cfg.rules, kind, target, action, routing))
             }
             if (!rebuildModulesOrRestore(rulesBefore, cfgBefore, "模块规则写入失败，本次规则集导入未生效")) {
-                withContext(Dispatchers.IO) {
-                    if (prevBackup != null && prevBackup.exists()) {
-                        runCatching { prevBackup.copyTo(file, overwrite = true) }
-                    } else if (!hadPrev) {
-                        runCatching { file.delete() }
-                    }
-                    runCatching { prevBackup?.delete() }
-                }
+                withContext(Dispatchers.IO) { restoreRuleSetCache(file, hadPrev, prevBackup) }
                 throw IllegalStateException("模块规则写入失败，本次规则集导入未生效")
             }
             withContext(Dispatchers.IO) { runCatching { prevBackup?.delete() } }
@@ -3121,6 +3181,15 @@ object Actions {
     private fun isBlockAction(action: String): Boolean {
         val a = action.trim().lowercase()
         return a == "block" || a == "deny" || a.startsWith("reject")
+    }
+
+    /** 规则集缓存回滚：有旧文件就还原，没有就删掉本次新建，并清掉回滚副本。 */
+    private fun restoreRuleSetCache(file: File, hadPrev: Boolean, backup: File?) {
+        runCatching {
+            if (backup != null && backup.exists()) backup.copyTo(file, overwrite = true)
+            else if (!hadPrev) file.delete()
+        }
+        runCatching { backup?.delete() }
     }
 
     suspend fun replaceRuleSetUrl(id: String, newUrl: String): Int = withContext(Dispatchers.IO) {
@@ -3152,11 +3221,19 @@ object Actions {
         }
         val file = ConfigStore.globalRuleSetFile(App.context, target)
         val hadPrev = file.exists()
-        val prevBackup = if (hadPrev) java.io.File(file.parentFile, "${file.name}.txbak").also { b ->
-            runCatching { file.copyTo(b, overwrite = true) }
+        val prevBackup = if (hadPrev) {
+            val backup = java.io.File(file.parentFile, "${file.name}.txbak")
+            check(runCatching { file.copyTo(backup, overwrite = true); true }.getOrDefault(false)) {
+                "原规则缓存备份失败，本次规则集导入已取消"
+            }
+            backup
         } else null
-        ConfigStore.writeAtomicPublic(file, text)
-        check(file.readText() == text) { "规则缓存写入失败" }
+        val cacheWritten = ConfigStore.writeAtomicPublic(file, text) &&
+            runCatching { file.readText() == text }.getOrDefault(false)
+        if (!cacheWritten) {
+            restoreRuleSetCache(file, hadPrev, prevBackup)
+            throw IllegalStateException("规则缓存写入失败")
+        }
         val routing = if (ref != null) !isBlockAction(ref.action) else old.routingOnly
         // 新地址若已存在另一条源，换源后要合并掉重复项，引用统一迁到稳定 ID。
         val duplicate = GlobalRuleStore.state.ruleSets.firstOrNull { it.id != old.id && it.url == target }
@@ -3165,10 +3242,6 @@ object Actions {
             val cfgBefore = settings.current()
             val stableId = old.id
             val oldValues: Set<String> = setOfNotNull(old.url, old.id, duplicate?.url, duplicate?.id)
-            // 稳定 ID 引用：URL 只作为来源属性原位更新，引用行不再跟着地址漂移。
-            settings.update { cfg ->
-                cfg.copy(rules = RuleSetImport.rewireReferences(cfg.rules, oldValues, stableId))
-            }
             val now = System.currentTimeMillis()
             val newSource = old.copy(
                 url = target,
@@ -3185,7 +3258,9 @@ object Actions {
                 name = RuleSetImport.resolvedName(text, old.name, target),
                 routingOnly = routing,
             )
-            GlobalRuleStore.update(App.context) { st ->
+            // 先确认清单写盘成功，再迁移引用：清单失败时不能留下「引用已指向新
+            // URL、来源记录仍是旧的」这种半提交状态。
+            val manifestWritten = GlobalRuleStore.update(App.context) { st ->
                 st.copy(
                     ruleSets = st.ruleSets.mapNotNull {
                         when {
@@ -3196,15 +3271,16 @@ object Actions {
                     },
                 )
             }
+            if (!manifestWritten) {
+                withContext(Dispatchers.IO) { restoreRuleSetCache(file, hadPrev, prevBackup) }
+                throw IllegalStateException("规则清单写入失败，本次换源未生效")
+            }
+            // 稳定 ID 引用：URL 只作为来源属性原位更新，引用行不再跟着地址漂移。
+            settings.update { cfg ->
+                cfg.copy(rules = RuleSetImport.rewireReferences(cfg.rules, oldValues, stableId))
+            }
             if (!rebuildModulesOrRestore(rulesBefore, cfgBefore, "模块规则写入失败，本次换源未生效")) {
-                withContext(Dispatchers.IO) {
-                    if (prevBackup != null && prevBackup.exists()) {
-                        runCatching { prevBackup.copyTo(file, overwrite = true) }
-                    } else if (!hadPrev) {
-                        runCatching { file.delete() }
-                    }
-                    runCatching { prevBackup?.delete() }
-                }
+                withContext(Dispatchers.IO) { restoreRuleSetCache(file, hadPrev, prevBackup) }
                 throw IllegalStateException("模块规则写入失败，本次换源未生效")
             }
             withContext(Dispatchers.IO) { runCatching { prevBackup?.delete() } }

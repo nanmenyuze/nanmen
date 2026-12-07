@@ -47,6 +47,43 @@ object SystemDns {
     fun usesSystem(value: String?): Boolean =
         value?.split(',', '\n')?.any { it.trim().equals(FOLLOW, true) } == true
 
+    /** 手动填写的 DNS 里是否包含局域网解析器（路由器/内网 IP/.local/单标签主机名）。 */
+    fun usesLanResolver(vararg values: String?): Boolean =
+        values.any { raw ->
+            raw?.split(',', '\n')?.any { isLanResolver(it) } == true
+        }
+
+    internal fun isLanResolver(value: String): Boolean {
+        val raw = value.trim()
+        if (raw.isEmpty() || raw.equals(FOLLOW, true)) return false
+        var host = raw.substringAfter("://", raw).substringBefore('/').substringBefore('?')
+        host = if (host.startsWith("[")) {
+            host.substringAfter('[').substringBefore(']')
+        } else if (host.count { it == ':' } == 1) {
+            host.substringBefore(':')
+        } else {
+            host
+        }
+        host = host.substringBefore('%').trim().lowercase()
+        if (host.isEmpty()) return false
+        if (host == "localhost" || host.endsWith(".local")) return true
+        if (host.contains(':')) {
+            return host == "::1" || host.startsWith("fe80:") ||
+                host.startsWith("fc") || host.startsWith("fd")
+        }
+        val parts = host.split('.').mapNotNull { it.toIntOrNull() }
+        if (parts.size == 4 && parts.all { it in 0..255 }) {
+            val a = parts[0]
+            val b = parts[1]
+            return a == 0 || a == 10 || a == 127 ||
+                (a == 169 && b == 254) ||
+                (a == 172 && b in 16..31) ||
+                (a == 192 && b == 168)
+        }
+        // 单标签主机名通常是路由器/内网解析器；公网域名一定带点。
+        return !host.contains('.')
+    }
+
     @Suppress("DEPRECATION")
     fun selection(context: Context, preferredNetwork: android.net.Network? = null): Selection {
         val cm = context.getSystemService(ConnectivityManager::class.java)

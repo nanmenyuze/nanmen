@@ -1210,9 +1210,10 @@ class NamuVpnService : VpnService() {
             override fun onLinkPropertiesChanged(network: Network, linkProperties: android.net.LinkProperties) {
                 if (!running || stopping) return
                 val cfg = settings.current()
-                val follows = SystemDns.usesSystem(cfg.dnsUpstream) ||
-                    SystemDns.usesSystem(cfg.dnsFallback)
-                if (!follows) return
+                val needsNetworkScope = SystemDns.usesSystem(cfg.dnsUpstream) ||
+                    SystemDns.usesSystem(cfg.dnsFallback) ||
+                    SystemDns.usesLanResolver(cfg.dnsUpstream, cfg.dnsFallback)
+                if (!needsNetworkScope) return
                 // 主用或备用任一跟随系统都要复核。按当前隧道实际使用的底层网络
                 // 重新组装，只有实际 DNS 地址变化才重载；不能只看 primary 且
                 // 不能按回调网络过滤，否则备用跟随变化永远不触发。
