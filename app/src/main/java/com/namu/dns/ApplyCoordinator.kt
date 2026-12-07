@@ -43,9 +43,17 @@ object ApplyCoordinator {
         }
     }
 
-    internal fun onServiceResult(attempt: Long, ok: Boolean, message: String, appliedJson: String?): Boolean =
+    internal fun onServiceResult(
+        attempt: Long,
+        ok: Boolean,
+        message: String,
+        appliedJson: String?,
+        appliedSnapshot: Boolean = ok,
+    ): Boolean =
         synchronized(lock) {
-            if (ok && appliedJson != null) lastAppliedJson = appliedJson
+            // 回退/恢复场景虽然结果是失败，但内核确实启动了一份快照；诊断必须
+            // 展示这份实际生效的 JSON，不能因为 ok=false 就保留旧值或显示候选。
+            if (appliedSnapshot && appliedJson != null) lastAppliedJson = appliedJson
             if (attempt != revision) return@synchronized false
 
             applying = false

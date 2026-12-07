@@ -6,6 +6,7 @@ import android.net.NetworkCapabilities
 import java.net.Inet4Address
 import java.net.Inet6Address
 import java.net.InetAddress
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * 跟随手机底层网络的 DNS，不把阿里/腾讯/Cloudflare 等第三方解析器写死成默认值。
@@ -15,6 +16,9 @@ import java.net.InetAddress
  */
 object SystemDns {
     const val FOLLOW = "system"
+    // 用毫秒时间作起点：配置里的序号会随快照落盘，纯进程内计数在重启后
+    // 会从 0 重来，旧快照的大序号会让新观察被误判成“更旧”。
+    private val observationSeq = AtomicLong(System.currentTimeMillis())
     /** 拿不到系统 DNS 时下发不可达的本地地址：宁可 fail-closed，也不回落到第三方。 */
     const val FAIL_CLOSED = "udp://127.0.0.1:9"
 
@@ -27,6 +31,8 @@ object SystemDns {
          * 同为 192.168.1.1，只按地址做缓存作用域会把旧网络答案带到新网络。
          */
         val networkKey: String = "",
+        /** 每次读取系统 DNS 的单调观察序号；配置与回调用它判断谁更新。 */
+        val observationSeq: Long = 0L,
     ) {
         val available: Boolean get() = primary != null
         val primaryUpstream: String? get() = primary?.let(::udp)
@@ -133,7 +139,8 @@ object SystemDns {
             }
         )?.firstOrNull()
 
-        if (candidates == null) return Selection(null, null, "未获取到系统 DNS")
+        val seq = observationSeq.incrementAndGet()
+        if (candidates == null) return Selection(null, null, "未获取到系统 DNS", observationSeq = seq)
         val caps = candidates.second.first
         val all = candidates.second.second
         val selectedNetwork = candidates.first
@@ -151,7 +158,7 @@ object SystemDns {
         // networkHandle 在同一网络存活期内稳定、切网后变化；interfaceName
         // 用来降低重启后 handle 复用的碰撞概率。
         val netKey = "${selectedNetwork.networkHandle}/${lp?.interfaceName.orEmpty()}"
-        return Selection(primary, secondary, "$label 系统 DNS", netKey)
+        return Selection(primary, secondary, "$label 系统 DNS", netKey, seq)
     }
 
     /**

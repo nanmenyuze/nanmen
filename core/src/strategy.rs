@@ -1455,6 +1455,9 @@ pub struct HealthRegistry {
     inner: RwLock<HashMap<String, HashMap<String, NodeHealth>>>,
     /// 与 UDP 路由代次同步；旧代连接的结果必须丢弃，不能写回新配置。
     epoch: std::sync::atomic::AtomicU64,
+    /// 每次健康记录变化都递增。MITM 路由缓存只比较 StrategySet 指针会
+    /// 在自动组从 A 切到 B 后仍返回旧 Action，必须把这个修订也纳入键。
+    revision: std::sync::atomic::AtomicU64,
 }
 
 impl Default for HealthRegistry {
@@ -1462,6 +1465,7 @@ impl Default for HealthRegistry {
         Self {
             inner: RwLock::new(HashMap::new()),
             epoch: std::sync::atomic::AtomicU64::new(1),
+            revision: std::sync::atomic::AtomicU64::new(0),
         }
     }
 }
@@ -1475,10 +1479,16 @@ impl HealthRegistry {
     pub fn set_epoch(&self, epoch: u64) {
         self.epoch
             .store(epoch, std::sync::atomic::Ordering::Release);
+        self.revision
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
     }
 
     pub fn epoch(&self) -> u64 {
         self.epoch.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub fn revision(&self) -> u64 {
+        self.revision.load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// 带版本校验的写入入口：校验与记账在同一把写锁内完成，避免
@@ -1511,6 +1521,8 @@ impl HealthRegistry {
             recovery_threshold,
             now_ms,
         );
+        self.revision
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
         true
     }
 
@@ -1560,6 +1572,8 @@ impl HealthRegistry {
             recovery_threshold,
             now_ms,
         );
+        self.revision
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1780,13 +1794,32 @@ fn transport_health_known(h: &TransportHealth) -> bool {
 }
 
 fn diag_transport(
-    primary: Option<&TransportHealth>,
-    fallback: Option<&TransportHealth>,
+    probe: Option<&TransportHealth>,
+    conn: Option<&TransportHealth>,
 ) -> TransportHealth {
-    match primary {
-        Some(h) if transport_health_known(h) => h.clone(),
-        _ => fallback.cloned().unwrap_or_default(),
+    let probe_known = probe.map(transport_health_known).unwrap_or(false);
+    let conn_known = conn.map(transport_health_known).unwrap_or(false);
+    if !conn_known {
+        return probe.cloned().unwrap_or_default();
     }
+    // 实际拨号/握手结果优先于主动探测：自动组已经因 A 拨号失败改走 B 时，
+    // 页面不能还拿 A 更早的一次成功探测打勾。探测延迟仍可单独展示，
+    // 这里保留 probe 的 latencyMs，但状态与失败计数用 conn。
+    let mut out = conn.cloned().unwrap_or_default();
+    if out.healthy.is_none()
+        && out.consecutive_failures == 0
+        && out.consecutive_successes == 0
+        && probe_known
+    {
+        out.healthy = probe.and_then(|h| h.healthy);
+    }
+    if let Some(latency) = probe.and_then(|h| h.latency_ms) {
+        out.latency_ms = Some(latency);
+    }
+    if let Some(h) = probe {
+        out.last_check_ms = out.last_check_ms.max(h.last_check_ms);
+    }
+    out
 }
 
 fn transport_health_json(h: &TransportHealth) -> serde_json::Value {
@@ -1914,26 +1947,27 @@ pub async fn run_health_loop(
                     // 结果绑定到「这次探测用的节点快照」：期间用户改了端口/密码，
                     // 旧端口随后返回的成功不能写成新配置的健康状态。
                     let snapshot = serde_json::to_string(&node).unwrap_or_default();
-                    let started = Instant::now();
                     // 共享在途结果：同一节点 + 同一测速目标在别的组已经探过时，
-                    // 直接复用那次拨号的结果，不重复建连。
-                    let result = outbound::probe_node_shared(
+                    // 直接复用那次拨号的结果，不重复建连。耗时也复用 leader
+                    // 的统一计时，避免后加入的组因等待更短被记成更快。
+                    let report = outbound::probe_node_shared(
                         &node,
                         &target_for_group.test_url,
                         target_for_group.timeout,
                     )
                     .await;
+                    let result = &report.result;
                     // Bypass / Skipped 都不是节点故障：前者是目标不在 allowed-ips，
                     // 后者是与在线隧道共用 peer 但配置不同（已主动跳过）。
                     // 既不算健康，也不能累计失败把正常分流节点剔除。
                     if matches!(
-                        &result,
+                        result,
                         Err(e) if matches!(
                             e.kind,
                             outbound::ProbeFail::Bypass | outbound::ProbeFail::Skipped
                         )
                     ) {
-                        let why = match &result {
+                        let why = match result {
                             Err(e) if e.kind == outbound::ProbeFail::Bypass => {
                                 "测速目标不经隧道（Bypass）"
                             }
@@ -1963,9 +1997,9 @@ pub async fn run_health_loop(
                         );
                         continue;
                     }
-                    let ok = result.is_ok();
+                    let ok = report.result.is_ok();
                     let latency = if ok {
-                        Some(started.elapsed().as_millis() as u64)
+                        Some(report.elapsed_ms)
                     } else {
                         None
                     };
@@ -2561,6 +2595,38 @@ mod tests {
         state.mark_switch(Transport::Udp, "n3");
         assert_eq!(state.current(Transport::Tcp).as_deref(), Some("n1"));
         assert_eq!(state.current(Transport::Udp).as_deref(), Some("n3"));
+    }
+
+    #[test]
+    fn health_revision_advances_with_records_and_epoch() {
+        let health = HealthRegistry::new();
+        let start = health.revision();
+        health.record_scoped("conn", "n1", Transport::Tcp, true, Some(8), 1, 1, 1);
+        let after_record = health.revision();
+        assert!(after_record > start);
+        health.set_epoch(health.epoch() + 1);
+        assert!(health.revision() > after_record);
+    }
+
+    #[test]
+    fn diag_prefers_connection_failure_over_older_probe_success() {
+        let probe = TransportHealth {
+            healthy: Some(true),
+            latency_ms: Some(8),
+            last_check_ms: 10,
+            ..Default::default()
+        };
+        let conn = TransportHealth {
+            healthy: Some(false),
+            consecutive_failures: 3,
+            last_check_ms: 20,
+            ..Default::default()
+        };
+        let merged = diag_transport(Some(&probe), Some(&conn));
+        assert_eq!(merged.healthy, Some(false));
+        // 探测延迟仍单独保留，便于页面展示“上次探测 8ms”。
+        assert_eq!(merged.latency_ms, Some(8));
+        assert_eq!(merged.last_check_ms, 20);
     }
 
     #[test]

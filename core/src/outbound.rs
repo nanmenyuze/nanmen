@@ -1428,10 +1428,19 @@ fn probe_status_from_headers(bytes: &[u8]) -> Result<Option<u16>, ProbeError> {
 /// 后台健康检查按策略组各自调度，一个节点同时属于多个组时（980 个成员里很常见）
 /// 会并发对同一节点发起多次拨号；加上组内上一轮还没跑完就被下一次定时触发，
 /// 实测会看到 5 秒内对同一节点重复拨号。这里让后来者共享先到者的结果。
+/// 共享探测的完整结果：各等待组复用同一次真实拨号的结果与耗时。
+/// 若每组各自 Instant::now()，后加入的组等待时间短，会被记成“更快”，
+/// 自动组据此选错节点。
+#[derive(Clone, Debug)]
+pub struct ProbeReport {
+    pub result: Result<u16, ProbeError>,
+    pub elapsed_ms: u64,
+}
+
 struct ProbeSlot {
     /// None = 尚未完成；Some = 真实拨号结果。用 watch 而不是 OnceCell：
     /// OnceCell 的初始化 future 绑定在第一个调用者上，调用者超时会把整次拨号取消。
-    tx: tokio::sync::watch::Sender<Option<Result<u16, ProbeError>>>,
+    tx: tokio::sync::watch::Sender<Option<ProbeReport>>,
     waiters: AtomicUsize,
     abort: std::sync::Mutex<Option<tokio::task::AbortHandle>>,
 }
@@ -1492,7 +1501,7 @@ pub async fn probe_node_shared(
     node: &Node,
     url: &str,
     timeout: Duration,
-) -> Result<u16, ProbeError> {
+) -> ProbeReport {
     // 键必须绑定稳定 ID + 实际连接参数 + 测速 URL：只按显示名合并时，
     // 用户把节点换端口/密码后，新端口会直接复用旧端口的成功结果。
     let stable_id = if node.node_id.is_empty() {
@@ -1536,8 +1545,14 @@ pub async fn probe_node_shared(
         let key2 = key.clone();
         let slot2 = slot.clone();
         let handle = tokio::spawn(async move {
+            // 计时从实际发起探测的任务开始，而不是各等待组分别开始等待。
+            let started = std::time::Instant::now();
             let result = probe_node(&node, &url, SHARED_PROBE_MAX).await;
-            let _ = slot2.tx.send(Some(result));
+            let report = ProbeReport {
+                result,
+                elapsed_ms: started.elapsed().as_millis() as u64,
+            };
+            let _ = slot2.tx.send(Some(report));
             remove_probe_slot(&key2, &slot2);
         });
         if let Ok(mut abort) = slot.abort.lock() {
@@ -1549,18 +1564,24 @@ pub async fn probe_node_shared(
         let current = rx.borrow();
         current.clone()
     };
-    let result = if let Some(result) = initial {
-        result
+    let report = if let Some(report) = initial {
+        report
     } else {
         match tokio::time::timeout(timeout, rx.changed()).await {
             Ok(Ok(())) => {
                 let ready = rx.borrow().clone();
-                ready.unwrap_or_else(|| Err(probe_timeout()))
+                ready.unwrap_or_else(|| ProbeReport {
+                    result: Err(probe_timeout()),
+                    elapsed_ms: timeout.as_millis() as u64,
+                })
             }
-            _ => Err(probe_timeout()),
+            _ => ProbeReport {
+                result: Err(probe_timeout()),
+                elapsed_ms: timeout.as_millis() as u64,
+            },
         }
     };
-    result
+    report
 }
 
 pub async fn probe_node(node: &Node, url: &str, timeout: Duration) -> Result<u16, ProbeError> {

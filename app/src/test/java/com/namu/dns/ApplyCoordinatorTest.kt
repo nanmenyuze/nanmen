@@ -30,4 +30,22 @@ class ApplyCoordinatorTest {
         assertEquals("第二份失败", ApplyCoordinator.lastResult?.message)
         assertEquals("""{"app":"first"}""", ApplyCoordinator.lastAppliedJson)
     }
+
+    @Test
+    fun rollbackFailureStillPublishesActuallyStartedSnapshot() {
+        ApplyCoordinator.registerRequest(true, "切换到新配置")
+        val revision = ApplyCoordinator.currentRevision()
+
+        assertTrue(
+            ApplyCoordinator.onServiceResult(
+                revision,
+                false,
+                "新配置启动失败，已回退到上次成功配置",
+                """{"app":"rollback"}""",
+                appliedSnapshot = true,
+            ),
+        )
+        assertEquals("""{"app":"rollback"}""", ApplyCoordinator.lastAppliedJson)
+        assertFalse(ApplyCoordinator.lastResult?.ok ?: true)
+    }
 }

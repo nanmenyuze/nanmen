@@ -118,6 +118,19 @@ pub fn mark_transient_stop() {
     EXPLICIT_STOP.store(false, Ordering::SeqCst);
 }
 
+/// 手动断开：当前会话不会再被新 runtime 接手，待补跑记录与待处理事件
+/// 都必须丢弃；切网重建走 mark_transient_stop，不会调用这里。
+pub fn clear_pending_on_explicit_stop() {
+    PENDING_CRON
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .clear();
+    let mut states = EVENT_STATES.lock().unwrap_or_else(|p| p.into_inner());
+    for state in states.values_mut() {
+        state.pending = None;
+    }
+}
+
 fn is_explicit_stop() -> bool {
     EXPLICIT_STOP.load(Ordering::SeqCst)
 }

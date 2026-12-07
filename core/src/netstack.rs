@@ -132,7 +132,9 @@ enum MitmRouteKind {
 struct MitmGroupRoute {
     name: String,
     target: String,
-    selection: Mutex<(Arc<StrategySet>, Action)>,
+    /// (策略快照, 健康修订, 已解析 Action)。健康变化不一定换策略 Arc，
+    /// 只比较指针会把自动组已切到 B 的连接继续路由回 A。
+    selection: Mutex<(Arc<StrategySet>, u64, Action)>,
 }
 
 impl From<Action> for MitmRoute {
@@ -151,7 +153,7 @@ impl MitmRoute {
         Self(MitmRouteKind::Group(MitmGroupRoute {
             name,
             target,
-            selection: Mutex::new((strategy, action)),
+            selection: Mutex::new((strategy, 0, action)),
         }))
     }
 }
@@ -419,13 +421,14 @@ impl Ctx {
             MitmRouteKind::Fixed(action) => action.clone(),
             MitmRouteKind::Group(group) => {
                 let strategy = self.strategy_snapshot();
+                let health_revision = self.health.revision();
                 let mut selection = group.selection.lock().unwrap_or_else(|p| p.into_inner());
-                if !Arc::ptr_eq(&strategy, &selection.0) {
+                if !Arc::ptr_eq(&strategy, &selection.0) || health_revision != selection.1 {
                     let action =
                         resolve_group_action(self, &group.name, ConnKind::Tcp, Some(&group.target));
-                    *selection = (strategy, action);
+                    *selection = (strategy, health_revision, action);
                 }
-                selection.1.clone()
+                selection.2.clone()
             }
         };
         MitmRouteSnapshot {

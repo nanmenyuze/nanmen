@@ -3,6 +3,7 @@ package com.namu.dns.core.repository
 import android.content.Context
 import com.namu.dns.AppConfig
 import com.namu.dns.NodeInfo
+import com.namu.dns.ProxyGroup
 import com.namu.dns.SubscriptionSource
 import org.json.JSONArray
 import org.json.JSONObject
@@ -46,8 +47,9 @@ class GlobalNodeStore internal constructor(private val directory: File) {
             val default = NodeIdentity.idForReference(merged, config.selected) ?: merged.firstOrNull()?.nodeId
             selections = buildMap {
                 default?.let { put(NodeIdentity.DEFAULT_GROUP, it) }
-                config.groupSelections.forEach { (group, ref) ->
-                    NodeIdentity.idForReference(merged, ref)?.let { put(group, it) }
+                config.proxyGroups.forEach { group ->
+                    canonicalSelection(merged, config.proxyGroups, group.name, config.groupSelections[group.name])
+                        ?.let { put(group.name, it) }
                 }
             }
             subscription = config.subscription
@@ -58,18 +60,25 @@ class GlobalNodeStore internal constructor(private val directory: File) {
         } else {
             val effective = snapshot ?: config
             var repaired = false
-            val defaultValid = selections[NodeIdentity.DEFAULT_GROUP]
-                ?.let { id -> library.any { it.nodeId == id } } == true
+            val defaultValid = canonicalSelection(
+                library,
+                effective.proxyGroups,
+                NodeIdentity.DEFAULT_GROUP,
+                selections[NodeIdentity.DEFAULT_GROUP],
+            ) != null
             if (!defaultValid && library.isNotEmpty()) {
                 selections = selections + (NodeIdentity.DEFAULT_GROUP to library.first().nodeId)
                 repaired = true
             }
             effective.proxyGroups.forEach { group ->
-                val valid = selections[group.name]?.let { id -> library.any { it.nodeId == id } } == true
+                val valid = canonicalSelection(
+                    library,
+                    effective.proxyGroups,
+                    group.name,
+                    selections[group.name],
+                ) != null
                 if (!valid) {
-                    val fallback = group.members.asSequence()
-                        .mapNotNull { NodeIdentity.idForReference(library, it) }
-                        .firstOrNull()
+                    val fallback = fallbackSelection(library, effective.proxyGroups, group.name)
                     if (fallback != null) {
                         selections = selections + (group.name to fallback)
                         repaired = true
@@ -88,9 +97,14 @@ class GlobalNodeStore internal constructor(private val directory: File) {
         loadOnce()
         check(hasPersistentLibrary) { "GlobalNodeStore must be initialized before synchronization" }
         val oldNodes = library
+        val oldGroups = configJson
+            ?.let { runCatching { AppConfig.fromJson(it).proxyGroups }.getOrNull() }
+            ?: config.proxyGroups
         val oldDefaultName = NodeIdentity.nameForId(oldNodes, selections[NodeIdentity.DEFAULT_GROUP])
-        val oldGroupNames = selections.mapValues { (group, id) ->
-            NodeIdentity.nameForId(oldNodes, id) ?: config.groupSelections[group].orEmpty()
+        val oldGroupNames = selections.mapValues { (group, value) ->
+            NodeIdentity.nameForId(oldNodes, value)
+                ?: value.takeIf { oldGroups.any { it.name == value } }
+                ?: config.groupSelections[group].orEmpty()
         }
         val mergeResult = NodeIdentity.merge(oldNodes, config.nodes)
         val merged = mergeResult.nodes
@@ -102,8 +116,12 @@ class GlobalNodeStore internal constructor(private val directory: File) {
         val requestedDefault = if (config.selected != oldDefaultName) {
             NodeIdentity.idForReference(merged, config.selected)
         } else null
-        val retainedDefault = selections[NodeIdentity.DEFAULT_GROUP]
-            ?.takeIf { id -> merged.any { it.nodeId == id } }
+        val retainedDefault = canonicalSelection(
+            merged,
+            config.proxyGroups,
+            NodeIdentity.DEFAULT_GROUP,
+            selections[NodeIdentity.DEFAULT_GROUP],
+        )
         if (selections[NodeIdentity.DEFAULT_GROUP] != null && retainedDefault == null && merged.isNotEmpty()) {
             notices += "原默认节点已删除，已回退到首个可用节点"
         }
@@ -116,20 +134,25 @@ class GlobalNodeStore internal constructor(private val directory: File) {
             if (group == NodeIdentity.DEFAULT_GROUP) continue
             val incomingRef = config.groupSelections[group]
             val requested = if (incomingRef != oldGroupNames[group]) {
-                NodeIdentity.idForReference(merged, incomingRef)
+                canonicalSelection(merged, config.proxyGroups, group, incomingRef)
             } else null
-            val retained = selections[group]?.takeIf { id -> merged.any { it.nodeId == id } }
-            if (selections[group] != null && retained == null && merged.isNotEmpty()) {
-                notices += "策略组 $group 的原节点已删除，已按组内顺序回退"
+            // 旧值必须按“新方案的当前组成员”复核。仅检查全局库还存在该节点
+            // 会把已不属于同名组的旧选择带进内核，内核判定失效后整组被禁用。
+            val retained = canonicalSelection(
+                merged,
+                config.proxyGroups,
+                group,
+                selections[group],
+            )
+            if (selections[group] != null && retained == null) {
+                notices += "策略组 $group 的原选择已不在组内，已按组内顺序回退"
+            } else if (requested == null && !incomingRef.isNullOrBlank() &&
+                incomingRef != oldGroupNames[group] && retained == null
+            ) {
+                notices += "策略组 $group 的选择不在成员内，已按组内顺序回退"
             }
-            var selected = requested ?: retained
-            if (selected == null) {
-                // 仅回落到该 select 组成员中的首个可用节点，不能跨组借用。
-                val groupDef = config.proxyGroups.firstOrNull { it.name == group }
-                selected = groupDef?.members.orEmpty().asSequence()
-                    .mapNotNull { NodeIdentity.idForReference(merged, it) }
-                    .firstOrNull()
-            }
+            val selected = requested ?: retained
+                ?: fallbackSelection(merged, config.proxyGroups, group)
             selected?.let { nextSelections[group] = it }
         }
 
@@ -185,9 +208,51 @@ class GlobalNodeStore internal constructor(private val directory: File) {
         selectionIds = emptyMap(),
     )
 
+    /**
+     * 把节点 ID/名称或子策略组名规范成内核可保存的选择值：
+     * 节点统一存 nodeId，子组保留组名。父组不包含该值就返回 null。
+     */
+    private fun canonicalSelection(
+        nodes: List<NodeInfo>,
+        groups: List<ProxyGroup>,
+        group: String,
+        ref: String?,
+    ): String? {
+        val value = ref?.trim().orEmpty()
+        if (value.isEmpty()) return null
+        if (group == NodeIdentity.DEFAULT_GROUP) {
+            return NodeIdentity.idForReference(nodes, value)
+        }
+        val def = groups.firstOrNull { it.name == group } ?: return null
+        nodes.firstOrNull { it.nodeId == value }?.let { node ->
+            return node.nodeId.takeIf { def.members.contains(node.name) }
+        }
+        // 子策略组引用：内核按父组成员匹配组名，不能强转成某个节点。
+        if (groups.any { it.name == value } && def.members.contains(value)) return value
+        nodes.firstOrNull { it.name == value }?.let { node ->
+            return node.nodeId.takeIf { def.members.contains(node.name) }
+        }
+        return null
+    }
+
+    private fun fallbackSelection(
+        nodes: List<NodeInfo>,
+        groups: List<ProxyGroup>,
+        group: String,
+    ): String? {
+        val def = groups.firstOrNull { it.name == group } ?: return null
+        return def.members.asSequence()
+            .mapNotNull { canonicalSelection(nodes, groups, group, it) }
+            .firstOrNull()
+    }
+
     private fun mirror(config: AppConfig): AppConfig {
-        val names = selections.mapValues { (_, id) -> NodeIdentity.nameForId(library, id).orEmpty() }
-            .filterValues { it.isNotEmpty() }
+        val groupNames = config.proxyGroups.map { it.name }.toSet()
+        val names = selections.mapNotNull { (group, value) ->
+            val name = NodeIdentity.nameForId(library, value)
+                ?: value.takeIf { group != NodeIdentity.DEFAULT_GROUP && groupNames.contains(value) }
+            name?.let { group to it }
+        }.toMap()
         val groups = names.filterKeys { it != NodeIdentity.DEFAULT_GROUP }
         return config.copy(
             nodes = library,
@@ -244,13 +309,25 @@ class GlobalNodeStore internal constructor(private val directory: File) {
         // 选中项优先用 nodes.json 内嵌的那一份：它与节点同一次原子提交。
         // selection.json 只是兼容镜像，镜像损坏/滞后不能反向覆盖新提交。
         val validIds = library.map { it.nodeId }.toSet()
+        val persistedGroups = configJson
+            ?.let { runCatching { AppConfig.fromJson(it).proxyGroups }.getOrNull() }
+            .orEmpty()
+        fun storedSelectionValid(group: String, value: String): Boolean {
+            if (value in validIds) return true
+            if (group == NodeIdentity.DEFAULT_GROUP) return false
+            // 子策略组选择存的是组名，不是 nodeId；重启加载不能把它当坏数据丢掉。
+            return persistedGroups.any { it.name == value } &&
+                persistedGroups.firstOrNull { it.name == group }?.members?.contains(value) == true
+        }
         var selectionChanged = false
         val embeddedSelections = runCatching {
             JSONObject(nodesFile.readText()).optJSONObject("selections")?.let { obj ->
                 buildMap {
                     obj.keys().forEach { key ->
                         val id = obj.optString(key, "").trim()
-                        if (key.isNotBlank() && id.isNotBlank() && id in validIds) put(key, id)
+                        if (key.isNotBlank() && id.isNotBlank() && storedSelectionValid(key, id)) {
+                            put(key, id)
+                        }
                     }
                 }
             }
@@ -264,7 +341,9 @@ class GlobalNodeStore internal constructor(private val directory: File) {
                 val parsed = buildMap {
                     obj.keys().forEach { key ->
                         val id = obj.optString(key, "").trim()
-                        if (key.isNotBlank() && id.isNotBlank() && id in validIds) put(key, id)
+                        if (key.isNotBlank() && id.isNotBlank() && storedSelectionValid(key, id)) {
+                            put(key, id)
+                        }
                     }
                 }
                 if (parsed.size != obj.length()) selectionChanged = true

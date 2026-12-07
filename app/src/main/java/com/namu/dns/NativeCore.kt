@@ -32,7 +32,9 @@ object NativeCore {
     @JvmStatic external fun nativeStartError(): String
     @JvmStatic external fun nativeReloadRules(configJson: String): Int
     /** 仅替换一个策略组的运行出口；不重载规则、不重建 TUN。 */
-    @JvmStatic external fun nativeSelectNode(group: String, nodeId: String): Boolean
+    @JvmStatic external fun nativeSelectNode(group: String, nodeId: String, revision: Long): Boolean
+    /** 当前引擎实际选择；JNI 拒绝切换后壳层据此回滚界面。 */
+    @JvmStatic external fun nativeSelection(group: String): String
     /** 运行期修改脚本参数（只换 $argument 注入值，不重编译脚本）。 */
     @JvmStatic external fun nativeSetScriptArguments(payloadJson: String): Boolean
     /** 手动/网络事件触发：network-changed / generic；返回启动的脚本条数。 */
@@ -60,6 +62,8 @@ object NativeCore {
     /** 无 root 时按连接查到的精确归属（覆盖层），整表替换。 */
     @JvmStatic external fun nativeSetUidOverlay(tableJson: String, session: Long): Int
     @JvmStatic external fun nativeStop()
+    /** 切网重建专用：只结束 runtime，不把本次停止记成用户手动断开。 */
+    @JvmStatic external fun nativeStopForRebuild()
     @JvmStatic external fun nativeStats(): String
     /** 轻量统计：不生成策略组健康表（一次约 119 KiB）。常驻轮询用它。 */
     @JvmStatic external fun nativeStatsLight(): String

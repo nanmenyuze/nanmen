@@ -585,7 +585,11 @@ object ConfigStore {
             SystemDns.usesLanResolver(cfg.dnsUpstream, cfg.dnsFallback)
         ) {
             root.put("_dns_signature", SystemDns.signature(sysDns))
+            root.put("_dns_sample_network", sysDns.networkKey)
+            root.put("_dns_sample_seq", sysDns.observationSeq)
         }
+        // 节点选择时钟与 DNS 来源无关；静态 DNS 下也必须写入，否则热重载会拿旧 JSON 覆盖刚点选的值。
+        root.put("_selection_revision", NodeSelectionRevision.current())
         if (SystemDns.usesSystem(cfg.dnsUpstream) || SystemDns.usesSystem(cfg.dnsFallback)) {
             root.put("_raw_dns_upstream", cfg.dnsUpstream)
             root.put("_raw_dns_fallback", cfg.dnsFallback)
@@ -618,8 +622,11 @@ object ConfigStore {
         root.put("group_selections", JSONObject().apply {
             if (nodelessMode) return@apply
             cfg.proxyGroups.forEach { group ->
-                val id = cfg.selectionIds[group.name]
-                    ?: NodeIdentity.idForReference(cfg.nodes, cfg.groupSelections[group.name])
+                val ref = cfg.selectionIds[group.name] ?: cfg.groupSelections[group.name]
+                // 子策略组引用不是 nodeId，不能再被 idForReference 丢掉；按父组成员
+                // 原样写入，内核的 with_node_selection 会把它当组名校验。
+                val id = NodeIdentity.idForReference(cfg.nodes, ref)
+                    ?: ref?.trim()?.takeIf { it.isNotEmpty() && group.members.contains(it) }
                 if (!id.isNullOrBlank()) put(group.name, id)
             }
         })
@@ -1170,6 +1177,8 @@ object ConfigStore {
                 dnsObj?.put("cache_network", sys.networkKey)
                 // 同一份返回值里更新签名，内核实际用的地址与提交记录必须同源。
                 root.put("_dns_signature", SystemDns.signature(sys))
+                root.put("_dns_sample_network", sys.networkKey)
+                root.put("_dns_sample_seq", sys.observationSeq)
             }
             val unresolvedSets = refreshFrozenRuleSets(root) { pkg -> AppUidResolver.uidOf(context, pkg) }
             if (unresolvedSets > 0) {

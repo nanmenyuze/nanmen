@@ -1,3 +1,32 @@
+# 南门 DNS 4.9.1（内核 1.3.0，versionCode 292）
+
+> **最新版下载**：[APK](https://github.com/nanmenyuze/nanmen/releases/download/v4.9.1/NanmenDNS-4.9.1-official.apk) · [完整源码](https://github.com/nanmenyuze/nanmen/releases/download/v4.9.1/NanmenDNS-4.9.1-source.zip) · [mapping](https://github.com/nanmenyuze/nanmen/releases/download/v4.9.1/NanmenDNS-4.9.1-mapping.zip) · [验收说明](https://github.com/nanmenyuze/nanmen/releases/download/v4.9.1/NanmenDNS-4.9.1-acceptance.md) · [Release 说明](https://github.com/nanmenyuze/nanmen/releases/tag/v4.9.1)
+> **历史版本**：[4.9.0](https://github.com/nanmenyuze/nanmen/releases/tag/v4.9.0) · [4.8.10](https://github.com/nanmenyuze/nanmen/releases/tag/v4.8.10) · [4.8.9](https://github.com/nanmenyuze/nanmen/releases/tag/v4.8.9) · [全部 Release](https://github.com/nanmenyuze/nanmen/releases)
+>
+> 2026-12-07 4.9.1 正式版。4.9.0 后两批 12 项审计：
+>
+> **切网、回滚与状态**
+> ① **切网后旧 DNS 签名反复触发热重载**（`SystemDns.kt`、`ConfigStore.kt`、`NamuVpnService.kt`）：DNS 观察值增加网络身份与单调序号，配置同时保存 `_dns_sample_network`/`_dns_sample_seq`；只有同一网络、序号晚于采样且签名变化才补跑，旧网络迟到的回调不再反复重载。
+> ② **自动重建退出时清掉刚收到的网络恢复事件**（`NamuVpnService.kt`）：收尾只撤销本次持有的目标网络；发现更新的 `targetNetwork`/`pendingNetworkRebuild` 时保留并立即重新评估，不再把回调刚登记的网络事件一起清空。
+> ③ **新配置通过预检、实际建隧道失败后没有回滚**（`NamuVpnService.kt`）：拆旧前冻结上一版 JSON/配置/TUN 规格；候选建 TUN 或启动内核失败时用上一版快照按最终网络重建并提交回滚，不再连续重试候选直到停 VPN。
+> ④ **切网重试预算记到错误的网络**（`NamuVpnService.kt`）：重试预算绑定最终交给 `establishTun()` 的网络；复核阶段从 B 改到 C 时，C 的首次失败不会消耗 B 的预算。
+> ⑤ **切网重建沿用了手动断开的 Cron 停止语义**（`lib.rs`、`NamuVpnService.kt`）：新增 `nativeStopForRebuild` 走 `stop_engine(false)`，切网/候选失败收尾保留待补跑任务；只有手动停止才清 `PENDING_CRON` 和事件待处理队列。
+> ⑥ **回退到旧配置恢复连接时，新配置仍记为“应用成功”**（`ApplyCoordinator.kt`、`NamuVpnService.kt`）：`onServiceResult` 增加 `appliedSnapshot`；冷启动回退、重建恢复、候选失败回滚都传 `ok=false`，但实际启动的旧快照仍能更新 `lastAppliedJson` 和诊断。
+>
+> **节点选择与策略组**
+> ⑦ **刚手动切到 B，后台热重载可能把内核切回 A**（`NodeSelectionRevision.kt`、`NodeRepository.kt`、`lib.rs`）：新增进程内选择序号，随 JSON 下发；内核在热重载/冷启动拿到锁后合并晚于快照的手动选择，旧快照重放不会再覆盖 B。JNI 拒绝切换时按退避补发两次；仍失败则用内核实际选择回滚界面，不再显示 B 实际走 A。
+> ⑧ **手动组可以选子策略组，但保存不下来**（`GlobalNodeStore.kt`、`lib.rs`）：选择值同时支持节点 ID/名称和子组引用；保存、重启加载、热切换都按父组成员校验，子组名不再被节点表预检查误拒或强转成节点。
+> ⑨ **切到同名策略组的另一份方案，可能把整个组禁用**（`GlobalNodeStore.kt`）：方案切换和成员变更时按新方案当前组 `members` 复核旧选择；失效时按组内顺序恢复有效成员，不再仅凭全局节点仍存在就沿用旧值。
+>
+> **路由缓存与健康**
+> ⑩ **自动组已切到 B，MITM 下游新请求仍走故障节点 A**（`HealthRegistry`、`MitmGroupRoute`、`netstack.rs`）：健康表增加修订号，MITM 路由缓存同时比较策略快照与健康修订；健康记录或代次变化后重新解析组出口，已在传输的请求继续完成。
+> ⑪ **共享测速把后加入的组测得更快**（`outbound.rs`、`strategy.rs`）：共享探测返回 leader 统一计时的 `ProbeReport`，等待组复用真实拨号耗时；各组仍独立控制自己的等待超时，自动组不再据此选错节点。
+> ⑫ **策略组已因拨号失败避开 A，页面仍给 A 打勾**（`strategy.rs`）：诊断合并改为实际连接健康优先；有 conn 记录时用其 `healthy`/失败计数，探测只补延迟和最近时间，页面状态与选路可用性同源。
+>
+> 构建验证：Rust 920、Android 476 全过；lint 0 errors / 0 warnings；内核 1.3.0，JNI 40 符号 × 2 ABI；M0、lintVitalRelease、assembleRelease 通过。
+>
+> 4.9.0 及更早批次逐项明细见对应 Release。
+
 # 南门 DNS 4.9.0（内核 1.20.30，versionCode 291）
 
 > **最新版下载**：[APK](https://github.com/nanmenyuze/nanmen/releases/download/v4.9.0/NanmenDNS-4.9.0-official.apk) · [完整源码](https://github.com/nanmenyuze/nanmen/releases/download/v4.9.0/NanmenDNS-4.9.0-source.zip) · [mapping](https://github.com/nanmenyuze/nanmen/releases/download/v4.9.0/NanmenDNS-4.9.0-mapping.zip) · [验收说明](https://github.com/nanmenyuze/nanmen/releases/download/v4.9.0/NanmenDNS-4.9.0-acceptance.md) · [Release 说明](https://github.com/nanmenyuze/nanmen/releases/tag/v4.9.0)

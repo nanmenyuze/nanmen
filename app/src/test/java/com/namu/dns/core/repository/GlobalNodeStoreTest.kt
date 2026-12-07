@@ -2,6 +2,7 @@ package com.namu.dns.core.repository
 
 import com.namu.dns.AppConfig
 import com.namu.dns.NodeInfo
+import com.namu.dns.ProxyGroup
 import com.namu.dns.RuleItem
 import com.namu.dns.core.config.ConfigFile
 import org.json.JSONObject
@@ -105,6 +106,72 @@ class GlobalNodeStoreTest {
         assertFalse(updated.nodes.any { it.nodeId == oldId })
         assertTrue(updated.identityWarnings.any { it.contains("重复 SID") })
         assertEquals(updated.nodes.first().nodeId, updated.selectionIds[NodeIdentity.DEFAULT_GROUP])
+    }
+
+    @Test
+    fun `subgroup selection is kept as group reference across restart`() {
+        val store = store()
+        val child = ProxyGroup(name = "子组", type = "select", members = listOf("A"))
+        val parent = ProxyGroup(name = "父组", type = "select", members = listOf("子组", "B"))
+        val cfg = AppConfig(
+            nodes = listOf(node("A"), node("B")),
+            selected = "A",
+            proxyGroups = listOf(child, parent),
+            groupSelections = mapOf("父组" to "子组"),
+        )
+        val initial = store.initialize(cfg)
+        assertEquals("子组", initial.groupSelections["父组"])
+        assertEquals("子组", initial.selectionIds["父组"])
+
+        // 选择槽存的是组名，不是 nodeId；重启加载不能把它当坏数据丢掉。
+        val restarted = store().initialize(cfg)
+        assertEquals("子组", restarted.groupSelections["父组"])
+        assertEquals("子组", restarted.selectionIds["父组"])
+    }
+
+    @Test
+    fun `member change repairs stale group selection before kernel sees it`() {
+        val store = store()
+        val group = ProxyGroup(name = "自动", type = "fallback", members = listOf("A", "B"))
+        val cfg = AppConfig(
+            nodes = listOf(node("A"), node("B")),
+            selected = "A",
+            proxyGroups = listOf(group),
+            groupSelections = mapOf("自动" to "A"),
+        )
+        val initial = store.initialize(cfg)
+        val selectedA = initial.selectionIds["自动"]!!
+        val narrowed = group.copy(members = listOf("B"))
+        val updated = store.synchronize(
+            initial.copy(proxyGroups = listOf(narrowed), groupSelections = mapOf("自动" to "A")),
+        )
+        // A 仍在全局库，但已不属于这个同名组，不能继续沿用。
+        assertFalse(updated.selectionIds["自动"] == selectedA)
+        assertEquals("B", updated.groupSelections["自动"])
+        assertEquals(updated.nodes.first { it.name == "B" }.nodeId, updated.selectionIds["自动"])
+    }
+
+    @Test
+    fun `same name group from another profile falls back to its own members`() {
+        val store = store()
+        val group = ProxyGroup(name = "自动", type = "fallback", members = listOf("A"))
+        val cfg = AppConfig(
+            nodes = listOf(node("A"), node("B")),
+            selected = "A",
+            proxyGroups = listOf(group),
+            groupSelections = mapOf("自动" to "A"),
+        )
+        val initial = store.initialize(cfg)
+        val selectedA = initial.selectionIds["自动"]!!
+        val otherProfile = group.copy(members = listOf("B"))
+        val switched = store.synchronize(
+            initial.copy(
+                proxyGroups = listOf(otherProfile),
+                groupSelections = mapOf("自动" to "A"),
+            ),
+        )
+        assertFalse(switched.selectionIds["自动"] == selectedA)
+        assertEquals("B", switched.groupSelections["自动"])
     }
 
     @Test

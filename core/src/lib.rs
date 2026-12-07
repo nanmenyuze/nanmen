@@ -47,11 +47,48 @@ struct Engine {
 
 static ENGINE: Lazy<Mutex<Option<Engine>>> = Lazy::new(|| Mutex::new(None));
 
+/// 手动节点选择代次。热重载可能先读到旧 JSON、后拿到 ENGINE 锁；
+/// 用代次判断提交前是否需要把更新的 live 选择合并回候选配置。
+static SELECTION_REVISION: AtomicU64 = AtomicU64::new(0);
+/// 每次手动选择只记录受影响组的增量，避免整张 group_selections 覆盖掉
+/// 热重载里同批生效的其他方案变更。空组名代表默认组。
+static SELECTION_CHANGES: Lazy<Mutex<std::collections::HashMap<String, (u64, String)>>> =
+    Lazy::new(|| Mutex::new(std::collections::HashMap::new()));
+
+fn record_selection_change(group: &str, value: &str, revision: u64) -> bool {
+    // 壳层和内核共用同一个进程内计数；带上点击时的序号后，失败的点击
+    // 不会让两边错位，也不会让旧点击的退避补发覆盖更新的选择。
+    if revision < SELECTION_REVISION.load(Ordering::Acquire) {
+        return false;
+    }
+    SELECTION_REVISION.store(revision, Ordering::Release);
+    let mut changes = SELECTION_CHANGES.lock().unwrap_or_else(|p| p.into_inner());
+    changes.insert(group.to_string(), (revision, value.to_string()));
+    // 长时间运行会积累很多历史组；只保留最近一段，足够覆盖一次热重载窗口。
+    if changes.len() > 64 {
+        let mut revisions: Vec<u64> = changes.values().map(|(r, _)| *r).collect();
+        revisions.sort_unstable();
+        let cutoff = revisions[revisions.len() - 64];
+        changes.retain(|_, (r, _)| *r >= cutoff);
+    }
+    true
+}
+
+fn selection_revision_of_json(json: &str) -> u64 {
+    serde_json::from_str::<serde_json::Value>(json)
+        .ok()
+        .and_then(|v| v.get("_selection_revision").and_then(|x| x.as_u64()))
+        .unwrap_or(0)
+}
+
 fn stop_engine(explicit: bool) {
     // 明确停止与切网重建共用停止路径，但 cron 补跑语义不同：
     // 明确停止丢弃待补跑任务，重建必须留给新 runtime 接手。
     if explicit {
         crate::cron::mark_explicit_stop();
+        // 手动断开后不会再有新 runtime 接手，当前会话的待补跑记录必须
+        // 在这里清掉；否则下次连接会把上次已断开会话的 cron 误补跑。
+        crate::cron::clear_pending_on_explicit_stop();
     } else {
         crate::cron::mark_transient_stop();
     }
@@ -91,6 +128,10 @@ fn stop_engine(explicit: bool) {
         // 调度循环可能正睡到下一个 cron 时刻，先唤醒再等运行时收尾。
         crate::cron::SCHED_STOP.notify_waiters();
         engine.rt.shutdown_timeout(Duration::from_secs(3));
+        if explicit {
+            // shutdown 期间仍可能有已到点任务写入队列，收尾再清一次。
+            crate::cron::clear_pending_on_explicit_stop();
+        }
         logging::info("core", "已停止：运行时与 TUN 资源已释放");
     }
 }
@@ -251,7 +292,7 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeStart<'local>(
             None => return false,
         };
         let t_parse = std::time::Instant::now();
-        let cfg: Config = match config::parse_lenient(&json) {
+        let mut cfg: Config = match config::parse_lenient(&json) {
             Ok(c) => c,
             Err(e) => {
                 logging::error(
@@ -261,6 +302,25 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeStart<'local>(
                 return false;
             }
         };
+        // 冷启动可能重放上一版成功快照；手动选择发生在快照生成之后时，
+        // 启动也必须合并这次点击，不能先按旧快照把内核切回 A。
+        let json_selection_revision = selection_revision_of_json(&json);
+        if SELECTION_REVISION.load(Ordering::Acquire) > json_selection_revision {
+            let changes = SELECTION_CHANGES
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            for (group, (revision, value)) in changes.iter() {
+                if *revision <= json_selection_revision {
+                    continue;
+                }
+                if group.is_empty() {
+                    cfg.selected = Some(value.clone());
+                } else {
+                    cfg.group_selections
+                        .insert(group.clone(), value.clone());
+                }
+            }
+        }
         logging::info(
             "core",
             format!(
@@ -598,6 +658,15 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeStop<'local>(
     _class: JClass<'local>,
 ) {
     let _ = catch_unwind(AssertUnwindSafe(|| stop_engine(true)));
+}
+
+/// 切网/重建专用停止：保留 cron 待补跑记录，交给紧接着启动的新 runtime。
+#[no_mangle]
+pub extern "system" fn Java_com_namu_dns_NativeCore_nativeStopForRebuild<'local>(
+    _env: JNIEnv<'local>,
+    _class: JClass<'local>,
+) {
+    let _ = catch_unwind(AssertUnwindSafe(|| stop_engine(false)));
 }
 
 /// 统计快照。`include_groups=false` 时跳过策略组健康表：那部分一次约 119 KiB
@@ -1304,6 +1373,7 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeSelectNode<'local>(
     _class: JClass<'local>,
     group: JString<'local>,
     node_id: JString<'local>,
+    revision: jlong,
 ) -> jboolean {
     let result = catch_unwind(AssertUnwindSafe(|| {
         let (Some(group), Some(node_id)) = (
@@ -1312,30 +1382,37 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeSelectNode<'local>(
         ) else {
             return false;
         };
+        let revision = revision.max(0) as u64;
+        // 旧点击的退避补发不能覆盖更新的选择。
+        if revision < SELECTION_REVISION.load(Ordering::Acquire) {
+            return false;
+        }
         let guard = ENGINE.lock().unwrap_or_else(|p| p.into_inner());
         let Some(engine) = guard.as_ref() else {
             return false;
         };
-        if !engine
-            .ctx
-            .nodes_snapshot()
-            .iter()
-            .any(|n| n.node_id == node_id)
-        {
-            return false;
-        }
         let _decision = engine
             .ctx
             .decision
             .write()
             .unwrap_or_else(|p| p.into_inner());
         if group.is_empty() || group == "PROXY" {
+            // 默认组只能选节点；子组引用仅对策略组有意义。
+            if !engine
+                .ctx
+                .nodes_snapshot()
+                .iter()
+                .any(|n| n.node_id == node_id)
+            {
+                return false;
+            }
             let mut selected = engine
                 .ctx
                 .selected
                 .write()
                 .unwrap_or_else(|p| p.into_inner());
-            if selected.as_deref() != Some(node_id.as_str()) {
+            let changed = selected.as_deref() != Some(node_id.as_str());
+            if changed {
                 *selected = Some(node_id.clone());
                 engine
                     .ctx
@@ -1354,8 +1431,11 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeSelectNode<'local>(
                 .cfg
                 .write()
                 .unwrap_or_else(|p| p.into_inner())
-                .selected = Some(node_id);
-            // 运行状态已变：下一次同配置热重载必须重新提交，不能命中旧去重记录。
+                .selected = Some(node_id.clone());
+            // 即使运行状态已经是这个节点，也要记录一次点击：设置层可能早已是 B，
+            // 而上一轮热重载刚把内核切回 A；不记录的话在途的旧 JSON 仍能再次覆盖。
+            record_selection_change("", &node_id, revision);
+            // 运行状态可能已变：下一次同配置热重载必须重新提交，不能命中旧去重记录。
             invalidate_reload_dedupe();
             return true;
         }
@@ -1365,6 +1445,9 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeSelectNode<'local>(
             .read()
             .unwrap_or_else(|p| p.into_inner())
             .clone();
+        // 选择值同时接受节点 ID/名称与子策略组名。成员校验交给
+        // with_node_selection：它按父组 members 校验，子组引用不再被节点表
+        // 预检查误拒，也不会被强转成某个节点。
         let Some(next) = current.with_node_selection(&group, &node_id) else {
             return false;
         };
@@ -1379,17 +1462,47 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeSelectNode<'local>(
             .write()
             .unwrap_or_else(|p| p.into_inner())
             .group_selections
-            .insert(group, node_id);
+            .insert(group.clone(), node_id.clone());
         let epoch = engine
             .ctx
             .udp_route_generation
             .fetch_add(1, Ordering::Relaxed)
             + 1;
         engine.ctx.health.set_epoch(epoch);
+        engine
+            .ctx
+            .mitm_route_generation
+            .fetch_add(1, Ordering::Relaxed);
+        // 同上：成功应用后就记录本次点击，不能因为 cfg 里已是 B 就省略。
+        record_selection_change(&group, &node_id, revision);
         invalidate_reload_dedupe();
         true
     }));
     matches!(result, Ok(true)) as jboolean
+}
+
+/// 当前引擎里某组的真实选择值（默认组返回 selected，策略组返回 group_selections）。
+/// JNI 切换被拒后壳层用它把界面回滚到实际生效值。
+#[no_mangle]
+pub extern "system" fn Java_com_namu_dns_NativeCore_nativeSelection<'local>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    group: JString<'local>,
+) -> jstring {
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        let group = read_string(&mut env, &group).unwrap_or_default();
+        let guard = ENGINE.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(engine) = guard.as_ref() else {
+            return String::new();
+        };
+        let cfg = engine.ctx.cfg.read().unwrap_or_else(|p| p.into_inner());
+        if group.is_empty() || group == "PROXY" {
+            cfg.selected.clone().unwrap_or_default()
+        } else {
+            cfg.group_selections.get(&group).cloned().unwrap_or_default()
+        }
+    }));
+    to_jstring(&mut env, result.unwrap_or_default())
 }
 
 /// UDP 现有五元组是否需要重新选出口的路由输入指纹。
@@ -1642,6 +1755,10 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeReloadRules<'local>(
                 return -2;
             }
         };
+        // JSON 是壳层生成时的选择快照。拿到 ENGINE 锁后若已有更新的手动切换，
+        // 只把晚于该快照的增量合并进来，避免后台热重载把 B 又切回 A。
+        let json_selection_revision = selection_revision_of_json(&json);
+        let mut cfg = cfg;
         if let Err(e) = validate_wireguard_nodes(&cfg) {
             logging::error("core", format!("热重载配置校验失败: {e}"));
             set_start_error(e);
@@ -1665,9 +1782,6 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeReloadRules<'local>(
             h.finish()
         };
         let session = ENGINE_SESSION.load(Ordering::Relaxed);
-        // 候选配置的路由指纹必须在提交前只计算一次；文件内容更新后不能再用
-        // 磁盘现状重新计算旧配置的指纹，否则新旧两边都会读到新文件而误判未变。
-        let candidate_udp_route_stamp = udp_route_stamp(&cfg);
         // 运行状态检查、去重判断和后续提交必须共用 ENGINE 锁：
         // 否则热切节点可以插在「去重命中」与「返回成功」之间，导致
         // 明明重放了旧配置却仍选着刚热切的节点。
@@ -1678,6 +1792,31 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeReloadRules<'local>(
         let Some(engine) = guard.as_ref() else {
             return 0;
         };
+        // 去重之前合并选择增量：同一份旧 JSON 在手动切换后重放，也必须真正
+        // 提交一次，不能命中上次的 LAST_RELOAD 直接返回成功。
+        let mut selection_merged = false;
+        if SELECTION_REVISION.load(Ordering::Acquire) > json_selection_revision {
+            let changes = SELECTION_CHANGES.lock().unwrap_or_else(|p| p.into_inner());
+            for (group, (revision, value)) in changes.iter() {
+                if *revision <= json_selection_revision {
+                    continue;
+                }
+                if group.is_empty() {
+                    if cfg.selected.as_deref() != Some(value.as_str()) {
+                        cfg.selected = Some(value.clone());
+                        selection_merged = true;
+                    }
+                } else if cfg.group_selections.get(group) != Some(value) {
+                    cfg.group_selections
+                        .insert(group.clone(), value.clone());
+                    selection_merged = true;
+                }
+            }
+        }
+        // 候选配置的路由指纹必须在提交前只计算一次；文件内容更新后不能再用
+        // 磁盘现状重新计算旧配置的指纹，否则新旧两边都会读到新文件而误判未变。
+        // 选择增量合并后重算，避免 MITM/UDP 代次按旧选择判断“未变化”。
+        let candidate_udp_route_stamp = udp_route_stamp(&cfg);
         // TUN 协议栈已因致命读写错误退出：热重载不能返回成功，否则壳层会
         // 以为规则已生效，而实际 DNS/转发全部无人处理。返回 -3 让服务重建。
         if crate::netstack::STACK_FAILED.load(Ordering::Acquire)
@@ -1687,17 +1826,19 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeReloadRules<'local>(
             set_start_error("TUN 协议栈已失效，需要重建");
             return -3;
         }
-        if let Ok(last) = LAST_RELOAD.lock() {
-            if let Some((d, at, s)) = last.as_ref() {
-                if *d == digest
-                    && *s == session
-                    && at.elapsed() < std::time::Duration::from_millis(2000)
-                {
-                    logging::info(
-                        "core",
-                        "热重载合并：同一会话、同一配置与外部库版本在 2 秒内重复提交，复用上次应用结果",
-                    );
-                    return 1;
+        if !selection_merged {
+            if let Ok(last) = LAST_RELOAD.lock() {
+                if let Some((d, at, s)) = last.as_ref() {
+                    if *d == digest
+                        && *s == session
+                        && at.elapsed() < std::time::Duration::from_millis(2000)
+                    {
+                        logging::info(
+                            "core",
+                            "热重载合并：同一会话、同一配置与外部库版本在 2 秒内重复提交，复用上次应用结果",
+                        );
+                        return 1;
+                    }
                 }
             }
         }
@@ -1897,6 +2038,11 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeReloadRules<'local>(
         // 按新规则重判；代次已在发布新快照前推进（见上方 decision 锁内）。
         // 只有本次提交真正成功后才推进“已加载”指纹；失败/回滚不会走到这里。
         LAST_UDP_ROUTE_STAMP.store(candidate_udp_route_stamp, Ordering::Relaxed);
+        // 本次 JSON 已包含的选择增量无需再保留；晚于它的仍留给下一次旧快照重放。
+        SELECTION_CHANGES
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .retain(|_, (revision, _)| *revision > json_selection_revision);
         if let Ok(mut last) = LAST_RELOAD.lock() {
             *last = Some((digest, std::time::Instant::now(), session));
         }
@@ -2338,13 +2484,13 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeVersion<'local>(
     mut env: JNIEnv<'local>,
     _class: JClass<'local>,
 ) -> jstring {
-    to_jstring(&mut env, "1.20.30".into())
+    to_jstring(&mut env, "1.3.0".into())
 }
 
 /// 给发布产物做独立校验用：即使 JNI 入口被裁剪，`llvm-strings` 仍能在
 /// libnanmen_core.so 里读到 `nanmen_core-1.20.25`，不必只信清单文件。
 #[no_mangle]
-pub static NAMU_CORE_VERSION: [u8; 19] = *b"nanmen_core-1.20.30";
+pub static NAMU_CORE_VERSION: [u8; 17] = *b"nanmen_core-1.3.0";
 
 #[cfg(test)]
 mod rule_test_transport_tests {

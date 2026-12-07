@@ -136,4 +136,30 @@ class NamuVpnServiceSwitchTest {
         assertFalse(NamuVpnService.shouldRejectAutoStart(1_100L, stop, autoConnect = false, ssidTriggerEnabled = true))
     }
 
+    @Test
+    fun dnsObservationOnlyReloadsNewerValueOnSameNetwork() {
+        val applied = DnsConfigSample("A|1.1.1.1,8.8.8.8", "A", 100L)
+        // 切网后旧网络的观察值即使签名不同，也不能触发新配置反复重载。
+        assertFalse(
+            NamuVpnService.shouldReloadForDnsObservation(
+                applied,
+                DnsObservation("B|2.2.2.2", "B", 101L),
+            ),
+        )
+        // 同网络但早于/等于采样序号的观察值同样不能重载。
+        assertFalse(
+            NamuVpnService.shouldReloadForDnsObservation(
+                applied,
+                DnsObservation("A|9.9.9.9", "A", 100L),
+            ),
+        )
+        // 只有同网络、晚于采样且签名变化才补跑一次。
+        assertTrue(
+            NamuVpnService.shouldReloadForDnsObservation(
+                applied,
+                DnsObservation("A|9.9.9.9", "A", 101L),
+            ),
+        )
+    }
+
 }
