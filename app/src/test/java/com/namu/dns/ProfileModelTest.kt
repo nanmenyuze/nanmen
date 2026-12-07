@@ -127,21 +127,32 @@ class ProfileModelTest {
     }
 
     @Test
-    fun `ssid matching is case sensitive and strips only one quote layer`() {
+    fun `ssid matching is case sensitive and normalizes only at input boundary`() {
         // HomeWiFi 与 homewifi 是两个不同的 SSID，不能按忽略大小写命中。
         assertFalse(SsidTrigger.matches("HomeWiFi", listOf("homewifi")))
         assertFalse(SsidTrigger.matches("homewifi", listOf("HomeWiFi")))
-        assertTrue(SsidTrigger.matches("\"HomeWiFi\"", listOf("HomeWiFi")))
-        assertTrue(SsidTrigger.matches("HomeWiFi", listOf("\"HomeWiFi\"")))
+        assertTrue(
+            SsidTrigger.matches(
+                SsidTrigger.normalizeSsid("\"HomeWiFi\""),
+                listOf(SsidTrigger.normalizeSsid("HomeWiFi")),
+            ),
+        )
         // 只剥一层：SSID 本身就带引号时，内层引号属于名字。
         assertEquals("\"Home\"", SsidTrigger.normalizeSsid("\"\"Home\"\""))
         assertEquals("Home", SsidTrigger.normalizeSsid("\"Home\""))
+        // 已规范化的名字不能在匹配阶段再剥一层，否则带引号网络会被认成无引号同名网络。
+        assertFalse(SsidTrigger.matches(SsidTrigger.normalizeSsid("\"\"Home\"\""), listOf("Home")))
     }
 
     @Test
     fun `ssid keeps leading and trailing spaces from quotes and lists`() {
         assertEquals(" Home ", SsidTrigger.normalizeSsid("\" Home \""))
-        assertTrue(SsidTrigger.matches(" Home ", listOf(" Home ")))
+        assertTrue(
+            SsidTrigger.matches(
+                SsidTrigger.normalizeSsid(" Home "),
+                listOf(SsidTrigger.normalizeSsid(" Home ")),
+            ),
+        )
         assertFalse(SsidTrigger.matches("Home", listOf(" Home ")))
         assertEquals(listOf("Home", " Office "), SsidTrigger.parseNames("\"Home\", \" Office \""))
         assertEquals(listOf(" Home ", "Office"), SsidTrigger.parseModuleNames("\" Home \",Office"))

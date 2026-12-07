@@ -393,11 +393,12 @@ async fn ss_udp(
     // 注意：这只影响健康统计，不能关闭会话——单向 UDP（只上行、对端不回包）
     // 仍然是有效会话，SS 服务端已经正常收到持续上行包。
     let mut first_reply = Box::pin(tokio::time::sleep(Duration::from_secs(10)));
-    let mut first_reply_done = false;
+    let mut first_reply_seen = false;
+    let mut timeout_recorded = false;
     loop {
         tokio::select! {
-            _ = &mut first_reply, if !first_reply_done => {
-                first_reply_done = true;
+            _ = &mut first_reply, if !first_reply_seen && !timeout_recorded => {
+                timeout_recorded = true;
                 if let Some(h) = &health {
                     h.record(false);
                 }
@@ -428,12 +429,13 @@ async fn ss_udp(
                 match res {
                     Ok(n) => {
                         if let Ok((target, payload)) = cipher.open(&buf[..n]) {
-                            // 只有解密成功的真实回包才能证明 UDP 通道可用。
-                            if !first_reply_done {
+                            // 只有解密成功的真实回包才能证明 UDP 通道可用；
+                            // 超过 10 秒晚到的首包仍补记成功，健康采样不阻断会话。
+                            if !first_reply_seen {
                                 if let Some(h) = &health {
                                     h.record(true);
                                 }
-                                first_reply_done = true;
+                                first_reply_seen = true;
                             }
                             // 优先还原成客户端原始请求的目标（Fake-IP），保证回包源地址一致。
                             let remote = target_map
@@ -466,12 +468,7 @@ async fn socks_udp(
     health: Option<UdpHealth>,
 ) {
     let mut s = match socks::udp_associate(&node).await {
-        Ok(s) => {
-            if let Some(h) = &health {
-                h.record(true);
-            }
-            s
-        }
+        Ok(s) => s,
         Err(e) => {
             if let Some(h) = &health {
                 h.record(false);
@@ -484,6 +481,9 @@ async fn socks_udp(
     let mut ctl_buf = [0u8; 64];
     let mut last_target: Option<IpEndpoint> = None;
     let mut target_map: BoundedMap<String, IpEndpoint> = BoundedMap::new(1024);
+    // TCP ASSOCIATE 成功只说明控制通道可用；UDP 通道是否真的能收发，
+    // 要等首个有效回包才能记成功。
+    let mut first_reply_seen = false;
     loop {
         tokio::select! {
             msg = rx.recv() => {
@@ -497,7 +497,12 @@ async fn socks_udp(
                             continue;
                         }
                         packet.extend_from_slice(&data);
-                        let _ = s.socket.send(&packet).await;
+                        if s.socket.send(&packet).await.is_err() {
+                            if let Some(h) = &health {
+                                h.record(false);
+                            }
+                            break;
+                        }
                     }
                     None => break,
                 }
@@ -508,8 +513,20 @@ async fn socks_udp(
                         if n < 4 || buf[0] != 0 || buf[1] != 0 || buf[2] != 0 {
                             continue;
                         }
-                        match outbound::parse_socks_addr_bytes(&buf, 3) {
+                        // 缓冲区是复用的，只能按本次实际收到的字节解析；
+                        // 传整个 buf 会把上次残留数据当成新包，offset 可能超过 n。
+                        match outbound::parse_socks_addr_bytes(&buf[..n], 3) {
                             Ok((domain, ip, port, offset)) => {
+                                if offset > n {
+                                    continue;
+                                }
+                                // 首个能完整解析的 UDP 回包才证明通道可用。
+                                if !first_reply_seen {
+                                    if let Some(h) = &health {
+                                        h.record(true);
+                                    }
+                                    first_reply_seen = true;
+                                }
                                 let key = match domain.as_deref() {
                                     Some(d) => format!("{}|{}", d, port),
                                     None => format!("{}|{}", ip, port),
@@ -526,12 +543,25 @@ async fn socks_udp(
                             Err(_) => continue,
                         }
                     }
-                    Err(_) => break,
+                    Err(_) => {
+                        if let Some(h) = &health {
+                            h.record(false);
+                        }
+                        break;
+                    }
                 }
             }
             ctl = s.control.read(&mut ctl_buf) => {
                 match ctl {
-                    Ok(0) | Err(_) => break,
+                    Ok(0) | Err(_) => {
+                        // 控制通道在收到任何有效回包前就断开，说明 UDP 不可用。
+                        if !first_reply_seen {
+                            if let Some(h) = &health {
+                                h.record(false);
+                            }
+                        }
+                        break;
+                    }
                     Ok(_) => {}
                 }
             }
@@ -647,12 +677,7 @@ async fn trojan_udp(
     };
     let original = IpEndpoint::new(IpAddress::from(first_target.ip), first_target.port);
     let mut stream = match trojan::udp_associate(&node, &first_target).await {
-        Ok(s) => {
-            if let Some(h) = &health {
-                h.record(true);
-            }
-            s
-        }
+        Ok(s) => s,
         Err(e) => {
             if let Some(h) = &health {
                 h.record(false);
@@ -661,9 +686,14 @@ async fn trojan_udp(
             return;
         }
     };
+    // 握手成功不等于 UDP 通道可用；首个有效回包到达后才记健康。
+    let mut first_reply_seen = false;
     match trojan::encode_udp_frame(&first_target, &first_data) {
         Ok(frame) => {
             if stream.write_all(&frame).await.is_err() {
+                if let Some(h) = &health {
+                    h.record(false);
+                }
                 return;
             }
         }
@@ -679,6 +709,9 @@ async fn trojan_udp(
                     Some((target, data)) => {
                         if let Ok(frame) = trojan::encode_udp_frame(&target, &data) {
                             if w.write_all(&frame).await.is_err() {
+                                if let Some(h) = &health {
+                                    h.record(false);
+                                }
                                 break;
                             }
                         }
@@ -688,18 +721,37 @@ async fn trojan_udp(
             }
             res = r.read(&mut tmp) => {
                 let n = match res {
-                    Ok(0) | Err(_) => break,
+                    Ok(0) | Err(_) => {
+                        // 对端在首个回包前关闭：零回包不能算健康。
+                        if !first_reply_seen {
+                            if let Some(h) = &health {
+                                h.record(false);
+                            }
+                        }
+                        break;
+                    }
                     Ok(n) => n,
                 };
                 rbuf.extend_from_slice(&tmp[..n]);
                 if rbuf.len() > 512 * 1024 {
                     crate::logging::warn("udp", "Trojan UDP 接收缓冲超过 512K，断开");
+                    if !first_reply_seen {
+                        if let Some(h) = &health {
+                            h.record(false);
+                        }
+                    }
                     break;
                 }
                 loop {
                     match parse_trojan_udp(&rbuf) {
                         Ok(Some((_target, payload, used))) => {
                             rbuf.drain(..used);
+                            if !first_reply_seen {
+                                if let Some(h) = &health {
+                                    h.record(true);
+                                }
+                                first_reply_seen = true;
+                            }
                             // 会话只对应一个目标，回包源地址统一还原成客户端请求的原始地址
                             // （Fake-IP 场景下必须是它，否则内核会因源地址不匹配丢弃）。
                             if resp.send(client, original, payload).await.is_err() {
@@ -709,6 +761,11 @@ async fn trojan_udp(
                         Ok(None) => break,
                         Err(e) => {
                             crate::logging::warn("udp", format!("Trojan UDP 帧格式错误: {}", e));
+                            if !first_reply_seen {
+                                if let Some(h) = &health {
+                                    h.record(false);
+                                }
+                            }
                             return;
                         }
                     }
@@ -836,19 +893,25 @@ async fn tuic_udp(
     crate::logging::info("udp", format!("TUIC UDP 已启用: {}", node.label()));
     let mut target_map: BoundedMap<String, IpEndpoint> = BoundedMap::new(1024);
     let mut first_reply = Box::pin(tokio::time::sleep(Duration::from_secs(10)));
-    let mut marked = false;
+    let mut first_reply_seen = false;
+    let mut timeout_recorded = false;
     // recv_packet 内部的 accept_uni + 读头/地址/载荷不能跨 select 取消：
     // 发送分支先完成时若把正在读的 future 丢掉，已接受的 QUIC 流和整包都会丢。
     // 这里让同一个 future 持续存活到读完一包，发送分支独立处理。
     let mut recv_fut = Box::pin(assoc.recv_packet());
     loop {
         tokio::select! {
-            _ = &mut first_reply, if !marked => {
+            _ = &mut first_reply, if !first_reply_seen && !timeout_recorded => {
+                timeout_recorded = true;
                 if let Some(h) = &health {
                     h.record(false);
                 }
-                crate::logging::warn("udp", format!("TUIC UDP 等待首个回包超时: {}", node.label()));
-                break;
+                // 单向 UDP 可能持续上行而长期没有回包，超时只记一次健康失败，
+                // 不能结束会话，否则会打断正常的上行流量。
+                crate::logging::warn(
+                    "udp",
+                    format!("TUIC UDP 等待首个回包超时，仅记健康失败，会话继续: {}", node.label()),
+                );
             }
             msg = rx.recv() => {
                 match msg {
@@ -869,11 +932,11 @@ async fn tuic_udp(
             res = &mut recv_fut => {
                 match res {
                     Ok((target, payload)) => {
-                        if !marked {
+                        if !first_reply_seen {
                             if let Some(h) = &health {
                                 h.record(true);
                             }
-                            marked = true;
+                            first_reply_seen = true;
                         }
                         let remote = target_map
                             .get(&target_key(&target))
@@ -919,18 +982,21 @@ async fn hysteria2_udp(
     crate::logging::info("udp", format!("Hysteria2 UDP 已启用: {}", node.label()));
     let mut target_map: BoundedMap<String, IpEndpoint> = BoundedMap::new(1024);
     let mut first_reply = Box::pin(tokio::time::sleep(Duration::from_secs(10)));
-    let mut marked = false;
+    let mut first_reply_seen = false;
+    let mut timeout_recorded = false;
     loop {
         tokio::select! {
-            _ = &mut first_reply, if !marked => {
+            _ = &mut first_reply, if !first_reply_seen && !timeout_recorded => {
+                timeout_recorded = true;
                 if let Some(h) = &health {
                     h.record(false);
                 }
+                // 与 TUIC 相同：单向会话可能一直没有回包，超时只能记健康，
+                // 不能把仍在持续上行的会话断掉。
                 crate::logging::warn(
                     "udp",
-                    format!("Hysteria2 UDP 等待首个回包超时: {}", node.label()),
+                    format!("Hysteria2 UDP 等待首个回包超时，仅记健康失败，会话继续: {}", node.label()),
                 );
-                break;
             }
             msg = rx.recv() => {
                 match msg {
@@ -951,11 +1017,11 @@ async fn hysteria2_udp(
             res = assoc.recv_packet() => {
                 match res {
                     Ok((target, payload)) => {
-                        if !marked {
+                        if !first_reply_seen {
                             if let Some(h) = &health {
                                 h.record(true);
                             }
-                            marked = true;
+                            first_reply_seen = true;
                         }
                         let remote = target_map
                             .get(&target_key(&target))

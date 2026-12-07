@@ -53,7 +53,7 @@ object SsidTrigger {
                     .orEmpty(),
             )
         }.getOrDefault("").takeUnless { it.equals("<unknown ssid>", ignoreCase = true) }.orEmpty()
-        val matched = matches(ssid, names)
+        val matched = matches(ssid, names.map { normalizeSsid(it) })
         return SsidState(
             enabled = true,
             optedIn = true,
@@ -88,11 +88,14 @@ object SsidTrigger {
             raw
         }
 
-    /** 纯函数：空 SSID、占位符 `<unknown ssid>`、空名单一律不命中；按原名精确匹配。 */
+    /**
+     * 纯函数：空 SSID、占位符 `<unknown ssid>`、空名单一律不命中，按名称精确匹配。
+     * 入参必须已在边界各规范化一次；这里不再剥引号，避免把带字面引号的 SSID
+     * 二次规范化成另一个无引号网络。
+     */
     fun matches(currentSsid: String, names: List<String>): Boolean {
-        val ssid = normalizeSsid(currentSsid)
-        if (ssid.isEmpty() || ssid.equals("<unknown ssid>", ignoreCase = true)) return false
-        return names.any { normalizeSsid(it) == ssid }
+        if (currentSsid.isEmpty() || currentSsid.equals("<unknown ssid>", ignoreCase = true)) return false
+        return names.any { it == currentSsid }
     }
 
     /**

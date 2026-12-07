@@ -1585,31 +1585,37 @@ impl HealthRegistry {
         };
         state.last_check_ms = now_ms;
         let group_key = (failure_threshold.max(1), recovery_threshold.max(1));
-        let group = state.groups.entry(group_key).or_default();
+        // 确保本组有一条状态；同一节点可能被多个策略组共享，观察结果要
+        // 按每个组自己的阈值分别推进，不能让低阈值组的一次成功替高阈值组恢复。
+        state.groups.entry(group_key).or_default();
         if ok {
             state.consecutive_successes = state.consecutive_successes.saturating_add(1);
             state.consecutive_failures = 0;
             if latency_ms.is_some() {
                 state.latency_ms = latency_ms;
             }
-            if group.healthy != Some(true)
-                && state.consecutive_successes >= group_key.1
-            {
-                group.healthy = Some(true);
+            let successes = state.consecutive_successes;
+            for ((_, recover_need), group) in state.groups.iter_mut() {
+                if group.healthy != Some(true) && successes >= (*recover_need).max(1) {
+                    group.healthy = Some(true);
+                }
             }
-            if state.healthy != Some(true)
-                && state.consecutive_successes >= group_key.1
-            {
+            if state.healthy != Some(true) && successes >= group_key.1 {
                 state.healthy = Some(true);
                 state.failed_threshold = 0;
             }
         } else {
             state.consecutive_failures = state.consecutive_failures.saturating_add(1);
             state.consecutive_successes = 0;
-            if state.consecutive_failures >= group_key.0 {
+            let failures = state.consecutive_failures;
+            for ((fail_need, _), group) in state.groups.iter_mut() {
+                if failures >= (*fail_need).max(1) {
+                    group.healthy = Some(false);
+                }
+            }
+            if failures >= group_key.0 {
                 // 记录每次达到阈值的组；后续更高阈值的组达到自己的阈值时
                 // 取最大值，避免低阈值组的结论覆盖高阈值组。
-                group.healthy = Some(false);
                 state.failed_threshold = state.failed_threshold.max(group_key.0);
                 state.healthy = Some(false);
             }
@@ -1676,7 +1682,15 @@ impl HealthRegistry {
             None => match s.healthy {
                 Some(false) if s.consecutive_failures >= fail_need => Some(false),
                 Some(false) => None,
-                other => other,
+                // 失败次数未到本组阈值：共享状态仍是「未判死」，不能因为
+                // 成功后计数归零就误判成未知或死节点。
+                Some(true) if s.consecutive_failures > 0 && s.consecutive_failures < fail_need => {
+                    Some(true)
+                }
+                // 共享成功计数也必须达到本组自己的恢复阈值，不能被低阈值组的一次成功带走。
+                Some(true) if s.consecutive_successes >= recover_need => Some(true),
+                Some(true) => None,
+                None => None,
             },
         };
         match status {
@@ -2672,6 +2686,29 @@ mod tests {
         assert_eq!(
             h2.availability("n1", Transport::Tcp, 3, 2),
             Availability::Unhealthy
+        );
+    }
+
+    #[test]
+    fn shared_success_does_not_recover_higher_threshold_group_early() {
+        let health = HealthRegistry::new();
+        let now = crate::stats::now_ms();
+        // 低阈值组（恢复 1 次）先观测到一次成功，只允许它自己恢复；
+        // 要求连续成功 2 次的组必须等第二次成功。
+        health.record("n1", Transport::Tcp, true, Some(10), 1, 1, now);
+        assert_eq!(
+            health.availability("n1", Transport::Tcp, 1, 1),
+            Availability::Healthy
+        );
+        assert_eq!(
+            health.availability("n1", Transport::Tcp, 1, 2),
+            Availability::Unknown,
+            "共享节点只成功一次，恢复阈值为 2 的组不能提前判健康"
+        );
+        health.record("n1", Transport::Tcp, true, Some(10), 1, 1, now + 1);
+        assert_eq!(
+            health.availability("n1", Transport::Tcp, 1, 2),
+            Availability::Healthy
         );
     }
 

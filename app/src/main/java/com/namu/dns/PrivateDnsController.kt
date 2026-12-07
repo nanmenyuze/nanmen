@@ -85,14 +85,19 @@ object PrivateDnsController {
         // 系统本来就是 off，且没有上次遗留的待恢复快照：无需备份，也无需重复执行 su。
         if (effectiveMode == "off" && !settings.privateDnsPending()) return true
 
-        // 已有 pending 时只复用“原始快照”，不能用当前已被接管的 off 覆盖它。
-        // 每次尝试仍生成新事务编号并重新确认落盘，不能相信上一次超时后遗留的
-        // 内存 pending。
+        // 只有当前系统值仍是上次接管后的状态（mode=off、specifier 未变）才复用旧快照。
+        // 用户换过服务商后再接管，旧快照里的原值已经失效；先保存当前新值，再执行接管。
+        val reusePending = settings.privateDnsPending() && reuseSnapshot(
+            pending = true,
+            snapshotHost = settings.privateDnsHost(),
+            currentMode = rawMode,
+            currentHost = rawHost,
+        )
         val snapshotMode: String
         val snapshotHost: String
         val snapshotModePresent: Boolean
         val snapshotSpecifierPresent: Boolean
-        if (settings.privateDnsPending()) {
+        if (reusePending) {
             snapshotMode = settings.privateDnsMode()
             snapshotHost = settings.privateDnsHost()
             snapshotModePresent = settings.privateDnsModePresent()
@@ -238,6 +243,17 @@ object PrivateDnsController {
     private fun message(text: String) {
         runCatching { App.container.messages.show(text) }
     }
+
+    /**
+     * 再次接管时旧快照是否仍可信：只有系统还停在上次接管写入的状态
+     * （mode=off、specifier 保持原值）才复用；任何一项被用户改过都重新取快照。
+     */
+    internal fun reuseSnapshot(
+        pending: Boolean,
+        snapshotHost: String,
+        currentMode: String?,
+        currentHost: String?,
+    ): Boolean = pending && currentMode == "off" && currentHost.orEmpty() == snapshotHost
 
     private fun String?.orNullIfAbsent(present: Boolean): String? = if (present) this else null
 

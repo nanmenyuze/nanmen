@@ -950,6 +950,14 @@ object ConfigStore {
                     val value = rule.optString("value", "")
                     if (!value.startsWith("/")) continue
                     val target = freezeOneFile(snapshotDir, File(value)) ?: return null
+                    // 规则集缓存可能已被 AppRuleSetRewriter 原地展开成数字 UID；
+                    // 同目录的 .orig 才是带包名的原文。冻结时一并保存原文，
+                    // 回放时按当前 UID 重新生成，避免应用重装后沿用旧 UID。
+                    val original = File("$value.orig")
+                    if (original.isFile) {
+                        val text = runCatching { original.readText() }.getOrNull() ?: return null
+                        if (!writeAtomicPublic(File("$target.src"), text)) return null
+                    }
                     rule.put("value", target)
                     frozenSets.add(target)
                 }
@@ -1142,6 +1150,13 @@ object ConfigStore {
                 // 同一份返回值里更新签名，内核实际用的地址与提交记录必须同源。
                 root.put("_dns_signature", SystemDns.signature(sys))
             }
+            val unresolvedSets = refreshFrozenRuleSets(root) { pkg -> AppUidResolver.uidOf(context, pkg) }
+            if (unresolvedSets > 0) {
+                android.util.Log.w(
+                    "NamuUid",
+                    "回滚快照中有 $unresolvedSets 条外部规则集包名无法重新解析，已保留原包名行",
+                )
+            }
             val unresolved = refreshUidRules(root) { pkg -> AppUidResolver.uidOf(context, pkg) }
             if (unresolved > 0) {
                 android.util.Log.w(
@@ -1178,6 +1193,35 @@ object ConfigStore {
         return unresolved
     }
 
+    /**
+     * 回放冻结的 RULE-SET/DOMAIN-SET 文件：若冻结时保存了 `.src` 原文，
+     * 按当前 UID 重新生成快照文件。快照文件里是上次展开后的数字 UID，
+     * 应用重装后直接加载会指向旧 UID。
+     * 纯逻辑入口便于单测；返回无法解析的包名条数。
+     */
+    internal fun refreshFrozenRuleSets(root: JSONObject, resolve: (String) -> Int?): Int {
+        val rules = root.optJSONArray("rules") ?: return 0
+        var unresolved = 0
+        for (i in 0 until rules.length()) {
+            val rule = rules.optJSONObject(i) ?: continue
+            val type = rule.optString("type", "").uppercase()
+            if (type != "RULE-SET" && type != "DOMAIN-SET") continue
+            val value = rule.optString("value", "")
+            if (!value.startsWith("/")) continue
+            val source = File("$value.src")
+            if (!source.isFile) continue
+            val text = runCatching { source.readText() }.getOrNull() ?: continue
+            val result = AppRuleSetRewriter.rewrite(text, resolve)
+            unresolved += result.unresolved.size
+            val target = File(value)
+            val current = runCatching { target.readText() }.getOrNull()
+            if (result.text != current && !writeAtomicPublic(target, result.text)) {
+                android.util.Log.w("NamuUid", "回滚规则集 ${target.name} 重新展开失败，继续使用旧快照")
+            }
+        }
+        return unresolved
+    }
+
     /** 规范化：对象键排序，数组保持原序；内部标记键不参与比较。 */
     private fun canonicalConfig(value: Any?): String = when (value) {
         is JSONObject -> value.keys().asSequence().sorted()
@@ -1205,7 +1249,13 @@ object ConfigStore {
         // 分流规则集快照与 ads_files 一样受保护：清理只能删无人引用的文件。
         json.optJSONArray("_frozen_rule_sets")?.let { arr ->
             for (i in 0 until arr.length()) {
-                arr.optString(i, "").takeIf { it.isNotEmpty() }?.let { out.add(it) }
+                val value = arr.optString(i, "")
+                if (value.isNotEmpty()) {
+                    out.add(value)
+                    // 伴生 `.src` 是回放时重新展开 UID 的原文，必须与快照同生共死。
+                    val src = File("$value.src")
+                    if (src.isFile) out.add(src.absolutePath)
+                }
             }
         }
         // 冷启动读回 active.json 时会移除 `_frozen_rule_sets`，不能只靠标记保护。
@@ -1216,7 +1266,11 @@ object ConfigStore {
                 val type = rule.optString("type", "").uppercase()
                 if (type != "RULE-SET" && type != "DOMAIN-SET") continue
                 val value = rule.optString("value", "")
-                if (value.startsWith("/")) out.add(value)
+                if (value.startsWith("/")) {
+                    out.add(value)
+                    val src = File("$value.src")
+                    if (src.isFile) out.add(src.absolutePath)
+                }
             }
         }
         return out
@@ -1230,7 +1284,16 @@ object ConfigStore {
             val budget = (keep - pinned.size).coerceAtLeast(0)
             val free = files.filterNot { it.absolutePath in protected }
                 .sortedByDescending { it.lastModified() }
-            free.drop(budget).forEach { it.delete() }
+            free.drop(budget).forEach {
+                it.delete()
+                // `.rule.src` 是快照的伴生原文，主文件回收时一并删除。
+                File("${it.path}.src").delete()
+            }
+            // 主快照已不存在（历史版本或手工清理）的孤儿 `.src` 也回收。
+            dir.listFiles { f -> f.isFile && f.name.endsWith(".rule.src") }?.forEach { src ->
+                val base = File(src.path.removeSuffix(".src"))
+                if (!base.isFile && src.absolutePath !in protected) src.delete()
+            }
         }
     }
 

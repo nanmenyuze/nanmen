@@ -204,4 +204,30 @@ class RollbackSnapshotTest {
         val missing = File(tmp.root, "gone.rules")
         assertNull(ConfigStore.freezeRollbackRules(File(tmp.root, "rollback"), nativeJson(missing)))
     }
+
+    @Test
+    fun frozenRuleSetKeepsOriginalPackagesAndRebuildsCurrentUid() {
+        val live = File(tmp.root, "cache.rules").apply { writeText("UID,10001,DIRECT\n") }
+        File(tmp.root, "cache.rules.orig").writeText("PROCESS-NAME,com.example,DIRECT\n")
+        val json = JSONObject().put(
+            "rules",
+            JSONArray().put(
+                JSONObject().apply {
+                    put("type", "RULE-SET")
+                    put("value", live.absolutePath)
+                },
+            ),
+        ).toString()
+        val frozen = JSONObject(ConfigStore.freezeRollbackRules(File(tmp.root, "rollback"), json)!!)
+        val snapshot = frozen.getJSONArray("rules").getJSONObject(0).getString("value")
+        val source = File("$snapshot.src")
+        assertTrue("冻结时必须保存带包名的原文", source.isFile)
+        assertEquals("PROCESS-NAME,com.example,DIRECT\n", source.readText())
+
+        val unresolved = ConfigStore.refreshFrozenRuleSets(frozen) { pkg ->
+            if (pkg == "com.example") 20002 else null
+        }
+        assertEquals(0, unresolved)
+        assertEquals("UID,20002,DIRECT\n", File(snapshot).readText())
+    }
 }

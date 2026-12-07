@@ -492,7 +492,8 @@ object Actions {
             }
         }
         val profile = settings.activeConfigName()
-        val beforeCommit = settings.current()
+        // 下载期间别的来源可能已提交新配置；回滚快照必须在提交锁内取，
+        // 不能拿下载前的整份配置回滚，否则会把无关修改一起退掉。
         // 与 FlClash / Clash Verge 一致：一次导入只发一次请求，URL 原样使用，
         // 不自动追加 flag，也不因为「解析出的协议少」而换 UA 重试——那样会把
         // 与 Clash Verge / FlClash 一致：一次请求、URL 原样、单一 UA。
@@ -688,8 +689,10 @@ object Actions {
             )
         }
         var committed: AppConfig? = null
+        var commitBase: AppConfig? = null
         withContext(Dispatchers.Main) {
             committed = settings.update { current ->
+                commitBase = current
                 if (settings.activeConfigName() != profile) {
                     throw IllegalStateException("配置已切换，请重新导入订阅")
                 }
@@ -791,8 +794,9 @@ object Actions {
             settings.flush()
         } catch (t: Throwable) {
             val applied = committed
-            if (applied != null && settings.current() == applied) {
-                withContext(Dispatchers.Main) { settings.set(beforeCommit) }
+            val base = commitBase
+            if (applied != null && base != null && settings.current() == applied) {
+                withContext(Dispatchers.Main) { settings.set(base) }
                 runCatching { settings.flush() }
             }
             throw t
