@@ -37,6 +37,13 @@ class AppRuleSetRewriterTest {
     }
 
     @Test
+    fun `quoted clash app rule is detected before original is written`() {
+        assertTrue(AppRuleSetRewriter.hasAppRule("- \"APP-NAME,com.example.app,DIRECT\""))
+        assertTrue(AppRuleSetRewriter.hasAppRule("- 'PROCESS-NAME,com.example.app,DIRECT'"))
+        assertFalse(AppRuleSetRewriter.hasAppRule("- DOMAIN-SUFFIX,app.example.com,DIRECT"))
+    }
+
+    @Test
     fun `rollback snapshot re-resolves package uids and disables missing apps`() {
         val root = JSONObject().apply {
             put("rules", JSONArray().apply {
@@ -55,6 +62,41 @@ class AppRuleSetRewriterTest {
         assertFalse(rules.getJSONObject(1).getBoolean("enabled"))
         assertEquals("a.com", rules.getJSONObject(2).getString("value"))
     }
+
+    @Test
+    fun `rollback snapshot re-resolves mitm and finance package uids`() {
+        val root = JSONObject().put(
+            "mitm",
+            JSONObject()
+                .put("app_mode", "deny")
+                .put("app_packages", JSONArray().put("com.example.app").put("com.example.gone"))
+                .put("app_uids", JSONArray().put(10001).put(10002))
+                .put("finance", JSONObject()
+                    .put("enabled", true)
+                    .put("packages", JSONArray().put("com.bank.app"))
+                    .put("mixed_packages", JSONArray().put("com.tencent.mm"))
+                    .put("uids", JSONArray().put(20001))
+                    .put("mixed_uids", JSONArray().put(20002))),
+        )
+        val unresolved = ConfigStore.refreshMitmUidLists(root) { pkg ->
+            when (pkg) {
+                "com.example.app" -> 30001
+                "com.bank.app" -> 30002
+                "com.tencent.mm" -> 30003
+                else -> null
+            }
+        }
+        assertEquals(1, unresolved)
+        val mitm = root.getJSONObject("mitm")
+        assertEquals(listOf(30001), mitm.getJSONArray("app_uids").toIntList())
+        assertTrue(mitm.getBoolean("app_scope_incomplete"))
+        val finance = mitm.getJSONObject("finance")
+        assertEquals(listOf(30002), finance.getJSONArray("uids").toIntList())
+        assertEquals(listOf(30003), finance.getJSONArray("mixed_uids").toIntList())
+        assertEquals("deny", mitm.getString("app_mode"))
+    }
+
+    private fun JSONArray.toIntList(): List<Int> = (0 until length()).map { optInt(it) }
 
     @Test
     fun `inline clash payload rewrites app rules and keeps domain rules`() {

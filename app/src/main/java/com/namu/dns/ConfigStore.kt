@@ -885,6 +885,9 @@ object ConfigStore {
             val (mitmUids, unresolved) = AppUidResolver.resolveUids(context, g.scope.apps)
             val appMode = normalizeMitmAppMode(g.scope.appMode)
             put("app_mode", appMode)
+            // 回滚快照也要能重解析：只存 app_uids 时，应用重装后旧 UID 会
+            // 被原样下发，原来的排除/允许名单直接失效。
+            put("app_packages", JSONArray().apply { g.scope.apps.forEach { put(it) } })
             put("app_uids", JSONArray(mitmUids))
             put("app_scope_incomplete", appMode == "deny" && unresolved.isNotEmpty())
             // 金融保护：支付/银行连接在 MITM 判定之前排除，默认开启。
@@ -923,8 +926,23 @@ object ConfigStore {
      * 二进制段表（geoip/asn/cnip）与 cn_domains 不进快照：它们由规则同步
      * 整体替换、体积大，回滚语义在验收说明里单独标注。
      */
-    fun freezeRollbackRules(context: Context, json: String): String? =
-        freezeRollbackRules(File(context.filesDir, "rollback"), json)
+    fun freezeRollbackRules(context: Context, json: String): String? {
+        // 规则集缓存可能已由内核/壳层展开成 UID。冻结前先把原文补成 `.orig`，
+        // 否则快照里的 `.src` 会是 UID 副本，回滚到应用重装后的设备仍然失效。
+        runCatching {
+            JSONObject(json).optJSONArray("rules")?.let { rules ->
+                for (i in 0 until rules.length()) {
+                    val rule = rules.optJSONObject(i) ?: continue
+                    if (rule.optString("type", "").uppercase() !in setOf("RULE-SET", "DOMAIN-SET")) continue
+                    val value = rule.optString("value", "")
+                    if (!value.startsWith("/")) continue
+                    val file = File(value)
+                    if (file.isFile) AppRuleSetRewriter.prepareFile(context, file)
+                }
+            }
+        }
+        return freezeRollbackRules(File(context.filesDir, "rollback"), json)
+    }
 
     /**
      * 纯文件版本：便于单测覆盖「旧 JSON 不能指向被覆盖后的规则文件」。
@@ -975,6 +993,16 @@ object ConfigStore {
                     if (original.isFile) {
                         val text = runCatching { original.readText() }.getOrNull() ?: return null
                         if (!writeAtomicPublic(File("$target.src"), text)) return null
+                    } else if (
+                        File("$value.uid").isFile ||
+                        runCatching { File(value).readText() }.getOrNull()?.let {
+                            AppRuleSetRewriter.hasAppRule(it)
+                        } == true
+                    ) {
+                        // 只有 UID 副本、没有原文时宁可不冻结：带着旧 UID 的回滚
+                        // 快照比没有快照更危险（应用重装后名单会错位）。
+                        android.util.Log.e("NamuRules", "规则集缺少原文，拒绝冻结：$value")
+                        return null
                     }
                     rule.put("value", target)
                     frozenSets.add(target)
@@ -999,7 +1027,11 @@ object ConfigStore {
             .digest(bytes)
             .joinToString("") { "%02x".format(it) }
         val dst = File(snapshotDir, "$digest.rule")
-        if (!dst.isFile || dst.length() != bytes.size.toLong()) {
+        // 目标文件可能在上次回滚时被 `.src` 按新 UID 重写过；哈希文件名相同
+        // 不代表内容仍等于本次输入，必须按字节比较后再决定是否重写。
+        val same = dst.isFile && dst.length() == bytes.size.toLong() &&
+            runCatching { dst.readBytes().contentEquals(bytes) }.getOrDefault(false)
+        if (!same) {
             val tmp = File.createTempFile("rule-", ".tmp", snapshotDir)
             try {
                 tmp.writeBytes(bytes)
@@ -1194,6 +1226,13 @@ object ConfigStore {
                     "回滚快照中有 $unresolved 条包名规则无法重新解析（应用可能已卸载），已停用",
                 )
             }
+            val unresolvedMitm = refreshMitmUidLists(root) { pkg -> AppUidResolver.uidOf(context, pkg) }
+            if (unresolvedMitm > 0) {
+                android.util.Log.w(
+                    "NamuUid",
+                    "回滚快照中有 $unresolvedMitm 个 MITM/金融保护包名无法重新解析（应用可能已卸载）",
+                )
+            }
             root.toString()
         }.getOrDefault(json)
     }
@@ -1219,6 +1258,44 @@ object ConfigStore {
                 rule.put("value", uid.toString())
                 rule.remove("enabled")
             }
+        }
+        return unresolved
+    }
+
+    /**
+     * 回滚/热重载回退/切网恢复时按当前安装状态重算 MITM 与金融保护 UID。
+     *
+     * 快照里同时保存原始包名和当次 UID；只沿用旧 UID 会在应用重装或
+     * 系统重新分配 UID 后让按 App 解密/排除名单失效。返回无法解析的包名数。
+     */
+    internal fun refreshMitmUidLists(root: JSONObject, resolve: (String) -> Int?): Int {
+        val mitm = root.optJSONObject("mitm") ?: return 0
+        var unresolved = 0
+
+        fun resolvePackages(owner: JSONObject, packages: JSONArray, target: String): Int {
+            val uids = LinkedHashSet<Int>()
+            var missing = 0
+            for (i in 0 until packages.length()) {
+                val pkg = packages.optString(i, "").trim()
+                if (pkg.isEmpty()) continue
+                val uid = resolve(pkg)
+                if (uid == null || uid <= 0) missing++ else uids += uid
+            }
+            owner.put(target, JSONArray(uids.toList()))
+            return missing
+        }
+
+        mitm.optJSONArray("app_packages")?.let { packages ->
+            val missing = resolvePackages(mitm, packages, "app_uids")
+            unresolved += missing
+            val mode = mitm.optString("app_mode", "all").trim().lowercase()
+            // 只对「排除名单」保留不完整状态：允许名单缺一个包只是少接管一个 App，
+            // 排除名单缺包会把本该直连的金融/敏感 App 送进解密。
+            mitm.put("app_scope_incomplete", mode == "deny" && missing > 0)
+        }
+        mitm.optJSONObject("finance")?.let { finance ->
+            finance.optJSONArray("packages")?.let { unresolved += resolvePackages(finance, it, "uids") }
+            finance.optJSONArray("mixed_packages")?.let { unresolved += resolvePackages(finance, it, "mixed_uids") }
         }
         return unresolved
     }

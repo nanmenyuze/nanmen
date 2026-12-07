@@ -1131,6 +1131,8 @@ data class AppConfig(
     var remoteConfigUrl: String = "",
     var remoteConfigName: String = "",
     var remoteConfigUpdatedAt: Long = 0L,
+    /** 首次导入/下载时识别的来源格式；后台刷新必须复用同一解析器。 */
+    var remoteConfigFormat: String = "",
     var remoteConfigInterval: Long = 21600_000L,
     var ruleSources: List<RuleSource> = emptyList(),
     var moduleSources: List<ModuleSource> = emptyList(),
@@ -1243,6 +1245,7 @@ data class AppConfig(
         put("remoteConfigUrl", remoteConfigUrl)
         put("remoteConfigName", remoteConfigName)
         put("remoteConfigUpdatedAt", remoteConfigUpdatedAt)
+        if (remoteConfigFormat.isNotBlank()) put("remoteConfigFormat", remoteConfigFormat)
         put("remoteConfigInterval", remoteConfigInterval)
         put("ruleSources", JSONArray().apply { ruleSources.forEach { put(it.toJson()) } })
         put("moduleSources", JSONArray().apply { moduleSources.forEach { put(it.toJson()) } })
@@ -1311,7 +1314,7 @@ data class AppConfig(
             "mode", "selected", "nodes", "dnsUpstream", "dnsFallback", "dnsBootstrap",
             "dnsHeaderName", "dnsHeaderValue", "dnsPolicies", "dnsHijack", "dnsCacheTtl", "blockTtl", "fallbackFilter",
             "fallbackGeoCheck", "dnsQueryLog", "skipProxyHosts", "remoteConfigUrl", "remoteConfigName",
-            "remoteConfigUpdatedAt", "remoteConfigInterval", "ruleSources", "moduleSources",
+            "remoteConfigUpdatedAt", "remoteConfigFormat", "remoteConfigInterval", "ruleSources", "moduleSources",
             "blockEnabled", "blockMode", "cnDirect", "finalPolicy", "finalPolicySource", "subscription", "rulesUrl",
             "customAds", "autoUpdateRules", "financeProtect", "rulesUpdatedAt", "allowDnsFallback", "blockWhenNoNode",
             "fakeIp", "blockAaaa", "ipv6", "preferIpv6", "alwaysRealIp", "sniff", "autoSelectNode", "autoClearLogs",
@@ -1422,6 +1425,7 @@ data class AppConfig(
                     remoteConfigUrl = o.optString("remoteConfigUrl", ""),
                     remoteConfigName = o.optString("remoteConfigName", ""),
                     remoteConfigUpdatedAt = o.optLong("remoteConfigUpdatedAt", 0L),
+                    remoteConfigFormat = o.optString("remoteConfigFormat", ""),
                     remoteConfigInterval = o.optLong("remoteConfigInterval", 21600_000L).coerceAtLeast(300_000L),
                     ruleSources = ruleSources,
                     moduleSources = moduleSources,

@@ -886,6 +886,23 @@ impl MitmEngine {
         }
     }
 
+    /// 是否存在任何连接会因 UID 改变「是否解密」。
+    /// 全量接管且无金融 UID 时 UID 不参与判定，普通连接无需等待归属。
+    pub fn uid_could_change_mitm(&self) -> bool {
+        self.enabled
+            && !self.hosts.is_empty()
+            && (!self.app_scope.is_all() || self.finance.uid_could_change_any())
+    }
+
+    /// 域名已知时精确判断：只有 UID 会改变该域名的 App 范围/金融排除才需要等待。
+    pub fn uid_could_change_mitm_for(&self, host: &str) -> bool {
+        if !self.enabled || self.hosts.is_empty() || self.skip.matches(host) || !self.hosts.matches(host)
+        {
+            return false;
+        }
+        !self.app_scope.is_all() || self.finance.uid_could_change_for(host)
+    }
+
     /// 是否应该对该域名做 MITM（启用 + 命中列表 + 未跳过 + 未在放行期）。
     /// 归属未知（如 UDP/QUIC 拿不到 socket 表）时按 [AppScope] 的保守分支处理。
     pub fn should_mitm(&self, host: &str) -> bool {
@@ -1977,6 +1994,49 @@ DOMAIN-SUFFIX,ads.example.com,REJECT
         assert_eq!(t.len(), 4);
         assert_eq!(t[1], "has space");
         assert_eq!(t[2], "rep \"q\"");
+    }
+
+    #[test]
+    fn uid_wait_is_only_needed_when_uid_changes_mitm() {
+        let all: MitmConfig = serde_json::from_value(serde_json::json!({
+            "enabled": true,
+            "hostnames": ["*.example.com"],
+            "app_mode": "all"
+        }))
+        .unwrap();
+        let all = MitmEngine::from_config(&all);
+        assert!(!all.uid_could_change_mitm());
+        assert!(!all.uid_could_change_mitm_for("cdn.example.com"));
+
+        let allow: MitmConfig = serde_json::from_value(serde_json::json!({
+            "enabled": true,
+            "hostnames": ["*.example.com"],
+            "app_mode": "allow",
+            "app_uids": [123]
+        }))
+        .unwrap();
+        let allow = MitmEngine::from_config(&allow);
+        assert!(allow.uid_could_change_mitm());
+        assert!(allow.uid_could_change_mitm_for("cdn.example.com"));
+        assert!(!allow.uid_could_change_mitm_for("cdn.other.test"));
+
+        let finance: MitmConfig = serde_json::from_value(serde_json::json!({
+            "enabled": true,
+            "hostnames": ["*.example.com", "pay.weixin.qq.com"],
+            "app_mode": "all",
+            "finance": {
+                "enabled": true,
+                "mixed_uids": [456],
+                "keyword_skip": true
+            }
+        }))
+        .unwrap();
+        let finance = MitmEngine::from_config(&finance);
+        assert!(finance.uid_could_change_mitm());
+        assert!(finance.uid_could_change_mitm_for("pay.example.com"));
+        assert!(!finance.uid_could_change_mitm_for("cdn.example.com"));
+        // 金融硬排除域名无论 UID 是什么都不解密，不需要等归属。
+        assert!(!finance.uid_could_change_mitm_for("pay.weixin.qq.com"));
     }
 
     #[test]

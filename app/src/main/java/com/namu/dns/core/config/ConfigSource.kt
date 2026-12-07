@@ -9,6 +9,7 @@ import com.namu.dns.RuleSource
 import com.namu.dns.subscriptionSourceId
 import com.namu.dns.ruleLogicValueOk
 import com.namu.dns.ruleLogicKinds
+import com.namu.dns.splitLogicTopLevel
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
@@ -24,6 +25,8 @@ enum class ConfigFormat(val label: String) {
     CLASH("Clash YAML"),
     LOON("Loon .conf"),
     SHADOWROCKET("小火箭 .conf"),
+    /** 旧版远端 JSON manifest；只用于刷新分流，不是可导入的配置文件格式。 */
+    MANIFEST("远端 JSON manifest"),
     UNKNOWN("无法识别"),
 }
 
@@ -115,6 +118,47 @@ object ConfigSourceRegistry {
                 ),
             ),
         )
+    }
+
+    /**
+     * 按已保存的来源类型复用首次导入的解析器。
+     *
+     * 后台刷新不能再用 `maxByOrNull(score)` 猜格式：用户第一次导入 Loon 后，
+     * 服务端某次返回的正文如果恰好更像 Clash，静默换解析器会把配置改坏。
+     * 来源类型为空时保留旧行为，兼容升级前没有记录格式的配置。
+     */
+    fun parseAs(
+        format: ConfigFormat?,
+        text: String,
+        fallback: AppConfig = AppConfig(),
+    ): ConfigSourceResult {
+        if (format == null || format == ConfigFormat.UNKNOWN || format == ConfigFormat.MANIFEST) {
+            return parse(text, fallback)
+        }
+        val parser = parsers.firstOrNull { it.format == format } ?: return parse(text, fallback)
+        val trimmed = text.trim()
+        if (trimmed.isEmpty()) {
+            return ConfigSourceResult(
+                ConfigSourcePreview(
+                    format = format,
+                    displayName = "空内容",
+                    canImport = false,
+                    issues = listOf(ConfigIssue(ConfigIssueLevel.ERROR, "$", "配置内容为空")),
+                ),
+            )
+        }
+        return parser.parse(trimmed, fallback)
+    }
+
+    /** 旧版远端 manifest：只用于 `/config.json` 这类 JSON，不与原生 v4 配置混淆。 */
+    fun looksLikeLegacyManifest(text: String): Boolean {
+        val root = runCatching { JSONObject(text.trim()) }.getOrNull() ?: return false
+        if (root.has("general")) return false
+        val version = root.optInt("version", 0)
+        return version in 1..2 && (
+            root.has("dns") || root.has("routing") || root.has("rule_sources") ||
+                root.has("rules_url") || root.has("update_interval") || root.has("name")
+            )
     }
 }
 
@@ -250,6 +294,8 @@ private object ClashConfigParser : ConfigSourceParser {
         val groups = mutableListOf<String>()
         val groupTypes = mutableMapOf<String, String>()
         val groupMembers = linkedMapOf<String, MutableList<String>>()
+        val groupFields = linkedMapOf<String, MutableMap<String, String>>()
+        val groupUnsupported = linkedMapOf<String, MutableSet<String>>()
         val rules = mutableListOf<String>()
         var section = ""
         var group = ""
@@ -273,8 +319,17 @@ private object ClashConfigParser : ConfigSourceParser {
                     groupMembers.getOrPut(item) { mutableListOf() }
                 } else if (group.isNotBlank()) {
                     val trimmed = line.trim()
-                    if (trimmed.startsWith("type:")) {
-                        groupTypes[group] = trimmed.removePrefix("type:").trim().trim('"', '\'').lowercase()
+                    val field = Regex("^([A-Za-z0-9_-]+)\\s*:\\s*(.*)$").find(trimmed)
+                    if (field != null) {
+                        val key = field.groupValues[1].lowercase()
+                        val value = field.groupValues[2].trim().trim('"', '\'')
+                        when (key) {
+                            "type" -> groupTypes[group] = value.lowercase()
+                            "proxies" -> Unit
+                            "url", "interval", "timeout", "tolerance", "strategy",
+                            "max-failed-times" -> groupFields.getOrPut(group) { linkedMapOf() }[key] = value
+                            else -> groupUnsupported.getOrPut(group) { linkedSetOf() } += key
+                        }
                     } else if (trimmed.startsWith("- ")) {
                         val member = trimmed.removePrefix("- ").trim().trim('"', '\'')
                         if (member.isNotBlank()) groupMembers.getOrPut(group) { mutableListOf() } += member
@@ -307,14 +362,49 @@ private object ClashConfigParser : ConfigSourceParser {
                 issues += ConfigIssue(ConfigIssueLevel.WARNING, "proxy-groups[$name]", "空策略组已跳过")
                 null
             } else {
+                val rawType = groupTypes[name].orEmpty()
+                val type = when (rawType) {
+                    "url-test", "urltest" -> "url-test"
+                    "fallback" -> "fallback"
+                    "load-balance", "loadbalance", "balance" -> "load-balance"
+                    else -> "select"
+                }
+                val fields = groupFields[name].orEmpty()
+                fun intField(key: String, default: Int, range: IntRange): Int =
+                    fields[key]?.toIntOrNull()?.coerceIn(range) ?: default
+                val lbMode = when (fields["strategy"].orEmpty().trim().lowercase()) {
+                    "consistent-hash", "consistenthash", "ch" -> "consistent-hash"
+                    "round-robin", "roundrobin", "rr" -> "round-robin"
+                    // Clash 的 load-balance 未写 strategy 时默认轮询；其它类型该字段无意义。
+                    "" -> if (type == "load-balance") "round-robin" else "consistent-hash"
+                    else -> {
+                        issues += ConfigIssue(
+                            ConfigIssueLevel.WARNING,
+                            "proxy-groups[$name].strategy",
+                            "未知负载策略：${fields["strategy"]}，按轮询导入",
+                        )
+                        "round-robin"
+                    }
+                }
+                val unsupported = groupUnsupported[name].orEmpty()
+                if (unsupported.isNotEmpty()) {
+                    issues += ConfigIssue(
+                        ConfigIssueLevel.WARNING,
+                        "proxy-groups[$name]",
+                        "以下参数当前无法应用，已保留组与探测字段：${unsupported.joinToString("、")}",
+                    )
+                }
                 ProxyGroup(
                     name = name,
-                    type = when (groupTypes[name]) {
-                        "url-test", "urltest" -> "url-test"
-                        "fallback" -> "fallback"
-                        else -> "select"
-                    },
+                    type = type,
                     members = members,
+                    testUrl = fields["url"]?.takeIf { it.isNotBlank() }
+                        ?: "http://www.gstatic.com/generate_204",
+                    interval = intField("interval", 600, 5..86_400),
+                    timeout = intField("timeout", 5000, 500..30_000),
+                    tolerance = intField("tolerance", 50, 0..30_000),
+                    failureThreshold = intField("max-failed-times", 3, 1..20),
+                    lbMode = lbMode,
                 )
             }
         }
@@ -357,16 +447,31 @@ private object ClashConfigParser : ConfigSourceParser {
             }
         }
         rules.forEachIndexed { index, line ->
-            val partsRaw = line.split(',')
-            val noResolve = partsRaw.lastOrNull()?.trim().equals("no-resolve", ignoreCase = true) == true
-            val parts = if (noResolve) partsRaw.dropLast(1) else partsRaw
+            // YAML 允许整条规则加引号：先剥掉最外层引号，再按顶层逗号切。
+            // 逻辑规则 AND/OR/NOT 的表达式内部也有逗号，必须尊重括号；固定
+            // parts[2] 会把表达式片段当成目标策略。
+            val unquoted = line.trim().let {
+                if (it.length >= 2 && ((it.first() == '"' && it.last() == '"') ||
+                        (it.first() == '\'' && it.last() == '\''))
+                ) it.substring(1, it.length - 1) else it
+            }
+            val partsRaw = splitLogicTopLevel(unquoted).toMutableList()
+            val modifiers = linkedSetOf<String>()
+            while (partsRaw.size > 2 && partsRaw.last().trim().lowercase() in setOf(
+                    "no-resolve", "src", "extended-matching", "pre-matching",
+                )
+            ) {
+                modifiers += partsRaw.last().trim().lowercase()
+                partsRaw.removeAt(partsRaw.lastIndex)
+            }
+            val parts = partsRaw
             if (parts.size < 2) {
                 issues += ConfigIssue(ConfigIssueLevel.ERROR, "rules[$index]", "规则格式无效：$line")
                 return@forEachIndexed
             }
             val kind = parts[0].trim().uppercase()
             if (kind == "MATCH" || kind == "FINAL") {
-                finalPolicy = actionOf(parts.getOrNull(1)?.trim().orEmpty(), "rules[$index]")
+                finalPolicy = actionOf(parts.last().trim(), "rules[$index]")
                 return@forEachIndexed
             }
             if (kind == "RULE-SET" || kind == "DOMAIN-SET") {
@@ -375,11 +480,15 @@ private object ClashConfigParser : ConfigSourceParser {
                     ConfigIssueLevel.WARNING,
                     "rules[$index]",
                     "$kind ${parts.getOrNull(1)?.trim().orEmpty()} 需要规则集下载/展开，请通过订阅导入；" +
-                        "当前按未实现跳过，策略 ${parts.getOrNull(2)?.trim().orEmpty()} 不会生效",
+                        "当前按未实现跳过，策略 ${parts.last().trim()} 不会生效",
                 )
                 return@forEachIndexed
             }
-            val value = if (kind in ruleLogicKinds) parts.drop(1).dropLast(1).joinToString(",").trim() else parts.getOrNull(1)?.trim().orEmpty()
+            val value = if (kind in ruleLogicKinds) {
+                parts.drop(1).dropLast(1).joinToString(",").trim()
+            } else {
+                parts.getOrNull(1)?.trim().orEmpty()
+            }
             val type = when (kind) {
                 "DOMAIN", "DOMAIN-SUFFIX", "DOMAIN-KEYWORD", "DOMAIN-REGEX", "DOMAIN-WILDCARD",
                 "IP-CIDR", "IP-CIDR6", "GEOIP", "PORT", "DST-PORT", "DEST-PORT", "SRC-PORT", "PROTOCOL", "AND", "OR", "NOT", "SCRIPT" -> kind
@@ -388,12 +497,21 @@ private object ClashConfigParser : ConfigSourceParser {
             if (type == null || value.isBlank() || (type in ruleLogicKinds && !ruleLogicValueOk(type, value)) || (type == "SCRIPT" && value.any { it.isWhitespace() })) {
                 unsupportedRuleCount++
             } else {
+                if ("src" in modifiers) {
+                    issues += ConfigIssue(
+                        ConfigIssueLevel.WARNING,
+                        "rules[$index]",
+                        "Clash src 修饰符当前无法应用，规则仍按目标地址匹配",
+                    )
+                }
                 nativeRules += RuleItem(
                     type = type,
                     value = value,
-                    action = actionOf(parts.getOrNull(2)?.trim().orEmpty(), "rules[$index]"),
+                    action = actionOf(parts.last().trim(), "rules[$index]"),
                     source = "Clash 导入",
-                    noResolve = noResolve,
+                    noResolve = "no-resolve" in modifiers,
+                    extendedMatch = "extended-matching" in modifiers,
+                    preMatch = "pre-matching" in modifiers,
                 )
             }
         }
@@ -411,6 +529,7 @@ private object ClashConfigParser : ConfigSourceParser {
                     "规则集下载/缓存/展开只在订阅导入路径执行，配置文件导入不写缓存",
             )
         }
+        val unsupportedGroupFields = groupUnsupported.values.flatten().distinct().sorted()
         val canImport = issues.none { it.level == ConfigIssueLevel.ERROR }
         val config = if (canImport) {
             ConfigFile(
@@ -432,7 +551,10 @@ private object ClashConfigParser : ConfigSourceParser {
                     "proxy-groups(${groupDefs.size})",
                     "rules(${nativeRules.size})",
                 ) + if (ruleProviderNames.isNotEmpty()) listOf("rule-providers(${ruleProviderNames.size})") else emptyList(),
-                partial = listOf("dns", "tun", "节点仍走订阅导入；组目标已保留为策略组名"),
+                partial = listOf("dns", "tun", "节点仍走订阅导入；组目标已保留为策略组名") +
+                    if (unsupportedGroupFields.isNotEmpty()) {
+                        listOf("proxy-groups 无法应用参数：${unsupportedGroupFields.joinToString("、")}")
+                    } else emptyList(),
                 skipped = listOf("script", "rule-providers 展开（订阅导入路径支持）", "listeners", "experimental"),
                 unknown = unknown,
                 issues = issues,
@@ -495,7 +617,9 @@ private fun parseSectionConfig(
     var lineNo = 0
     var dnsUpstream = ""
     var hasDnsServer = false
+    var dnsServerLine = 0
     var dnsFallback = ""
+    var dnsFallbackLine = 0
     var blockAaaa = false
     var dnsHijack: Boolean? = null
     var ipv6: Boolean? = null
@@ -529,13 +653,17 @@ private fun parseSectionConfig(
                 "dns-server", "doh-server", "dns-over-https" -> {
                     if (!hasDnsServer && value.isNotBlank()) {
                         dnsUpstream = normalizeDnsUpstream(value.substringBefore(',').trim())
+                        dnsServerLine = lineNo
                         hasDnsServer = true
                     }
                     if (value.contains(',')) {
                         issues += ConfigIssue(ConfigIssueLevel.INFO, "[General] line $lineNo", "仅使用第一个 DNS 上游；后备请用 dns-fallback")
                     }
                 }
-                "dns-fallback" -> if (dnsFallback.isBlank()) dnsFallback = value.substringBefore(',').trim()
+                "dns-fallback" -> if (dnsFallback.isBlank()) {
+                    dnsFallback = value.substringBefore(',').trim()
+                    dnsFallbackLine = lineNo
+                }
                 "ipv6" -> {
                     ipv6 = !(value.equals("false", true) || value == "0")
                     if (ipv6 == false) blockAaaa = true
@@ -795,6 +923,17 @@ private fun parseSectionConfig(
     }
     if (appRules > 0) supported += "按 App 规则($appRules 条)"
     if (skippedRules > 0) skipped += "未实现规则 $skippedRules 条"
+    // 预览阶段直接复用保存时的 DNS 校验，不能出现「预览通过、保存才报错」。
+    if (hasDnsServer) {
+        ConfigDnsInput.error(dnsUpstream)?.let {
+            issues += ConfigIssue(ConfigIssueLevel.ERROR, "[General] line $dnsServerLine", it)
+        }
+    }
+    if (dnsFallback.isNotBlank()) {
+        ConfigDnsInput.error(dnsFallback)?.let {
+            issues += ConfigIssue(ConfigIssueLevel.ERROR, "[General] line $dnsFallbackLine", it)
+        }
+    }
     val errors = issues.any { it.level == ConfigIssueLevel.ERROR }
     val directOnly = loon && finalPolicy == "direct"
     if (directOnly) supported += "FINAL,DIRECT"
@@ -888,13 +1027,22 @@ private fun splitCsv(raw: String): List<String> =
 
 private fun normalizeDnsUpstream(raw: String): String {
     val v = raw.trim()
-    if (v.isBlank() || v.equals("system", true)) return ""
-    return when {
-        v.startsWith("http://") || v.startsWith("https://") || v.startsWith("udp://") ||
-            v.startsWith("tcp://") || v.startsWith("tls://") || v.startsWith("quic://") -> v
-        v.contains(':') && !v.contains('/') -> "udp://$v"
-        else -> v
+    if (v.isBlank()) return ""
+    if (v.equals("system", true)) return "system"
+    val scheme = listOf("http://", "https://", "udp://", "tcp://", "tls://", "quic://")
+        .firstOrNull { v.startsWith(it, ignoreCase = true) }
+    if (scheme != null) {
+        val authority = v.substring(scheme.length).substringBefore('/').substringBefore('?')
+        // `udp://2001:db8::53` 是用户复制来的常见写法；URI 解析要求 IPv6 带方括号。
+        if (authority.count { it == ':' } > 1 && !authority.startsWith('[')) {
+            return scheme + "[" + authority + "]" + v.substring(scheme.length + authority.length)
+        }
+        return v
     }
+    if (v.contains('/')) return v
+    if (v.startsWith('[')) return "udp://$v"
+    if (v.count { it == ':' } > 1) return "udp://[$v]"
+    return "udp://$v"
 }
 
 private fun targetAction(

@@ -230,4 +230,28 @@ class RollbackSnapshotTest {
         assertEquals(0, unresolved)
         assertEquals("UID,20002,DIRECT\n", File(snapshot).readText())
     }
+
+    @Test
+    fun frozenRuleSetIsRestoredToFrozenBytesEvenAfterRollbackRewrite() {
+        val live = File(tmp.root, "cache.rules").apply { writeText("UID,10001,DIRECT\n") }
+        File(tmp.root, "cache.rules.orig").writeText("PROCESS-NAME,com.example,DIRECT\n")
+        val json = JSONObject().put(
+            "rules",
+            JSONArray().put(
+                JSONObject().apply {
+                    put("type", "RULE-SET")
+                    put("value", live.absolutePath)
+                },
+            ),
+        ).toString()
+        val dir = File(tmp.root, "rollback")
+        val first = JSONObject(ConfigStore.freezeRollbackRules(dir, json)!!)
+        val snapshot = first.getJSONArray("rules").getJSONObject(0).getString("value")
+        // 回滚重放把快照目标改写成当前 UID，长度相同；再次冻结同一份配置时
+        // 不能因为目标文件长度相同就复用它，否则「回滚」读到的不是本次快照。
+        ConfigStore.refreshFrozenRuleSets(first) { 20002 }
+        assertEquals("UID,20002,DIRECT\n", File(snapshot).readText())
+        ConfigStore.freezeRollbackRules(dir, json)
+        assertEquals("UID,10001,DIRECT\n", File(snapshot).readText())
+    }
 }

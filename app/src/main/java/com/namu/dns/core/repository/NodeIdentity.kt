@@ -146,6 +146,48 @@ object NodeIdentity {
         }
         return NodeMergeResult(merged, ambiguous.toSet())
     }
+
+    /**
+     * 合并导入节点时给同名但连接参数不同的节点生成唯一显示名。
+     *
+     * 旧实现 `distinctBy { name }` 保留旧节点，把新节点直接丢掉；Loon/小火箭
+     * 配置里的策略组、`node:` 规则仍按旧名字引用，于是新线路永远不生效。
+     * 这里只处理显示名，nodeId/SID 仍由 [merge] 在全局节点库提交时分配。
+     */
+    fun uniqueIncomingNames(
+        base: List<NodeInfo>,
+        incoming: List<NodeInfo>,
+    ): Pair<List<NodeInfo>, Map<String, String>> {
+        val used = base.mapTo(linkedSetOf()) { it.name }
+        val existing = base.map(::ensure).toMutableList()
+        val accepted = mutableListOf<NodeInfo>()
+        val renames = linkedMapOf<String, String>()
+        for (raw in incoming.map(::ensure)) {
+            val name = raw.name.trim().ifBlank { "节点" }
+            val sameName = existing.filter { it.name == name }
+            if (sameName.isEmpty()) {
+                existing += raw.copy(name = name)
+                accepted += raw.copy(name = name)
+                used += name
+                continue
+            }
+            // 同名且连接语义完全一致：复用已存在的节点，不重复导入。
+            val incomingSid = sid(raw)
+            if (sameName.any { it.sid == incomingSid }) continue
+            var suffix = 2
+            var unique = "$name ($suffix)"
+            while (unique in used) {
+                suffix++
+                unique = "$name ($suffix)"
+            }
+            used += unique
+            val renamed = raw.copy(name = unique)
+            existing += renamed
+            accepted += renamed
+            renames.putIfAbsent(name, unique)
+        }
+        return accepted to renames
+    }
 }
 
 data class NodeMergeResult(

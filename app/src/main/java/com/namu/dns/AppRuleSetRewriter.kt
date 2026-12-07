@@ -154,8 +154,16 @@ internal object AppRuleSetRewriter {
             runCatching { originalFile.readText() }.getOrNull() ?: fileText
         } else {
             // 当前文件是刚下载的原文（或首轮缓存）：先把原文留档。
+            // 必须先确认原文落盘成功，再发布 UID 副本；否则写失败后缓存只剩
+            // 数字 UID，应用重装或 304 时没有包名可重新解析。
             if (hasAppRule(fileText)) {
-                runCatching { ConfigStore.writeAtomicPublic(originalFile, fileText) }
+                val existing = runCatching { originalFile.readText() }.getOrNull()
+                if (existing != fileText &&
+                    !ConfigStore.writeAtomicPublic(originalFile, fileText)
+                ) {
+                    Log.w("NamuRules", "${file.name} 原文落盘失败，暂不展开 UID")
+                    return fileText
+                }
             }
             fileText
         }
@@ -176,20 +184,24 @@ internal object AppRuleSetRewriter {
             return sourceText
         }
         val target = if (result.changed) result.text else sourceText
+        // marker 是「当前文件已是 UID 副本」的提交标记。先写 marker 再替换
+        // 正文：正文写失败时 marker 与旧正文不匹配，下次仍会从 `.orig` 重来；
+        // 反过来先写正文，marker 写失败会让下一轮把 UID 副本当成原文。
+        if (result.changed && marker != target && !ConfigStore.writeAtomicPublic(markerFile, target)) {
+            Log.w("NamuRules", "${file.name} UID 副本标记写入失败，继续使用原文件")
+            return sourceText
+        }
         return if (ConfigStore.writeAtomicPublic(file, target)) {
-            if (result.changed) {
-                runCatching { ConfigStore.writeAtomicPublic(markerFile, target) }
-            } else {
-                runCatching { markerFile.delete() }
-            }
+            if (!result.changed) runCatching { markerFile.delete() }
             target
         } else {
+            if (result.changed) runCatching { markerFile.delete() }
             Log.w("NamuRules", "${file.name} 包名规则展开后写回失败，继续使用原文件")
             sourceText
         }
     }
 
-    private fun hasAppRule(text: String): Boolean {
+    internal fun hasAppRule(text: String): Boolean {
         val types = APP_TYPES.map { it.uppercase() }
         return text.lineSequence().any { raw ->
             var body = raw.trimStart()
@@ -199,6 +211,12 @@ internal object AppRuleSetRewriter {
                 // 行内 payload：只认「类型,」边界，避免把域名里的 app 当成应用规则。
                 types.any { body.contains("$it,", ignoreCase = true) }
             } else {
+                // Clash 允许整条规则带引号：`- "APP-NAME,com.example.app,DIRECT"`。
+                // 旧检查只看行首，带引号时认不出应用规则，于是不写 `.orig`；
+                // 后续缓存被 UID 副本覆盖，应用重装/304 时就没有原包名可重解析。
+                if (body.startsWith('"') || body.startsWith('\'')) {
+                    body = body.substring(1).trimStart()
+                }
                 types.any { body.startsWith("$it,", ignoreCase = true) }
             }
         }

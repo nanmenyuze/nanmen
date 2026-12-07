@@ -102,8 +102,9 @@ fn uid_flow_key(flow: &UidPendingFlow) -> String {
     )
 }
 
-/// 待解析清单上限：壳层每秒轮询，32 条足够覆盖一轮新连接突发。
-pub const UID_PENDING_CAP: usize = 32;
+/// 待解析清单上限：壳层分小批轮询，128 条覆盖新连接突发；
+/// 队列满时优先淘汰已经不等首包的流，仍在等首包的连接最后才丢。
+pub const UID_PENDING_CAP: usize = 128;
 
 /// 同一条流的归属等待状态。截止时间在首个包到达时确定，
 /// 后续包只等剩余时间，不再各自续一个完整预算。
@@ -173,16 +174,24 @@ const UID_WAIT_UDP: Duration = Duration::from_millis(200);
 const UID_WAIT_STEP: Duration = Duration::from_millis(20);
 
 impl Ctx {
-    /// 当前配置是否真的需要归属 UID：编译后的 UID 规则，或壳层声明的
-    /// 按 App MITM / 金融保护需求（壳层通过 nativeSetUidDemand 下发）。
+    /// 选路是否依赖归属：只有编译后的 UID 规则会改变本次选路。
+    /// 按 App MITM/金融保护属于连接级判定，不能把所有新连接都拖进 UID 等待；
+    /// 见 [Ctx::mitm_uid_needed] 与 MITM 分支的按域名等待。
     pub fn uid_needed(&self) -> bool {
-        if crate::UID_DEMAND.load(Ordering::Relaxed) {
-            return true;
-        }
         self.rules
             .read()
             .unwrap_or_else(|p| p.into_inner())
             .has_uid_rules()
+    }
+
+    /// 当前 MITM 配置是否可能因 UID 改变「是否解密」。
+    /// 全量接管且未启用金融保护时不需要归属；按 App 名单或金融 UID 才需要。
+    pub fn mitm_uid_needed(&self) -> bool {
+        if !crate::UID_DEMAND.load(Ordering::Relaxed) {
+            return false;
+        }
+        let mitm = self.mitm();
+        mitm.active() && mitm.engine.uid_could_change_mitm()
     }
 
     /// 连接页只展示归属，不参与选路。它不能把新流拖进 UID 等待队列。
@@ -206,11 +215,54 @@ impl Ctx {
         server_port: u16,
         budget: Duration,
     ) -> Option<u32> {
-        if let Some(uid) = self.peek_uid(proto, client_ip, client_port, server_ip, server_port) {
-            return Some(uid);
-        }
         if !self.uid_needed() {
             return None;
+        }
+        self.wait_uid_impl(
+            proto,
+            client_ip,
+            client_port,
+            server_ip,
+            server_port,
+            budget,
+        )
+        .await
+    }
+
+    /// MITM 域名已知后，只有 UID 会改变解密结果时才补一次等待。
+    /// 与选路 UID 规则分开：普通 HTTP 连接不再被按 App 解密的全局开关拖住。
+    #[allow(clippy::too_many_arguments)]
+    pub async fn wait_uid_for_mitm(
+        &self,
+        proto: crate::uidmap::UidProto,
+        client_ip: IpAddr,
+        client_port: u16,
+        server_ip: IpAddr,
+        server_port: u16,
+    ) -> Option<u32> {
+        self.wait_uid_impl(
+            proto,
+            client_ip,
+            client_port,
+            server_ip,
+            server_port,
+            UID_WAIT_TCP,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn wait_uid_impl(
+        &self,
+        proto: crate::uidmap::UidProto,
+        client_ip: IpAddr,
+        client_port: u16,
+        server_ip: IpAddr,
+        server_port: u16,
+        budget: Duration,
+    ) -> Option<u32> {
+        if let Some(uid) = self.peek_uid(proto, client_ip, client_port, server_ip, server_port) {
+            return Some(uid);
         }
         let flow = UidPendingFlow {
             proto,
@@ -283,6 +335,9 @@ impl Ctx {
                 },
             );
         }
+        self.stats
+            .uid_wait_timeout
+            .fetch_add(1, Ordering::Relaxed);
         None
     }
 
@@ -358,6 +413,7 @@ impl Ctx {
             tokio::time::sleep(UID_WAIT_STEP.min(left)).await;
         }
         let mut waits = self.uid_waits.lock().unwrap_or_else(|p| p.into_inner());
+        let mut timed_out = 0u64;
         for flow in &pending {
             let key = uid_flow_key(flow);
             let known = self
@@ -372,6 +428,7 @@ impl Ctx {
             if known {
                 waits.remove(&key);
             } else {
+                timed_out += 1;
                 waits.insert(
                     key,
                     UidWaitEntry {
@@ -380,6 +437,11 @@ impl Ctx {
                     },
                 );
             }
+        }
+        if timed_out > 0 {
+            self.stats
+                .uid_wait_timeout
+                .fetch_add(timed_out, Ordering::Relaxed);
         }
     }
 
@@ -402,20 +464,52 @@ impl Ctx {
     /// 记录一条「查不到归属」的新连接。无 root 的设备由壳层拿这份清单
     /// 逐条调用 `ConnectivityManager.getConnectionOwnerUid()` 补齐。
     pub fn note_uid_pending(&self, flow: UidPendingFlow) {
+        let now = Instant::now();
         let mut q = self.uid_pending.lock().unwrap_or_else(|p| p.into_inner());
         if q.iter().any(|f| f.same(&flow)) {
             return;
         }
         if q.len() >= UID_PENDING_CAP {
-            q.pop_front();
+            // 已经超时/不再等首包的流先淘汰；所有流都在等时才丢最早一条。
+            let waiting = self.uid_waits.lock().unwrap_or_else(|p| p.into_inner());
+            let drop_at = q.iter().position(|f| {
+                !waiting
+                    .get(&uid_flow_key(f))
+                    .is_some_and(|e| e.deadline > now && e.unknown_until.is_none())
+            });
+            match drop_at {
+                Some(index) => {
+                    q.remove(index);
+                }
+                None => {
+                    q.pop_front();
+                }
+            }
+            self.stats
+                .uid_queue_dropped
+                .fetch_add(1, Ordering::Relaxed);
         }
         q.push_back(flow);
     }
 
     /// 取走待解析清单：每条新连接只让壳层查一次，查不到就保持未知。
+    /// 仍在首包预算内的流排在最前，壳层即使只来得及处理一小批也能先救正在阻塞的连接。
     pub fn take_uid_pending(&self) -> Vec<UidPendingFlow> {
+        let now = Instant::now();
         let mut q = self.uid_pending.lock().unwrap_or_else(|p| p.into_inner());
-        q.drain(..).collect()
+        let waits = self.uid_waits.lock().unwrap_or_else(|p| p.into_inner());
+        let mut flows: Vec<_> = q.drain(..).collect();
+        flows.sort_by_key(|f| {
+            if waits
+                .get(&uid_flow_key(f))
+                .is_some_and(|e| e.deadline > now && e.unknown_until.is_none())
+            {
+                0
+            } else {
+                1
+            }
+        });
+        flows
     }
 
     pub(crate) fn mitm_route_snapshot(&self, route: &MitmRoute) -> MitmRouteSnapshot {
@@ -691,6 +785,10 @@ enum UidPhase {
     Fresh,
     /// 已登记查询，等到这个时刻为止。
     Waiting(Instant),
+    /// SNI 已确定、且 UID 会改变 MITM 结果，等归属但不拖住主循环。
+    MitmWaiting(Instant),
+    /// MITM 的 UID 等待已经结束（拿到或超时），不再重复排队。
+    MitmDone,
     /// 查询已结束（拿到归属，或到期确认未知）。不再重新发起。
     Done,
 }
@@ -711,11 +809,13 @@ fn app_deadline_in(
             // 归属是否回来，归属回来后才重新开始 SNI 计时。
             // Fresh 也要尽快醒一次去登记查询，不能先睡满 60ms 嗅探窗口。
             let remain = match uid_phase {
-                UidPhase::Waiting(deadline) => {
+                UidPhase::Waiting(deadline) | UidPhase::MitmWaiting(deadline) => {
                     deadline.saturating_duration_since(now).min(UID_WAIT_STEP)
                 }
                 UidPhase::Fresh => UID_WAIT_STEP,
-                UidPhase::Done => window.saturating_sub(now.duration_since(*sniff_at)),
+                UidPhase::Done | UidPhase::MitmDone => {
+                    window.saturating_sub(now.duration_since(*sniff_at))
+                }
             };
             if remain.is_zero() {
                 None
@@ -3501,7 +3601,7 @@ async fn run_inner(fd: RawFd, ctx: Arc<Ctx>) -> io::Result<()> {
                     let now = Instant::now();
                     let mut resolved_now = false;
                     match uid_phase {
-                        UidPhase::Done => {}
+                        UidPhase::Done | UidPhase::MitmDone => {}
                         UidPhase::Fresh => {
                             if client_uid.is_some() {
                                 uid_phase = UidPhase::Done;
@@ -3563,8 +3663,32 @@ async fn run_inner(fd: RawFd, ctx: Arc<Ctx>) -> io::Result<()> {
                             } else {
                                 // 到期仍未知：标成 Done，只从这里进入一次嗅探窗口。
                                 ctx.stats.uid_unknown.fetch_add(1, Ordering::Relaxed);
+                                ctx.stats
+                                    .uid_wait_timeout
+                                    .fetch_add(1, Ordering::Relaxed);
                                 sniff_at = now;
                                 uid_phase = UidPhase::Done;
+                            }
+                        }
+                        UidPhase::MitmWaiting(deadline) => {
+                            if client_uid.is_some() {
+                                uid_phase = UidPhase::MitmDone;
+                                resolved_now = true;
+                            } else if now < deadline {
+                                still_pending.push((
+                                    addr,
+                                    port,
+                                    handle,
+                                    accepted_at,
+                                    sniff_at,
+                                    uid_phase,
+                                ));
+                                continue;
+                            } else {
+                                ctx.stats
+                                    .uid_wait_timeout
+                                    .fetch_add(1, Ordering::Relaxed);
+                                uid_phase = UidPhase::MitmDone;
                             }
                         }
                     }
@@ -3590,8 +3714,9 @@ async fn run_inner(fd: RawFd, ctx: Arc<Ctx>) -> io::Result<()> {
                     let https_could_intercept = port == 443
                         && mitm.active()
                         && !mitm.engine.hosts.is_empty()
-                        && mitm.app_allows(client_uid)
-                        && mitm.engine.finance_bypass(client_uid, None).is_none();
+                        && ((client_uid.is_none() && mitm.engine.uid_could_change_mitm())
+                            || (mitm.app_allows(client_uid)
+                                && mitm.engine.finance_bypass(client_uid, None).is_none()));
                     let routing_sniff = ctx.sniff() && !dns_conn;
                     let mitm_sni_peek = https_could_intercept && !dns_conn;
                     if routing_sniff || mitm_sni_peek {
@@ -3752,6 +3877,45 @@ async fn run_inner(fd: RawFd, ctx: Arc<Ctx>) -> io::Result<()> {
                     } else {
                         route_domain.clone()
                     };
+                    // UID 只影响「是否按 App 解密/金融排除」时，等 SNI 已知再补一次；
+                    // 非 MITM 域名、全量接管且无金融 UID 的连接直接异步补归属。
+                    if client_uid.is_none() && port == 443 && uid_phase != UidPhase::MitmDone {
+                        if let (Some(r), Some(host)) = (remote, mitm_host.as_deref()) {
+                            if mitm.engine.uid_could_change_mitm_for(host) {
+                                ctx.note_uid_pending(UidPendingFlow {
+                                    proto: crate::uidmap::UidProto::Tcp,
+                                    client_ip: IpAddr::from(r.addr),
+                                    client_port: r.port,
+                                    server_ip: local_ip,
+                                    server_port: port,
+                                });
+                                uid_phase = UidPhase::MitmWaiting(
+                                    Instant::now() + UID_WAIT_TCP,
+                                );
+                                still_pending.push((
+                                    addr,
+                                    port,
+                                    handle,
+                                    accepted_at,
+                                    sniff_at,
+                                    uid_phase,
+                                ));
+                                continue;
+                            }
+                        }
+                    }
+                    // 连接页只展示归属：MITM 等待不命中时仍异步补一次，不拖首包。
+                    if client_uid.is_none() && ctx.uid_ui_demand() {
+                        if let Some(r) = remote {
+                            ctx.note_uid_pending(UidPendingFlow {
+                                proto: crate::uidmap::UidProto::Tcp,
+                                client_ip: IpAddr::from(r.addr),
+                                client_port: r.port,
+                                server_ip: local_ip,
+                                server_port: port,
+                            });
+                        }
+                    }
                     let target = Target {
                         ip: local_ip,
                         port,

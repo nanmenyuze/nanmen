@@ -147,6 +147,59 @@ class ConfigRepositoryTest {
     }
 
     @Test
+    fun `remote import records parser format for background refresh`() {
+        val node = NodeInfo("n1", "ss", "1.2.3.4", 8388, nodeId = "n1-id")
+        val settings = FakeSettingsRepository(
+            AppConfig(mode = "rule", nodes = listOf(node), selected = "n1"),
+        )
+        val gateway = FakeGateway().apply { ensureDefault(settings.current()) }
+        val repository = repository(settings, gateway)
+        val clash = """
+            mode: rule
+            proxies:
+              - name: n1
+                type: ss
+            proxy-groups:
+              - name: G
+                type: select
+                proxies:
+                  - n1
+            rules:
+              - MATCH,DIRECT
+        """.trimIndent()
+
+        val ok = repository.importIntoCurrent(clash, "https://example.test/config.yaml")
+        assertTrue(ok)
+        assertEquals("CLASH", settings.current().remoteConfigFormat)
+        assertEquals("https://example.test/config.yaml", settings.current().remoteConfigUrl)
+    }
+
+    @Test
+    fun `same name different endpoint gets unique name and references are rewritten`() {
+        val old = NodeInfo("node", "ss", "1.1.1.1", 8388, nodeId = "old-id")
+        val settings = FakeSettingsRepository(
+            AppConfig(mode = "rule", nodes = listOf(old), selected = "node"),
+        )
+        val gateway = FakeGateway().apply { ensureDefault(settings.current()) }
+        val repository = repository(settings, gateway)
+        val loon = """
+            [Proxy]
+            node = ss, 2.2.2.2, 8388, aes-128-gcm, pass
+            [Proxy Group]
+            G = select, node
+            [Rule]
+            FINAL,node
+        """.trimIndent()
+
+        assertTrue(repository.importIntoCurrent(loon, null))
+        val current = settings.current()
+        assertEquals(listOf("node", "node (2)"), current.nodes.map { it.name })
+        assertEquals("2.2.2.2", current.nodes.last().server)
+        assertEquals(listOf("node (2)"), current.proxyGroups.single().members)
+        assertEquals("node:node (2)", current.finalPolicy)
+    }
+
+    @Test
     fun `import rejects unparsable text and keeps current config`() {
         val settings = FakeSettingsRepository(AppConfig(mode = "rule", customAds = listOf("keep.example")))
         val gateway = FakeGateway().apply { ensureDefault(settings.current()) }

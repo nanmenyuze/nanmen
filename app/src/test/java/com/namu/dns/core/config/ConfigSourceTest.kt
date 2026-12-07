@@ -13,6 +13,117 @@ import org.junit.Test
 
 class ConfigSourceTest {
     @Test
+    fun `clash logic rule keeps target policy after expressions with commas`() {
+        val text = """
+            mode: rule
+            proxies:
+              - name: n1
+                type: ss
+            proxy-groups:
+              - name: g1
+                type: select
+                proxies:
+                  - n1
+            rules:
+              - AND,((DOMAIN,a.example.com),(PROTOCOL,UDP)),DIRECT
+              - OR,((DOMAIN,b.example.com),(PORT,443)),g1
+              - NOT,((DOMAIN-SUFFIX,c.example.com)),REJECT
+              - MATCH,DIRECT
+        """.trimIndent()
+        val result = ConfigSourceRegistry.parse(text)
+        assertTrue(result.preview.canImport)
+        val rules = requireNotNull(result.config).rules
+        assertEquals(listOf("direct", "g1", "block"), rules.map { it.action })
+        assertEquals("((DOMAIN,a.example.com),(PROTOCOL,UDP))", rules[0].value)
+        assertEquals("direct", result.config?.general?.finalPolicy)
+    }
+
+    @Test
+    fun `clash group keeps load balance type and probe settings`() {
+        val text = """
+            mode: rule
+            proxies:
+              - name: n1
+                type: ss
+              - name: n2
+                type: ss
+            proxy-groups:
+              - name: lb
+                type: load-balance
+                url: http://probe.example/generate_204
+                interval: 120
+                timeout: 3000
+                tolerance: 80
+                max-failed-times: 5
+                strategy: round-robin
+                lazy: true
+                proxies:
+                  - n1
+                  - n2
+            rules:
+              - MATCH,lb
+        """.trimIndent()
+        val result = ConfigSourceRegistry.parse(text)
+        assertTrue(result.preview.canImport)
+        val group = requireNotNull(result.config).proxyGroups.single()
+        assertEquals("load-balance", group.type)
+        assertEquals("http://probe.example/generate_204", group.testUrl)
+        assertEquals(120, group.interval)
+        assertEquals(3000, group.timeout)
+        assertEquals(80, group.tolerance)
+        assertEquals(5, group.failureThreshold)
+        assertEquals("round-robin", group.lbMode)
+        assertTrue(result.preview.issues.any { it.message.contains("lazy") })
+        assertTrue(result.preview.partial.any { it.contains("lazy") })
+    }
+
+    @Test
+    fun `loon pure ipv6 dns is bracketed and validated in preview`() {
+        val text = """
+            [General]
+            dns-server = 2001:db8::53
+            [Rule]
+            FINAL,DIRECT
+        """.trimIndent()
+        val result = ConfigSourceRegistry.parse(text)
+        assertTrue(result.preview.canImport)
+        assertEquals("udp://[2001:db8::53]", result.config?.general?.dnsUpstream)
+
+        val bad = ConfigSourceRegistry.parse(
+            """
+                [General]
+                dns-server = 2001:db8::zz
+                [Rule]
+                FINAL,DIRECT
+            """.trimIndent(),
+        )
+        assertFalse(bad.preview.canImport)
+        assertTrue(bad.preview.issues.any {
+            it.level == ConfigIssueLevel.ERROR && it.path.contains("line 2")
+        })
+    }
+
+    @Test
+    fun `saved source format reuses the same parser`() {
+        val clash = """
+            mode: rule
+            proxies:
+              - name: n1
+                type: ss
+            proxy-groups:
+              - name: g1
+                type: select
+                proxies: [n1]
+            rules:
+              - MATCH,DIRECT
+        """.trimIndent()
+        assertFalse(ConfigSourceRegistry.parseAs(ConfigFormat.NATIVE, clash).preview.canImport)
+        assertEquals(ConfigFormat.CLASH, ConfigSourceRegistry.parseAs(ConfigFormat.CLASH, clash).preview.format)
+        assertTrue(ConfigSourceRegistry.looksLikeLegacyManifest("""{"version":1,"name":"old","dns":{"upstream":"system"}}"""))
+        assertFalse(ConfigSourceRegistry.looksLikeLegacyManifest("""{"version":4,"general":{}}"""))
+    }
+
+    @Test
     fun `loon imports a direct only profile with ordered plugin references`() {
         val text = """
             [General]

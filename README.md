@@ -1,6 +1,34 @@
+# 南门 DNS 4.9.3（内核 1.3.1，versionCode 294）
+
+> **最新版下载**：[APK](https://github.com/nanmenyuze/nanmen/releases/download/v4.9.3/NanmenDNS-4.9.3-official.apk) · [完整源码](https://github.com/nanmenyuze/nanmen/releases/download/v4.9.3/NanmenDNS-4.9.3-source.zip) · [mapping](https://github.com/nanmenyuze/nanmen/releases/download/v4.9.3/NanmenDNS-4.9.3-mapping.zip) · [Release 说明](https://github.com/nanmenyuze/nanmen/releases/tag/v4.9.3)
+> **历史版本**：[4.9.2](https://github.com/nanmenyuze/nanmen/releases/tag/v4.9.2) · [4.9.1](https://github.com/nanmenyuze/nanmen/releases/tag/v4.9.1) · [4.9.0](https://github.com/nanmenyuze/nanmen/releases/tag/v4.9.0) · [全部 Release](https://github.com/nanmenyuze/nanmen/releases)
+>
+> 2026-12-07 4.9.3 正式版。4.9.2 后 11 项审计：
+>
+> **配置导入与订阅刷新**
+> ① **URL 导入成功后后台刷新失败**（`ConfigSource.kt`、`ConfigRepository.kt`、`Actions.kt`）：配置保存首次识别的来源类型；首次导入与后台刷新复用对应解析器，旧版 JSON manifest 保留独立入口。刷新解析或应用失败时保留已生效配置。
+> ② **Clash 逻辑规则读错目标策略**（`ConfigSource.kt`）：AND/OR/NOT 复用顶层逗号分割器，先剥整条引号和尾部修饰符，再分别解析表达式、目标策略与 `no-resolve` 等参数；表达式内逗号不再被固定取第三段。
+> ③ **Loon、小火箭导入同名节点继续用旧地址**（`NodeIdentity.kt`、`ConfigRepository.kt`）：同名且连接参数不同生成唯一名称，同步改写导入配置的策略组成员、`node:` 规则与 FINAL；基础配置的已选节点不跟着改名。
+> ④ **URL 地址与已下载正文错配**（`Dialogs.kt`）：下载结果绑定当时地址；编辑地址或开始新下载立即清空旧预览，确认时只接受当前地址对应的正文。
+> ⑤ **Clash 文件导入改写策略组类型和探测参数**（`ConfigSource.kt`）：与订阅入口共用策略组字段解析，保留 `load-balance`、`url-test`、`fallback` 及探测 URL、间隔、超时、容差和失败阈值；无法应用的字段在预览中明确提示。
+> ⑥ **Loon、小火箭纯 IPv6 DNS 导致整份配置保存失败**（`ConfigSource.kt`）：纯 IPv6 地址加方括号后再生成 UDP URI；预览阶段调用与保存一致的 DNS 校验，并提示具体行。
+> ⑨ **带引号的 Clash 应用规则丢失原始包名**（`AppRuleSetRewriter.kt`）：原文保留与规则改写共用同一解析器，识别整条引号包裹的 `APP-NAME,...`；原文 `.orig` 写入成功后才发布 UID 副本，重装或 304 后可重新解析。
+>
+> **回滚与 UID 快照**
+> ⑦ **回滚后 MITM 应用名单和金融保护仍用旧 UID**（`ConfigStore.kt`、`FinanceProtect.kt`）：快照保留应用名单原始包名及模式；冷启动回退、热重载回退和切网恢复时重新解析 `app_uids` 与金融 UID，并重算解析失败状态。
+> ⑧ **回滚中的外部 RULE-SET 沿用旧 UID**（`ConfigStore.kt`、`AppRuleSetRewriter.kt`）：冻结时保留对应版本的原始正文，回滚按当前 UID 重新生成运行副本，规则内容和顺序仍取快照版本；没有原文时拒绝冻结伪原文。
+>
+> **UID 等待与批量回传**
+> ⑩ **开启按应用解密或金融保护后无关连接也等 UID**（`netstack.rs`、`mitm/rewrite.rs`、`finance.rs`）：UID 选路需求与 MITM 需求分开；只有归属可能改变选路或解密结果的连接阻塞等待，其余连接异步补归属，MITM 后置等待不再拖住主循环。
+> ⑪ **UID 已查到仍要等整批查完才回传**（`UidTablePublisher.kt`、`netstack.rs`、`stats.rs`）：无 Root 路径每解析 4 条即分批回传并检查代次；待查队列扩容到 128，优先保留仍在等首包的连接，淘汰和超时分别计入 `uidQueueDropped`、`uidWaitTimeout`。
+>
+> 构建验证：Rust 929、Android 488 全过；lint 0 errors / 0 warnings；内核 1.3.1，JNI 40 符号 × 2 ABI；M0、lintVitalRelease、assembleRelease 通过。
+>
+> 4.9.2 及更早批次逐项明细见对应 Release。
+
 # 南门 DNS 4.9.2（内核 1.3.0，versionCode 293）
 
-> **最新版下载**：[APK](https://github.com/nanmenyuze/nanmen/releases/download/v4.9.2/NanmenDNS-4.9.2-official.apk) · [完整源码](https://github.com/nanmenyuze/nanmen/releases/download/v4.9.2/NanmenDNS-4.9.2-source.zip) · [mapping](https://github.com/nanmenyuze/nanmen/releases/download/v4.9.2/NanmenDNS-4.9.2-mapping.zip) · [Release 说明](https://github.com/nanmenyuze/nanmen/releases/tag/v4.9.2)
+> **4.9.2 下载**：[APK](https://github.com/nanmenyuze/nanmen/releases/download/v4.9.2/NanmenDNS-4.9.2-official.apk) · [完整源码](https://github.com/nanmenyuze/nanmen/releases/download/v4.9.2/NanmenDNS-4.9.2-source.zip) · [mapping](https://github.com/nanmenyuze/nanmen/releases/download/v4.9.2/NanmenDNS-4.9.2-mapping.zip) · [Release 说明](https://github.com/nanmenyuze/nanmen/releases/tag/v4.9.2)
 > **历史版本**：[4.9.1](https://github.com/nanmenyuze/nanmen/releases/tag/v4.9.1) · [4.9.0](https://github.com/nanmenyuze/nanmen/releases/tag/v4.9.0) · [4.8.10](https://github.com/nanmenyuze/nanmen/releases/tag/v4.8.10) · [全部 Release](https://github.com/nanmenyuze/nanmen/releases)
 >
 > 2026-12-07 4.9.2 正式版。4.9.1 后 13 项审计：

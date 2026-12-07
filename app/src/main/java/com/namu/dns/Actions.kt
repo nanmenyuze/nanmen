@@ -14,6 +14,8 @@ import com.namu.dns.core.config.MitmConfig
 import com.namu.dns.core.config.ModuleOrder
 import com.namu.dns.core.config.ConfigIssueLevel
 import com.namu.dns.core.config.ConfigPlugin
+import com.namu.dns.core.config.ConfigFormat
+import com.namu.dns.core.config.ConfigSourceRegistry
 import com.namu.dns.core.config.REMOTE_RULE_SOURCE
 import com.namu.dns.ui.applyRouting
 import com.namu.dns.core.config.RoutingValidation
@@ -2777,6 +2779,7 @@ object Actions {
                 remoteConfigUrl = url,
                 remoteConfigName = o.optString("name", current.remoteConfigName),
                 remoteConfigUpdatedAt = System.currentTimeMillis(),
+                remoteConfigFormat = ConfigFormat.MANIFEST.name,
                 remoteConfigInterval = (o.optLong("update_interval", 21600L) * 1000L).coerceIn(300_000L, 7L * 24 * 3600_000L),
                 dnsUpstream = dns?.optString("upstream", current.dnsUpstream) ?: current.dnsUpstream,
                 dnsFallback = explicitFallback ?: current.dnsFallback,
@@ -2808,7 +2811,7 @@ object Actions {
         next to next.ruleSources
     }
 
-    /** 拉取远端 manifest，应用 DNS/模式/规则源，然后同步规则文件。 */
+    /** 拉取远端配置：旧 manifest 走原有字段合并，其余格式复用首次导入的解析器。 */
     suspend fun importRemoteConfig(
         url: String,
         profileName: String = App.container.config.activeName(),
@@ -2819,27 +2822,55 @@ object Actions {
             maxBytes = 2 * 1024 * 1024,
             headers = headerMapFor(profile, url),
         )
-        val o = try {
-            JSONObject(raw)
-        } catch (e: Exception) {
-            throw RuntimeException("配置不是有效 JSON：${e.message}")
-        }
         // 单配置始终可读；地址被清空或改成别的 URL 都视为已改变，避免把旧源覆盖到新源上。
         val currentUrl = withContext(Dispatchers.Main) { App.container.config.current().remoteConfigUrl }
         if (currentUrl != profile.remoteConfigUrl && currentUrl != url.trim()) {
             throw RuntimeException("远端配置地址已改变")
         }
-        val (cfg, sources) = applyRemoteConfig(o, url.trim(), profileName)
-        // 先同步再提交 URL：同 ID 换址时，新地址下载/校验失败必须继续用旧
-        // URL 和旧缓存，不能提前把全局来源切到新地址后让旧规则失去引用。
-        val sync = if (sources.any { it.enabled }) syncRuleSources(sources, profileName)
-            else RuleSyncResult(0, 0, emptyList())
-        RemoteConfigResult(
-            name = cfg.remoteConfigName.ifBlank { "远端配置" },
-            sources = sources.size,
-            lines = sync.lines,
-            errors = sync.errors,
-        )
+        val savedFormat = profile.remoteConfigFormat.trim().takeIf { it.isNotEmpty() }
+            ?.let { name -> ConfigFormat.entries.firstOrNull { it.name == name } }
+        val manifest = savedFormat == ConfigFormat.MANIFEST ||
+            (savedFormat == null && ConfigSourceRegistry.looksLikeLegacyManifest(raw))
+        if (manifest) {
+            val o = try {
+                JSONObject(raw)
+            } catch (e: Exception) {
+                throw RuntimeException("配置不是有效 JSON：${e.message}")
+            }
+            val (cfg, sources) = applyRemoteConfig(o, url.trim(), profileName)
+            // 先同步再提交 URL：同 ID 换址时，新地址下载/校验失败必须继续用旧
+            // URL 和旧缓存，不能提前把全局来源切到新地址后让旧规则失去引用。
+            val sync = if (sources.any { it.enabled }) syncRuleSources(sources, profileName)
+                else RuleSyncResult(0, 0, emptyList())
+            RemoteConfigResult(
+                name = cfg.remoteConfigName.ifBlank { "远端配置" },
+                sources = sources.size,
+                lines = sync.lines,
+                errors = sync.errors,
+            )
+        } else {
+            val parsed = ConfigSourceRegistry.parseAs(savedFormat, raw, profile)
+            if (!parsed.preview.canImport) {
+                val detail = parsed.preview.errors.firstOrNull()?.message
+                    ?: parsed.preview.reason.ifBlank { "格式无法识别" }
+                throw RuntimeException("远端配置解析失败：$detail")
+            }
+            val applied = withContext(Dispatchers.Main) {
+                App.container.config.importIntoCurrent(
+                    raw,
+                    url.trim(),
+                    savedFormat ?: parsed.preview.format,
+                )
+            }
+            if (!applied) throw RuntimeException("远端配置校验、资产注册或原子应用失败")
+            val cfg = withContext(Dispatchers.Main) { App.container.config.current() }
+            RemoteConfigResult(
+                name = cfg.remoteConfigName.ifBlank { profileName },
+                sources = cfg.ruleSources.size,
+                lines = 0,
+                errors = emptyList(),
+            )
+        }
     }
 
     suspend fun updateAdsRules(

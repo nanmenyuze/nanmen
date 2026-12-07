@@ -45,6 +45,10 @@ object FinanceProtect {
         }
         return JSONObject().apply {
             put("enabled", enabled)
+            // 包名与 UID 一起下发：UID 只对本次安装有效，回滚/切网重放时
+            // 必须按当前安装状态重新解析。内核只读 uids/mixed_uids。
+            put("packages", JSONArray().apply { FINANCE_PACKAGES.forEach { put(it) } })
+            put("mixed_packages", JSONArray().apply { MIXED_PACKAGES.forEach { put(it) } })
             put("uids", JSONArray(financeUids))
             put("mixed_uids", JSONArray(mixedUids))
             put("keyword_skip", true)

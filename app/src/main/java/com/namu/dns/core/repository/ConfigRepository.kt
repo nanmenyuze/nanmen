@@ -5,6 +5,7 @@ import com.namu.dns.ConfigFileStore
 import com.namu.dns.NodeInfo
 import com.namu.dns.RuleSource
 import com.namu.dns.core.config.ConfigDnsInput
+import com.namu.dns.core.config.ConfigFormat
 import com.namu.dns.core.config.ConfigPlugin
 import com.namu.dns.core.config.ConfigSourceRegistry
 import com.namu.dns.core.config.GroupValidator
@@ -29,7 +30,11 @@ interface ConfigRepository {
     fun saveCurrent(transform: (AppConfig) -> AppConfig): AppConfig?
 
     /** 导入：预览通过后直接替换当前配置，不创建第二份 Profile。 */
-    fun importIntoCurrent(text: String, sourceUrl: String?): Boolean
+    fun importIntoCurrent(
+        text: String,
+        sourceUrl: String?,
+        sourceFormat: ConfigFormat? = null,
+    ): Boolean
 }
 
 class DefaultConfigRepository(
@@ -70,15 +75,22 @@ class DefaultConfigRepository(
         return next
     }
 
-    override fun importIntoCurrent(text: String, sourceUrl: String?): Boolean {
+    override fun importIntoCurrent(
+        text: String,
+        sourceUrl: String?,
+        sourceFormat: ConfigFormat?,
+    ): Boolean {
         val current = settings.current()
-        val result = ConfigSourceRegistry.parse(text, current)
+        val result = ConfigSourceRegistry.parseAs(sourceFormat, text, current)
         if (!result.preview.canImport) return false
         val parsed = result.config ?: return false
         val next = withImportedNodes(parsed.toAppConfig(current), result.nodes).copy(
             remoteConfigUrl = sourceUrl.orEmpty(),
             remoteConfigName = if (sourceUrl.isNullOrBlank()) "" else activeName(),
             remoteConfigUpdatedAt = if (sourceUrl.isNullOrBlank()) 0L else System.currentTimeMillis(),
+            // 刷新必须复用首次导入的解析器；没有远端地址的本地导入不保留来源。
+            remoteConfigFormat = if (sourceUrl.isNullOrBlank()) "" else
+                (sourceFormat ?: result.preview.format).name,
         )
         if (saveCurrent { next } == null) return false
         val ruleSets = parsed.ruleSources.filter { it.routingOnly }
@@ -91,7 +103,22 @@ class DefaultConfigRepository(
     /** 导入附带的节点合并进全局库镜像；同名保留原 nodeId 由 GlobalNodeStore 处理。 */
     private fun withImportedNodes(config: AppConfig, imported: List<NodeInfo>): AppConfig {
         if (imported.isEmpty()) return config
-        val nodes = (config.nodes + imported).distinctBy { it.name }
-        return config.copy(nodes = nodes, selected = config.selected ?: nodes.firstOrNull()?.name)
+        val (accepted, renames) = NodeIdentity.uniqueIncomingNames(config.nodes, imported)
+        if (accepted.isEmpty() && renames.isEmpty()) return config
+        val nodes = config.nodes + accepted
+        fun rename(ref: String): String = renames[ref] ?: ref
+        fun renameAction(action: String): String =
+            if (action.startsWith("node:")) "node:${rename(action.removePrefix("node:"))}" else action
+        val rewritten = config.copy(
+            nodes = nodes,
+            proxyGroups = config.proxyGroups.map { group ->
+                group.copy(members = group.members.map(::rename))
+            },
+            rules = config.rules.map { rule ->
+                rule.copy(action = renameAction(rule.action))
+            },
+            finalPolicy = renameAction(config.finalPolicy),
+        )
+        return rewritten.copy(selected = rewritten.selected ?: nodes.firstOrNull()?.name)
     }
 }

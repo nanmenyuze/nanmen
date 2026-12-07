@@ -162,6 +162,31 @@ impl FinanceProtect {
         }
     }
 
+    /// 是否存在任何 UID 会改变「是否排除」的结果。仅供连接级 UID 等待判断，
+    /// 不改变实际 bypass 语义。
+    pub fn uid_could_change_any(&self) -> bool {
+        self.enabled && (!self.uids.is_empty() || (self.keyword_skip && !self.mixed_uids.is_empty()))
+    }
+
+    /// 对具体域名判断 UID 是否会改变排除结果。
+    /// 硬排除域名无论 UID 是什么都排除；允许名单覆盖关键字启发时，
+    /// 混合 App 也不再因 UID 改变结果。
+    pub fn uid_could_change_for(&self, host: &str) -> bool {
+        if !self.enabled || suffix_matches(&self.blocked, host) {
+            return false;
+        }
+        if !self.uids.is_empty() {
+            return true;
+        }
+        if self.keyword_skip
+            && !self.mixed_uids.is_empty()
+            && !suffix_matches(&self.allowed, host)
+        {
+            return has_finance_keyword(host);
+        }
+        false
+    }
+
     /// 返回排除原因；None 表示可以正常参与 MITM 判定。
     pub fn bypass_reason(&self, uid: Option<u32>, host: Option<&str>) -> Option<&'static str> {
         if !self.enabled {

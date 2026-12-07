@@ -164,7 +164,11 @@ internal object UidTablePublisher {
             try {
                 // 快车道：内核把「查不到归属的新流」排进队列，这里逐条反查。
                 // 无 root 时这是唯一的归属来源，必须一直跑，不能因为 su 不可用就退出。
-                val resolved = resolvePending(overlay, dirty, session)
+                // 每查完一小批就立刻回传，后面的慢查询不再拖住前面已成功的结果。
+                val resolved = resolvePending(overlay, dirty, session) {
+                    pushOverlay(overlay, dirty, session, token)
+                    currentGeneration(token)
+                }
                 if (resolved > 0) {
                     lastError = null
                 }
@@ -291,6 +295,7 @@ internal object UidTablePublisher {
         overlay: LinkedHashMap<String, Pair<Int, Long>>,
         dirty: MutableSet<String>,
         session: Long,
+        flush: () -> Boolean,
     ): Int {
         val cm = appContext?.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
             ?: return 0
@@ -304,6 +309,7 @@ internal object UidTablePublisher {
         val arr = runCatching { JSONArray(raw) }.getOrNull() ?: return 0
         lastPendingSeen = arr.length()
         var resolved = 0
+        var sinceFlush = 0
         for (i in 0 until arr.length()) {
             val o = arr.optJSONObject(i) ?: continue
             val proto = o.optString("proto", "tcp")
@@ -317,7 +323,15 @@ internal object UidTablePublisher {
             overlay[key] = uid to System.currentTimeMillis()
             dirty.add(key)
             resolved++
+            sinceFlush++
+            // 队列已由内核按「仍在等首包」排序：先回传前几条，可能就直接放行
+            // 正在阻塞的连接；剩下较慢的查询继续跑，不再攒完整批。
+            if (sinceFlush >= 4) {
+                sinceFlush = 0
+                if (!flush()) return resolved
+            }
         }
+        if (sinceFlush > 0) flush()
         return resolved
     }
 

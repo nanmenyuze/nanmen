@@ -195,6 +195,10 @@ pub struct Stats {
     /// 后者持续增长通常意味着无 root 或壳层轮询没跟上。
     pub uid_resolved: AtomicU64,
     pub uid_unknown: AtomicU64,
+    /// 等待 UID 超过预算仍未解析的次数（按连接/批次计，不是逐包）。
+    pub uid_wait_timeout: AtomicU64,
+    /// 待查队列满时被淘汰的连接数（优先淘汰已不再等首包的流）。
+    pub uid_queue_dropped: AtomicU64,
     /// DNS ANY 本地拆分：拆成 A+AAAA 并行查询并合并应答的次数（不再转发上游）。
     pub dns_any_split: AtomicU64,
     /// DNS 上游无响应（超时/无回包）次数：进熔断与备用判定，不再是统计黑洞。
@@ -450,6 +454,8 @@ impl Stats {
             "dialBreakerIpsCooling": self.dial_breaker_ips_cooling.load(Ordering::Relaxed),
             "uidResolved": self.uid_resolved.load(Ordering::Relaxed),
             "uidUnknown": self.uid_unknown.load(Ordering::Relaxed),
+            "uidWaitTimeout": self.uid_wait_timeout.load(Ordering::Relaxed),
+            "uidQueueDropped": self.uid_queue_dropped.load(Ordering::Relaxed),
             "dnsAnySplit": self.dns_any_split.load(Ordering::Relaxed),
             "dnsUpstreamFail": self.dns_upstream_fail.load(Ordering::Relaxed),
             "upstreamRcvbufMax": self.upstream_rcvbuf_max.load(Ordering::Relaxed),

@@ -1330,6 +1330,8 @@ fun ConfigImportDialog(
 ) {
     var url by remember { mutableStateOf("") }
     var text by remember { mutableStateOf("") }
+    /** 正文只属于这一次下载的地址；改地址或重新下载都必须让旧预览失效。 */
+    var downloadedUrl by remember { mutableStateOf<String?>(null) }
     var error by remember { mutableStateOf<String?>(null) }
     var reading by remember { mutableStateOf(false) }
     val settings = uiSettings
@@ -1348,6 +1350,7 @@ fun ConfigImportDialog(
                     Actions.decodeUtf8(bytes, strict = true)
                 }
                 text = content.removePrefix("\uFEFF")
+                downloadedUrl = null
             } catch (e: Exception) {
                 error = e.message ?: "读取配置文件失败"
             } finally {
@@ -1372,7 +1375,12 @@ fun ConfigImportDialog(
                 error = p.reason.ifBlank { "当前格式仅支持识别和预览，暂不启用" }
                 return@NamuDialog
             }
-            if (App.container.config.importIntoCurrent(text.trim(), url.trim().takeIf { urlMode && it.isNotBlank() })) {
+            val sourceUrl = url.trim().takeIf { urlMode && it.isNotBlank() }
+            if (urlMode && (sourceUrl == null || downloadedUrl != sourceUrl || text.isBlank())) {
+                error = "请先下载当前地址的配置；修改地址后旧预览已失效"
+                return@NamuDialog
+            }
+            if (App.container.config.importIntoCurrent(text.trim(), sourceUrl)) {
                 onDone()
             } else {
                 error = "配置校验、资产注册或原子应用失败"
@@ -1383,16 +1391,35 @@ fun ConfigImportDialog(
         Text("导入后应用到当前配置；全局节点、订阅与各组选择保持不变。", fontSize = 12.sp, color = NamuColors.TextSub)
         Spacer(Modifier.height(8.dp))
         if (urlMode) {
-            NamuTextField(url, { url = it; error = null }, "https://example.com/config.conf", maxLines = 3)
+            NamuTextField(url, {
+                url = it
+                text = ""
+                downloadedUrl = null
+                error = null
+            }, "https://example.com/config.conf", maxLines = 3)
             Spacer(Modifier.height(8.dp))
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.Start) {
                 MiniTextAction("下载") {
+                    val target = url.trim()
+                    if (target.isEmpty()) {
+                        error = "请先填写地址"
+                        return@MiniTextAction
+                    }
                     scope.launch {
                         reading = true
                         error = null
+                        // 新下载一开始就撤掉旧正文，下载失败时不会留下可应用的旧结果。
+                        text = ""
+                        downloadedUrl = null
                         try {
-                            val content = Actions.fetchText(url.trim(), maxBytes = 2 * 1024 * 1024, strictUtf8 = true)
-                            text = content.removePrefix("\uFEFF")
+                            val content = Actions.fetchText(target, maxBytes = 2 * 1024 * 1024, strictUtf8 = true)
+                            // 下载期间地址被改掉：这份正文不属于当前输入框，直接丢弃。
+                            if (url.trim() != target) {
+                                error = "地址已修改，请重新下载"
+                            } else {
+                                text = content.removePrefix("\uFEFF")
+                                downloadedUrl = target
+                            }
                         } catch (e: Exception) {
                             error = e.message ?: "下载失败"
                         } finally {
