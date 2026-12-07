@@ -165,7 +165,8 @@ impl FinanceProtect {
     /// 是否存在任何 UID 会改变「是否排除」的结果。仅供连接级 UID 等待判断，
     /// 不改变实际 bypass 语义。
     pub fn uid_could_change_any(&self) -> bool {
-        self.enabled && (!self.uids.is_empty() || (self.keyword_skip && !self.mixed_uids.is_empty()))
+        self.enabled
+            && (!self.uids.is_empty() || (self.keyword_skip && !self.mixed_uids.is_empty()))
     }
 
     /// 对具体域名判断 UID 是否会改变排除结果。
@@ -178,9 +179,7 @@ impl FinanceProtect {
         if !self.uids.is_empty() {
             return true;
         }
-        if self.keyword_skip
-            && !self.mixed_uids.is_empty()
-            && !suffix_matches(&self.allowed, host)
+        if self.keyword_skip && !self.mixed_uids.is_empty() && !suffix_matches(&self.allowed, host)
         {
             return has_finance_keyword(host);
         }
@@ -259,10 +258,7 @@ mod tests {
             p.bypass_reason(None, Some("ads.example.com")),
             Some("金融归属未知保守放行")
         );
-        assert_eq!(
-            p.bypass_reason(None, None),
-            Some("金融归属未知保守放行")
-        );
+        assert_eq!(p.bypass_reason(None, None), Some("金融归属未知保守放行"));
         // 但明确的金融域名仍报更具体的硬排除原因。
         assert_eq!(
             p.bypass_reason(None, Some("pay.weixin.qq.com")),

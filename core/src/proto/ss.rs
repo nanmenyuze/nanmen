@@ -215,7 +215,10 @@ pub struct SsUdpCipher {
     key_len: usize,
     /// 重放防护：记录近期见过的 salt，重复 salt 直接丢弃。
     /// 容量有界，满了按 FIFO 淘汰最旧条目。
-    seen_salts: std::sync::Mutex<(std::collections::HashSet<Vec<u8>>, std::collections::VecDeque<Vec<u8>>)>,
+    seen_salts: std::sync::Mutex<(
+        std::collections::HashSet<Vec<u8>>,
+        std::collections::VecDeque<Vec<u8>>,
+    )>,
 }
 
 impl SsUdpCipher {
@@ -228,7 +231,10 @@ impl SsUdpCipher {
             method,
             master,
             key_len,
-            seen_salts: std::sync::Mutex::new((std::collections::HashSet::new(), std::collections::VecDeque::new())),
+            seen_salts: std::sync::Mutex::new((
+                std::collections::HashSet::new(),
+                std::collections::VecDeque::new(),
+            )),
         })
     }
 

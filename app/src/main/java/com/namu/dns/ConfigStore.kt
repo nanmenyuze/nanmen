@@ -68,8 +68,24 @@ object ConfigStore {
         val seen = local.mapTo(HashSet()) { routingRuleKey(it) }
         // 引用行可能写 URL，也可能写规则集 id：前置过滤与展开必须共用同一套解析口径，
         // 只认 URL 会把按 id 保存的引用整条跳过（规则集明明启用却不生效）。
-        val enabledRemoteKeys = global.ruleSets.filter { it.routingOnly && it.enabled }
+        // 整表 REJECT 的 DNS 过滤源也会保留分流引用：只有确实带
+        // REJECT 引用行的非 routingOnly 源才放行，普通 DNS 过滤源不能
+        // 因为列表里有一条同名 URL 就误参与分流。
+        val enabledRoutingKeys = global.ruleSets.filter { it.routingOnly && it.enabled }
             .flatMap { listOf(it.url, it.id) }.toHashSet()
+        val blockRefKeys = profileRoutingRules(cfg).asSequence()
+            .filter { it.source == REMOTE_RULE_SOURCE }
+            .filter { r ->
+                val a = r.action.trim().lowercase()
+                a == "block" || a == "deny" || a.startsWith("reject")
+            }
+            .flatMap { sequenceOf(it.value) }
+            .toHashSet()
+        val enabledBlockKeys = global.ruleSets.filter { it.enabled }
+            .flatMap { listOf(it.url, it.id) }
+            .filter { it in blockRefKeys }
+            .toHashSet()
+        val enabledRemoteKeys = (enabledRoutingKeys + enabledBlockKeys).toHashSet()
         val profile = profileRoutingRules(cfg)
             .filter { it.source != REMOTE_RULE_SOURCE || it.value in enabledRemoteKeys }
             .filter { seen.add(routingRuleKey(it)) }
@@ -397,6 +413,7 @@ object ConfigStore {
         val ads = mutableListOf<File>()
         // 规则文件 → 归属名，只用于 DNS 命中归因（日志显示「哪份规则集命中」），不改匹配。
         val adsLabels = LinkedHashMap<String, String>()
+        val adsIds = LinkedHashMap<String, String>()
         // 有远端 manifest 的多规则源时，以 manifest 为准；否则兼容旧的单 rulesUrl。
         GlobalRuleStore.enabledRuleSets().filterNot { it.routingOnly }.forEach { src ->
             val f = globalRuleSetFile(context, src.url)
@@ -405,6 +422,9 @@ object ConfigStore {
                 adsLabels[f.absolutePath] = src.displayName.ifBlank {
                     src.url.substringAfterLast('/').ifBlank { "规则集" }.take(36)
                 }
+                // 快照路径会随回滚变化：内核按稳定来源 ID 上报实际加载数，
+                // 界面再按 ID 查，避免一直显示下载行数。
+                adsIds[f.absolutePath] = src.id
             }
         }
         // 手动维护的本地广告域名，与服务器 URL 规则相互独立。
@@ -670,7 +690,7 @@ object ConfigStore {
                     if (rule.type != "RULE-SET" && rule.type != "DOMAIN-SET") return@flatMap listOf(rule)
                     val remote = rule.source == REMOTE_RULE_SOURCE
                     val source = global.ruleSets.firstOrNull {
-                        it.routingOnly == remote && (it.id == rule.value || it.url == rule.value)
+                        it.id == rule.value || it.url == rule.value
                     }
                     if (remote && source?.enabled != true) return@flatMap emptyList()
                     // 模块重建时已把模块自带规则集换成绝对文件路径，直接复用；
@@ -932,6 +952,10 @@ object ConfigStore {
             "ads_file_labels",
             JSONObject().apply { adsLabels.forEach { (path, label) -> put(path, label) } },
         )
+        root.put(
+            "ads_file_ids",
+            JSONObject().apply { adsIds.forEach { (path, id) -> put(path, id) } },
+        )
         root.put("cn_domains_file", File(dir, "cn_domains.txt").absolutePath)
         root.put("cn_ip_file", File(dir, "cnip.txt").absolutePath)
         // 离线国家/ASN 段表；文件缺失时内核只保留 CN（cnip 兜底）并在日志说明。
@@ -980,9 +1004,11 @@ object ConfigStore {
             // ① 广告/过滤源：ads_files 整组换成快照路径。
             val files = root.optJSONArray("ads_files")
             val labels = root.optJSONObject("ads_file_labels")
+            val ids = root.optJSONObject("ads_file_ids")
             if (files != null) {
                 val frozen = JSONArray()
                 val frozenLabels = JSONObject()
+                val frozenIds = JSONObject()
                 for (i in 0 until files.length()) {
                     val path = files.optString(i, "")
                     if (path.isEmpty()) {
@@ -994,9 +1020,13 @@ object ConfigStore {
                     labels?.optString(path)?.takeIf { it.isNotBlank() }?.let {
                         frozenLabels.put(target, it)
                     }
+                    ids?.optString(path)?.takeIf { it.isNotBlank() }?.let {
+                        frozenIds.put(target, it)
+                    }
                 }
                 root.put("ads_files", frozen)
                 if (frozenLabels.length() > 0) root.put("ads_file_labels", frozenLabels)
+                if (frozenIds.length() > 0) root.put("ads_file_ids", frozenIds)
             }
             // ② 分流规则集：RULE-SET / DOMAIN-SET 的 value 是绝对路径时，内核直读该文件。
             // 订阅更新会原地覆盖，回滚配置就会读到新版分流规则——同样按内容冻结。

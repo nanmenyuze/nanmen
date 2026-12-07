@@ -74,7 +74,9 @@ class AppContainer(val context: Context) {
         fun kernelLines(src: com.namu.dns.RuleSource): Int? = if (src.routingOnly) {
             s.ruleSources[src.id]?.toInt()
         } else {
-            s.adsSources[ConfigStore.globalRuleSetFile(context, src.url).absolutePath]?.toInt()
+            // 内核按稳定来源 ID 上报；旧版内核/旧快照仍回退原缓存路径。
+            s.adsSources[src.id]?.toInt()
+                ?: s.adsSources[ConfigStore.globalRuleSetFile(context, src.url).absolutePath]?.toInt()
         }
         // 在 update 内部按当前列表计算：不能先拍快照再整表写回，
         // 否则统计采集到写回之间用户删掉/停用的来源会被旧快照复活。
@@ -83,9 +85,9 @@ class AppContainer(val context: Context) {
             var changed = false
             val next = st.ruleSets.map { src ->
                 val k = kernelLines(src)
-                if (k != null && k != src.lines) {
+                if (k != null && k != src.loadedLines) {
                     changed = true
-                    src.copy(lines = k)
+                    src.copy(loadedLines = k)
                 } else {
                     src
                 }
@@ -104,10 +106,10 @@ class AppContainer(val context: Context) {
         settings.update { cur ->
             var cfgChanged = false
             val rs = cur.ruleSources.map { src ->
-                val now = byId[src.id]?.takeIf { it.url == src.url }?.lines
-                if (now != null && now != src.lines) {
+                val now = byId[src.id]?.takeIf { it.url == src.url }?.loadedLines
+                if (now != null && now >= 0 && now != src.loadedLines) {
                     cfgChanged = true
-                    src.copy(lines = now)
+                    src.copy(loadedLines = now)
                 } else {
                     src
                 }

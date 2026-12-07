@@ -66,13 +66,11 @@ impl WsPlan {
         self.active == other.active
             && self.block == other.block
             && self.replacements.len() == other.replacements.len()
-            && self
-                .replacements
-                .iter()
-                .zip(other.replacements.iter())
-                .all(|((re, replacement), (other_re, other_replacement))| {
+            && self.replacements.iter().zip(other.replacements.iter()).all(
+                |((re, replacement), (other_re, other_replacement))| {
                     re.as_str() == other_re.as_str() && replacement == other_replacement
-                })
+                },
+            )
     }
 }
 
@@ -839,10 +837,7 @@ where
     // 复制 future 必须跨 reload 保留：每次 reload 重建 copy 会把已读进内部缓冲、
     // 还没写出的字节丢掉，表现为「无关热重载也丢字节」。
     let close_ws = {
-        let mut copy = Box::pin(tokio::io::copy_bidirectional(
-            &mut client,
-            &mut upstream,
-        ));
+        let mut copy = Box::pin(tokio::io::copy_bidirectional(&mut client, &mut upstream));
         let mut wait = Box::pin(reload());
         loop {
             let mut reloaded = false;
@@ -1099,7 +1094,16 @@ mod tests {
         let handle = tokio::spawn(async move {
             let mut c = proxy_c;
             let mut u = proxy_u;
-            relay(&mut c, &mut u, &[], &[], plan, || std::future::pending::<()>(), || WsPlan::default()).await
+            relay(
+                &mut c,
+                &mut u,
+                &[],
+                &[],
+                plan,
+                || std::future::pending::<()>(),
+                || WsPlan::default(),
+            )
+            .await
         });
 
         let close = encode_frame(true, 0x8, &1000u16.to_be_bytes(), true);
@@ -1142,7 +1146,16 @@ mod tests {
         let handle = tokio::spawn(async move {
             let mut c = proxy_c;
             let mut u = proxy_u;
-            relay(&mut c, &mut u, &[], &[], plan, || std::future::pending::<()>(), || WsPlan::default()).await
+            relay(
+                &mut c,
+                &mut u,
+                &[],
+                &[],
+                plan,
+                || std::future::pending::<()>(),
+                || WsPlan::default(),
+            )
+            .await
         });
 
         let (mut cr, mut cw) = tokio::io::split(client_io);
@@ -1188,10 +1201,18 @@ mod tests {
         let handle = tokio::spawn(async move {
             let mut c = proxy_c;
             let mut u = proxy_u;
-            relay(&mut c, &mut u, &[], &[], plan, || {
-                let notify = trigger.clone();
-                async move { notify.notified().await }
-            }, || WsPlan::default())
+            relay(
+                &mut c,
+                &mut u,
+                &[],
+                &[],
+                plan,
+                || {
+                    let notify = trigger.clone();
+                    async move { notify.notified().await }
+                },
+                || WsPlan::default(),
+            )
             .await
         });
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
@@ -1220,11 +1241,19 @@ mod tests {
         );
         assert_eq!(
             tokenize("ws-text-replace '' x"),
-            vec!["ws-text-replace".to_string(), String::new(), "x".to_string()]
+            vec![
+                "ws-text-replace".to_string(),
+                String::new(),
+                "x".to_string()
+            ]
         );
         assert_eq!(
             tokenize("ws-text-replace 'a b' 'c d'"),
-            vec!["ws-text-replace".to_string(), "a b".to_string(), "c d".to_string()]
+            vec![
+                "ws-text-replace".to_string(),
+                "a b".to_string(),
+                "c d".to_string()
+            ]
         );
     }
 
@@ -1489,4 +1518,3 @@ mod tests {
         handle.abort();
     }
 }
-

@@ -408,12 +408,12 @@ impl FilterEngine {
     }
 
     pub fn load_file(&mut self, path: &str) {
-        self.load_file_labeled(path, None)
+        self.load_file_labeled(path, None, false)
     }
 
     /// `label` 是规则文件的归属名（规则源名/「本地广告域名」/「模块拦截」）。
     /// 只用于命中归因：写进该文件所有规则的 meta，DNS 日志据此显示真实来源。
-    pub fn load_file_labeled(&mut self, path: &str, label: Option<&str>) {
+    pub fn load_file_labeled(&mut self, path: &str, label: Option<&str>, force_block: bool) {
         let t = std::time::Instant::now();
         match std::fs::read_to_string(path) {
             Ok(text) => {
@@ -439,6 +439,10 @@ impl FilterEngine {
                 });
                 if text.trim_start().starts_with('{') {
                     self.load_singbox_source(&text);
+                } else if force_block {
+                    for line in text.lines() {
+                        self.add_line_with(line, true);
+                    }
                 } else {
                     self.load_text(&text);
                 }
@@ -568,14 +572,43 @@ impl FilterEngine {
     }
 
     pub fn add_line(&mut self, raw: &str) {
-        let line = raw.trim();
-        if line.is_empty()
-            || line.starts_with('!')
-            || line.starts_with('[')
-            || line.starts_with("# ")
-        {
+        self.add_line_with(raw, false);
+    }
+
+    /// `force_block`：整表 REJECT 的 DNS 投影。表内 DIRECT/PROXY/组名和 `@@`
+    /// 例外一律不再具备白名单语义，所有域名行按拦截处理；IP/PORT 等规则仍
+    /// 跳过（由保留的分流引用按整表 REJECT 执行），避免 DNS 层误判地址条件。
+    fn add_line_with(&mut self, raw: &str, force_block: bool) {
+        let mut line = raw.trim();
+        if line.is_empty() || line.starts_with('!') || line.starts_with("# ") {
             return;
         }
+        // Clash payload：`payload:` 单独一行、`- 'DOMAIN-SUFFIX,x'` 列表项。
+        // DNS 文本入口过去不认这两种写法，混合表只要还有别的有效行就会
+        // 显示导入成功，YAML 条目却整段消失。
+        if line.eq_ignore_ascii_case("payload:") {
+            return;
+        }
+        if let Some(rest) = line.strip_prefix("- ") {
+            line = rest.trim();
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            for entry in crate::ruleset::split_inline_list(line) {
+                self.add_line_with(&entry, force_block);
+            }
+            return;
+        }
+        let unquoted = crate::ruleset::unquote(line);
+        line = unquoted.as_str();
+        if line.is_empty() {
+            return;
+        }
+        // 裸通配/Clash 简写：`*.example.org`、`+.example.org`、`.example.org`
+        // 都是后缀语义；带前导点的域名过去在 normalize 后变成精确域名，
+        // 只拦父域、漏掉全部子域，还照常计入加载数。
+        let bare_suffix = line.starts_with("*.")
+            || line.starts_with("+.")
+            || (line.starts_with('.') && !line.contains(','));
         let meta = self.meta_for(raw);
         // 元素隐藏/脚本注入等规则不是 DNS 层能表达的，直接跳过，绝不能被截成主域名。
         if line.contains("##")
@@ -603,17 +636,35 @@ impl FilterEngine {
             {
                 if let Some(p) = crate::ruleset::split_line(line, false) {
                     let act = p.action.trim().to_ascii_lowercase();
-                    let is_block = act.is_empty()
+                    let is_block = force_block
+                        || act.is_empty()
                         || act.starts_with("reject")
                         || act == "block"
                         || act == "deny";
                     let m = meta.clone();
                     match p.kind.as_str() {
                         "DOMAIN" => {
-                            let d = normalize_domain(&p.value);
+                            // `.example.org` / `*.example.org` 作为 DOMAIN 值时
+                            // 仍按后缀处理，不能让前导点被 normalize 洗掉。
+                            let raw_value = p.value.trim();
+                            let suffix_value = raw_value
+                                .strip_prefix("*.")
+                                .or_else(|| raw_value.strip_prefix("+."))
+                                .unwrap_or(raw_value)
+                                .trim_start_matches('.');
+                            let d = normalize_domain(suffix_value);
                             if valid_host(&d) {
+                                let suffix = raw_value.starts_with('.')
+                                    || raw_value.starts_with("*.")
+                                    || raw_value.starts_with("+.");
                                 if is_block {
-                                    self.block_exact(&d, m)
+                                    if suffix {
+                                        self.block_suffix(&d, m)
+                                    } else {
+                                        self.block_exact(&d, m)
+                                    }
+                                } else if suffix {
+                                    self.allow_suffix(&d, m)
                                 } else {
                                     self.allow_exact(&d, m)
                                 }
@@ -623,7 +674,13 @@ impl FilterEngine {
                             }
                         }
                         "DOMAIN-SUFFIX" => {
-                            let d = normalize_domain(p.value.trim_start_matches('.'));
+                            let d = normalize_domain(
+                                p.value
+                                    .trim()
+                                    .trim_start_matches("*.")
+                                    .trim_start_matches("+.")
+                                    .trim_start_matches('.'),
+                            );
                             if valid_host(&d) {
                                 if is_block {
                                     self.block_suffix(&d, m)
@@ -681,6 +738,7 @@ impl FilterEngine {
                         }
                         _ => {
                             // IP-CIDR / URL-REGEX / USER-AGENT / PORT / GEOIP：DNS 层表达不了，跳过。
+                            // 整表 REJECT 时这些行由分流引用执行，不能在 DNS 层误判。
                             self.skipped += 1;
                             self.skipped_other += 1;
                         }
@@ -698,19 +756,33 @@ impl FilterEngine {
                 let mods = &line[i + 1..];
                 let mut important = false;
                 let mut other_condition = false;
+                let mut dns_inert = true;
                 for m in mods.split(',') {
                     let m = m.trim();
                     if m.is_empty() {
                         continue;
                     }
-                    if m == "important" {
-                        important = true;
-                    } else {
-                        other_condition = true;
+                    match m {
+                        "important" => important = true,
+                        // $document / $all 对 DNS 查询没有额外可判断维度，
+                        // 例外可以按无条件放行；$third-party、$domain 等
+                        // 依赖请求上下文，必须在 DNS 层跳过而不是整域放行。
+                        "document" | "all" => {}
+                        _ => {
+                            other_condition = true;
+                            dns_inert = false;
+                        }
                     }
                 }
                 if line.starts_with("@@") {
-                    self.add_allow(&line[..i], &meta);
+                    if force_block || !dns_inert {
+                        // 有条件的例外 DNS 层无法判断，不能去掉条件后扩成整域放行；
+                        // 整表 REJECT 下任何例外都不再具有白名单语义。
+                        self.skipped += 1;
+                        self.skipped_conditional += 1;
+                    } else {
+                        self.add_allow(&line[..i], &meta);
+                    }
                 } else if other_condition {
                     // $important 只提升优先级，不能把「还有 third-party/document 等
                     // DNS 无法判断的条件」的规则变成无条件整域拦截。
@@ -731,29 +803,40 @@ impl FilterEngine {
             return;
         }
         if let Some(rest) = line.strip_prefix("@@") {
-            self.add_allow(rest, &meta);
+            if force_block {
+                self.skipped += 1;
+                self.skipped_conditional += 1;
+            } else {
+                self.add_allow(rest, &meta);
+            }
             return;
         }
-        // hosts 格式
-        let mut parts = line.split_whitespace();
-        if let (Some(first), Some(second)) = (parts.next(), parts.next()) {
-            if (first == "0.0.0.0" || first == "127.0.0.1" || first == "::1")
-                && valid_host(&strip_adblock(second))
-            {
-                let host = strip_adblock(second);
-                self.block_exact(&host, meta);
-                self.lines += 1;
-                return;
+        // hosts 格式：`0.0.0.0 a.example b.example` 一行可能带多个域名，
+        // 过去只取第二个字段，后面的域名静默漏拦。
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        if fields.len() >= 2
+            && (fields[0] == "0.0.0.0" || fields[0] == "127.0.0.1" || fields[0] == "::1")
+        {
+            let mut added = 0usize;
+            for field in fields.iter().skip(1) {
+                if field.starts_with('#') || field.starts_with('!') {
+                    break;
+                }
+                let host = strip_adblock(field);
+                if valid_host(&host) {
+                    self.block_exact(&host, meta.clone());
+                    added += 1;
+                }
             }
+            if added > 0 {
+                self.lines += added;
+            } else {
+                self.skip_invalid(fields.get(1).copied().unwrap_or(""));
+            }
+            return;
         }
         // URL/域名正则不是 DNS 层能可靠表达的规则，跳过，避免把路径匹配误当成域名拦截。
         if line.starts_with('/') && line.ends_with('/') && line.len() > 2 {
-            self.skipped += 1;
-            self.skipped_path += 1;
-            return;
-        }
-        // 通配符域名无法可靠映射为 DNS 规则
-        if line.contains('*') {
             self.skipped += 1;
             self.skipped_path += 1;
             return;
@@ -778,10 +861,33 @@ impl FilterEngine {
             }
             return;
         }
-        let host = strip_adblock(line);
+        // 裸通配（`*.example.org`/`+.example.org`）按后缀拦截；只在标签位置的
+        // `*` 可以接受，路径/查询里的 `*` 仍跳过，避免把 URL 通配误当域名。
+        let wildcard_domain = line.starts_with("*.")
+            || line.starts_with("+.")
+            || (line.contains('*') && !line.contains('/') && !line.contains('?'));
+        if line.contains('/') || line.contains('?') {
+            if line.contains('*') {
+                self.skipped += 1;
+                self.skipped_path += 1;
+                return;
+            }
+        }
+        let host = strip_adblock(
+            line.trim_start_matches("*.")
+                .trim_start_matches("+.")
+                .trim_start_matches('.'),
+        );
         if valid_host(&host) {
-            self.block_exact(&host, meta);
+            if wildcard_domain || bare_suffix {
+                self.block_suffix(&host, meta);
+            } else {
+                self.block_exact(&host, meta);
+            }
             self.lines += 1;
+        } else if line.contains('*') {
+            self.skipped += 1;
+            self.skipped_path += 1;
         } else if host.contains('.') {
             self.skip_invalid(&host);
         } else {
@@ -843,7 +949,14 @@ impl FilterEngine {
             return true;
         }
         self.first_route_hit(&domain)
-            .map(|(_, r)| !r.block && r.direct && r.meta.source_id.as_ref() == "__local_rules__")
+            .map(|(_, r)| {
+                // 前面还有端口/UID/IP 等 DNS 无法判断的规则时，首轮查询没有
+                // 确认放行；别名复查不能拿后面的本地 DIRECT 直接豁免整条链。
+                !self.route_uncertain_before(r.seq, &domain)
+                    && !r.block
+                    && r.direct
+                    && r.meta.source_id.as_ref() == "__local_rules__"
+            })
             .unwrap_or(false)
     }
 
@@ -981,16 +1094,14 @@ impl FilterEngine {
     fn add_route_unknown(&mut self, kind: &str, value: &str) {
         let k = kind.trim().to_ascii_uppercase();
         let matcher = if k == "AND" || k == "OR" || k == "NOT" {
-            parse_logic_terms(value, 0)
-                .ok()
-                .and_then(|terms| {
-                    let tree = match k.as_str() {
-                        "AND" => RuleKind::Logic(LogicOp::And, terms),
-                        "OR" => RuleKind::Logic(LogicOp::Or, terms),
-                        _ => RuleKind::Logic(LogicOp::Not, terms),
-                    };
-                    required_domain_matcher(&tree)
-                })
+            parse_logic_terms(value, 0).ok().and_then(|terms| {
+                let tree = match k.as_str() {
+                    "AND" => RuleKind::Logic(LogicOp::And, terms),
+                    "OR" => RuleKind::Logic(LogicOp::Or, terms),
+                    _ => RuleKind::Logic(LogicOp::Not, terms),
+                };
+                required_domain_matcher(&tree)
+            })
         } else {
             None
         };
@@ -1108,6 +1219,18 @@ impl FilterEngine {
     /// D0：返回实际生效的规则（important > allow > block > keyword/regex）。
     /// allow 与无命中都计入「不计数」，由调用方区分展示。
     pub fn match_detail(&self, domain: &str) -> FilterMatch {
+        self.match_detail_inner(domain, true)
+    }
+
+    /// 连接层二次过滤只查独立广告规则：嗅探域名不是连接引擎确认的
+    /// 域名目标，不能拿它重跑整张分流顺序表，否则普通 REJECT 会被
+    /// 额外触发，已经选好的出口也会被改写。分流规则仍由连接引擎按
+    /// 真实上下文（含 extended-matching 条件）判定。
+    pub fn match_ads_detail(&self, domain: &str) -> FilterMatch {
+        self.match_detail_inner(domain, false)
+    }
+
+    fn match_detail_inner(&self, domain: &str, include_route: bool) -> FilterMatch {
         let domain = normalize_domain(domain);
         let none = FilterMatch {
             decision: FilterDecision::None,
@@ -1122,31 +1245,33 @@ impl FilterEngine {
         // 后缀 DIRECT 会把同订阅内的普通规则与 $important 广告全部放行。
         let mut route_direct: Option<FilterMatch> = None;
         let mut route_uncertain = false;
-        if let Some((_, r)) = self.first_route_hit(&domain) {
-            let hit = FilterMatch {
-                decision: if r.block {
-                    FilterDecision::Important
+        if include_route {
+            if let Some((_, r)) = self.first_route_hit(&domain) {
+                let hit = FilterMatch {
+                    decision: if r.block {
+                        FilterDecision::Important
+                    } else {
+                        FilterDecision::Allow
+                    },
+                    meta: r.meta.clone(),
+                    route: true,
+                };
+                // 前面有端口/UID/IP 等 DNS 判不了的分流规则：它可能先命中并改变
+                // 结果，DNS 不能拿后面的域名规则直接下结论，交给连接层按真实
+                // 端口/UID 复判；广告过滤仍在本函数后面独立叠加。
+                if self.route_uncertain_before(r.seq, &domain) {
+                    route_uncertain = true;
+                } else if r.block {
+                    return hit;
+                } else if r.direct && hit.meta.source_id.as_ref() == "__local_rules__" {
+                    // 本地手写精确 DIRECT 是用户明确的白名单指令，连接层
+                    // connection_filter_overlay 已据此跳过 DNS 过滤；DNS 层必须复用同一豁免，
+                    // 否则「测试规则显示 DIRECT、实际仍 NXDOMAIN」。普通分流 DIRECT 仍只结束
+                    // 分流匹配，后面的广告/important 规则继续参与。
+                    return hit;
                 } else {
-                    FilterDecision::Allow
-                },
-                meta: r.meta.clone(),
-                route: true,
-            };
-            // 前面有端口/UID/IP 等 DNS 判不了的分流规则：它可能先命中并改变
-            // 结果，DNS 不能拿后面的域名规则直接下结论，交给连接层按真实
-            // 端口/UID 复判；广告过滤仍在本函数后面独立叠加。
-            if self.route_uncertain_before(r.seq, &domain) {
-                route_uncertain = true;
-            } else if r.block {
-                return hit;
-            } else if r.direct && hit.meta.source_id.as_ref() == "__local_rules__" {
-                // 本地手写精确 DIRECT 是用户明确的白名单指令，连接层
-                // connection_filter_overlay 已据此跳过 DNS 过滤；DNS 层必须复用同一豁免，
-                // 否则「测试规则显示 DIRECT、实际仍 NXDOMAIN」。普通分流 DIRECT 仍只结束
-                // 分流匹配，后面的广告/important 规则继续参与。
-                return hit;
-            } else {
-                route_direct = Some(hit);
+                    route_direct = Some(hit);
+                }
             }
         }
         if let Some((key, exact)) = self.important.lookup(&domain) {
@@ -1462,6 +1587,9 @@ struct RouteRule {
     kind: RuleKind,
     value: String,
     action: Action,
+    /// 用户最初写的是 DIRECT，而不是 filter_only 下由 PROXY 降级来的直连。
+    /// 只有前者具备广告/CNAME 白名单豁免语义。
+    explicit_direct: bool,
     extended_match: bool,
     pre_match: bool,
     source: Option<String>,
@@ -1488,28 +1616,53 @@ struct DecisionKey {
     sniffed_domain: bool,
 }
 
-pub(crate) type DecisionResult = (Action, String, Option<crate::hits::RuleIdentity>);
+/// 第四位表示本次命中的是用户明确 DIRECT（不是 proxy_to_direct 的降级结果）。
+pub(crate) type DecisionResult = (Action, String, Option<crate::hits::RuleIdentity>, bool);
 
 pub(crate) fn connection_filter_overlay(
     decision: DecisionResult,
     domain: Option<&str>,
     filter: &FilterEngine,
-) -> DecisionResult {    let (action, detail, identity) = decision;
+) -> DecisionResult {
+    connection_filter_overlay_inner(decision, domain, filter, false)
+}
+
+pub(crate) fn connection_filter_overlay_sniffed(
+    decision: DecisionResult,
+    domain: Option<&str>,
+    filter: &FilterEngine,
+) -> DecisionResult {
+    connection_filter_overlay_inner(decision, domain, filter, true)
+}
+
+fn connection_filter_overlay_inner(
+    decision: DecisionResult,
+    domain: Option<&str>,
+    filter: &FilterEngine,
+    sniffed_domain: bool,
+) -> DecisionResult {
+    let (action, detail, identity, explicit_direct) = decision;
     // 用户明确添加的本地直连规则可覆盖连接层拦截。通用分流规则
     // （国内 IP、订阅规则集等）只选出口，不具备过滤白名单语义。
+    // filter_only 下 PROXY 会被降级成 DIRECT，这不是用户的白名单指令。
     let local_allow = matches!(action, Action::Direct)
+        && explicit_direct
         && identity
             .as_ref()
             .is_some_and(|meta| meta.source_id.as_ref() == "__local_rules__");
     if matches!(action, Action::Block) || local_allow {
-        return (action, detail, identity);
+        return (action, detail, identity, explicit_direct);
     }
     let Some(host) = domain else {
-        return (action, detail, identity);
+        return (action, detail, identity, explicit_direct);
     };
-    let filtered = filter.match_detail(host);
+    let filtered = if sniffed_domain {
+        filter.match_ads_detail(host)
+    } else {
+        filter.match_detail(host)
+    };
     if !filtered.is_block() {
-        return (action, detail, identity);
+        return (action, detail, identity, explicit_direct);
     }
     (
         Action::Block,
@@ -1518,6 +1671,7 @@ pub(crate) fn connection_filter_overlay(
             host, filtered.meta.source_name,
         ),
         Some(filtered.meta.identity()),
+        false,
     )
 }
 
@@ -1529,11 +1683,16 @@ pub(crate) fn connection_filter_overlay_for_mode(
     decision: DecisionResult,
     domain: Option<&str>,
     filter: &FilterEngine,
+    sniffed_domain: bool,
 ) -> DecisionResult {
     if mode.trim().eq_ignore_ascii_case("dns_only") {
         return decision;
     }
-    connection_filter_overlay(decision, domain, filter)
+    if sniffed_domain {
+        connection_filter_overlay_sniffed(decision, domain, filter)
+    } else {
+        connection_filter_overlay(decision, domain, filter)
+    }
 }
 
 pub struct RuleEngine {
@@ -1672,6 +1831,7 @@ impl RuleEngine {
                 kind: RuleKind::Final,
                 value: String::new(),
                 action: final_action.clone(),
+                explicit_direct: false,
                 extended_match: false,
                 pre_match: false,
                 source: None,
@@ -1947,6 +2107,11 @@ impl RuleEngine {
         domain_target: Option<&str>,
         no_resolve: bool,
     ) -> LogicVerdict {
+        if Self::unknown_target_ip(input)
+            && matches!(kind, RuleKind::GeoIp(_) | RuleKind::IpCidr(_))
+        {
+            return LogicVerdict::Undecidable;
+        }
         if no_resolve && domain_target.is_some() {
             match kind {
                 RuleKind::GeoIp(_) | RuleKind::IpCidr(_) => {
@@ -1992,6 +2157,12 @@ impl RuleEngine {
                 }
             }
         }
+    }
+
+    /// 测试入口把域名目标写成 0.0.0.0 占位；这不是真实地址，IP/GEOIP
+    /// 条件必须保持「待判定」，不能参与 CIDR/GEOIP 命中。
+    fn unknown_target_ip(input: &MatchInput<'_>) -> bool {
+        input.domain.is_some() && input.ip.is_unspecified()
     }
 
     fn kind_matches_leaf(
@@ -2102,6 +2273,13 @@ impl RuleEngine {
         self.has_uid
     }
 
+    pub fn has_ip_rules(&self) -> bool {
+        self.rules.iter().any(|r| {
+            matches!(r.kind, RuleKind::IpCidr(_) | RuleKind::GeoIp(_))
+                || matches!(&r.kind, RuleKind::Logic(_, terms) if terms.iter().any(|t| matches!(t.kind, RuleKind::IpCidr(_) | RuleKind::GeoIp(_))))
+        })
+    }
+
     pub fn has_port_rules(&self) -> bool {
         self.has_port
     }
@@ -2131,16 +2309,13 @@ impl RuleEngine {
 
     /// 带 App 归属的连接判定。UID 规则只在 `input.uid` 有值时才参与匹配。
     pub fn decide_input(&self, input: &MatchInput<'_>) -> (Action, String) {
-        let (a, d, _) = self.decide_input_attributed(input);
+        let (a, d, _, _) = self.decide_input_attributed(input);
         (a, d)
     }
 
     /// D0：同一套判定，额外返回首条生效规则的稳定身份。
     /// CN 直连 / final_policy / 无规则 都返回 None（bypass 不计命中）。
-    pub fn decide_input_attributed(
-        &self,
-        input: &MatchInput<'_>,
-    ) -> (Action, String, Option<crate::hits::RuleIdentity>) {
+    pub fn decide_input_attributed(&self, input: &MatchInput<'_>) -> DecisionResult {
         self.decide_input_attributed_with_sniff(input, false)
     }
 
@@ -2155,9 +2330,9 @@ impl RuleEngine {
     ) -> DecisionResult {
         match mode {
             "global" if !self.lan_direct || !Self::is_lan_or_reserved(&input.ip) => {
-                (Action::Proxy, "全局模式：流量走节点".into(), None)
+                (Action::Proxy, "全局模式：流量走节点".into(), None, false)
             }
-            "dns_only" => (Action::Direct, "仅 DNS 接管：流量直连".into(), None),
+            "dns_only" => (Action::Direct, "仅 DNS 接管：流量直连".into(), None, false),
             _ => self.decide_input_attributed_with_sources(input, sniffed_domain, base_domain),
         }
     }
@@ -2167,7 +2342,7 @@ impl RuleEngine {
         &self,
         input: &MatchInput<'_>,
         sniffed_domain: bool,
-    ) -> (Action, String, Option<crate::hits::RuleIdentity>) {
+    ) -> DecisionResult {
         self.decide_input_attributed_with_sources(input, sniffed_domain, None)
     }
 
@@ -2346,14 +2521,18 @@ impl RuleEngine {
             RuleKind::DomainRegex(re) => dom.as_ref().map(|d| re.is_match(d)).unwrap_or(false),
             RuleKind::DomainWildcard(re) => dom.as_ref().map(|d| re.is_match(d)).unwrap_or(false),
             RuleKind::GeoIp(code) => {
-                if r.no_resolve && domain_target.is_some() {
+                if Self::unknown_target_ip(input) {
+                    false
+                } else if r.no_resolve && domain_target.is_some() {
                     false
                 } else {
                     self.geo_matches(code, &input.ip)
                 }
             }
             RuleKind::IpCidr(net) => {
-                !(r.no_resolve && domain_target.is_some()) && net.contains(&input.ip)
+                !Self::unknown_target_ip(input)
+                    && !(r.no_resolve && domain_target.is_some())
+                    && net.contains(&input.ip)
             }
             RuleKind::Port(ports) => ports.contains(&input.port),
             RuleKind::SourcePort(ports) => {
@@ -2407,7 +2586,14 @@ impl RuleEngine {
                 RuleKind::Script(name) => self.script_matches(name, input, base_dom),
                 _ => false,
             };
-            (r.extended_match && matched) || base_match
+            // 同时有 DNS 反查名和嗅探名时，普通域名规则消费前者，扩展规则
+            // 还可消费后者；只有嗅探名（base 为空）时普通规则完全不能命中，
+            // 否则 SNI 会把普通 REJECT 额外触发到已选好出口的连接上。
+            if base_dom.is_some() {
+                matched || (r.extended_match && base_match)
+            } else {
+                r.extended_match && (matched || base_match)
+            }
         } else {
             matched
         }
@@ -2463,6 +2649,7 @@ impl RuleEngine {
                     Action::Direct,
                     format!("跳过代理：域名 {} 命中直连列表", domain),
                     None,
+                    false,
                 );
             }
         }
@@ -2472,6 +2659,7 @@ impl RuleEngine {
                     Action::Direct,
                     format!("跳过代理：域名 {} 命中直连列表", domain),
                     None,
+                    false,
                 );
             }
         }
@@ -2543,7 +2731,7 @@ impl RuleEngine {
                         order: idx as i64,
                     }
                 });
-                return (r.action.clone(), detail, Some(identity));
+                return (r.action.clone(), detail, Some(identity), r.explicit_direct);
             }
         }
         if self.cn_direct {
@@ -2554,7 +2742,7 @@ impl RuleEngine {
                         detail.push_str("\n注意：");
                         detail.push_str(note);
                     }
-                    return (Action::Direct, detail, None);
+                    return (Action::Direct, detail, None, false);
                 }
             }
             if let IpAddr::V4(v4) = input.ip {
@@ -2563,6 +2751,7 @@ impl RuleEngine {
                         Action::Direct,
                         format!("国内直连：IP {} 命中 CN IP 库", input.ip),
                         None,
+                        false,
                     );
                 }
             }
@@ -2576,6 +2765,7 @@ impl RuleEngine {
                 Action::Direct,
                 format!("局域网直连基线：{} 属于本机链路地址", input.ip),
                 None,
+                false,
             );
         }
         for r in &self.rules {
@@ -2587,7 +2777,7 @@ impl RuleEngine {
                     detail.push_str("\n注意：");
                     detail.push_str(note);
                 }
-                return (r.action.clone(), detail, None);
+                return (r.action.clone(), detail, None, r.explicit_direct);
             }
         }
         let label = self.decision_label(&self.final_action);
@@ -2596,7 +2786,7 @@ impl RuleEngine {
             detail.push_str("\n注意：");
             detail.push_str(note);
         }
-        (self.final_action.clone(), detail, None)
+        (self.final_action.clone(), detail, None, false)
     }
 
     /// 局域网/保留网段：这些地址只能由本地链路直达，交给节点必然不可达。
@@ -2848,6 +3038,7 @@ fn compile_rule(
     } else {
         classify_action(action_name, group_names, node_names)
     };
+    let explicit_direct = matches!(action, Action::Direct);
     let action = if filter_only {
         proxy_to_direct(action)
     } else {
@@ -2858,6 +3049,7 @@ fn compile_rule(
         kind,
         value,
         action,
+        explicit_direct,
         extended_match,
         pre_match,
         source: rc.source.clone(),
@@ -2878,7 +3070,10 @@ fn parse_leaf_kind(kind: &str, value: &str) -> Option<RuleKind> {
         }
         "DOMAIN-SUFFIX" => {
             if !crate::ruleset::valid_domain_value(kind, value) {
-                logging::warn("rule", format!("拒绝 DOMAIN-SUFFIX 值 {}：域名格式非法", value));
+                logging::warn(
+                    "rule",
+                    format!("拒绝 DOMAIN-SUFFIX 值 {}：域名格式非法", value),
+                );
                 return None;
             }
             RuleKind::DomainSuffix
@@ -2898,7 +3093,10 @@ fn parse_leaf_kind(kind: &str, value: &str) -> Option<RuleKind> {
         }
         "DOMAIN-WILDCARD" => {
             if !crate::ruleset::valid_domain_value(kind, value) {
-                logging::warn("rule", format!("拒绝 DOMAIN-WILDCARD 值 {}：域名格式非法", value));
+                logging::warn(
+                    "rule",
+                    format!("拒绝 DOMAIN-WILDCARD 值 {}：域名格式非法", value),
+                );
                 return None;
             }
             match wildcard_regex(value) {
@@ -3179,8 +3377,7 @@ pub fn validate_referenced_rule_sets(cfg: &Config) -> Result<(), String> {
             continue;
         }
         let path = rc.value.as_str();
-        let bytes = std::fs::read(path)
-            .map_err(|e| format!("规则集 {} 读取失败：{}", path, e))?;
+        let bytes = std::fs::read(path).map_err(|e| format!("规则集 {} 读取失败：{}", path, e))?;
         if bytes.is_empty() {
             return Err(format!("规则集 {} 为空", path));
         }
@@ -3209,9 +3406,8 @@ pub fn validate_referenced_rule_sets(cfg: &Config) -> Result<(), String> {
         // 文本能解析不等于内核能装入：PROTOCOL,QUIC 等未实现类型会在
         // compile_rule 里被拒绝。必须按同一编译路径数一遍，避免「1 条变 0 条」
         // 仍返回成功。至少要有 1 条能进入 RuleEngine 的规则。
-        let text = std::str::from_utf8(&bytes).map_err(|_| {
-            format!("规则集 {} 不是有效 UTF-8（文件可能已损坏）", path)
-        })?;
+        let text = std::str::from_utf8(&bytes)
+            .map_err(|_| format!("规则集 {} 不是有效 UTF-8（文件可能已损坏）", path))?;
         if count_route_rules(text, kind == "DOMAIN-SET") == 0 {
             return Err(format!(
                 "规则集 {} 解析出的规则均无法被内核装载（如 PROTOCOL,QUIC 等未实现类型）",
@@ -3225,8 +3421,8 @@ pub fn validate_referenced_rule_sets(cfg: &Config) -> Result<(), String> {
     // 数一遍；只有用户明确关闭广告过滤时跳过（按配置清除，不保留旧源）。
     if cfg.block_enabled {
         for path in &cfg.ads_files {
-            let bytes = std::fs::read(path)
-                .map_err(|e| format!("DNS 广告源 {} 读取失败：{}", path, e))?;
+            let bytes =
+                std::fs::read(path).map_err(|e| format!("DNS 广告源 {} 读取失败：{}", path, e))?;
             if bytes.is_empty() {
                 return Err(format!("DNS 广告源 {} 为空", path));
             }
@@ -3237,7 +3433,7 @@ pub fn validate_referenced_rule_sets(cfg: &Config) -> Result<(), String> {
                 ));
             }
             let mut probe = FilterEngine::new();
-            probe.load_file_labeled(path, None);
+            probe.load_file_labeled(path, None, false);
             if probe.rule_count() == 0 {
                 return Err(format!(
                     "DNS 广告源 {} 解析不出可用规则（JSON 格式错误或内容已损坏）",
@@ -3347,7 +3543,11 @@ pub fn build_filter(cfg: &Config) -> FilterEngine {
     // 普通直连挡住。稳定排序保留同相位内的配置顺序。
     expanded.sort_by_key(|rc| !action_is_pre_match_block(&rc.action));
     let dns_only = cfg.mode.eq_ignore_ascii_case("dns_only");
+    let rule_mode = cfg.mode.eq_ignore_ascii_case("rule");
     let mut dns_only_skipped: Vec<String> = Vec::new();
+    // 连接层在 rule 模式把纯地址规则延后到域名规则之后；DNS 顺序表必须
+    // 共用同一阶段，否则前面的 IP-CIDR 会占位挡住后面本应生效的域名拦截。
+    let mut deferred_ip_unknown: Vec<(String, String)> = Vec::new();
     for rc in &expanded {
         let kind_upper = rc.kind.to_ascii_uppercase();
         let is_block = action_is_block(&rc.action);
@@ -3379,6 +3579,13 @@ pub fn build_filter(cfg: &Config) -> FilterEngine {
                     if dns_only_skipped.len() < 32 {
                         dns_only_skipped.push(format!("{} {}", rc.kind, rc.value));
                     }
+                } else if rule_mode
+                    && matches!(kind_upper.as_str(), "IP-CIDR" | "IP-CIDR6" | "GEOIP")
+                    && !action_is_pre_match_block(&rc.action)
+                {
+                    // 纯地址规则在连接层是第二阶段；DNS 层也延后登记，
+                    // 让后续域名规则先按域名语义判定。
+                    deferred_ip_unknown.push((rc.kind.clone(), rc.value.clone()));
                 } else {
                     // 端口/UID/IP/进程/脚本或含这些条件的逻辑树：DNS 无法判定，
                     // 但必须占住配置顺序，挡住后面仅凭域名得出的 REJECT/DIRECT 结论。
@@ -3400,6 +3607,9 @@ pub fn build_filter(cfg: &Config) -> FilterEngine {
         if filter.add_route_order(&rc.kind, &rc.value, is_block, is_direct, rc.meta.as_ref()) {
             route_blocked += 1;
         }
+    }
+    for (kind, value) in deferred_ip_unknown {
+        filter.add_route_unknown(&kind, &value);
     }
     if route_blocked > 0 {
         logging::info(
@@ -3423,9 +3633,22 @@ pub fn build_filter(cfg: &Config) -> FilterEngine {
     if !cfg.block_enabled {
         return filter;
     }
+    // 整表 REJECT：同一个文件既作为 DNS 过滤源，又保留 REJECT 分流引用时，
+    // DNS 投影必须忽略表内 DIRECT/PROXY/组名，否则拦截列表会被白名单行放行。
+    // IP/PORT 等行仍由分流引用执行，DNS 层只跳过并计数。
+    let forced: std::collections::HashSet<&str> = cfg
+        .rules
+        .iter()
+        .filter(|rc| rc.enabled && action_is_block(&rc.action))
+        .filter(|rc| {
+            let k = rc.kind.to_ascii_uppercase();
+            (k == "RULE-SET" || k == "DOMAIN-SET") && rc.value.starts_with('/')
+        })
+        .map(|rc| rc.value.as_str())
+        .collect();
     for path in &cfg.ads_files {
         let label = cfg.ads_file_labels.get(path).map(|s| s.as_str());
-        filter.load_file_labeled(path, label);
+        filter.load_file_labeled(path, label, forced.contains(path.as_str()));
     }
     if filter.skipped > 0 || filter.rule_count() > 0 {
         logging::info(
@@ -3494,7 +3717,10 @@ mod tests {
             enabled: true,
         });
         let err = validate_referenced_rule_sets(&cfg).unwrap_err();
-        assert!(err.contains("无法被内核装载"), "错误必须指出编译后为空: {err}");
+        assert!(
+            err.contains("无法被内核装载"),
+            "错误必须指出编译后为空: {err}"
+        );
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -3552,7 +3778,7 @@ mod tests {
         )
         .unwrap();
         let mut f = FilterEngine::new();
-        f.load_file_labeled(path.to_str().unwrap(), Some("test-source"));
+        f.load_file_labeled(path.to_str().unwrap(), Some("test-source"), false);
         assert_eq!(
             f.loaded_by_file.get(path.to_str().unwrap()).copied(),
             Some(3),
@@ -3677,7 +3903,7 @@ mod tests {
             source_name: "B站增强".into(),
             order: 7,
         }]);
-        f.load_file_labeled(path.to_str().expect("utf8 path"), Some("模块拦截"));
+        f.load_file_labeled(path.to_str().expect("utf8 path"), Some("模块拦截"), false);
         let hit = f.match_detail("module-a.example");
         assert_eq!(hit.meta.source_name.as_ref(), "B站增强");
         assert_eq!(hit.meta.rule_id.as_ref(), "mod-a");
@@ -3887,7 +4113,7 @@ mod tests {
                 }),
                 no_resolve: false,
                 enabled: true,
-                },
+            },
             crate::config::RuleConf {
                 kind: "DOMAIN-SUFFIX".into(),
                 value: "after.example".into(),
@@ -4061,7 +4287,7 @@ mod tests {
             "127.0.0.1",
             "224.0.0.251",
         ] {
-            let (action, why, _) = decide(ip, ConnKind::Tcp);
+            let (action, why, _, _) = decide(ip, ConnKind::Tcp);
             assert!(
                 matches!(action, Action::Direct),
                 "{} 在全局模式下应走局域网直连基线，实际 {:?}（{}）",
@@ -4072,7 +4298,7 @@ mod tests {
             assert!(why.contains("局域网直连基线"), "归因应写明基线：{}", why);
         }
         for ip in ["fc00::1", "fe80::1", "::1", "ff02::fb"] {
-            let (action, _, _) = decide(ip, ConnKind::Udp);
+            let (action, _, _, _) = decide(ip, ConnKind::Udp);
             assert!(
                 matches!(action, Action::Direct),
                 "{} 应直连，实际 {:?}",
@@ -4084,7 +4310,7 @@ mod tests {
         // fc00:1::/64，若按 is_unique_local 判 LAN，全局代理下会被直连，
         // 导致 IPv6 目标绕过代理（TCP/UDP 选路都要一致）。
         for ip in ["fc00:1:0:1::1", "fc00:1:0:1::abcd", "198.18.0.1"] {
-            let (fake, why, _) = decide(ip, ConnKind::Tcp);
+            let (fake, why, _, _) = decide(ip, ConnKind::Tcp);
             assert!(
                 matches!(fake, Action::Proxy),
                 "{} 是 Fake-IP，应走全局代理而不是局域网直连，实际 {:?}（{}）",
@@ -4092,7 +4318,7 @@ mod tests {
                 fake,
                 why
             );
-            let (fake_udp, _, _) = decide(ip, ConnKind::Udp);
+            let (fake_udp, _, _, _) = decide(ip, ConnKind::Udp);
             assert!(
                 matches!(fake_udp, Action::Proxy),
                 "{} UDP 也应走代理，实际 {:?}",
@@ -4101,7 +4327,7 @@ mod tests {
             );
         }
         // 公网地址不受基线影响。
-        let (public, _, _) = decide("1.2.3.4", ConnKind::Tcp);
+        let (public, _, _, _) = decide("1.2.3.4", ConnKind::Tcp);
         assert!(matches!(public, Action::Proxy), "公网地址应继续走节点");
     }
 
@@ -4636,6 +4862,113 @@ mod tests {
     }
 
     #[test]
+    fn filter_only_degraded_proxy_does_not_become_local_whitelist() {
+        let mut cfg = Config::default();
+        cfg.mode = "filter_only".into();
+        cfg.rules = vec![crate::config::RuleConf {
+            kind: "DOMAIN-SUFFIX".into(),
+            value: "target.test".into(),
+            action: "proxy".into(),
+            source: Some("本地规则".into()),
+            meta: Some(crate::hits::RuleMeta {
+                section: "local".into(),
+                key: "target".into(),
+                rule_id: "local-1".into(),
+                source_type: "route".into(),
+                source_id: "__local_rules__".into(),
+                source_name: "本地规则".into(),
+                order: 0,
+            }),
+            no_resolve: false,
+            enabled: true,
+        }];
+        let engine = RuleEngine::from_config(&cfg);
+        let decision =
+            engine.decide_connection("filter_only", &flagged_input("target.test"), false, None);
+        assert!(matches!(decision.0, Action::Direct));
+        assert!(!decision.3, "降级直连不能冒充用户明确 DIRECT");
+        let mut f = FilterEngine::new();
+        f.load_text("||target.test^\n");
+        let out = connection_filter_overlay(decision, Some("target.test"), &f);
+        assert!(
+            matches!(out.0, Action::Block),
+            "自动降级的直连不能跳过广告过滤"
+        );
+    }
+
+    #[test]
+    fn filter_only_user_direct_still_whitelists_ads() {
+        let mut cfg = Config::default();
+        cfg.mode = "filter_only".into();
+        cfg.rules = vec![crate::config::RuleConf {
+            kind: "DOMAIN-SUFFIX".into(),
+            value: "safe.test".into(),
+            action: "direct".into(),
+            source: Some("本地规则".into()),
+            meta: Some(crate::hits::RuleMeta {
+                section: "local".into(),
+                key: "safe".into(),
+                rule_id: "local-2".into(),
+                source_type: "route".into(),
+                source_id: "__local_rules__".into(),
+                source_name: "本地规则".into(),
+                order: 0,
+            }),
+            no_resolve: false,
+            enabled: true,
+        }];
+        let engine = RuleEngine::from_config(&cfg);
+        let decision =
+            engine.decide_connection("filter_only", &flagged_input("safe.test"), false, None);
+        assert!(decision.3);
+        let mut f = FilterEngine::new();
+        f.load_text("||safe.test^\n");
+        let out = connection_filter_overlay(decision, Some("safe.test"), &f);
+        assert!(
+            matches!(out.0, Action::Direct),
+            "用户明确 DIRECT 仍应获得白名单豁免"
+        );
+    }
+
+    #[test]
+    fn sniffed_domain_does_not_rerun_generic_route_rules() {
+        let mut cfg = Config::default();
+        cfg.rules = vec![flagged_rule("ads.example", "block")];
+        let filter = build_filter(&cfg);
+        let input = MatchInput {
+            domain: None,
+            ip: "203.0.113.9".parse().unwrap(),
+            port: 443,
+            source_port: None,
+            kind: ConnKind::Tcp,
+            uid: None,
+        };
+        let decision = RuleEngine::from_config(&cfg).decide_connection(
+            "rule",
+            &input,
+            true,
+            Some("ads.example"),
+        );
+        assert_ne!(decision.0, Action::Block, "普通域名规则不能凭嗅探名命中");
+        let sniffed = connection_filter_overlay_sniffed(decision, Some("ads.example"), &filter);
+        assert!(
+            !matches!(sniffed.0, Action::Block),
+            "嗅探名不能再次触发整张 DNS 顺序表里的普通 REJECT"
+        );
+        let mut ads = FilterEngine::new();
+        ads.load_text("||ads.example^\n");
+        let blocked = connection_filter_overlay_sniffed(
+            (Action::Direct, "候选出口".into(), None, false),
+            Some("ads.example"),
+            &ads,
+        );
+        assert!(
+            matches!(blocked.0, Action::Block),
+            "独立广告规则仍应在连接层补充拦截"
+        );
+    }
+
+    #[test]
     fn extended_matching_consumes_sniffed_domain_only_when_enabled() {
         let mut cfg = Config::default();
         cfg.rules = vec![
@@ -4974,7 +5307,7 @@ mod tests {
             uid: None,
         };
         let engine = RuleEngine::from_config(&cfg);
-        let (action, detail, identity) = engine.decide_input_attributed(&input);
+        let (action, detail, identity, _) = engine.decide_input_attributed(&input);
         assert!(matches!(action, Action::Direct));
         assert!(detail.contains("第 2 条"));
         assert_eq!(identity.unwrap().source_name.as_ref(), "模块");
@@ -5410,7 +5743,145 @@ mod tests {
     fn route_rule_count_rejects_invalid_protocol() {
         assert_eq!(super::count_route_rules("PROTOCOL,QUIC,DIRECT", false), 0);
         assert_eq!(super::count_route_rules("PROTOCOL,UDP,DIRECT", false), 1);
-        assert_eq!(super::count_route_rules("DOMAIN,a.example,DIRECT", false), 1);
+        assert_eq!(
+            super::count_route_rules("DOMAIN,a.example,DIRECT", false),
+            1
+        );
+    }
+
+    #[test]
+    fn leading_dot_is_suffix_not_exact() {
+        let mut f = FilterEngine::new();
+        f.load_text(".example.org\n");
+        assert!(f.is_blocked("example.org"), "前导点应覆盖父域");
+        assert!(f.is_blocked("ads.example.org"), "前导点应覆盖一级子域");
+        assert!(f.is_blocked("a.b.example.org"), "前导点应覆盖多级子域");
+        assert!(!f.is_blocked("notexample.org"), "不能扩大成字符串后缀匹配");
+    }
+
+    #[test]
+    fn dns_text_accepts_clash_payload_and_bare_wildcards() {
+        let mut f = FilterEngine::new();
+        f.load_text(
+            "payload:\n- 'DOMAIN-SUFFIX,ads.example'\n- '*.track.example'\n- '+.plus.example'\n- 'bare.example'\n",
+        );
+        assert!(f.is_blocked("ads.example"), "Clash payload 列表项应生效");
+        assert!(f.is_blocked("x.track.example"), "裸 * 通配应走后缀语义");
+        assert!(f.is_blocked("x.plus.example"), "裸 + 通配应走后缀语义");
+        assert!(f.is_blocked("bare.example"), "Clash 裸域名仍按精确匹配");
+        assert!(!f.is_blocked("x.bare.example"), "裸域名不能扩成后缀");
+    }
+
+    #[test]
+    fn hosts_line_blocks_every_domain_before_comment() {
+        let mut f = FilterEngine::new();
+        f.load_text("0.0.0.0 a.example.org b.example.org # trailing comment\n");
+        assert!(f.is_blocked("a.example.org"));
+        assert!(f.is_blocked("b.example.org"));
+        assert_eq!(f.lines, 2, "一行两个域名应计两条");
+    }
+
+    #[test]
+    fn conditional_exception_is_skipped_not_widened() {
+        let mut f = FilterEngine::new();
+        f.load_text("||ads.example^\n@@||ads.example^$third-party\n");
+        assert!(
+            f.is_blocked("ads.example"),
+            "DNS 无法判断 $third-party，不能把例外扩成整域放行"
+        );
+        assert_eq!(f.skipped_conditional, 1);
+        let mut g = FilterEngine::new();
+        g.load_text("||ads.example^\n@@||ads.example^\n");
+        assert!(!g.is_blocked("ads.example"), "无条件例外仍按原语义放行");
+    }
+
+    #[test]
+    fn forced_block_ignores_in_table_allow_and_skips_ip() {
+        let mut f = FilterEngine::new();
+        f.add_line_with("DOMAIN-SUFFIX,ads.example,DIRECT", true);
+        f.add_line_with("IP-CIDR,1.2.3.0/24,DIRECT", true);
+        f.add_line_with("DOMAIN-SUFFIX,block.example,REJECT", true);
+        assert!(
+            f.is_blocked("ads.example"),
+            "整表 REJECT 不能保留表内 DIRECT"
+        );
+        assert!(f.is_blocked("sub.block.example"));
+        assert_eq!(f.lines, 2, "IP 行由分流引用执行，DNS 层不计入");
+        assert_eq!(f.skipped, 1);
+    }
+
+    #[test]
+    fn domain_test_target_placeholder_does_not_match_cidr() {
+        let mut cfg = Config::default();
+        cfg.rules = vec![rc("IP-CIDR", "0.0.0.0/0", "REJECT", None)];
+        let engine = RuleEngine::from_config(&cfg);
+        let input = MatchInput {
+            domain: Some("ads.example"),
+            ip: "0.0.0.0".parse().unwrap(),
+            port: 0,
+            source_port: None,
+            kind: ConnKind::Tcp,
+            uid: None,
+        };
+        assert_ne!(
+            engine.decide_input(&input).0,
+            Action::Block,
+            "0.0.0.0 只是测试占位，不能参与 IP-CIDR 匹配"
+        );
+        assert!(engine.has_ip_rules());
+    }
+
+    #[test]
+    fn explicit_allow_requires_confirmed_decision() {
+        let mut cfg = Config::default();
+        cfg.rules = vec![
+            crate::config::RuleConf {
+                kind: "PROTOCOL".into(),
+                value: "TCP".into(),
+                action: "DIRECT".into(),
+                source: None,
+                meta: None,
+                no_resolve: false,
+                enabled: true,
+            },
+            crate::config::RuleConf {
+                kind: "DOMAIN-SUFFIX".into(),
+                value: "safe.example".into(),
+                action: "DIRECT".into(),
+                source: Some("本地规则".into()),
+                meta: Some(crate::hits::RuleMeta {
+                    section: "local".into(),
+                    key: "safe".into(),
+                    rule_id: "local-safe".into(),
+                    source_type: "route".into(),
+                    source_id: "__local_rules__".into(),
+                    source_name: "本地规则".into(),
+                    order: 1,
+                }),
+                no_resolve: false,
+                enabled: true,
+            },
+        ];
+        let f = build_filter(&cfg);
+        assert!(
+            !f.is_explicit_allow("safe.example"),
+            "前面仍有端口条件待判定时，不能提前确认本地 DIRECT 白名单"
+        );
+    }
+
+    #[test]
+    fn dns_ip_rule_is_deferred_behind_later_domain_block() {
+        let mut cfg = Config::default();
+        cfg.mode = "rule".into();
+        cfg.rules = vec![
+            rc("IP-CIDR", "10.0.0.0/8", "DIRECT", None),
+            rc("DOMAIN-SUFFIX", "blocked.example", "REJECT", None),
+        ];
+        let f = build_filter(&cfg);
+        assert!(
+            f.is_blocked("blocked.example"),
+            "连接层延后的 IP 规则不能在 DNS 层抢在域名 REJECT 前占位"
+        );
     }
 
     #[test]
@@ -5505,7 +5976,13 @@ mod tests {
 
         let mut g = FilterEngine::new();
         assert!(
-            !g.add_route_order("AND", "((DOMAIN,example.test),(PORT,443))", true, false, None),
+            !g.add_route_order(
+                "AND",
+                "((DOMAIN,example.test),(PORT,443))",
+                true,
+                false,
+                None
+            ),
             "含端口条件的逻辑树 DNS 无法判断，必须整条跳过"
         );
         assert!(!g.is_blocked("example.test"));

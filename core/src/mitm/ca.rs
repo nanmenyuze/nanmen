@@ -136,10 +136,8 @@ struct CaMaterial {
 fn parse_ca_material(pem: &str) -> io::Result<CaMaterial> {
     let cert_pem =
         pem_section(pem, CERT_MARK, CERT_END).ok_or_else(|| io_err("CA 文件缺少证书段"))?;
-    let key_pem =
-        pem_section(pem, KEY_MARK, KEY_END).ok_or_else(|| io_err("CA 文件缺少私钥段"))?;
-    let key =
-        KeyPair::from_pem(&key_pem).map_err(|e| io_err(format!("CA 私钥解析失败: {}", e)))?;
+    let key_pem = pem_section(pem, KEY_MARK, KEY_END).ok_or_else(|| io_err("CA 文件缺少私钥段"))?;
+    let key = KeyPair::from_pem(&key_pem).map_err(|e| io_err(format!("CA 私钥解析失败: {}", e)))?;
     let ca_der = CertificateDer::from(pem_to_der(&cert_pem)?);
     let fingerprint = der_fingerprint(ca_der.as_ref());
     let (_, parsed) = x509_parser::parse_x509_certificate(ca_der.as_ref())

@@ -44,8 +44,7 @@ struct PendingCron {
 
 static PENDING_CRON: Lazy<Mutex<HashMap<String, PendingCron>>> =
     Lazy::new(|| Mutex::new(HashMap::new()));
-static CRON_LOOP_GENERATION: std::sync::atomic::AtomicU64 =
-    std::sync::atomic::AtomicU64::new(0);
+static CRON_LOOP_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 const CRON_CATCHUP_MAX_SECS: u64 = 120;
 
 /// 普通调度与切网接手共用：只有到期 120 秒内的任务才补跑；
@@ -68,11 +67,7 @@ fn next_cron_after(spec: &CronSpec, now: u64) -> CronNext {
 
 fn claim_cron_due(key: &str, due_at: u64, loop_generation: u64) -> bool {
     let mut pending = PENDING_CRON.lock().unwrap_or_else(|p| p.into_inner());
-    if pending
-        .get(key)
-        .map(|p| (p.due_at, p.loop_generation))
-        == Some((due_at, loop_generation))
-    {
+    if pending.get(key).map(|p| (p.due_at, p.loop_generation)) == Some((due_at, loop_generation)) {
         pending.remove(key);
         true
     } else {
@@ -82,11 +77,7 @@ fn claim_cron_due(key: &str, due_at: u64, loop_generation: u64) -> bool {
 
 fn discard_cron_due(key: &str, due_at: u64, loop_generation: u64) {
     let mut pending = PENDING_CRON.lock().unwrap_or_else(|p| p.into_inner());
-    if pending
-        .get(key)
-        .map(|p| (p.due_at, p.loop_generation))
-        == Some((due_at, loop_generation))
-    {
+    if pending.get(key).map(|p| (p.due_at, p.loop_generation)) == Some((due_at, loop_generation)) {
         pending.remove(key);
     }
 }
@@ -150,7 +141,10 @@ fn is_explicit_stop() -> bool {
 fn load_current_rule(
     mitm: &Arc<RwLock<Arc<crate::mitm::MitmState>>>,
     expected: &crate::script::CompiledScriptRule,
-) -> Option<(Arc<crate::mitm::MitmState>, crate::script::CompiledScriptRule)> {
+) -> Option<(
+    Arc<crate::mitm::MitmState>,
+    crate::script::CompiledScriptRule,
+)> {
     let latest = mitm.read().unwrap_or_else(|p| p.into_inner()).clone();
     let current = latest
         .engine
@@ -494,13 +488,7 @@ fn enqueue_event(
     }
     state.running = true;
     drop(states);
-    tokio::spawn(event_worker(
-        key,
-        session,
-        shutdown,
-        debounce_secs,
-        mitm,
-    ));
+    tokio::spawn(event_worker(key, session, shutdown, debounce_secs, mitm));
     true
 }
 
@@ -974,17 +962,14 @@ mod tests {
     fn cron_due_claim_is_atomic_across_rebuilds() {
         let key = format!("test|atomic|{}", now_secs());
         let due = now_secs();
-        PENDING_CRON
-            .lock()
-            .unwrap()
-            .insert(
-                key.clone(),
-                PendingCron {
-                    due_at: due,
-                    loop_generation: 1,
-                    scheduled: true,
-                },
-            );
+        PENDING_CRON.lock().unwrap().insert(
+            key.clone(),
+            PendingCron {
+                due_at: due,
+                loop_generation: 1,
+                scheduled: true,
+            },
+        );
         assert!(claim_cron_due(&key, due, 1));
         assert!(!claim_cron_due(&key, due, 1));
     }

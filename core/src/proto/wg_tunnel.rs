@@ -86,9 +86,15 @@ struct AppWriter {
     /// 在途块许可：driver 取走一块归还一个，写满即背压。
     sem: Arc<Semaphore>,
     /// 等待中的许可请求：队列满了就挂起，把背压传给上游。
-    waiting: Option<Pin<Box<dyn std::future::Future<
-        Output = Result<OwnedSemaphorePermit, tokio::sync::AcquireError>,
-    > + Send>>>,
+    waiting: Option<
+        Pin<
+            Box<
+                dyn std::future::Future<
+                        Output = Result<OwnedSemaphorePermit, tokio::sync::AcquireError>,
+                    > + Send,
+            >,
+        >,
+    >,
     closed: Arc<AtomicBool>,
     /// 写入后立即唤醒 driver：否则要等轮询 tick 才组包，首字节延迟会被放大。
     notify: Arc<Notify>,
@@ -210,13 +216,21 @@ impl Device for WgDevice {
             return None;
         }
         Some((
-            PktRx { queue: self.rx.clone() },
-            PktTx { queue: self.tx.clone(), congested: self.congested.clone() },
+            PktRx {
+                queue: self.rx.clone(),
+            },
+            PktTx {
+                queue: self.tx.clone(),
+                congested: self.congested.clone(),
+            },
         ))
     }
 
     fn transmit(&mut self, _t: SmolInstant) -> Option<Self::TxToken<'_>> {
-        Some(PktTx { queue: self.tx.clone(), congested: self.congested.clone() })
+        Some(PktTx {
+            queue: self.tx.clone(),
+            congested: self.congested.clone(),
+        })
     }
 
     fn capabilities(&self) -> DeviceCapabilities {
@@ -344,7 +358,8 @@ static EPOCH: AtomicU64 = AtomicU64::new(0);
 /// 建隧道串行化：get → 握手 → put 之间有 await，并发首连会各自握手。
 /// 服务端按 peer 公钥索引 endpoint，多个源端口互相顶掉，表现为「刚连上就断」。
 /// 同一节点的并发首连合并表：一次建隧道尝试（含失败结果）由 flight 共享。
-static FLIGHTS: std::sync::Mutex<Option<HashMap<String, Arc<Flight>>>> = std::sync::Mutex::new(None);
+static FLIGHTS: std::sync::Mutex<Option<HashMap<String, Arc<Flight>>>> =
+    std::sync::Mutex::new(None);
 
 pub(crate) fn epoch_now() -> u64 {
     EPOCH.load(Ordering::SeqCst)
@@ -368,7 +383,8 @@ fn registry_get(key: &str) -> Option<Arc<Tunnel>> {
 }
 
 fn live_tunnel(weak: &Weak<Tunnel>) -> Option<Arc<Tunnel>> {
-    weak.upgrade().filter(|t| !t.cmd.is_closed() && !t.is_closing())
+    weak.upgrade()
+        .filter(|t| !t.cmd.is_closed() && !t.is_closing())
 }
 
 /// 登记隧道。返回 false 表示期间引擎已停止，调用方必须丢弃这条隧道。
@@ -378,7 +394,10 @@ fn registry_put(key: String, t: &Arc<Tunnel>, epoch: u64) -> bool {
     if epoch_now() != epoch {
         return false;
     }
-    if let Some(old) = reg.get_or_insert_with(HashMap::new).insert(key, Arc::downgrade(t)) {
+    if let Some(old) = reg
+        .get_or_insert_with(HashMap::new)
+        .insert(key, Arc::downgrade(t))
+    {
         // 同 key 换址重建：旧隧道必须先停。否则它会继续向旧地址 rekey/保活，
         // 服务端按 peer 索引的 endpoint 被两边来回顶，表现为「刚换好又断」。
         if let Some(old) = old.upgrade() {
@@ -514,9 +533,10 @@ fn claim_tunnel(
     if probe && occupied && (!matches_config || addrs.is_some()) {
         return Err(io::Error::other(ProbeConflict));
     }
-    if let Some(flight) = pending.values().find(|f| {
-        f.peer_public == peer_public && f.local_public == params.local_public
-    }) {
+    if let Some(flight) = pending
+        .values()
+        .find(|f| f.peer_public == peer_public && f.local_public == params.local_public)
+    {
         if probe && flight.config_key != config_key {
             return Err(io::Error::other(ProbeConflict));
         }
@@ -560,7 +580,12 @@ pub(crate) async fn connect_with_params(
     let mut addrs = None;
     loop {
         let (flight, same_node) = match claim_tunnel(
-            &key, params, config_key, addrs.as_deref(), probe, epoch,
+            &key,
+            params,
+            config_key,
+            addrs.as_deref(),
+            probe,
+            epoch,
         )? {
             TunnelClaim::Ready(tunnel) => return request_open(&tunnel, target).await,
             TunnelClaim::Resolve => {
@@ -570,7 +595,10 @@ pub(crate) async fn connect_with_params(
                     .take(4)
                     .collect();
                 if endpoints.is_empty() {
-                    return Err(io_err(format!("WireGuard 服务端地址解析为空: {}", node.server)));
+                    return Err(io_err(format!(
+                        "WireGuard 服务端地址解析为空: {}",
+                        node.server
+                    )));
                 }
                 addrs = Some(endpoints);
                 continue;
@@ -740,7 +768,9 @@ async fn build_tunnel(
     let (sock, session) = connected.ok_or(last_err)?;
     crate::logging::info("wireguard", format!("已连接 {}（握手完成）", node.label()));
 
-    let remote_addr = sock.peer_addr().map_err(|e| format!("读取 WireGuard 服务端地址失败: {e}"))?;
+    let remote_addr = sock
+        .peer_addr()
+        .map_err(|e| format!("读取 WireGuard 服务端地址失败: {e}"))?;
     let (tx, rx) = mpsc::channel(64);
     let t = Tunnel::new(
         tx,
@@ -789,7 +819,17 @@ async fn driver(
     _keep: Arc<Tunnel>,
     wake: Arc<Notify>,
 ) {
-    driver_with(sock, first_session, params, cmd_rx, key, _keep, wake, TUNNEL_IDLE_SECS).await
+    driver_with(
+        sock,
+        first_session,
+        params,
+        cmd_rx,
+        key,
+        _keep,
+        wake,
+        TUNNEL_IDLE_SECS,
+    )
+    .await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -889,8 +929,7 @@ async fn driver_with(
                 registry_drop(&key, &_keep);
                 return;
             };
-            match hs
-            {
+            match hs {
                 Ok(s) => {
                     sessions.prev = Some(std::mem::replace(&mut sessions.cur, Arc::new(s)));
                     rekey_at = Instant::now() + Duration::from_secs(REKEY_SECS);
@@ -987,19 +1026,25 @@ async fn driver_with(
                             .find(|a| a.is_ipv4())
                             .copied()
                             .unwrap_or(params.local_addresses[0]),
-                        IpAddress::Ipv6(_) => match params.local_addresses.iter().find(|a| a.is_ipv6()) {
-                            Some(a) => *a,
-                            None => {
-                                let _ = reply.send(Err(io_err(
-                                    "该节点没有配置 IPv6 内层地址，无法连接 IPv6 目标",
-                                )));
-                                continue;
+                        IpAddress::Ipv6(_) => {
+                            match params.local_addresses.iter().find(|a| a.is_ipv6()) {
+                                Some(a) => *a,
+                                None => {
+                                    let _ = reply.send(Err(io_err(
+                                        "该节点没有配置 IPv6 内层地址，无法连接 IPv6 目标",
+                                    )));
+                                    continue;
+                                }
                             }
-                        },
+                        }
                     };
                     let src = IpAddress::from(src);
                     let port = next_port;
-                    next_port = if next_port >= 60000 { 40000 } else { next_port + 1 };
+                    next_port = if next_port >= 60000 {
+                        40000
+                    } else {
+                        next_port + 1
+                    };
                     let rx_buf = tcp::SocketBuffer::new(vec![0u8; 64 * 1024]);
                     let tx_buf = tcp::SocketBuffer::new(vec![0u8; 64 * 1024]);
                     let mut s = tcp::Socket::new(rx_buf, tx_buf);
@@ -1027,7 +1072,11 @@ async fn driver_with(
                     });
                     last_active = Instant::now();
                     let _ = reply.send(Ok((
-                        AppReader { rx: tun_rx, buf: Vec::new(), pos: 0 },
+                        AppReader {
+                            rx: tun_rx,
+                            buf: Vec::new(),
+                            pos: 0,
+                        },
                         AppWriter {
                             tx: app_tx,
                             sem,
@@ -1113,7 +1162,10 @@ async fn driver_with(
                 && !s.can_recv()
                 && matches!(
                     s.state(),
-                    tcp::State::CloseWait | tcp::State::LastAck | tcp::State::Closed | tcp::State::TimeWait
+                    tcp::State::CloseWait
+                        | tcp::State::LastAck
+                        | tcp::State::Closed
+                        | tcp::State::TimeWait
                 )
             {
                 c.eof = true;
@@ -1121,7 +1173,10 @@ async fn driver_with(
             }
             // 只有协议栈真正 Closed（双向都完）才移除；半关闭要留着收下行。
             let app_rx_dropped = c.to_app.as_ref().is_some_and(|tx| tx.is_closed());
-            if s.state() == tcp::State::Closed || s.state() == tcp::State::TimeWait || app_rx_dropped {
+            if s.state() == tcp::State::Closed
+                || s.state() == tcp::State::TimeWait
+                || app_rx_dropped
+            {
                 drop_idx.push(i);
             } else if c.last_rx.elapsed() > Duration::from_secs(CONN_IDLE_SECS) {
                 drop_idx.push(i);
@@ -1238,10 +1293,16 @@ mod tests {
         // 否则下次连接会拿到一条已经死掉的隧道。
         let (tx, _rx) = mpsc::channel::<Cmd>(1);
         let t = Tunnel::new(tx, [0; 32], [0; 32], "test".into(), test_remote());
-        assert!(registry_put("k1".into(), &t, epoch_now()), "正常引擎代际必须能登记");
+        assert!(
+            registry_put("k1".into(), &t, epoch_now()),
+            "正常引擎代际必须能登记"
+        );
         assert!(registry_get("k1").is_some(), "活着的时候必须能复用");
         drop(t);
-        assert!(registry_get("k1").is_none(), "释放后必须查不到，触发重新握手");
+        assert!(
+            registry_get("k1").is_none(),
+            "释放后必须查不到，触发重新握手"
+        );
     }
 
     /// 旧隧道退出时不能摘掉同 key 新隧道的登记：快速重连会短暂出现两条同 key。
@@ -1290,7 +1351,9 @@ mod tests {
         let epoch = epoch_now();
         let TunnelClaim::Build(old, _) =
             claim_tunnel(key, &params, hash, Some(&endpoints), false, epoch).unwrap()
-        else { panic!("首次建连应当占用握手资格") };
+        else {
+            panic!("首次建连应当占用握手资格")
+        };
         shutdown_all();
         assert!(*old.cancel.borrow());
         assert!(claim_tunnel(key, &params, hash, Some(&endpoints), false, epoch).is_err());
@@ -1298,12 +1361,16 @@ mod tests {
         let new_epoch = epoch_now();
         let TunnelClaim::Build(new, _) =
             claim_tunnel(key, &params, hash, Some(&endpoints), false, new_epoch).unwrap()
-        else { panic!("新代际应当占用握手资格") };
+        else {
+            panic!("新代际应当占用握手资格")
+        };
         assert!(!Arc::ptr_eq(&old, &new));
         flight_release(key, &old);
         let TunnelClaim::Wait(joined, true) =
             claim_tunnel(key, &params, hash, Some(&endpoints), false, new_epoch).unwrap()
-        else { panic!("同配置应当等待当前握手") };
+        else {
+            panic!("同配置应当等待当前握手")
+        };
         assert!(Arc::ptr_eq(&joined, &new));
         flight_release(key, &new);
     }
@@ -1319,13 +1386,20 @@ mod tests {
         let (reply, _w) = oneshot::channel();
         t.cmd
             .try_send(Cmd::Open(
-                Target { domain: None, ip: "10.0.0.1".parse().unwrap(), port: 80 },
+                Target {
+                    domain: None,
+                    ip: "10.0.0.1".parse().unwrap(),
+                    port: 80,
+                },
                 reply,
             ))
             .unwrap();
         t.close();
         assert!(t.is_closing(), "标志必须在队列不可用时仍然生效");
-        assert!(registry_get("k-closing").is_none(), "已停止的隧道不能被复用");
+        assert!(
+            registry_get("k-closing").is_none(),
+            "已停止的隧道不能被复用"
+        );
         drop(rx);
     }
 
@@ -1431,9 +1505,8 @@ mod tests {
         other_psk.psk = Some([9u8; 32]);
         let mut other_mtu = base.clone();
         other_mtu.mtu = 1280;
-        let key = |p: &WgParams| {
-            tunnel_key("example.com", 51820, &p.local_public, &tunnel_config_key(p))
-        };
+        let key =
+            |p: &WgParams| tunnel_key("example.com", 51820, &p.local_public, &tunnel_config_key(p));
         assert_eq!(key(&base), key(&base.clone()));
         assert_ne!(key(&base), key(&other_psk));
         assert_ne!(key(&base), key(&other_mtu));
@@ -1453,17 +1526,31 @@ mod tests {
 
         let TunnelClaim::Build(flight, _) =
             claim_tunnel(key, &params, hash, Some(&endpoints), false, epoch).unwrap()
-        else { panic!("首个业务请求应当发起握手") };
+        else {
+            panic!("首个业务请求应当发起握手")
+        };
         assert!(matches!(
             claim_tunnel(alias, &params, hash, Some(&endpoints), true, epoch).unwrap(),
             TunnelClaim::Wait(ref shared, false) if Arc::ptr_eq(shared, &flight)
         ));
-        assert!(claim_tunnel(alias, &other_psk, tunnel_config_key(&other_psk),
-            Some(&endpoints), true, epoch).is_err());
+        assert!(claim_tunnel(
+            alias,
+            &other_psk,
+            tunnel_config_key(&other_psk),
+            Some(&endpoints),
+            true,
+            epoch
+        )
+        .is_err());
 
         let (tx, _rx) = mpsc::channel::<Cmd>(4);
-        let live = Tunnel::new(tx, hash, *params.peer_public.as_bytes(),
-            params.local_public.clone(), test_remote());
+        let live = Tunnel::new(
+            tx,
+            hash,
+            *params.peer_public.as_bytes(),
+            params.local_public.clone(),
+            test_remote(),
+        );
         assert!(registry_put(key.into(), &live, epoch));
         flight_release(key, &flight);
         assert!(matches!(
@@ -1471,14 +1558,31 @@ mod tests {
             TunnelClaim::Ready(ref shared) if Arc::ptr_eq(shared, &live)
         ));
         let different_endpoint = ["127.0.0.1:51821".parse().unwrap()];
-        assert!(claim_tunnel(alias, &params, hash, Some(&different_endpoint), true, epoch).is_err());
-        assert!(claim_tunnel(alias, &other_psk, tunnel_config_key(&other_psk),
-            Some(&endpoints), true, epoch).is_err());
+        assert!(
+            claim_tunnel(alias, &params, hash, Some(&different_endpoint), true, epoch).is_err()
+        );
+        assert!(claim_tunnel(
+            alias,
+            &other_psk,
+            tunnel_config_key(&other_psk),
+            Some(&endpoints),
+            true,
+            epoch
+        )
+        .is_err());
 
         let mut other_peer = other_psk;
         other_peer.peer_public = x25519_dalek::PublicKey::from([8u8; 32]);
         assert!(matches!(
-            claim_tunnel(alias, &other_peer, tunnel_config_key(&other_peer), None, true, epoch).unwrap(),
+            claim_tunnel(
+                alias,
+                &other_peer,
+                tunnel_config_key(&other_peer),
+                None,
+                true,
+                epoch
+            )
+            .unwrap(),
             TunnelClaim::Resolve
         ));
         registry_drop(key, &live);
@@ -1514,8 +1618,14 @@ mod tests {
 
         // 没有任何连接，driver 必须在有限时间内自己退出并清掉注册表。
         let r = tokio::time::timeout(Duration::from_secs(20), h).await;
-        assert!(r.is_ok(), "空闲隧道没有退出：driver 仍在常驻（每轮刷新 last_active 的回归）");
-        assert!(registry_get("idle-probe").is_none(), "退出后必须清掉注册表项");
+        assert!(
+            r.is_ok(),
+            "空闲隧道没有退出：driver 仍在常驻（每轮刷新 last_active 的回归）"
+        );
+        assert!(
+            registry_get("idle-probe").is_none(),
+            "退出后必须清掉注册表项"
+        );
     }
 
     /// 并发首次 connect 必须只握手一次：服务端按 peer 公钥索引 endpoint，
@@ -1567,16 +1677,29 @@ mod tests {
         node.kind = "wireguard".into();
         node.server = addr.ip().to_string();
         node.port = addr.port();
-        node.password = Some(base64::Engine::encode(&base64::engine::general_purpose::STANDARD, [5u8;32]));
-        node.reality_public_key = Some(base64::Engine::encode(&base64::engine::general_purpose::STANDARD, [9u8;32]));
+        node.password = Some(base64::Engine::encode(
+            &base64::engine::general_purpose::STANDARD,
+            [5u8; 32],
+        ));
+        node.reality_public_key = Some(base64::Engine::encode(
+            &base64::engine::general_purpose::STANDARD,
+            [9u8; 32],
+        ));
         node.ws_host = Some("10.0.0.2/32".into());
         let mut tasks = Vec::new();
         let t0 = std::time::Instant::now();
         for _ in 0..6 {
             let n = node.clone();
             tasks.push(tokio::spawn(async move {
-                let t = Target { ip: "1.1.1.1".parse().unwrap(), port: 443, domain: None };
-                connect(&n, t, epoch_now()).await.err().map(|e| e.to_string())
+                let t = Target {
+                    ip: "1.1.1.1".parse().unwrap(),
+                    port: 443,
+                    domain: None,
+                };
+                connect(&n, t, epoch_now())
+                    .await
+                    .err()
+                    .map(|e| e.to_string())
             }));
         }
         let mut errs = Vec::new();
@@ -1598,7 +1721,12 @@ mod tests {
         // 3) 每个请求都拿到同一类失败结果，而不是有的被静默吞掉。
         for (i, e) in errs.iter().enumerate() {
             let msg = e.as_deref().expect("无人应答时应当返回错误");
-            assert!(msg.contains("握手"), "第 {} 个请求的错误不像握手失败: {}", i, msg);
+            assert!(
+                msg.contains("握手"),
+                "第 {} 个请求的错误不像握手失败: {}",
+                i,
+                msg
+            );
         }
     }
 
@@ -1619,7 +1747,10 @@ mod tests {
 
     impl MiniTcp {
         fn new() -> Self {
-            MiniTcp { conns: Default::default(), done: 0 }
+            MiniTcp {
+                conns: Default::default(),
+                done: 0,
+            }
         }
 
         fn handle(&mut self, ip: &[u8]) -> Vec<Vec<u8>> {
@@ -1655,10 +1786,22 @@ mod tests {
                 let our_seq = 0x1000_0000u32.wrapping_add(sport as u32);
                 self.conns.insert(
                     sport,
-                    MiniConn { their_seq: seq.wrapping_add(1), our_seq: our_seq.wrapping_add(1), sent: false, closed: false },
+                    MiniConn {
+                        their_seq: seq.wrapping_add(1),
+                        our_seq: our_seq.wrapping_add(1),
+                        sent: false,
+                        closed: false,
+                    },
                 );
                 out.push(build_segment(
-                    dst, src, dport, sport, our_seq, seq.wrapping_add(1), SYN | ACK, &[],
+                    dst,
+                    src,
+                    dport,
+                    sport,
+                    our_seq,
+                    seq.wrapping_add(1),
+                    SYN | ACK,
+                    &[],
                 ));
                 return out;
             }
@@ -1680,14 +1823,35 @@ mod tests {
             conn.their_seq = seq.wrapping_add(payload.len() as u32);
             let body = b"HTTP/1.0 200 OK\r\nContent-Length: 2\r\n\r\nOK";
             out.push(build_segment(
-                dst, src, dport, sport, conn.our_seq, conn.their_seq, ACK, &[],
+                dst,
+                src,
+                dport,
+                sport,
+                conn.our_seq,
+                conn.their_seq,
+                ACK,
+                &[],
             ));
             let data_seq = conn.our_seq;
             out.push(build_segment(
-                dst, src, dport, sport, data_seq, conn.their_seq, PSH | ACK, body,
+                dst,
+                src,
+                dport,
+                sport,
+                data_seq,
+                conn.their_seq,
+                PSH | ACK,
+                body,
             ));
             out.push(build_segment(
-                dst, src, dport, sport, data_seq.wrapping_add(body.len() as u32), conn.their_seq, FIN | ACK, &[],
+                dst,
+                src,
+                dport,
+                sport,
+                data_seq.wrapping_add(body.len() as u32),
+                conn.their_seq,
+                FIN | ACK,
+                &[],
             ));
             conn.our_seq = data_seq.wrapping_add(body.len() as u32).wrapping_add(1);
             conn.sent = true;
@@ -1779,7 +1943,9 @@ mod tests {
             let mut session: Option<crate::proto::wireguard::Session> = None;
             let mut tcp = MiniTcp::new();
             loop {
-                let Ok((n, from)) = srv.recv_from(&mut buf).await else { break };
+                let Ok((n, from)) = srv.recv_from(&mut buf).await else {
+                    break;
+                };
                 if n < 4 {
                     continue;
                 }
@@ -1793,7 +1959,9 @@ mod tests {
                     }
                     4 => {
                         let Some(s) = session.as_ref() else { continue };
-                        let Some(inner) = s.open(&buf[..n]) else { continue };
+                        let Some(inner) = s.open(&buf[..n]) else {
+                            continue;
+                        };
                         for reply in tcp.handle(&inner) {
                             let sealed = s.seal(&reply);
                             if !sealed.is_empty() {
@@ -1839,7 +2007,9 @@ mod tests {
                     domain: None,
                 };
                 let mut stream = connect(&n, target, epoch_now()).await?;
-                stream.write_all(b"GET / HTTP/1.0\r\nHost: example.com\r\n\r\n").await?;
+                stream
+                    .write_all(b"GET / HTTP/1.0\r\nHost: example.com\r\n\r\n")
+                    .await?;
                 let mut body = Vec::new();
                 // 服务端回 200 + FIN：读到 EOF 就应该拿到完整响应。
                 tokio::time::timeout(Duration::from_secs(15), stream.read_to_end(&mut body))
@@ -1851,7 +2021,10 @@ mod tests {
 
         let mut ok = 0;
         for t in tasks {
-            let body = t.await.expect("任务不该 panic").expect("6 个并发请求都应成功");
+            let body = t
+                .await
+                .expect("任务不该 panic")
+                .expect("6 个并发请求都应成功");
             assert!(
                 body.starts_with(b"HTTP/1.0 200"),
                 "响应内容不对: {}",
@@ -1875,13 +2048,22 @@ mod tests {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         let (mut node, inits, server) = local_test_peer().await;
-        let target = Target { ip: "192.0.2.1".parse().unwrap(), port: 80, domain: None };
+        let target = Target {
+            ip: "192.0.2.1".parse().unwrap(),
+            port: 80,
+            domain: None,
+        };
         let epoch = epoch_now();
         let mut original = connect(&node, target.clone(), epoch).await.unwrap();
-        original.write_all(b"GET / HTTP/1.0\r\nHost: example.test\r\n\r\n").await.unwrap();
+        original
+            .write_all(b"GET / HTTP/1.0\r\nHost: example.test\r\n\r\n")
+            .await
+            .unwrap();
         let mut response = Vec::new();
         tokio::time::timeout(Duration::from_secs(3), original.read_to_end(&mut response))
-            .await.unwrap().unwrap();
+            .await
+            .unwrap()
+            .unwrap();
         assert!(response.starts_with(b"HTTP/1.0 200"));
 
         node.preshared_key = Some(base64::Engine::encode(

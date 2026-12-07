@@ -304,8 +304,7 @@ impl MitmState {
         !self.ca_unavailable()
             && (self.ca.is_none()
                 || (self.ca_fingerprint.is_some()
-                    && self.ca_fingerprint
-                        == ca::fingerprint_from_pem_file(&cfg.ca_file).ok()))
+                    && self.ca_fingerprint == ca::fingerprint_from_pem_file(&cfg.ca_file).ok()))
             && serde_json::to_value(cfg).expect("MITM configuration is serializable")
                 == serde_json::to_value(previous).expect("MITM configuration is serializable")
     }
@@ -946,13 +945,12 @@ fn url_has_explicit_port(url: &str) -> bool {
     let host_port = authority.rsplit('@').next().unwrap_or(authority);
     if let Some(rest) = host_port.strip_prefix('[') {
         // IPv6：[::1]:443
-        rest.split_once("]:").is_some_and(|(_, port)| {
-            !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit())
-        })
+        rest.split_once("]:")
+            .is_some_and(|(_, port)| !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()))
     } else {
-        host_port.rsplit_once(':').is_some_and(|(_, port)| {
-            !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit())
-        })
+        host_port
+            .rsplit_once(':')
+            .is_some_and(|(_, port)| !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()))
     }
 }
 
@@ -1564,21 +1562,18 @@ where
             })
         }
         http1::BodyKind::Length(n) => {
-            let wire = tokio::time::timeout(
-                Duration::from_secs(15),
-                cio.read_n(n as usize),
-            )
-            .await
-            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "读取请求体超时"))??;
+            let wire = tokio::time::timeout(Duration::from_secs(15), cio.read_n(n as usize))
+                .await
+                .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "读取请求体超时"))??;
             (Some(wire.clone()), wire)
         }
         http1::BodyKind::Chunked => {
-            let (wire, remainder) = tokio::time::timeout(
-                Duration::from_secs(15),
-                cio.read_chunked_raw_limit(limit),
-            )
-            .await
-            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "读取 chunked 请求体超时"))??;
+            let (wire, remainder) =
+                tokio::time::timeout(Duration::from_secs(15), cio.read_chunked_raw_limit(limit))
+                    .await
+                    .map_err(|_| {
+                        io::Error::new(io::ErrorKind::TimedOut, "读取 chunked 请求体超时")
+                    })??;
             let body = if remainder.is_none() {
                 http1::decode_chunked(&wire)
             } else {
@@ -1650,12 +1645,9 @@ where
             return Ok(None);
         }
         http1::BodyKind::Length(n) => {
-            let wire = tokio::time::timeout(
-                Duration::from_secs(15),
-                cio.read_n(n as usize),
-            )
-            .await
-            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "读取请求体超时"))??;
+            let wire = tokio::time::timeout(Duration::from_secs(15), cio.read_n(n as usize))
+                .await
+                .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "读取请求体超时"))??;
             // 整段替换不需要原文：压缩字节丢弃，别把压缩流当明文喂给规则。
             if encoded {
                 Vec::new()
@@ -1666,12 +1658,12 @@ where
         http1::BodyKind::Chunked => {
             // chunked 不能用「读到超限就报错」：先把原始字节读进缓冲再判断，
             // 超限时原样回填、按原始上传继续转发，规则只跳过改写。
-            let (wire, remainder) = tokio::time::timeout(
-                Duration::from_secs(15),
-                cio.read_chunked_raw_limit(limit),
-            )
-            .await
-            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "读取 chunked 请求体超时"))??;
+            let (wire, remainder) =
+                tokio::time::timeout(Duration::from_secs(15), cio.read_chunked_raw_limit(limit))
+                    .await
+                    .map_err(|_| {
+                        io::Error::new(io::ErrorKind::TimedOut, "读取 chunked 请求体超时")
+                    })??;
             let body = if remainder.is_none() {
                 http1::decode_chunked(&wire)
             } else {
@@ -2585,12 +2577,8 @@ where
                 Vec::new(),
             )
             .await?;
-            let tls = outbound::tls_wrap(
-                routed.stream,
-                host,
-                state.engine.upstream_insecure,
-            )
-            .await?;
+            let tls =
+                outbound::tls_wrap(routed.stream, host, state.engine.upstream_insecure).await?;
             pool::H1Lease::new(
                 state.pool.clone(),
                 pool_key.clone(),
@@ -2604,8 +2592,7 @@ where
     };
     // 新拨号或池中复用都要把实际出口回写到这条连接；否则回退后仍显示首选。
     if let Some(actual) = lease.route_node() {
-        let (label, _, _, _) =
-            ctx.describe_route(&route.action, crate::ConnKind::Tcp, Some(host));
+        let (label, _, _, _) = ctx.describe_route(&route.action, crate::ConnKind::Tcp, Some(host));
         ctx.conns
             .write()
             .unwrap_or_else(|p| p.into_inner())
@@ -2879,12 +2866,8 @@ where
                     Vec::new(),
                 )
                 .await?;
-                let tls = outbound::tls_wrap(
-                    routed.stream,
-                    host,
-                    state.engine.upstream_insecure,
-                )
-                .await?;
+                let tls =
+                    outbound::tls_wrap(routed.stream, host, state.engine.upstream_insecure).await?;
                 lease = pool::H1Lease::new(
                     state.pool.clone(),
                     pool_key.clone(),
@@ -2895,11 +2878,8 @@ where
                     ),
                 );
                 if let Some(actual) = lease.route_node() {
-                    let (label, _, _, _) = ctx.describe_route(
-                        &route.action,
-                        crate::ConnKind::Tcp,
-                        Some(host),
-                    );
+                    let (label, _, _, _) =
+                        ctx.describe_route(&route.action, crate::ConnKind::Tcp, Some(host));
                     ctx.conns
                         .write()
                         .unwrap_or_else(|p| p.into_inner())
@@ -3050,7 +3030,10 @@ where
         );
     }
     if let Err(e) = http1::validate_response_headers(&head.headers) {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, format!("上游响应分帧头冲突: {e}")));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("上游响应分帧头冲突: {e}"),
+        ));
     }
     let framing = http1::response_framing(&head, &req.method);
     let upstream_keep = state.pool.enabled()
@@ -3795,16 +3778,15 @@ where
                             // 重新组帧下发；只有因正文变化而失效的摘要类字段
                             // 需要移除。没有任何有效尾字段时才允许转定长，
                             // 且必须同步删除 Trailer 声明。
-                            let wire_body_changed = body_changed
-                                && !matches!(reencoded, Some("original"));
+                            let wire_body_changed =
+                                body_changed && !matches!(reencoded, Some("original"));
                             chunked_trailers.retain(|(name, _)| !is_digest_trailer_name(name));
                             if wire_body_changed
                                 && !client_head
                                 && framing == Framing::Chunked
                                 && !chunked_trailers.is_empty()
                             {
-                                body_out =
-                                    http1::encode_chunked(&body_out, &chunked_trailers);
+                                body_out = http1::encode_chunked(&body_out, &chunked_trailers);
                                 http1::remove_header(&mut h, "Content-Length");
                                 http1::set_header(&mut h, "Transfer-Encoding", "chunked");
                                 sync_trailer_header(&mut h, &chunked_trailers);
@@ -4582,7 +4564,10 @@ mod tests {
         };
         let plan = plan_loon_request(&all, "api.x.com", &target, &mut req, Some(&[]));
         assert_eq!(plan.target.port, 8443);
-        assert_eq!(host_authority(&plan.host, plan.target.port), "api.x.com:8443");
+        assert_eq!(
+            host_authority(&plan.host, plan.target.port),
+            "api.x.com:8443"
+        );
 
         // 再从 8443 改回 443：不能因为 host 没变就保留旧端口。
         let rules = vec![

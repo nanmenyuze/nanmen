@@ -734,7 +734,8 @@ fn write_atomic(path: &Path, text: &str) -> Result<(), String> {
     }
 }
 
-pub fn empty_snapshot() -> String {    json!({
+pub fn empty_snapshot() -> String {
+    json!({
         "available": false,
         "seq": 0,
         "day": local_day_key(),
@@ -817,10 +818,7 @@ fn local_tm() -> libc::tm {
 
 /// 旧版本历史文件没有按来源的计数：用小时桶回填累计与今日，
 /// 用最近命中补名称与 order。只用于升级一次性恢复，运行期仍以 record_hit 为准。
-fn backfill_sources(
-    buckets: &[HourBucket],
-    ring: &[HitEvent],
-) -> HashMap<String, SourceCounter> {
+fn backfill_sources(buckets: &[HourBucket], ring: &[HitEvent]) -> HashMap<String, SourceCounter> {
     let day_start_hour = (local_day_start_ms() / 1000 / 3600) * 3600;
     let mut out: HashMap<String, SourceCounter> = HashMap::new();
     let mut next_order = 0i64;
@@ -828,7 +826,10 @@ fn backfill_sources(
         for (key, hits) in &bucket.per_source_hits {
             let entry = out.entry(key.clone()).or_insert_with(|| {
                 next_order += 1;
-                SourceCounter { order: next_order, ..Default::default() }
+                SourceCounter {
+                    order: next_order,
+                    ..Default::default()
+                }
             });
             entry.hits_total = entry.hits_total.saturating_add(*hits);
             if bucket.hour_ts >= day_start_hour {

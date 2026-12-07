@@ -1998,11 +1998,7 @@ pub async fn run_health_loop(
                         continue;
                     }
                     let ok = report.result.is_ok();
-                    let latency = if ok {
-                        Some(report.elapsed_ms)
-                    } else {
-                        None
-                    };
+                    let latency = if ok { Some(report.elapsed_ms) } else { None };
                     health_for_group.record_scoped(
                         &target_for_group.scope,
                         &name,

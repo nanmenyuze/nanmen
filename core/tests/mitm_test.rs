@@ -69,14 +69,12 @@ async fn ws_reload_wait_advances_to_next_change() {
     let stats = Arc::new(nanmen_core::stats::Stats::new());
     let ctx = test_ctx(state, stats);
     // 没有热重载时必须挂起，不能立刻返回导致 ws 循环空转。
-    assert!(
-        tokio::time::timeout(
-            std::time::Duration::from_millis(50),
-            ctx.wait_for_next_mitm_reload()
-        )
-        .await
-        .is_err()
-    );
+    assert!(tokio::time::timeout(
+        std::time::Duration::from_millis(50),
+        ctx.wait_for_next_mitm_reload()
+    )
+    .await
+    .is_err());
     let waiter = {
         let ctx = ctx.clone();
         tokio::spawn(async move { ctx.wait_for_next_mitm_reload().await })
@@ -89,17 +87,16 @@ async fn ws_reload_wait_advances_to_next_change() {
         .expect("本轮重载必须唤醒等待者")
         .expect("等待任务不应 panic");
     // 同一次通知已被消费；下一次调用必须等新的代次，不能再拿旧通知返回。
-    assert!(
-        tokio::time::timeout(
-            std::time::Duration::from_millis(50),
-            ctx.wait_for_next_mitm_reload()
-        )
-        .await
-        .is_err()
-    );
+    assert!(tokio::time::timeout(
+        std::time::Duration::from_millis(50),
+        ctx.wait_for_next_mitm_reload()
+    )
+    .await
+    .is_err());
 }
 
-fn test_ctx(state: Arc<MitmState>, stats: Arc<nanmen_core::stats::Stats>) -> Arc<Ctx> {    let cfg = nanmen_core::config::Config::default();
+fn test_ctx(state: Arc<MitmState>, stats: Arc<nanmen_core::stats::Stats>) -> Arc<Ctx> {
+    let cfg = nanmen_core::config::Config::default();
     let filter = Arc::new(nanmen_core::engine::build_filter(&cfg));
     let rules = Arc::new(RwLock::new(Arc::new(
         nanmen_core::engine::RuleEngine::from_config(&cfg),
@@ -324,10 +321,8 @@ async fn spawn_h2_origin_with_fail(
 /// P2 专用源站：/hang-headers 收到请求后一直不回响应头；
 /// /stall-body 先发头和 `first`，再停住等客户端动作。
 /// 两者都通过 poll_reset 观察上游流是否被 MITM 取消，并把阶段名回传测试。
-async fn spawn_h2_cancel_watch_origin() -> (
-    u16,
-    tokio::sync::mpsc::UnboundedReceiver<&'static str>,
-) {
+async fn spawn_h2_cancel_watch_origin() -> (u16, tokio::sync::mpsc::UnboundedReceiver<&'static str>)
+{
     let key = rcgen::KeyPair::generate().unwrap();
     let mut params = rcgen::CertificateParams::new(vec!["grpc.test.local".to_string()]).unwrap();
     params.not_before = rcgen::date_time_ymd(2024, 1, 1);
@@ -1732,7 +1727,12 @@ async fn h1_script_200_to_205_sends_no_body_and_drops_digest() {
         .filter(|(k, _)| k.eq_ignore_ascii_case("content-length"))
         .map(|(_, v)| v.clone())
         .collect();
-    assert_eq!(cl, vec!["0".to_string()], "205 Content-Length: {:?}", headers);
+    assert_eq!(
+        cl,
+        vec!["0".to_string()],
+        "205 Content-Length: {:?}",
+        headers
+    );
     assert!(
         !headers
             .iter()

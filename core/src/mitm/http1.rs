@@ -1258,9 +1258,7 @@ pub fn serialize_response(status: u16, reason: &str, headers: &Headers, body: &[
                 || name == "transfer-encoding"
                 || name == "content-encoding"
                 || name == "trailer";
-            let digest = name == "content-digest"
-                || name == "digest"
-                || name == "content-md5";
+            let digest = name == "content-digest" || name == "digest" || name == "content-md5";
             // 205 统一在头部末尾补零长度；其余无正文状态按语义清掉长度/编码。
             if framing || digest {
                 continue;
@@ -1352,16 +1350,10 @@ mod tests {
         ));
         assert!(!response_keep_alive(
             1,
-            &h(&[
-                ("Connection", "keep-alive"),
-                ("Connection", "close"),
-            ])
+            &h(&[("Connection", "keep-alive"), ("Connection", "close"),])
         ));
         assert!(!response_keep_alive(0, &h(&[])), "HTTP/1.0 默认关闭");
-        assert!(response_keep_alive(
-            0,
-            &h(&[("Connection", "keep-alive")])
-        ));
+        assert!(response_keep_alive(0, &h(&[("Connection", "keep-alive")])));
         assert!(!response_keep_alive(
             0,
             &h(&[("Connection", "keep-alive, close")])

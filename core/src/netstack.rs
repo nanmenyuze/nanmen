@@ -1,8 +1,6 @@
 use crate::config::{Config, Node, Target};
 use crate::dns::DnsEngine;
-use crate::engine::{
-    connection_filter_overlay_for_mode, Action, ConnKind, RuleEngine,
-};
+use crate::engine::{connection_filter_overlay_for_mode, Action, ConnKind, RuleEngine};
 use crate::logging;
 use crate::outbound::{self, BoxStream};
 use crate::stats::Stats;
@@ -335,9 +333,7 @@ impl Ctx {
                 },
             );
         }
-        self.stats
-            .uid_wait_timeout
-            .fetch_add(1, Ordering::Relaxed);
+        self.stats.uid_wait_timeout.fetch_add(1, Ordering::Relaxed);
         None
     }
 
@@ -485,9 +481,7 @@ impl Ctx {
                     q.pop_front();
                 }
             }
-            self.stats
-                .uid_queue_dropped
-                .fetch_add(1, Ordering::Relaxed);
+            self.stats.uid_queue_dropped.fetch_add(1, Ordering::Relaxed);
         }
         q.push_back(flow);
     }
@@ -2535,8 +2529,8 @@ fn decide_detail_for(
         .unwrap_or_else(|p| p.into_inner())
         .mode
         .clone();
-    let (mut action, mut detail, identity) =
-        connection_filter_overlay_for_mode(&mode, decision, domain, &filter);
+    let (mut action, mut detail, identity, _explicit_direct) =
+        connection_filter_overlay_for_mode(&mode, decision, domain, &filter, sniffed_domain);
     if record_hits {
         if let Some(identity) = identity {
             let host = domain.map(str::to_owned).unwrap_or_else(|| ip.to_string());
@@ -3663,9 +3657,7 @@ async fn run_inner(fd: RawFd, ctx: Arc<Ctx>) -> io::Result<()> {
                             } else {
                                 // 到期仍未知：标成 Done，只从这里进入一次嗅探窗口。
                                 ctx.stats.uid_unknown.fetch_add(1, Ordering::Relaxed);
-                                ctx.stats
-                                    .uid_wait_timeout
-                                    .fetch_add(1, Ordering::Relaxed);
+                                ctx.stats.uid_wait_timeout.fetch_add(1, Ordering::Relaxed);
                                 sniff_at = now;
                                 uid_phase = UidPhase::Done;
                             }
@@ -3685,9 +3677,7 @@ async fn run_inner(fd: RawFd, ctx: Arc<Ctx>) -> io::Result<()> {
                                 ));
                                 continue;
                             } else {
-                                ctx.stats
-                                    .uid_wait_timeout
-                                    .fetch_add(1, Ordering::Relaxed);
+                                ctx.stats.uid_wait_timeout.fetch_add(1, Ordering::Relaxed);
                                 uid_phase = UidPhase::MitmDone;
                             }
                         }
@@ -3702,8 +3692,8 @@ async fn run_inner(fd: RawFd, ctx: Arc<Ctx>) -> io::Result<()> {
                         .ok()
                         .and_then(|m| m.lookup(local_ip));
                     let has_dns_domain = domain.is_some();
-                    let dns_conn = port == 53
-                        && (ctx.dns().hijack_enabled() || is_local_dns_ip(local_ip));
+                    let dns_conn =
+                        port == 53 && (ctx.dns().hijack_enabled() || is_local_dns_ip(local_ip));
                     let mut sni: Option<String> = None;
                     let mut sniff_attempted = false;
                     let mitm = ctx.mitm();
@@ -3889,9 +3879,7 @@ async fn run_inner(fd: RawFd, ctx: Arc<Ctx>) -> io::Result<()> {
                                     server_ip: local_ip,
                                     server_port: port,
                                 });
-                                uid_phase = UidPhase::MitmWaiting(
-                                    Instant::now() + UID_WAIT_TCP,
-                                );
+                                uid_phase = UidPhase::MitmWaiting(Instant::now() + UID_WAIT_TCP);
                                 still_pending.push((
                                     addr,
                                     port,
@@ -3941,7 +3929,11 @@ async fn run_inner(fd: RawFd, ctx: Arc<Ctx>) -> io::Result<()> {
                         )
                     };
                     // 运行日志、连接表、慢连接榜共用同一个连接 ID。
-                    let conn_id = ctx.conns.write().unwrap_or_else(|p| p.into_inner()).reserve_id();
+                    let conn_id = ctx
+                        .conns
+                        .write()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .reserve_id();
                     let target_label = route_domain.clone().unwrap_or_else(|| local_ip.to_string());
                     let group = group.map(|name| (name, ctx.strategy_snapshot()));
                     let (action_label, route_node, route_chain, route_note) =
@@ -4048,15 +4040,20 @@ async fn run_inner(fd: RawFd, ctx: Arc<Ctx>) -> io::Result<()> {
                             relay_wake.clone(),
                             read_wake.clone(),
                         ));
-                        let (snap, meter) =
-                            ctx.conns.write().unwrap_or_else(|p| p.into_inner()).insert_tracked(
+                        let (snap, meter) = ctx
+                            .conns
+                            .write()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .insert_tracked(
                                 Some(conn_id),
                                 "tcp",
                                 client_uid,
                                 mitm_host.clone(),
                                 local_ip.to_string(),
                                 port,
-                                remote.map(|r| IpAddr::from(r.addr).to_string()).unwrap_or_default(),
+                                remote
+                                    .map(|r| IpAddr::from(r.addr).to_string())
+                                    .unwrap_or_default(),
                                 remote.map(|r| r.port).unwrap_or(0),
                                 action_label.clone(),
                                 rule_detail.split('\n').next().unwrap_or("").to_string(),
@@ -4206,15 +4203,20 @@ async fn run_inner(fd: RawFd, ctx: Arc<Ctx>) -> io::Result<()> {
                             })
                         };
                         // 快照必须在 spawn 之前建好：拨号任务成功后会按实际出口修正它。
-                        let (snap, meter) =
-                            ctx.conns.write().unwrap_or_else(|p| p.into_inner()).insert_tracked(
+                        let (snap, meter) = ctx
+                            .conns
+                            .write()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .insert_tracked(
                                 Some(conn_id),
                                 "tcp",
                                 client_uid,
                                 route_domain.clone(),
                                 local_ip.to_string(),
                                 port,
-                                remote.map(|r| IpAddr::from(r.addr).to_string()).unwrap_or_default(),
+                                remote
+                                    .map(|r| IpAddr::from(r.addr).to_string())
+                                    .unwrap_or_default(),
                                 remote.map(|r| r.port).unwrap_or(0),
                                 action_label.clone(),
                                 rule_detail.split('\n').next().unwrap_or("").to_string(),
@@ -4327,10 +4329,10 @@ async fn run_inner(fd: RawFd, ctx: Arc<Ctx>) -> io::Result<()> {
                                             failure.map(|f| f.attempts.clone()).unwrap_or_default();
                                         match stage {
                                             outbound::DialStage::Resolve => {
-                                                ctx_for_dial.stats.dns_upstream_fail.fetch_add(
-                                                    1,
-                                                    Ordering::Relaxed,
-                                                );
+                                                ctx_for_dial
+                                                    .stats
+                                                    .dns_upstream_fail
+                                                    .fetch_add(1, Ordering::Relaxed);
                                                 logging::warn(
                                                     "conn",
                                                     format!(
@@ -4441,9 +4443,7 @@ async fn run_inner(fd: RawFd, ctx: Arc<Ctx>) -> io::Result<()> {
                                                                 now,
                                                             );
                                                             ip_breaker_clear(
-                                                                &mut br,
-                                                                local_ip,
-                                                                port,
+                                                                &mut br, local_ip, port,
                                                             );
                                                         } else {
                                                             healed |= dial_breaker_record(
@@ -4452,10 +4452,7 @@ async fn run_inner(fd: RawFd, ctx: Arc<Ctx>) -> io::Result<()> {
                                                                 now,
                                                             );
                                                             ip_armed |= ip_breaker_record(
-                                                                &mut br,
-                                                                local_ip,
-                                                                port,
-                                                                now,
+                                                                &mut br, local_ip, port, now,
                                                             );
                                                         }
                                                     }
@@ -4963,8 +4960,8 @@ async fn run_inner(fd: RawFd, ctx: Arc<Ctx>) -> io::Result<()> {
                     ip,
                     dst.port,
                 );
-                let dns_local = dst.port == 53
-                    && (ctx.dns().hijack_enabled() || is_local_dns_endpoint(dst));
+                let dns_local =
+                    dst.port == 53 && (ctx.dns().hijack_enabled() || is_local_dns_endpoint(dst));
                 // 只有连接页在看归属：登记异步补填后立即放行，不占 UDP 等待预算。
                 if uid.is_none() && !ctx.uid_needed() && ctx.uid_ui_demand() {
                     ctx.note_uid_pending(UidPendingFlow {
@@ -6397,11 +6394,7 @@ mod tests {
         // 多个独立目标，否则一次 CDN 故障就能触发假「本地链路问题」。
         let mut healed = false;
         for i in 0..(LINK_FAIL_DISTINCT_TARGETS * 3) {
-            let k = dial_key(
-                Some(&format!("cdn{}.example.com", i)),
-                ip,
-                443,
-            );
+            let k = dial_key(Some(&format!("cdn{}.example.com", i)), ip, 443);
             healed = dial_breaker_record(&mut f, k, now) || healed;
         }
         assert!(!healed, "同一地址的不同域名不应触发链路自愈");
@@ -6469,11 +6462,7 @@ mod tests {
         let ip_a = IpAddr::V4(std::net::Ipv4Addr::new(93, 184, 216, 34));
         let ip_b = IpAddr::V4(std::net::Ipv4Addr::new(93, 184, 216, 35));
         for _ in 0..2 {
-            dial_breaker_record(
-                &mut f,
-                dial_key(Some("a.example.com"), ip_a, 443),
-                now,
-            );
+            dial_breaker_record(&mut f, dial_key(Some("a.example.com"), ip_a, 443), now);
         }
         // 同域名冷却地址会被跳过；同域名的另一个 IP、另一个域名都不连坐。
         assert_eq!(
@@ -7105,11 +7094,12 @@ mod tests {
             source_id: Arc::from(source),
             ..Default::default()
         };
-        let (blocked, detail, matched) = connection_filter_overlay(
+        let (blocked, detail, matched, _) = connection_filter_overlay(
             (
                 Action::Direct,
                 "IP-CIDR → DIRECT".into(),
                 Some(identity("ip-list")),
+                false,
             ),
             Some("ads.example"),
             &filter,
@@ -7118,11 +7108,12 @@ mod tests {
         assert!(detail.contains("拦截"));
         assert!(matched.is_some());
 
-        let (allowed, _, matched) = connection_filter_overlay(
+        let (allowed, _, matched, _) = connection_filter_overlay(
             (
                 Action::Direct,
                 "本地白名单".into(),
                 Some(identity("__local_rules__")),
+                true,
             ),
             Some("ads.example"),
             &filter,
@@ -7147,28 +7138,24 @@ mod tests {
             ..Config::default()
         };
         let filter = crate::engine::build_filter(&cfg);
-        let decision = || {
-            (
-                Action::Direct,
-                "IP-CIDR → DIRECT".into(),
-                None,
-            )
-        };
+        let decision = || (Action::Direct, "IP-CIDR → DIRECT".into(), None, false);
         // 「全量接管，仅过滤 DNS」：连接层保持直连，DNS 应答层才允许改 Block。
-        let (action, detail, _) = crate::engine::connection_filter_overlay_for_mode(
+        let (action, detail, _, _) = crate::engine::connection_filter_overlay_for_mode(
             "dns_only",
             decision(),
             Some("ads.example"),
             &filter,
+            false,
         );
         assert_eq!(action, Action::Direct);
         assert!(detail.contains("DIRECT"));
         // 其他模式（rule/filter_only）仍保留连接层域名拦截能力。
-        let (action, _, matched) = crate::engine::connection_filter_overlay_for_mode(
+        let (action, _, matched, _) = crate::engine::connection_filter_overlay_for_mode(
             "rule",
             decision(),
             Some("ads.example"),
             &filter,
+            false,
         );
         assert_eq!(action, Action::Block);
         assert!(matched.is_some());

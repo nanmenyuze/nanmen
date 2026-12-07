@@ -64,6 +64,52 @@ class RuleSetImportTest {
     }
 
     @Test
+    fun reimportAfterSourceSwitchUpdatesStableIdReferenceInPlace() {
+        // 换源后引用已改成稳定 ID；重新导入同一 URL 必须原位更新，
+        // 不能只按 URL 找不到旧引用又插一条，让旧策略排前面继续命中。
+        val oldId = "mod_stable"
+        val rules = listOf(
+            RuleItem("RULE-SET", oldId, "direct", REMOTE_RULE_SOURCE),
+            RuleItem("DOMAIN", "keep.example", "proxy"),
+        )
+        val out = RuleSetImport.syncReference(
+            rules,
+            "RULE-SET",
+            "https://x/new",
+            "proxy",
+            routingOnly = true,
+            sourceId = oldId,
+        )
+        assertEquals(2, out.size)
+        assertEquals(oldId, out[0].value)
+        assertEquals("proxy", out[0].action)
+        assertEquals("keep.example", out[1].value)
+    }
+
+    @Test
+    fun blockImportKeepsRoutingReferenceAndDeduplicates() {
+        val id = "mod_block"
+        val rules = listOf(
+            RuleItem("RULE-SET", id, "direct", REMOTE_RULE_SOURCE),
+            RuleItem("RULE-SET", "https://x/new", "block", REMOTE_RULE_SOURCE),
+            RuleItem("FINAL", "", "proxy"),
+        )
+        val out = RuleSetImport.syncReference(
+            rules,
+            "RULE-SET",
+            "https://x/new",
+            "block",
+            routingOnly = false,
+            sourceId = id,
+            keepReference = true,
+        )
+        assertEquals(2, out.size)
+        assertEquals(id, out[0].value)
+        assertEquals("block", out[0].action)
+        assertEquals("FINAL", out[1].type)
+    }
+
+    @Test
     fun switchingToDnsFilterDropsReference() {
         val rules = listOf(ref("https://x/a", "direct"), RuleItem("DOMAIN", "a.com", "proxy"))
         val out = RuleSetImport.syncReference(rules, "RULE-SET", "https://x/a", "block", routingOnly = false)

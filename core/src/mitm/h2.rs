@@ -202,12 +202,7 @@ async fn connect_upstream(
         Vec::new(),
     )
     .await?;
-    let tls = outbound::tls_wrap_h2(
-        routed.stream,
-        host,
-        state.engine.upstream_insecure,
-    )
-    .await?;
+    let tls = outbound::tls_wrap_h2(routed.stream, host, state.engine.upstream_insecure).await?;
     // HTTP/2 握手结束时，对端 SETTINGS 可能还未到。让 h2 库和连接池从同一个
     // 初始配额开始，避免驱动的首次 poll 把库的默认无限值当成实际配额写回池。
     let max = if state.pool.enabled() { 1 } else { usize::MAX };
@@ -216,11 +211,7 @@ async fn connect_upstream(
         .handshake(tls)
         .await
         .map_err(|e| outbound::io_err(format!("h2 上游握手失败: {}", e)))?;
-    let entry = Arc::new(super::pool::H2Entry::new_with_route(
-        send,
-        max,
-        routed.node,
-    ));
+    let entry = Arc::new(super::pool::H2Entry::new_with_route(send, max, routed.node));
     // 驱动任务只拿容量与关闭句柄，不拿 H2Entry / SendRequest：
     // 否则任务自己的引用会让 send 永远活着，连接无法在空闲回收时退出。
     let close = entry.close_signal();
@@ -323,7 +314,10 @@ impl UpstreamHandle {
     ) -> Result<(super::pool::H2Lease, u64), String> {
         enum Step {
             Leader(tokio::sync::watch::Sender<Option<Arc<ConnectOutcome>>>, u64),
-            Wait(tokio::sync::watch::Receiver<Option<Arc<ConnectOutcome>>>, u64),
+            Wait(
+                tokio::sync::watch::Receiver<Option<Arc<ConnectOutcome>>>,
+                u64,
+            ),
             InitialCapacity(Arc<super::pool::H2Entry>, std::time::Instant),
         }
         // 同一批请求里已有流拿满配额时，最多让一条等待流重新发起一次建连；
@@ -382,11 +376,13 @@ impl UpstreamHandle {
                 }
                 if let Some(rx) = slot.connecting.as_ref() {
                     Step::Wait(rx.clone(), slot.connecting_id)
-                } else if let Some((entry, deadline)) = slot.entry.as_ref().and_then(|(entry, _)| {
-                    entry
-                        .initial_capacity_deadline()
-                        .map(|deadline| (entry.clone(), deadline))
-                }) {
+                } else if let Some((entry, deadline)) =
+                    slot.entry.as_ref().and_then(|(entry, _)| {
+                        entry
+                            .initial_capacity_deadline()
+                            .map(|deadline| (entry.clone(), deadline))
+                    })
+                {
                     Step::InitialCapacity(entry, deadline)
                 } else {
                     let request_id = slot.request_seq.wrapping_add(1);
@@ -452,9 +448,7 @@ impl UpstreamHandle {
                                 // 就由本流发起一条新连接，不再绕过并发配额。
                                 continue;
                             }
-                            if let Some(lease) =
-                                entry.reserve_wait(H2_CONNECT_TIMEOUT).await
-                            {
+                            if let Some(lease) = entry.reserve_wait(H2_CONNECT_TIMEOUT).await {
                                 ctx.stats
                                     .mitm_pool_h2_local_hit
                                     .fetch_add(1, Ordering::Relaxed);
@@ -467,16 +461,7 @@ impl UpstreamHandle {
                 }
                 Step::Leader(tx, request_id) => {
                     return self
-                        .connect_leader(
-                            host,
-                            ctx,
-                            state,
-                            conn_id,
-                            key,
-                            route,
-                            tx,
-                            request_id,
-                        )
+                        .connect_leader(host, ctx, state, conn_id, key, route, tx, request_id)
                         .await;
                 }
             }
@@ -635,11 +620,8 @@ impl UpstreamHandle {
             Some(lease.ok_or_else(|| "h2 新连接无可用流配额".to_string())?)
         };
         if let Some(actual) = entry.route_node() {
-            let (label, _, _, _) = ctx.describe_route(
-                &route.action,
-                crate::ConnKind::Tcp,
-                Some(host),
-            );
+            let (label, _, _, _) =
+                ctx.describe_route(&route.action, crate::ConnKind::Tcp, Some(host));
             ctx.conns
                 .write()
                 .unwrap_or_else(|p| p.into_inner())
@@ -1756,9 +1738,7 @@ async fn handle_stream(
             if let Some(trailers) = request_trailers {
                 upstream_body
                     .send_trailers(trailers)
-                    .map_err(|e| {
-                        classify_upload_error(e, "h2 请求 trailers 发送失败")
-                    })?;
+                    .map_err(|e| classify_upload_error(e, "h2 请求 trailers 发送失败"))?;
             } else if !wire_end {
                 upstream_body
                     .send_data(Bytes::new(), true)
@@ -2483,8 +2463,8 @@ async fn copy_response(
         }
         trailers = body.trailers() => trailers,
     };
-    let mut trailers = trailers
-        .map_err(|e| format!("{}h2 响应 trailers 读取失败: {}", UPSTREAM_ERROR, e))?;
+    let mut trailers =
+        trailers.map_err(|e| format!("{}h2 响应 trailers 读取失败: {}", UPSTREAM_ERROR, e))?;
     let (mut new_body, mut changed, grpc_rewrite) = if grpc_body {
         // gRPC：帧头 + protobuf wire format 递归改写字符串字段；压缩帧不碰。
         match super::grpc::rewrite_grpc_body(&raw, body_rules, limit, &grpc_encoding) {
@@ -3197,8 +3177,8 @@ async fn stream_response_body(
         }
         trailers = body.trailers() => trailers,
     };
-    let trailers = trailers
-        .map_err(|e| format!("{}h2 响应 trailers 读取失败: {}", UPSTREAM_ERROR, e))?;
+    let trailers =
+        trailers.map_err(|e| format!("{}h2 响应 trailers 读取失败: {}", UPSTREAM_ERROR, e))?;
     send_buffered(send, Bytes::new(), trailers).await
 }
 
@@ -3890,9 +3870,14 @@ mod tests {
     #[test]
     fn h2_stale_dial_result_is_rejected() {
         assert!(slot_accepts(Some("node-a"), 7, "node-a", 7));
-        assert!(!slot_accepts(Some("node-a"), 7, "node-b", 7), "切节点后旧结果必须丢弃");
-        assert!(!slot_accepts(Some("node-a"), 7, "node-a", 8), "新一轮建连后旧结果必须丢弃");
+        assert!(
+            !slot_accepts(Some("node-a"), 7, "node-b", 7),
+            "切节点后旧结果必须丢弃"
+        );
+        assert!(
+            !slot_accepts(Some("node-a"), 7, "node-a", 8),
+            "新一轮建连后旧结果必须丢弃"
+        );
         assert!(!slot_accepts(None, 0, "node-a", 1));
     }
-
 }

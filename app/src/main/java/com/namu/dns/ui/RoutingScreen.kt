@@ -341,8 +341,9 @@ internal fun RuleSourceRow(
         subtitle = listOfNotNull(badge, source.error.ifBlank { source.url }).joinToString(" · "),
         value = when {
             !source.enabled -> "已停用"
-            source.stale -> "${source.lines} 条 · 旧缓存"
-            source.lines > 0 -> "${source.lines} 条 · ${formatAgo(source.updatedAt)}"
+            source.stale -> "下载 ${source.lines} 条 · 旧缓存"
+            source.loadedLines >= 0 -> "下载 ${source.lines} 条 · 加载 ${source.loadedLines} 条"
+            source.lines > 0 -> "下载 ${source.lines} 条 · ${formatAgo(source.updatedAt)}"
             else -> "待同步"
         },
         chevron = false,

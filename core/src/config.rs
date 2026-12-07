@@ -31,6 +31,10 @@ pub struct Config {
     /// 缺失时回退「本地规则」，避免旧配置把来源显示成空。
     #[serde(default)]
     pub ads_file_labels: std::collections::BTreeMap<String, String>,
+    /// 规则文件路径 → 稳定规则源 ID。快照路径会随回滚变化，UI 条数必须按
+    /// 来源 ID 绑定，不能用原缓存路径硬查。
+    #[serde(default)]
+    pub ads_file_ids: std::collections::BTreeMap<String, String>,
     /// D3 历史桶落盘路径；空 = 仅内存。
     #[serde(default)]
     pub hit_history_file: Option<String>,
@@ -134,6 +138,7 @@ impl Default for Config {
             group_selections: BTreeMap::new(),
             ads_files: Vec::new(),
             ads_file_labels: Default::default(),
+            ads_file_ids: Default::default(),
             hit_history_file: None,
             hit_history_enabled: true,
             rule_meta: Vec::new(),
@@ -628,6 +633,7 @@ const STRING_PATHS: &[&str] = &[
     "group_selections.*",
     "ads_files[]",
     "ads_file_labels.*",
+    "ads_file_ids.*",
     "skip_proxy[]",
     "cn_domains_file",
     "cn_ip_file",

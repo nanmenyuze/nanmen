@@ -513,7 +513,10 @@ async fn start_udp_relay(
             }
         }
     });
-    Ok(ObfsRelay { local_addr, task: Some(task) })
+    Ok(ObfsRelay {
+        local_addr,
+        task: Some(task),
+    })
 }
 
 async fn send_relay_packet(socket: &UdpSocket, data: &[u8], hopping: bool) -> io::Result<()> {
@@ -577,7 +580,11 @@ fn h3_stream_error(stage: &str, err: h3::error::StreamError) -> io::Error {
     let reset = err.is_h3_no_error()
         || matches!(&err, h3::error::StreamError::RemoteTerminate { code, .. }
             if *code == h3::error::Code::H3_NO_ERROR);
-    let kind = if reset { io::ErrorKind::ConnectionReset } else { io::ErrorKind::Other };
+    let kind = if reset {
+        io::ErrorKind::ConnectionReset
+    } else {
+        io::ErrorKind::Other
+    };
     io::Error::new(kind, format!("Hysteria2 {stage}: {err}"))
 }
 
@@ -965,7 +972,11 @@ fn random_port(ports: &[u16], exclude: Option<u16>) -> Option<u16> {
         return None;
     }
     let choice = rand::thread_rng().gen_range(0..available);
-    ports.iter().copied().filter(|port| Some(*port) != exclude).nth(choice)
+    ports
+        .iter()
+        .copied()
+        .filter(|port| Some(*port) != exclude)
+        .nth(choice)
 }
 
 async fn dial_with_retry<T, F, Fut>(node: &Node, ports: &[u16], mut dial: F) -> io::Result<T>
@@ -983,14 +994,22 @@ where
         dial(first).await
     };
     match result {
-        Err(e) if matches!(e.kind(),
-            io::ErrorKind::TimedOut | io::ErrorKind::ConnectionReset | io::ErrorKind::ConnectionRefused
-        ) => {
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::TimedOut
+                    | io::ErrorKind::ConnectionReset
+                    | io::ErrorKind::ConnectionRefused
+            ) =>
+        {
             let retry_port = alternate.unwrap_or(first);
-            crate::logging::warn("hysteria2", format!(
-                "{} UDP 端口 {} 建连失败（{}），重试端口 {}",
-                node.name, first, e, retry_port
-            ));
+            crate::logging::warn(
+                "hysteria2",
+                format!(
+                    "{} UDP 端口 {} 建连失败（{}），重试端口 {}",
+                    node.name, first, e, retry_port
+                ),
+            );
             dial(retry_port).await
         }
         result => result,
@@ -1003,13 +1022,10 @@ pub async fn connect_udp(node: &Node) -> io::Result<HysteriaUdp> {
     dial_with_retry(node, ports, |port| connect_udp_once(node, ports, port)).await
 }
 
-async fn connect_udp_once(
-    node: &Node,
-    ports: &[u16],
-    port: u16,
-) -> io::Result<HysteriaUdp> {
+async fn connect_udp_once(node: &Node, ports: &[u16], port: u16) -> io::Result<HysteriaUdp> {
     let server = crate::outbound::resolve(&node.server, port).await?;
-    let (mut endpoint, connect_addr, relay) = endpoint_and_connect_addr(node, server, ports).await?;
+    let (mut endpoint, connect_addr, relay) =
+        endpoint_and_connect_addr(node, server, ports).await?;
     let (conn, udp_enabled) = authenticate(node, &mut endpoint, connect_addr, server).await?;
     if !udp_enabled {
         return Err(io_err(
@@ -1044,7 +1060,8 @@ async fn connect_once(
     port: u16,
 ) -> io::Result<BoxStream> {
     let server = crate::outbound::resolve(&node.server, port).await?;
-    let (mut endpoint, connect_addr, relay) = endpoint_and_connect_addr(node, server, ports).await?;
+    let (mut endpoint, connect_addr, relay) =
+        endpoint_and_connect_addr(node, server, ports).await?;
     let (conn, _udp_enabled) = authenticate(node, &mut endpoint, connect_addr, server).await?;
     let endpoint = Arc::new(endpoint);
 
@@ -1124,7 +1141,9 @@ mod tests {
             } else {
                 Ok(port)
             })
-        }).await.unwrap();
+        })
+        .await
+        .unwrap();
         assert_eq!(attempted.len(), 2);
         assert_ne!(attempted[0], used);
     }
@@ -1135,13 +1154,18 @@ mod tests {
         let second = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let first_addr = first.local_addr().unwrap();
         let ports = vec![first_addr.port(), second.local_addr().unwrap().port()];
-        let relay = start_udp_relay(first_addr, None, ports, Duration::from_millis(180)).await.unwrap();
+        let relay = start_udp_relay(first_addr, None, ports, Duration::from_millis(180))
+            .await
+            .unwrap();
         let app = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         app.connect(relay.local_addr).await.unwrap();
         app.send(b"before").await.unwrap();
         let mut received = [0u8; 32];
-        let (n, first_peer) = tokio::time::timeout(Duration::from_secs(2), first.recv_from(&mut received))
-            .await.unwrap().unwrap();
+        let (n, first_peer) =
+            tokio::time::timeout(Duration::from_secs(2), first.recv_from(&mut received))
+                .await
+                .unwrap()
+                .unwrap();
         assert_eq!(&received[..n], b"before");
 
         let second_peer = tokio::time::timeout(Duration::from_secs(2), async {
@@ -1152,17 +1176,25 @@ mod tests {
                     _ = tokio::time::sleep(Duration::from_millis(15)) => {}
                 }
             }
-        }).await.unwrap();
+        })
+        .await
+        .unwrap();
         assert_ne!(first_peer, second_peer);
         second.send_to(b"new", second_peer).await.unwrap();
-        let n = tokio::time::timeout(Duration::from_secs(2), app.recv(&mut received)).await.unwrap().unwrap();
+        let n = tokio::time::timeout(Duration::from_secs(2), app.recv(&mut received))
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(&received[..n], b"new");
     }
 
     #[test]
     fn port_hop_expression_expands_and_falls_back() {
         assert_eq!(hop_ports("50000"), vec![50000]);
-        assert_eq!(hop_ports("20000-20003,50000"), vec![20000, 20001, 20002, 20003, 50000]);
+        assert_eq!(
+            hop_ports("20000-20003,50000"),
+            vec![20000, 20001, 20002, 20003, 50000]
+        );
         assert!(hop_ports("").is_empty());
         assert!(hop_ports("abc,0,70000,90-10").is_empty());
         // 范围只取合法段，非法段不影响其余端口

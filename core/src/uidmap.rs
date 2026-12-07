@@ -126,12 +126,7 @@ fn merge<K: std::hash::Hash + Eq>(map: &mut HashMap<K, Option<u32>>, key: K, uid
 }
 
 fn normalize_key(key: FlowKey) -> FlowKey {
-    (
-        normalize_ip(key.0),
-        key.1,
-        normalize_ip(key.2),
-        key.3,
-    )
+    (normalize_ip(key.0), key.1, normalize_ip(key.2), key.3)
 }
 
 #[derive(Default)]
@@ -196,7 +191,8 @@ impl UidMap {
                     continue;
                 }
                 self.overlay_floor.remove(&(key, proto));
-            }            match proto {
+            }
+            match proto {
                 UidProto::Tcp => self.overlay_tcp.insert(key, (uid, now, captured_ms)),
                 UidProto::Udp => self.overlay_udp.insert(key, (uid, now, captured_ms)),
             };
@@ -436,8 +432,16 @@ mod tests {
     fn replace_is_whole_table_not_incremental() {
         let mut m = UidMap::default();
         m.replace(vec![
-            (key("10.10.10.1", 5001, "1.1.1.1", 443), UidProto::Tcp, 10100),
-            (key("10.10.10.1", 5002, "2.2.2.2", 443), UidProto::Tcp, 10200),
+            (
+                key("10.10.10.1", 5001, "1.1.1.1", 443),
+                UidProto::Tcp,
+                10100,
+            ),
+            (
+                key("10.10.10.1", 5002, "2.2.2.2", 443),
+                UidProto::Tcp,
+                10200,
+            ),
         ]);
         assert_eq!(m.len(), 2);
         // 第二次只带一条：旧条目必须消失，否则关掉的连接会留下幽灵归属。
@@ -689,9 +693,8 @@ mod tests {
         assert_eq!(rows[0].2, 10200);
         assert_eq!(rows[0].3, 1_700_000_000_123);
         // 旧壳层 6 列仍可解析，时间戳按 0 处理。
-        let (old, bad) = UidMap::parse_overlay_json(
-            r#"[["10.10.10.1",54321,"1.2.3.4",443,10200,"udp"]]"#,
-        );
+        let (old, bad) =
+            UidMap::parse_overlay_json(r#"[["10.10.10.1",54321,"1.2.3.4",443,10200,"udp"]]"#);
         assert_eq!(bad, 0);
         assert_eq!(old[0].1, UidProto::Udp);
         assert_eq!(old[0].3, 0);
@@ -775,17 +778,29 @@ mod tests {
         let k = key("10.10.10.1", 5001, "1.1.1.1", 443);
         let old = epoch_ms().saturating_sub(10_000);
         m.replace_overlay(vec![(k, UidProto::Tcp, 10100, old)]);
-        assert_eq!(m.lookup_flow(UidProto::Tcp, k.0, k.1, k.2, k.3), Some(10100));
+        assert_eq!(
+            m.lookup_flow(UidProto::Tcp, k.0, k.1, k.2, k.3),
+            Some(10100)
+        );
         // 整表纠正为 10200：旧覆盖层条目被作废并设下限。
         m.replace(vec![(k, UidProto::Tcp, 10200)]);
-        assert_eq!(m.lookup_flow(UidProto::Tcp, k.0, k.1, k.2, k.3), Some(10200));
+        assert_eq!(
+            m.lookup_flow(UidProto::Tcp, k.0, k.1, k.2, k.3),
+            Some(10200)
+        );
         // 下一轮壳层如果又把旧查询结果推回来，采集时间早于下限必须拒收。
         m.replace_overlay(vec![(k, UidProto::Tcp, 10100, old)]);
-        assert_eq!(m.lookup_flow(UidProto::Tcp, k.0, k.1, k.2, k.3), Some(10200));
+        assert_eq!(
+            m.lookup_flow(UidProto::Tcp, k.0, k.1, k.2, k.3),
+            Some(10200)
+        );
         // 更晚的真实查询结果可以重新覆盖。
         let newer = epoch_ms().saturating_add(1);
         m.replace_overlay(vec![(k, UidProto::Tcp, 10300, newer)]);
-        assert_eq!(m.lookup_flow(UidProto::Tcp, k.0, k.1, k.2, k.3), Some(10300));
+        assert_eq!(
+            m.lookup_flow(UidProto::Tcp, k.0, k.1, k.2, k.3),
+            Some(10300)
+        );
     }
 
     #[test]

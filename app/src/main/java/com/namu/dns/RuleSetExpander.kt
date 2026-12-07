@@ -386,7 +386,9 @@ internal object RuleContentGuard {
 
     /** 规则值是否真的可被内核接受；HTTP 200 错误页/坏字段不能只靠「非空」过关。 */
     fun validRuleValue(type: String, value: String): Boolean = when (type.trim().uppercase()) {
-        "DOMAIN", "DOMAIN-SUFFIX" -> isDomainForDns(value.trimStart('.'))
+        "DOMAIN", "DOMAIN-SUFFIX" -> isDomainForDns(
+            value.trim().removePrefix("*.").removePrefix("+.").trimStart('.'),
+        )
         "DOMAIN-KEYWORD" -> value.isNotBlank() && value.none { it.isWhitespace() }
         "DOMAIN-REGEX" -> value.isNotBlank() && RustRegexCompat.accepts(value)
         "DOMAIN-WILDCARD" -> value.isNotBlank() && value.any { it.isLetterOrDigit() } &&
@@ -434,6 +436,60 @@ internal object RuleContentGuard {
         if (body.startsWith("{")) return singBoxCount(body)
         if (looksBinaryLike(body)) return 0
         return textCount(body, domainSet = kind == "DOMAIN-SET")
+    }
+
+    data class DnsPreview(
+        val usable: Int,
+        val exceptions: Int,
+        val skippedAddress: Int,
+    )
+
+    /**
+     * 预览 DNS 过滤口径：整表 REJECT 时表内 DIRECT/PROXY/组名和 `@@`
+     * 不再作为白名单，IP/PORT 等地址类规则跳过（由分流引用执行）。
+     * 输出数量用于导入提示，避免“界面写全拦、实际被例外放行”。
+     */
+    fun dnsPreview(text: String): DnsPreview {
+        if (text.isBlank()) return DnsPreview(0, 0, 0)
+        val addressKinds = setOf(
+            "IP-CIDR", "IP-CIDR6", "GEOIP", "ASN", "PORT", "DST-PORT", "DEST-PORT",
+            "SRC-PORT", "UID", "PROCESS-NAME", "PROCESS-PATH", "PROTOCOL", "SCRIPT",
+        )
+        var exceptions = 0
+        var skippedAddress = 0
+        for (raw in text.removePrefix("\uFEFF").lineSequence()) {
+            var line = raw.trim()
+            if (line.isEmpty() || line.startsWith("#") || line.startsWith("!") ||
+                line.startsWith(";") || line.startsWith("//") || line.startsWith("[")
+            ) continue
+            if (line.equals("payload:", ignoreCase = true)) continue
+            if (line.startsWith("- ")) line = line.removePrefix("- ").trim()
+            line = line.trim().trim('"', '\'')
+            if (line.isEmpty()) continue
+            if (line.startsWith("@@")) {
+                exceptions++
+                continue
+            }
+            val comma = line.indexOf(',')
+            if (comma > 0) {
+                val head = line.substring(0, comma).trim().uppercase()
+                if (head in addressKinds) {
+                    skippedAddress++
+                    continue
+                }
+                if (head == "DOMAIN" || head == "DOMAIN-SUFFIX" ||
+                    head == "DOMAIN-KEYWORD" || head == "DOMAIN-REGEX" ||
+                    head == "DOMAIN-WILDCARD"
+                ) {
+                    val parts = line.split(',')
+                    val action = parts.last().trim().lowercase()
+                    val block = action.isEmpty() || action.startsWith("reject") ||
+                        action == "block" || action == "deny"
+                    if (!block) exceptions++
+                }
+            }
+        }
+        return DnsPreview(dnsUsableCount(text), exceptions, skippedAddress)
     }
 
     /**
@@ -494,11 +550,13 @@ internal object RuleContentGuard {
                 // DNS 无法判断的条件，内核会整条跳过，这里必须同样不计。
                 val parts = mods.split(',').map { it.trim() }.filter { it.isNotEmpty() }
                 val importantOnly = parts.isNotEmpty() && parts.all { it == "important" }
-                if (!line.startsWith("@@") && !importantOnly) continue
+                if (!importantOnly && !line.startsWith("@@")) continue
+                if (line.startsWith("@@") && !importantOnly) continue
             }
             var probe = line.substringBefore('$')
             probe = probe.removePrefix("@@").trimStart('|').trimEnd('|')
-            probe = probe.substringBefore('^').substringBefore('/').trim().removePrefix(".")
+            probe = probe.substringBefore('^').substringBefore('/').trim()
+                .removePrefix("*.").removePrefix("+.").removePrefix(".")
             if (probe.isNotEmpty() && probe.none { it.isWhitespace() } && isDomainForDns(probe)) n++
         }
         return n
@@ -510,7 +568,9 @@ internal object RuleContentGuard {
      * 否则会出现「换源成功、实际装入 0 条」。
      */
     private fun dnsValueUsable(head: String, value: String): Boolean = when (head) {
-        "DOMAIN", "DOMAIN-SUFFIX" -> isDomainForDns(value.trimStart('.'))
+        "DOMAIN", "DOMAIN-SUFFIX" -> isDomainForDns(
+            value.trim().removePrefix("*.").removePrefix("+.").trimStart('.'),
+        )
         // 关键词只要求非空（内核 keywords 直接收下）
         "DOMAIN-KEYWORD" -> value.isNotBlank()
         // 正则必须「JVM 编得过」且「Rust regex 认」：两边能力集不同，
@@ -677,12 +737,16 @@ internal object DnsRuleContent {
         if (body.trimStart().startsWith("{")) return RuleContentGuard.count(body)
         var n = 0
         for (raw in body.lineSequence()) {
-            val line = raw.trim()
+            var line = raw.trim()
             if (line.isEmpty() || line.startsWith('!') || line.startsWith('[') ||
                 line.startsWith("# ")
             ) {
                 continue
             }
+            if (line.equals("payload:", ignoreCase = true)) continue
+            if (line.startsWith("- ")) line = line.removePrefix("- ").trim()
+            line = line.trim().trim('"', '\'')
+            if (line.isEmpty()) continue
             if (COSMETIC.any { line.contains(it) }) continue
             // Loon/Surge 规则行：与内核 add_line 完全同口径（4.0.7 对齐）。
             // 复用与内核 split_line 一致的取值：策略优先取末段、正则量词里的逗号
@@ -734,7 +798,7 @@ internal object DnsRuleContent {
                     val mods = line.substring(dollar + 1)
                     val parts = mods.split(',').map { it.trim() }.filter { it.isNotEmpty() }
                     val importantOnly = parts.isNotEmpty() && parts.all { it == "important" }
-                    if (line.startsWith("@@") || importantOnly) {
+                    if (importantOnly || (line.startsWith("@@") && !parts.any { it != "important" })) {
                         if (strip(line.substring(0, dollar)).isNotEmpty()) n++
                     }
                     continue
@@ -747,12 +811,12 @@ internal object DnsRuleContent {
                 continue
             }
             val fields = bare.split(Regex("\\s+"))
-            if (fields.size >= 2 && fields[0] in HOSTS_SINKS && validHost(strip(fields[1]))) {
-                n++
+            if (fields.size >= 2 && fields[0] in HOSTS_SINKS) {
+                n += fields.drop(1).takeWhile { !it.startsWith("#") && !it.startsWith("!") }
+                    .count { validHost(strip(it)) }
                 continue
             }
             if (bare.length > 2 && bare.startsWith('/') && bare.endsWith('/')) continue
-            if (bare.contains('*')) continue
             if (bare.startsWith("||")) {
                 val host = strip(bare.removePrefix("||"))
                 if (validHost(host)) n++
@@ -762,7 +826,8 @@ internal object DnsRuleContent {
                 if (validHost(strip(bare))) n++
                 continue
             }
-            if (validHost(strip(bare))) n++
+            val host = strip(bare)
+            if (validHost(host)) n++
         }
         return n
     }
@@ -785,7 +850,8 @@ internal object DnsRuleContent {
     private fun isTrailing(token: String): Boolean = token.trim().lowercase() in TRAILING
 
     private fun strip(s: String): String =
-        s.trim().trimEnd('^').trimEnd('|').trimStart('|').lowercase().trim('.')
+        s.trim().trimEnd('^').trimEnd('|').trimStart('|').lowercase()
+            .removePrefix("*.").removePrefix("+.").trim('.')
 
     private fun validHost(s: String): Boolean {
         val h = s.trim().trim('.')

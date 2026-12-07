@@ -67,10 +67,7 @@ pub async fn wrap(
     leftover.extend_from_slice(&resp[end..]);
     logging::info(
         "httpupgrade",
-        format!(
-            "已建立 {}",
-            path.split('?').next().unwrap_or(&path)
-        ),
+        format!("已建立 {}", path.split('?').next().unwrap_or(&path)),
     );
     Ok(Box::new(PrefixedStream::new(leftover, stream)))
 }

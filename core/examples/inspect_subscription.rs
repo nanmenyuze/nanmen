@@ -7,14 +7,24 @@ fn main() {
     println!("nodes_json={}", nodes.len());
     for n in nodes.iter() {
         let t = n["type"].as_str().unwrap_or("<no-type-key>");
-        if t != "vmess" { println!("key-set({}): {:?}", t, n.as_object().unwrap().keys().collect::<Vec<_>>()); }
+        if t != "vmess" {
+            println!(
+                "key-set({}): {:?}",
+                t,
+                n.as_object().unwrap().keys().collect::<Vec<_>>()
+            );
+        }
     }
     println!("--- 第一个 anytls 全文 ---");
     for n in nodes.iter() {
         if n["type"].as_str() == Some("anytls") {
             let o = n.as_object().unwrap();
             let mut masked = o.clone();
-            for k in ["password","uuid"] { if masked.contains_key(k) { masked[k] = "***".into(); } }
+            for k in ["password", "uuid"] {
+                if masked.contains_key(k) {
+                    masked[k] = "***".into();
+                }
+            }
             println!("{}", serde_json::Value::Object(masked));
             break;
         }

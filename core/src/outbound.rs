@@ -344,7 +344,12 @@ fn dial_failure(
 fn merge_dial_errors(first: io::Error, later: io::Error) -> io::Error {
     let (first_stage, mut attempts, first_msg, kind) = match DialFailure::of(&first) {
         Some(f) => (f.stage, f.attempts.clone(), f.msg.clone(), f.kind),
-        None => (DialStage::Connect, Vec::new(), first.to_string(), first.kind()),
+        None => (
+            DialStage::Connect,
+            Vec::new(),
+            first.to_string(),
+            first.kind(),
+        ),
     };
     let later_msg = match DialFailure::of(&later) {
         Some(f) => {
@@ -382,10 +387,7 @@ impl CandidatePolicy {
     pub fn allows(&self, addr: SocketAddr) -> bool {
         !self.skip.contains(&addr.ip())
             && !is_unroutable(addr.ip())
-            && self
-                .filter
-                .as_ref()
-                .map_or(true, |allow| allow(addr.ip()))
+            && self.filter.as_ref().map_or(true, |allow| allow(addr.ip()))
     }
 
     pub fn retain(&self, addrs: Vec<SocketAddr>) -> Vec<SocketAddr> {
@@ -423,16 +425,7 @@ pub async fn connect_routed(
     target: Target,
     dns: Option<&Arc<DnsEngine>>,
 ) -> io::Result<ConnectRoute> {
-    connect_routed_with_filter(
-        action,
-        nodes,
-        selected,
-        target,
-        dns,
-        None,
-        Vec::new(),
-    )
-    .await
+    connect_routed_with_filter(action, nodes, selected, target, dns, None, Vec::new()).await
 }
 
 /// 带候选复判的拨号入口。`candidate_filter` 由 netstack 用同一套规则/
@@ -697,14 +690,7 @@ async fn direct(
                     .unwrap_or_default()
             }
         };
-        match connect_with_late(
-            &candidates,
-            d.prefer_ipv6(),
-            late,
-            deadline,
-            policy.clone(),
-        )
-        .await
+        match connect_with_late(&candidates, d.prefer_ipv6(), late, deadline, policy.clone()).await
         {
             Ok(sock) => {
                 logging::info(
@@ -1175,7 +1161,10 @@ where
             // 预算耗尽无法归因到单个地址：只报总时限，让调用方不要拿
             // 「首个 IP」替整批候选背锅。
             let mut attempts = Vec::new();
-            for e in [first_err.as_ref(), late_err.as_ref()].into_iter().flatten() {
+            for e in [first_err.as_ref(), late_err.as_ref()]
+                .into_iter()
+                .flatten()
+            {
                 if let Some(f) = DialFailure::of(e) {
                     for a in &f.attempts {
                         if !attempts.contains(a) {
@@ -1497,11 +1486,7 @@ fn probe_timeout() -> ProbeError {
     ProbeError::new(ProbeFail::Timeout, "健康检查超时")
 }
 
-pub async fn probe_node_shared(
-    node: &Node,
-    url: &str,
-    timeout: Duration,
-) -> ProbeReport {
+pub async fn probe_node_shared(node: &Node, url: &str, timeout: Duration) -> ProbeReport {
     // 键必须绑定稳定 ID + 实际连接参数 + 测速 URL：只按显示名合并时，
     // 用户把节点换端口/密码后，新端口会直接复用旧端口的成功结果。
     let stable_id = if node.node_id.is_empty() {
@@ -2248,15 +2233,9 @@ mod tests {
             vec![live]
         };
         let started = std::time::Instant::now();
-        let sock = connect_with_late(
-            &[closed],
-            false,
-            late,
-            deadline,
-            CandidatePolicy::default(),
-        )
-        .await
-        .expect("晚到候选应补拨成功");
+        let sock = connect_with_late(&[closed], false, late, deadline, CandidatePolicy::default())
+            .await
+            .expect("晚到候选应补拨成功");
         assert_eq!(sock.peer_addr().unwrap(), live);
         assert!(
             started.elapsed() < Duration::from_secs(1),

@@ -63,7 +63,7 @@ class ConfigFileTest {
             RuleItem("IP-CIDR", "10.0.0.0/8", "direct"),
         ),
         ruleSources = listOf(
-            RuleSource("ads", "https://example.com/ads.txt", "adblock", true, 123L, 456, ""),
+            RuleSource("ads", "https://example.com/ads.txt", "adblock", true, 123L, 456, -1, ""),
         ),
         moduleSources = listOf(
             ModuleSource("mod", "示例模块", "https://example.com/mod.sgmodule", "com.example", true, 789L, 1, 2, 3),

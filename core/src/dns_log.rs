@@ -152,7 +152,12 @@ pub fn json_since(since: u64) -> String {
         // UI 每秒拉取一次；没有新查询时也要把到期窗口落盘，避免最后一条永远不出现。
         // since=0 是首次加载/导出全量，先把还没到 5 秒的窗口也落盘，避免页面上暂时空白。
         flush_due(&mut inner, Instant::now(), since == 0);
-        inner.items.iter().filter(|it| it.id > since).cloned().collect()
+        inner
+            .items
+            .iter()
+            .filter(|it| it.id > since)
+            .cloned()
+            .collect()
     };
     serde_json::to_string(&items).unwrap_or_else(|_| "[]".into())
 }

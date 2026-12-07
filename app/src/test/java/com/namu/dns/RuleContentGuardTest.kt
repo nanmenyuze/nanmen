@@ -106,8 +106,8 @@ class RuleContentGuardTest {
             ad-banner
             example.com
         """.trimIndent()
-        // 计数：||ads、@@allow、hosts、裸域名 = 4；正则/通配/纯关键词跳过。
-        assertEquals(4, DnsRuleContent.count(text))
+        // 计数：||ads、@@allow、hosts、裸通配、裸域名 = 5；正则/纯关键词跳过。
+        assertEquals(5, DnsRuleContent.count(text))
     }
 
     @Test

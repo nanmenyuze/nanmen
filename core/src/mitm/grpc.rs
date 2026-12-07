@@ -123,7 +123,8 @@ fn rewrite_compressed_frame(
 fn gunzip_limited(payload: &[u8], limit: usize) -> Option<Vec<u8>> {
     use std::io::Read;
     let mut out = Vec::new();
-    let mut reader = flate2::read::MultiGzDecoder::new(payload).take(limit.saturating_add(1) as u64);
+    let mut reader =
+        flate2::read::MultiGzDecoder::new(payload).take(limit.saturating_add(1) as u64);
     reader.read_to_end(&mut out).ok()?;
     if out.len() > limit {
         None
@@ -464,8 +465,14 @@ mod tests {
     fn classifies_grpc_transport_flavors() {
         assert_eq!(classify("application/grpc"), Some(GrpcKind::Native));
         assert_eq!(classify("application/grpc+proto"), Some(GrpcKind::Native));
-        assert_eq!(classify("application/grpc-web+proto"), Some(GrpcKind::WebProto));
-        assert_eq!(classify("application/grpc-web-text"), Some(GrpcKind::WebText));
+        assert_eq!(
+            classify("application/grpc-web+proto"),
+            Some(GrpcKind::WebProto)
+        );
+        assert_eq!(
+            classify("application/grpc-web-text"),
+            Some(GrpcKind::WebText)
+        );
         assert_eq!(classify("text/plain"), None);
     }
 
@@ -536,7 +543,10 @@ mod tests {
         let len = u32::from_be_bytes([out[1], out[2], out[3], out[4]]) as usize;
         let decoded = gunzip_limited(&out[5..5 + len], 4096).unwrap();
         let text = String::from_utf8_lossy(&decoded);
-        assert!(text.contains("x one") && text.contains("x two"), "两个 gzip 成员都要改写: {text:?}");
+        assert!(
+            text.contains("x one") && text.contains("x two"),
+            "两个 gzip 成员都要改写: {text:?}"
+        );
     }
 
     #[test]

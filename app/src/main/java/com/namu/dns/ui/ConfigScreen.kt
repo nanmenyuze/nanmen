@@ -499,11 +499,11 @@ internal fun LocalRulesDetailScreen() {
                     if ((item.type == "RULE-SET" || item.type == "DOMAIN-SET") && item.value.startsWith("http")) {
                         // 3.8.8：集合类导入归规则集页管理，不再落本地规则行。
                         try {
-                            val n = Actions.importRuleSetTyped(item.type, item.value, item.action)
+                            val summary = Actions.importRuleSetTyped(item.type, item.value, item.action)
                             if (targetIndex != null) {
                                 Actions.updateLocalRules { list -> list.filterIndexed { i, _ -> i != targetIndex } }
                             }
-                            container.messages.show("已导入 $n 条，归规则集页管理")
+                            container.messages.show("${summary.message()}，归规则集页管理")
                         } catch (e: kotlinx.coroutines.CancellationException) {
                             throw e
                         } catch (e: Exception) {
@@ -683,9 +683,9 @@ private fun ConfigSourcesScreen(settings: ProfileEditor) {
                     when {
                         src == null -> "来源已不存在"
                         input != src.url -> {
-                            val n = Actions.replaceRuleSetUrl(src.id, input)
+                            val summary = Actions.replaceRuleSetUrl(src.id, input)
                             if (!enabled) Actions.setRuleSetEnabled(Actions.ruleSetIdForUrl(input), false)
-                            "已换源并导入 $n 条"
+                            "已换源并导入 ${summary.lines} 行"
                         }
                         else -> {
                             Actions.setRuleSetEnabled(src.id, enabled)

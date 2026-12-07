@@ -1,6 +1,7 @@
 package com.namu.dns
 
 import com.namu.dns.core.config.ConfigSourceRegistry
+import com.namu.dns.core.config.REMOTE_RULE_SOURCE
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -40,6 +41,26 @@ class RoutingRulesTest {
         val other = ConfigStore.routingRules(cfg.copy(rules = listOf(otherReference)), global) { it }
         assertEquals("proxy", other.single().action)
         assertTrue(ConfigStore.routingRules(AppConfig(mode = "rule", rules = emptyList()), global) { it }.isEmpty())
+    }
+
+    @Test
+    fun `whole table block source resolves only through its block reference`() {
+        val cfg = AppConfig(
+            mode = "rule",
+            rules = listOf(RuleItem("RULE-SET", "ads", "block", REMOTE_RULE_SOURCE)),
+        )
+        val src = RuleSource(
+            id = "ads",
+            url = "https://example.test/ads.list",
+            format = "adblock",
+            enabled = true,
+            updatedAt = 0L,
+            lines = 1,
+            routingOnly = false,
+        )
+        val out = ConfigStore.routingRules(cfg, GlobalRuleStore.State(ruleSets = listOf(src))) { it }
+        assertEquals(1, out.size)
+        assertEquals("block", out.single().action)
     }
 
     @Test

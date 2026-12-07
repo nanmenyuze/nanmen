@@ -60,6 +60,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import org.json.JSONObject
+import com.namu.dns.ApplyCoordinator
 import com.namu.dns.Actions
 import com.namu.dns.PresetStore
 import com.namu.dns.AppConfig
@@ -242,17 +243,31 @@ fun NamuTextField(
 }
 
 @Composable
-fun ChoiceChip(text: String, selected: Boolean, modifier: Modifier = Modifier, onClick: () -> Unit) {
+fun ChoiceChip(
+    text: String,
+    selected: Boolean,
+    modifier: Modifier = Modifier,
+    enabled: Boolean = true,
+    onClick: () -> Unit,
+) {
     Box(
         modifier
             .clip(RoundedCornerShape(NamuTokens.RadiusControl))
             .heightIn(min = 48.dp)
             .background(if (selected) NamuColors.Blue else NamuColors.Fill)
-            .clickable { onClick() }
+            .clickable(enabled = enabled) { onClick() }
             .padding(horizontal = 10.dp, vertical = 7.dp),
         contentAlignment = Alignment.Center,
     ) {
-        Text(text, fontSize = 12.sp, color = if (selected) Color.White else NamuColors.TextMain)
+        Text(
+            text,
+            fontSize = 12.sp,
+            color = when {
+                selected -> Color.White
+                enabled -> NamuColors.TextMain
+                else -> NamuColors.TextSub
+            },
+        )
     }
 }
 
@@ -1093,7 +1108,7 @@ fun AddRuleDialog(
                 "URL-REGEX" -> "匹配完整 URL；需开启 HTTPS 解密，按所选 HTTP 响应拦截" + mitmWarn
                 "USER-AGENT" -> "支持 * 通配；需开启 HTTPS 解密，按请求头匹配" + mitmWarn
                 "RULE-SET", "DOMAIN-SET" -> when (action) {
-                    "block" -> "当前策略 REJECT：将导入为 DNS 过滤源，拦截列表内全部域名/IP（去广告用）。直连/代理表请在下方改选 DIRECT/PROXY"
+                    "block" -> "当前策略 REJECT：整表拦截。保留分流引用，IP-CIDR/GEOIP 由连接层执行；DNS 过滤忽略表内 DIRECT/PROXY/组名例外，并跳过地址类规则。直连/代理表请在下方改选 DIRECT/PROXY"
                     "direct" -> "当前策略 DIRECT：将导入为分流源，在 FINAL 前生成直连引用行，按列表顺序匹配"
                     else -> "当前策略 PROXY：将导入为分流源，在 FINAL 前生成代理引用行，按列表顺序匹配"
                 }
@@ -1795,10 +1810,19 @@ fun RuleTestDialog(
     var input by remember { mutableStateOf("") }
     var result by remember { mutableStateOf<String?>(null) }
     var previewOnly by remember { mutableStateOf(false) }
+    // 明确区分运行时已生效快照与编辑器里刚保存的配置。热重载失败时
+    // VPN 仍可能跑旧快照，测试现场重建配置会给出与实际不一致的结果。
+    var useApplied by remember {
+        mutableStateOf(useRuntimeAssets && ApplyCoordinator.lastAppliedJson != null)
+    }
     val scope = rememberCoroutineScope()
     NamuDialog(
         title = "测试规则",
-        message = if (useRuntimeAssets) "输入域名或 IPv4，查看会命中哪条规则（端口/UID 未参与判定）" else "测试此方案的自定义规则",
+        message = if (useRuntimeAssets) {
+            if (useApplied) "输入域名或 IPv4，按内核最近一次确认生效的配置判定" else "输入域名或 IPv4，预览当前已保存配置"
+        } else {
+            "测试此方案的自定义规则"
+        },
         confirmText = "测试",
         confirmEnabled = input.isNotBlank(),
         onConfirm = {
@@ -1806,13 +1830,19 @@ fun RuleTestDialog(
             scope.launch {
                 // 优先用内核算：与运行时同一套判定（含模块规则、CN 直连、模式覆盖）。
                 var nativeOk = false
+                val appliedJson = if (useApplied) ApplyCoordinator.lastAppliedJson else null
+                if (useApplied && appliedJson == null) {
+                    result = "当前没有已生效配置（未连接或尚未应用）。可切换到“预览已保存配置”。"
+                    previewOnly = false
+                    return@launch
+                }
                 val native = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
                     if (!useRuntimeAssets || !NativeCore.available) return@withContext null
                     runCatching {
-                        val json = NativeCore.nativeTestRule(
-                            ConfigStore.buildNative(uiContext, config),
-                            text,
-                        )
+                        // 测试生效配置直接读内核最后一次确认生效的完整 JSON；
+                        // 预览已保存配置才现场构建，不能把两者混在同一个入口。
+                        val configJson = appliedJson ?: ConfigStore.buildNative(uiContext, config)
+                        val json = NativeCore.nativeTestRule(configJson, text)
                         val o = org.json.JSONObject(json)
                         val detail = o.optString("detail").ifBlank { return@runCatching null }
                         nativeOk = true
@@ -1827,6 +1857,10 @@ fun RuleTestDialog(
                                 }
                             }
                             append("\n判定：").append(o.optString("action", "未知"))
+                            append("\n快照：").append(if (appliedJson != null) "已生效配置" else "已保存配置")
+                            if (o.has("ipKnown") && !o.optBoolean("ipKnown", true)) {
+                                append("\nIP 条件：待判定（未提供目标 IP，IP-CIDR/GEOIP 未参与）")
+                            }
                             val ruleAction = o.optString("ruleAction")
                             if (ruleAction.isNotBlank() && ruleAction != o.optString("action")) {
                                 append("　规则动作：").append(ruleAction)
@@ -1855,13 +1889,36 @@ fun RuleTestDialog(
                         }
                     }.getOrNull()
                 }
-                result = native ?: evaluateRule(config, text)
-                previewOnly = !nativeOk
+                result = native ?: if (useApplied) {
+                    "内核测试不可用，无法读取已生效快照。"
+                } else {
+                    evaluateRule(config, text)
+                }
+                previewOnly = !nativeOk && !useApplied
             }
         },
         onDismiss = onDismiss,
     ) {
         NamuTextField(input, { input = it; result = null }, "example.com 或 1.2.3.4", singleLine = true)
+        if (useRuntimeAssets) {
+            Row(Modifier.fillMaxWidth().padding(top = 4.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                ChoiceChip(
+                    "测试生效配置",
+                    useApplied,
+                    Modifier.weight(1f),
+                    enabled = ApplyCoordinator.lastAppliedJson != null,
+                ) {
+                    useApplied = true
+                    result = null
+                    previewOnly = false
+                }
+                ChoiceChip("预览已保存配置", !useApplied, Modifier.weight(1f)) {
+                    useApplied = false
+                    result = null
+                    previewOnly = false
+                }
+            }
+        }
         Text(
             "分流规则按顺序匹配、命中即停：预匹配拦截 → 普通规则 → 国内直连 → 最终策略。\n" +
                 "GEOIP / IP-CIDR 带 no-resolve 时，域名目标不会先解析成 IP 再命中；DNS 拦截白名单在过滤层单独生效。",

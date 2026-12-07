@@ -34,14 +34,14 @@ pub async fn wrap(mut stream: BoxStream, path: &str, host: &str) -> io::Result<B
     let end = tokio::time::timeout(std::time::Duration::from_secs(10), async {
         loop {
             let n = stream.read(&mut buf).await?;
-        if n == 0 {
-            return Err(io_err("WebSocket 握手被关闭"));
-        }
-        resp.extend_from_slice(&buf[..n]);
-        if let Some(pos) = resp[scan_from..].windows(4).position(|w| w == b"\r\n\r\n") {
-            break Ok(scan_from + pos + 4);
-        }
-        scan_from = resp.len().saturating_sub(3);
+            if n == 0 {
+                return Err(io_err("WebSocket 握手被关闭"));
+            }
+            resp.extend_from_slice(&buf[..n]);
+            if let Some(pos) = resp[scan_from..].windows(4).position(|w| w == b"\r\n\r\n") {
+                break Ok(scan_from + pos + 4);
+            }
+            scan_from = resp.len().saturating_sub(3);
             if resp.len() > 8192 {
                 return Err(io_err("WebSocket 响应过长"));
             }

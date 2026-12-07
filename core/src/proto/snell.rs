@@ -185,10 +185,7 @@ pub async fn connect(node: &Node, target: Target) -> io::Result<BoxStream> {
     let mut w_salt = [0u8; SALT_LEN];
     rand::thread_rng().fill_bytes(&mut w_salt);
     let wkey = derive_key(psk.as_bytes(), &w_salt)?;
-    let wcipher = SnellAead::new(
-        if chacha { &wkey[..] } else { &wkey[..16] },
-        chacha,
-    )?;
+    let wcipher = SnellAead::new(if chacha { &wkey[..] } else { &wkey[..16] }, chacha)?;
     tcp.write_all(&w_salt).await?;
 
     let host = target
@@ -200,7 +197,11 @@ pub async fn connect(node: &Node, target: Target) -> io::Result<BoxStream> {
     }
     let mut header = Vec::with_capacity(6 + host.len());
     header.push(1); // version 字节恒为 1（不是 Snell 版本号）
-    header.push(if version == 2 { CMD_CONNECT_V2 } else { CMD_CONNECT });
+    header.push(if version == 2 {
+        CMD_CONNECT_V2
+    } else {
+        CMD_CONNECT
+    });
     header.push(0); // clientID 长度；不使用 client id
     header.push(host.len() as u8);
     header.extend_from_slice(host.as_bytes());
@@ -476,7 +477,11 @@ mod tests {
         node.port = addr.port();
         node.password = Some("wrong".into());
         node.method = Some("3".into());
-        let target = Target { ip: "127.0.0.1".parse().unwrap(), port: 443, domain: None };
+        let target = Target {
+            ip: "127.0.0.1".parse().unwrap(),
+            port: 443,
+            domain: None,
+        };
         // 与官方协议一致：Snell 没有连接状态块，connect 发完请求头即返回。
         // 密码错误会在首个下行块暴露；读侧必须立刻 EOF/报错，不能挂住。
         let mut stream = connect(&node, target).await.expect("请求头发送后即返回");

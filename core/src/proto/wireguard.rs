@@ -112,7 +112,13 @@ fn aead_seal(key: &[u8; 32], counter: u64, plain: &[u8], ad: &[u8]) -> Option<Ve
     let mut nonce = [0u8; 12];
     nonce[4..].copy_from_slice(&u64::to_le_bytes(counter));
     cipher
-        .encrypt(Nonce::from_slice(&nonce), Payload { msg: plain, aad: ad })
+        .encrypt(
+            Nonce::from_slice(&nonce),
+            Payload {
+                msg: plain,
+                aad: ad,
+            },
+        )
         .ok()
 }
 
@@ -121,7 +127,13 @@ fn aead_open(key: &[u8; 32], counter: u64, cipher_text: &[u8], ad: &[u8]) -> Opt
     let mut nonce = [0u8; 12];
     nonce[4..].copy_from_slice(&u64::to_le_bytes(counter));
     cipher
-        .decrypt(Nonce::from_slice(&nonce), Payload { msg: cipher_text, aad: ad })
+        .decrypt(
+            Nonce::from_slice(&nonce),
+            Payload {
+                msg: cipher_text,
+                aad: ad,
+            },
+        )
         .ok()
 }
 
@@ -221,7 +233,11 @@ impl TestResponder {
     pub(crate) fn new(secret: [u8; 32], index: [u8; 4]) -> Self {
         let secret = StaticSecret::from(secret);
         let public = PublicKey::from(&secret);
-        TestResponder { secret, public, index }
+        TestResponder {
+            secret,
+            public,
+            index,
+        }
     }
 
     pub(crate) fn public(&self) -> PublicKey {
@@ -355,7 +371,11 @@ impl ReplayFilter {
     fn accept(&mut self, counter: u64) -> bool {
         if counter > self.max {
             let shift = counter - self.max;
-            self.window = if shift >= 64 { 1 } else { (self.window << shift) | 1 };
+            self.window = if shift >= 64 {
+                1
+            } else {
+                (self.window << shift) | 1
+            };
             self.max = counter;
             true
         } else {
@@ -407,12 +427,16 @@ impl Session {
         let counter = u64::from_le_bytes(pkt[8..16].try_into().ok()?);
         let plain = aead_open(&self.recv_key, counter, &pkt[DATA_HDR..], &[])?;
         // 认证通过才动窗口：否则伪造包能把窗口顶飞，把真实数据全判成重放。
-        if !self.replay.lock().unwrap_or_else(|e| e.into_inner()).accept(counter) {
+        if !self
+            .replay
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .accept(counter)
+        {
             return None;
         }
         Some(plain)
     }
-
 }
 
 /// 构造 initiator 的握手请求（消息 1）。返回报文与本地临时私钥，
@@ -466,8 +490,8 @@ fn build_init(
     // es
     let (c2, k) = take2(&kdf(&chaining_key, &dh(&eph_priv, peer_public)?, 2));
     chaining_key = c2;
-    let enc_static =
-        aead_seal(&k, 0, local_public.as_bytes(), &h).ok_or_else(|| io_err("WireGuard 静态密钥加密失败"))?;
+    let enc_static = aead_seal(&k, 0, local_public.as_bytes(), &h)
+        .ok_or_else(|| io_err("WireGuard 静态密钥加密失败"))?;
     msg.extend_from_slice(&enc_static);
     buf.clear();
     buf.extend_from_slice(&h);
@@ -475,14 +499,10 @@ fn build_init(
     h = hash(&buf);
 
     // ss
-    let (c3, k2) = take2(&kdf(
-        &chaining_key,
-        &dh(local_secret, peer_public)?,
-        2,
-    ));
+    let (c3, k2) = take2(&kdf(&chaining_key, &dh(local_secret, peer_public)?, 2));
     chaining_key = c3;
-    let enc_ts = aead_seal(&k2, 0, &tai64n(), &h)
-        .ok_or_else(|| io_err("WireGuard 时间戳加密失败"))?;
+    let enc_ts =
+        aead_seal(&k2, 0, &tai64n(), &h).ok_or_else(|| io_err("WireGuard 时间戳加密失败"))?;
     msg.extend_from_slice(&enc_ts);
     buf.clear();
     buf.extend_from_slice(&h);
@@ -676,11 +696,19 @@ impl Cidr {
     pub fn contains(&self, ip: std::net::IpAddr) -> bool {
         match (self.addr, ip) {
             (std::net::IpAddr::V4(net), std::net::IpAddr::V4(t)) => {
-                let mask = if self.bits == 0 { 0 } else { u32::MAX << (32 - self.bits) };
+                let mask = if self.bits == 0 {
+                    0
+                } else {
+                    u32::MAX << (32 - self.bits)
+                };
                 (u32::from(net) & mask) == (u32::from(t) & mask)
             }
             (std::net::IpAddr::V6(net), std::net::IpAddr::V6(t)) => {
-                let mask = if self.bits == 0 { 0 } else { u128::MAX << (128 - self.bits) };
+                let mask = if self.bits == 0 {
+                    0
+                } else {
+                    u128::MAX << (128 - self.bits)
+                };
                 (u128::from(net) & mask) == (u128::from(t) & mask)
             }
             _ => false,
@@ -707,7 +735,9 @@ pub fn params(node: &Node) -> io::Result<WgParams> {
         .filter_map(|s| s.parse::<std::net::IpAddr>().ok())
         .collect();
     if local_addresses.is_empty() {
-        return Err(io_err("WireGuard 本地地址不合法（需要 10.x.x.x/32 这类写法）"));
+        return Err(io_err(
+            "WireGuard 本地地址不合法（需要 10.x.x.x/32 这类写法）",
+        ));
     }
     let psk = match node.preshared_key.as_deref().map(str::trim) {
         Some(t) if !t.is_empty() => Some(parse_key(t, "预共享密钥")?),
@@ -729,9 +759,8 @@ pub fn params(node: &Node) -> io::Result<WgParams> {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
             {
-                let cidr = Cidr::parse(part).ok_or_else(|| {
-                    io_err(format!("WireGuard allowed-ips 含非法网段：{part}"))
-                })?;
+                let cidr = Cidr::parse(part)
+                    .ok_or_else(|| io_err(format!("WireGuard allowed-ips 含非法网段：{part}")))?;
                 out.push(cidr);
             }
             if out.is_empty() {
@@ -793,9 +822,16 @@ pub async fn resolve_target_ip(p: &WgParams, target: &Target) -> io::Result<std:
     if is_usable_target(target.ip) {
         return Ok(target.ip);
     }
-    let domain = target.domain.as_deref().filter(|d| !d.is_empty()).ok_or_else(|| {
-        io_err(format!("WireGuard 目标地址 {} 不可用，且没有域名可解析", target.ip))
-    })?;
+    let domain = target
+        .domain
+        .as_deref()
+        .filter(|d| !d.is_empty())
+        .ok_or_else(|| {
+            io_err(format!(
+                "WireGuard 目标地址 {} 不可用，且没有域名可解析",
+                target.ip
+            ))
+        })?;
     if let Ok(ip) = domain.parse::<std::net::IpAddr>() {
         return if is_usable_target(ip) {
             Ok(ip)
@@ -805,8 +841,11 @@ pub async fn resolve_target_ip(p: &WgParams, target: &Target) -> io::Result<std:
     }
     let addrs = crate::outbound::resolve_all(domain, target.port).await?;
     let ips: Vec<_> = addrs.iter().map(|a| a.ip()).collect();
-    select_inner_target_ip(p, &ips)
-        .ok_or_else(|| io_err(format!("{domain} 的解析结果无可用地址，或与 WireGuard 内层地址族不匹配")))
+    select_inner_target_ip(p, &ips).ok_or_else(|| {
+        io_err(format!(
+            "{domain} 的解析结果无可用地址，或与 WireGuard 内层地址族不匹配"
+        ))
+    })
 }
 
 pub async fn connect(node: &Node, mut target: Target) -> io::Result<BoxStream> {
@@ -863,8 +902,15 @@ mod tests {
         // 还会让「本该直连」的请求被错判成走隧道。
         // `fc00:1:0:1::/64` 是内核 is_fake_ip 认的 IPv6 合成段，必须一起排除。
         for bad in [
-            "0.0.0.0", "127.0.0.1", "255.255.255.255", "198.18.0.7", "198.19.3.4",
-            "::", "::1", "fc00:1:0:1::1", "fc00:1:0:1:ffff::9",
+            "0.0.0.0",
+            "127.0.0.1",
+            "255.255.255.255",
+            "198.18.0.7",
+            "198.19.3.4",
+            "::",
+            "::1",
+            "fc00:1:0:1::1",
+            "fc00:1:0:1:ffff::9",
         ] {
             assert!(
                 !is_usable_target(bad.parse().unwrap()),
@@ -872,7 +918,13 @@ mod tests {
                 bad
             );
         }
-        for good in ["1.1.1.1", "10.0.0.2", "198.20.0.1", "2606:4700::1111", "fc00:2::1"] {
+        for good in [
+            "1.1.1.1",
+            "10.0.0.2",
+            "198.20.0.1",
+            "2606:4700::1111",
+            "fc00:2::1",
+        ] {
             assert!(is_usable_target(good.parse().unwrap()), "{} 应当可用", good);
         }
     }
@@ -917,8 +969,12 @@ mod tests {
         assert!(one.contains("192.168.1.5".parse().unwrap()));
         assert!(!one.contains("192.168.1.6".parse().unwrap()));
         // 全量
-        assert!(Cidr::parse("0.0.0.0/0").unwrap().contains("1.2.3.4".parse().unwrap()));
-        assert!(Cidr::parse("::/0").unwrap().contains("2001:db8::1".parse().unwrap()));
+        assert!(Cidr::parse("0.0.0.0/0")
+            .unwrap()
+            .contains("1.2.3.4".parse().unwrap()));
+        assert!(Cidr::parse("::/0")
+            .unwrap()
+            .contains("2001:db8::1".parse().unwrap()));
         // 跨族不匹配
         assert!(!net.contains("2001:db8::1".parse().unwrap()));
         assert!(Cidr::parse("10.0.0.0/33").is_none(), "越界前缀必须拒绝");
@@ -955,15 +1011,33 @@ mod tests {
         let key = [7u8; 32];
         let out = kdf(&key, b"input", 3);
         assert_eq!(out.len(), 3);
-        assert_eq!(hex(&out[0]), "96cac5508710219bf68a275a4173c060682faa58f5852b534800dbeda1a57a76");
-        assert_eq!(hex(&out[1]), "19160acb62aea2bc16fb4bdcdccf46b0980a5966b15375658a9b62f5b597e409");
-        assert_eq!(hex(&out[2]), "b1f1143c897ce9fa3bbe395a80b1993a4f7696b785af63cd91fd159bbb7cb272");
+        assert_eq!(
+            hex(&out[0]),
+            "96cac5508710219bf68a275a4173c060682faa58f5852b534800dbeda1a57a76"
+        );
+        assert_eq!(
+            hex(&out[1]),
+            "19160acb62aea2bc16fb4bdcdccf46b0980a5966b15375658a9b62f5b597e409"
+        );
+        assert_eq!(
+            hex(&out[2]),
+            "b1f1143c897ce9fa3bbe395a80b1993a4f7696b785af63cd91fd159bbb7cb272"
+        );
         // 空输入（传输密钥派生）
         let t = kdf(&key, &[], 2);
-        assert_eq!(hex(&t[0]), "a7a226bff5d9ecd719bfe678c1181dcd52526d547a166270e9cf5ed100d2169a");
-        assert_eq!(hex(&t[1]), "616371cc178d7edfc2bbe3f9d527d54f7227880beedb108492793ddb5c6ab731");
+        assert_eq!(
+            hex(&t[0]),
+            "a7a226bff5d9ecd719bfe678c1181dcd52526d547a166270e9cf5ed100d2169a"
+        );
+        assert_eq!(
+            hex(&t[1]),
+            "616371cc178d7edfc2bbe3f9d527d54f7227880beedb108492793ddb5c6ab731"
+        );
         // prk 不是输出：旧实现把 out[0] 当 prk，这里必须不等于 prk。
-        assert_ne!(hex(&out[0]), "54f40ce688ec31440d3518c2b9ed777006a50581e58522256c4b86ba685db366");
+        assert_ne!(
+            hex(&out[0]),
+            "54f40ce688ec31440d3518c2b9ed777006a50581e58522256c4b86ba685db366"
+        );
     }
 
     fn hex(b: &[u8]) -> String {
@@ -1083,7 +1157,11 @@ mod tests {
             let mut h = <blake2::Blake2sMac<U16> as KeyInit>::new_from_slice(&mac1_key).unwrap();
             h.update(&init[..116]);
             let expect = h.finalize_fixed();
-            assert_eq!(&expect[..], &init[116..132], "mac1 必须是 keyed BLAKE2s-128");
+            assert_eq!(
+                &expect[..],
+                &init[116..132],
+                "mac1 必须是 keyed BLAKE2s-128"
+            );
         }
 
         let their_index: [u8; 4] = init[4..8].try_into().unwrap();
@@ -1213,7 +1291,10 @@ mod tests {
         let pkt = client.seal(b"\x45\x00\x00\x14ping");
         let got = server.open(&pkt).expect("服务端应能解开客户端数据包");
         // 载荷按 16 字节补齐，这里只校验内层 IP 头与内容前缀，尾部应全为填充 0。
-        assert!(got.starts_with(b"\x45\x00\x00\x14ping"), "载荷前缀应原样还原");
+        assert!(
+            got.starts_with(b"\x45\x00\x00\x14ping"),
+            "载荷前缀应原样还原"
+        );
         assert_eq!(got.len() % 16, 0, "明文长度必须是 16 的整数倍");
         assert!(got[8..].iter().all(|b| *b == 0), "尾部应是 0 填充");
 
@@ -1223,7 +1304,12 @@ mod tests {
         assert_eq!(&got2[..4], b"pong");
 
         // 换错 PSK 必须失败：psk 不参与 init，但决定 KDF3，解密应失败。
-        let wrong = consume_resp(&resp, build_init(&srv_public, &cli_public, &cli_secret).unwrap().1, &cli_secret, Some([0x44u8; 32]));
+        let wrong = consume_resp(
+            &resp,
+            build_init(&srv_public, &cli_public, &cli_secret).unwrap().1,
+            &cli_secret,
+            Some([0x44u8; 32]),
+        );
         assert!(wrong.is_err(), "PSK 不一致时必须握手失败");
     }
     #[test]

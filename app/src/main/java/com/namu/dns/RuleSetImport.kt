@@ -9,6 +9,21 @@ import com.namu.dns.core.config.REMOTE_RULE_SOURCE
  * 复用已有条目并切换 routingOnly，而不是生成第二条同 id 的源（id 是 URL 哈希）。
  */
 object RuleSetImport {
+    /** 导入回执：行数用于「已导入 N 行」，DNS 口径用于解释整表 REJECT。 */
+    data class ImportSummary(
+        val lines: Int,
+        val dnsUsable: Int,
+        val exceptions: Int,
+        val skippedAddress: Int,
+        val block: Boolean,
+    ) {
+        fun message(): String = if (block) {
+            "已导入 $lines 行；DNS 过滤实际可用 $dnsUsable 条，表内例外 $exceptions 条已按整表 REJECT 覆盖，地址类规则 $skippedAddress 条交给分流引用"
+        } else {
+            "已导入 $lines 行"
+        }
+    }
+
     data class SourceUpdate(
         val url: String,
         val routingOnly: Boolean,
@@ -53,6 +68,7 @@ object RuleSetImport {
             },
             updatedAt = update.updatedAt,
             lines = update.lines,
+            loadedLines = -1,
             error = "",
             stale = false,
             notModified = false,
@@ -84,10 +100,10 @@ object RuleSetImport {
 
     private fun isFinal(rule: RuleItem) = rule.type == "FINAL" || rule.type == "MATCH"
 
-    private fun isRefOf(rule: RuleItem, url: String) =
+    private fun isRefOf(rule: RuleItem, values: Set<String>) =
         rule.source == REMOTE_RULE_SOURCE &&
             (rule.type == "RULE-SET" || rule.type == "DOMAIN-SET") &&
-            rule.value == url
+            rule.value in values
 
     /**
      * 引用行与源保持一致：
@@ -101,18 +117,33 @@ object RuleSetImport {
         url: String,
         action: String,
         routingOnly: Boolean,
+        sourceId: String? = null,
+        keepReference: Boolean = routingOnly,
     ): List<RuleItem> {
-        if (!routingOnly) {
-            val kept = rules.filterNot { isRefOf(it, url) }
-            return if (kept.size == rules.size) rules else kept
+        // 换源后引用行会改成稳定来源 ID；重新导入同一来源时只按 URL 找会
+        // 找不到旧引用，于是再插一条 URL 引用，旧策略排在前面继续生效。
+        // 这里按「稳定 ID 和 URL」共同识别同一来源，并在原位更新、去重。
+        val stable = sourceId?.takeIf { it.isNotBlank() }
+        val values = setOfNotNull(url, stable)
+        val matches = rules.withIndex().filter { isRefOf(it.value, values) }
+        if (!routingOnly && !keepReference) {
+            return if (matches.isEmpty()) rules else rules.filterIndexed { i, _ -> matches.none { it.index == i } }
         }
-        val index = rules.indexOfFirst { isRefOf(it, url) }
-        if (index >= 0) {
-            val old = rules[index]
-            if (old.type == kind && old.action == action) return rules
-            return rules.toMutableList().apply { set(index, old.copy(type = kind, action = action)) }
+        val refValue = stable ?: url
+        if (matches.isNotEmpty()) {
+            val first = matches.first().index
+            val old = rules[first]
+            val updated = old.copy(type = kind, action = action, value = refValue)
+            val out = rules.toMutableList()
+            out[first] = updated
+            // 旧版本可能同时留下 URL 引用和稳定 ID 引用：只保留原位的一条，
+            // 其余删除，避免旧策略按更早的顺序优先命中。
+            for (m in matches.asReversed()) {
+                if (m.index != first) out.removeAt(m.index)
+            }
+            return out
         }
-        val ref = RuleItem(kind, url, action, REMOTE_RULE_SOURCE)
+        val ref = RuleItem(kind, refValue, action, REMOTE_RULE_SOURCE)
         val at = rules.indexOfFirst(::isFinal)
         return if (at >= 0) {
             rules.toMutableList().apply { add(at, ref) }

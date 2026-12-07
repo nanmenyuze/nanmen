@@ -3176,7 +3176,11 @@ object Actions {
      * REJECT → 非 routingOnly 源，进 DNS 过滤；DIRECT/PROXY/策略组 → routingOnly 源
      * + cfg.rules 引用行（插在 FINAL 前），源本身归规则集页管理。
      */
-    suspend fun importRuleSetTyped(kind: String, url: String, action: String): Int = withContext(Dispatchers.IO) {
+    suspend fun importRuleSetTyped(
+        kind: String,
+        url: String,
+        action: String,
+    ): RuleSetImport.ImportSummary = withContext(Dispatchers.IO) {
         val target = url.trim()
         if (target.isBlank()) throw RuntimeException("规则集来源为空")
         val text = fetchText(target, maxBytes = 8 * 1024 * 1024, headers = headerMapFor(settings.current(), target), strictUtf8 = true)
@@ -3235,8 +3239,23 @@ object Actions {
                 withContext(Dispatchers.IO) { restoreRuleSetCache(file, hadPrev, prevBackup) }
                 throw IllegalStateException("规则清单写入失败，本次规则集导入未生效")
             }
+            val sourceId = GlobalRuleStore.state.ruleSets
+                .firstOrNull { it.url == target }?.id
+                ?: moduleId(target)
             settings.update { cfg ->
-                cfg.copy(rules = RuleSetImport.syncReference(cfg.rules, kind, target, action, routing))
+                cfg.copy(
+                    rules = RuleSetImport.syncReference(
+                        cfg.rules,
+                        kind,
+                        target,
+                        action,
+                        routingOnly = routing,
+                        sourceId = sourceId,
+                        // 整表 REJECT 也要保留分流引用：IP-CIDR/GEOIP 等
+                        // DNS 层表达不了的条目由连接层统一按 REJECT 执行。
+                        keepReference = true,
+                    ),
+                )
             }
             if (!rebuildModulesOrRestore(rulesBefore, cfgBefore, "模块规则写入失败，本次规则集导入未生效")) {
                 withContext(Dispatchers.IO) { restoreRuleSetCache(file, hadPrev, prevBackup) }
@@ -3245,7 +3264,14 @@ object Actions {
             withContext(Dispatchers.IO) { runCatching { prevBackup?.delete() } }
             if (runtime.current().connected) ApplyCoordinator.requestApply(App.context, "规则集导入")
         }
-        text.lines().size
+        val preview = RuleContentGuard.dnsPreview(text)
+        RuleSetImport.ImportSummary(
+            lines = text.lines().size,
+            dnsUsable = preview.usable,
+            exceptions = preview.exceptions,
+            skippedAddress = preview.skippedAddress,
+            block = isBlock,
+        )
     }
 
     /**
@@ -3269,7 +3295,7 @@ object Actions {
         runCatching { backup?.delete() }
     }
 
-    suspend fun replaceRuleSetUrl(id: String, newUrl: String): Int = withContext(Dispatchers.IO) {
+    suspend fun replaceRuleSetUrl(id: String, newUrl: String): RuleSetImport.ImportSummary = withContext(Dispatchers.IO) {
         val old = GlobalRuleStore.state.ruleSets.firstOrNull { it.id == id }
             ?: throw RuntimeException("规则集不存在")
         val target = newUrl.trim()
@@ -3365,7 +3391,14 @@ object Actions {
             rewireAllConfigReferences(oldValues, stableId)
             if (runtime.current().connected) ApplyCoordinator.requestApply(App.context, "规则集换源")
         }
-        text.lines().size
+        val preview = RuleContentGuard.dnsPreview(text)
+        RuleSetImport.ImportSummary(
+            lines = text.lines().size,
+            dnsUsable = preview.usable,
+            exceptions = preview.exceptions,
+            skippedAddress = preview.skippedAddress,
+            block = !routing,
+        )
     }
 
     /** 把 configs 目录下各 .conf 中指向旧 URL/旧 ID 的规则引用统一迁到稳定来源 ID。 */

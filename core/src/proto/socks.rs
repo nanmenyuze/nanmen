@@ -20,9 +20,12 @@ pub async fn connect_socks5(node: &Node, target: Target) -> io::Result<BoxStream
         sock.write_all(&[0x05, 0x01, 0x00]).await?;
     }
     let mut rep = [0u8; 2];
-    tokio::time::timeout(std::time::Duration::from_secs(10), sock.read_exact(&mut rep))
-        .await
-        .map_err(|_| io_err("SOCKS5 握手超时"))??;
+    tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        sock.read_exact(&mut rep),
+    )
+    .await
+    .map_err(|_| io_err("SOCKS5 握手超时"))??;
     if rep[0] != 0x05 {
         return Err(io_err("SOCKS5 版本错误"));
     }
@@ -48,9 +51,12 @@ pub async fn connect_socks5(node: &Node, target: Target) -> io::Result<BoxStream
     encode_socks_addr(&mut req, &target)?;
     sock.write_all(&req).await?;
     let mut hdr = [0u8; 4];
-    tokio::time::timeout(std::time::Duration::from_secs(10), sock.read_exact(&mut hdr))
-        .await
-        .map_err(|_| io_err("SOCKS5 连接响应超时"))??;
+    tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        sock.read_exact(&mut hdr),
+    )
+    .await
+    .map_err(|_| io_err("SOCKS5 连接响应超时"))??;
     if hdr[1] != 0x00 {
         return Err(io_err(format!("SOCKS5 连接失败: code {}", hdr[1])));
     }
@@ -112,9 +118,12 @@ async fn udp_associate_inner(node: &Node) -> io::Result<Socks5Udp> {
         sock.write_all(&[0x05, 0x01, 0x00]).await?;
     }
     let mut rep = [0u8; 2];
-    tokio::time::timeout(std::time::Duration::from_secs(10), sock.read_exact(&mut rep))
-        .await
-        .map_err(|_| io_err("SOCKS5 握手超时"))??;
+    tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        sock.read_exact(&mut rep),
+    )
+    .await
+    .map_err(|_| io_err("SOCKS5 握手超时"))??;
     if rep[0] != 0x05 {
         return Err(io_err("SOCKS5 版本错误"));
     }
@@ -140,9 +149,12 @@ async fn udp_associate_inner(node: &Node) -> io::Result<Socks5Udp> {
     let req = [0x05u8, 0x03, 0x00, 0x01, 0, 0, 0, 0, 0, 0];
     sock.write_all(&req).await?;
     let mut hdr = [0u8; 4];
-    tokio::time::timeout(std::time::Duration::from_secs(10), sock.read_exact(&mut hdr))
-        .await
-        .map_err(|_| io_err("SOCKS5 连接响应超时"))??;
+    tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        sock.read_exact(&mut hdr),
+    )
+    .await
+    .map_err(|_| io_err("SOCKS5 连接响应超时"))??;
     if hdr[0] != 0x05 || hdr[1] != 0x00 {
         return Err(io_err(format!(
             "SOCKS5 UDP ASSOCIATE 失败: code {}",
@@ -250,15 +262,15 @@ pub async fn connect_http(node: &Node, target: Target) -> io::Result<BoxStream> 
     let end = tokio::time::timeout(std::time::Duration::from_secs(10), async {
         loop {
             let n = sock.read(&mut buf).await?;
-        if n == 0 {
-            return Err(io_err("HTTP 代理被关闭"));
-        }
-        head.extend_from_slice(&buf[..n]);
-        // 增量扫描头部结束位置，避免每读一次全量重扫。
-        if let Some(pos) = head[scan_from..].windows(4).position(|w| w == b"\r\n\r\n") {
-            break Ok(scan_from + pos + 4);
-        }
-        scan_from = head.len().saturating_sub(3);
+            if n == 0 {
+                return Err(io_err("HTTP 代理被关闭"));
+            }
+            head.extend_from_slice(&buf[..n]);
+            // 增量扫描头部结束位置，避免每读一次全量重扫。
+            if let Some(pos) = head[scan_from..].windows(4).position(|w| w == b"\r\n\r\n") {
+                break Ok(scan_from + pos + 4);
+            }
+            scan_from = head.len().saturating_sub(3);
             if head.len() > 8192 {
                 return Err(io_err("HTTP 代理响应过长"));
             }

@@ -94,10 +94,8 @@ pub struct MitmConfig {
     /// 每条 Loon `[Rewrite]` 行所属模块的 `[Argument]`（key = 稳定键，老配置回退原始行）。
     /// 条件里的 `$argument` 必须按模块取值，否则 `[Script]` 命中而 `[Rewrite]` 不命中。
     #[serde(default, alias = "loonArguments")]
-    pub loon_arguments: std::collections::HashMap<
-        String,
-        std::collections::HashMap<String, String>,
-    >,
+    pub loon_arguments:
+        std::collections::HashMap<String, std::collections::HashMap<String, String>>,
     /// Surge `[Body Rewrite]` 原始行：http-request/http-response <url> <regex> <replacement>。
     #[serde(default, alias = "bodyRewrites")]
     pub body_rewrites: Vec<String>,
@@ -896,7 +894,10 @@ impl MitmEngine {
 
     /// 域名已知时精确判断：只有 UID 会改变该域名的 App 范围/金融排除才需要等待。
     pub fn uid_could_change_mitm_for(&self, host: &str) -> bool {
-        if !self.enabled || self.hosts.is_empty() || self.skip.matches(host) || !self.hosts.matches(host)
+        if !self.enabled
+            || self.hosts.is_empty()
+            || self.skip.matches(host)
+            || !self.hosts.matches(host)
         {
             return false;
         }
@@ -2088,7 +2089,9 @@ mod bypass_snapshot_tests {
             .bypass_remaining("APP.BILIBILI.COM", uid)
             .expect("应在放行窗口");
         assert!(left >= 299 && left <= 300, "剩余 {}", left);
-        assert!(e.bypass_snapshot().contains("app.bilibili.com(uid=10001,剩"));
+        assert!(e
+            .bypass_snapshot()
+            .contains("app.bilibili.com(uid=10001,剩"));
         // 放行窗口内该域名不得进入 MITM；其他 UID 不受影响。
         assert!(!e.should_mitm_uid("app.bilibili.com", uid));
         assert!(e.should_mitm_uid("app.bilibili.com", Some(10002)));
@@ -2134,10 +2137,7 @@ mod bypass_snapshot_tests {
     fn unbounded_or_bare_dot_rules_keep_configured_candidates() {
         // 主机段没有边界、或用了裸 `.` 的正则，真实匹配范围可能比推导出的域名宽；
         // 这时必须放弃收敛，保留用户配置的候选域名，不能把它们剔出 MITM。
-        for pattern in [
-            r"^https?://api.example.com",
-            r"^https?://api\.example\.com",
-        ] {
+        for pattern in [r"^https?://api.example.com", r"^https?://api\.example\.com"] {
             let engine = MitmEngine::from_config(&MitmConfig {
                 enabled: true,
                 hostnames: vec!["api.example.com".into(), "other.example.com".into()],
@@ -2146,7 +2146,11 @@ mod bypass_snapshot_tests {
             });
             assert!(engine.scope_global, "pattern={}", pattern);
             assert!(engine.should_mitm("api.example.com"), "pattern={}", pattern);
-            assert!(engine.should_mitm("other.example.com"), "pattern={}", pattern);
+            assert!(
+                engine.should_mitm("other.example.com"),
+                "pattern={}",
+                pattern
+            );
             assert!(engine.scope_dropped.is_empty(), "pattern={}", pattern);
         }
     }
@@ -2173,9 +2177,6 @@ mod bypass_snapshot_tests {
         assert_eq!(engine.loon_rules.len(), 1);
         assert_eq!(engine.loon_rules[0].meta_key.as_deref(), Some(key.as_str()));
         assert!(engine.identity_for("loon", &key).is_some());
-        assert!(engine
-            .loon_rules_for("https://api.site.cn/x")
-            .len()
-            .eq(&1));
+        assert!(engine.loon_rules_for("https://api.site.cn/x").len().eq(&1));
     }
 }

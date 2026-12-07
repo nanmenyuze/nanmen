@@ -838,7 +838,10 @@ data class RuleSource(
     val format: String = "adblock",
     val enabled: Boolean = true,
     val updatedAt: Long = 0L,
+    /** 下载/导入到的行数（原始计数）。 */
     val lines: Int = 0,
+    /** 内核实际加载条数；-1 = 尚未收到运行快照。 */
+    val loadedLines: Int = -1,
     val error: String = "",
     /** HTTP 条件请求元数据；304 时复用本地缓存。 */
     val etag: String = "",
@@ -868,6 +871,7 @@ data class RuleSource(
         put("enabled", enabled)
         put("updatedAt", updatedAt)
         put("lines", lines)
+        if (loadedLines >= 0) put("loadedLines", loadedLines)
         put("error", error)
         put("etag", etag)
         put("lastModified", lastModified)
@@ -899,6 +903,7 @@ data class RuleSource(
             enabled = o.optBoolean("enabled", true),
             updatedAt = o.optLong("updatedAt", 0L),
             lines = o.optInt("lines", 0),
+            loadedLines = o.optInt("loadedLines", -1),
             error = o.optString("error", ""),
             etag = o.optString("etag", ""),
             lastModified = o.optString("lastModified", ""),

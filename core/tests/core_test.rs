@@ -447,10 +447,7 @@ fn fake_ip_response_has_stable_reverse_mapping() {
     assert!(nanmen_core::outbound::is_fake_ip(ip));
     assert_eq!(first[2..], second[2..]);
     assert_eq!(b.answers()[0].data(), a.answers()[0].data());
-    assert_eq!(
-        dns.reverse_lookup(ip).1.as_deref(),
-        Some("www.example.com")
-    );
+    assert_eq!(dns.reverse_lookup(ip).1.as_deref(), Some("www.example.com"));
 
     let mut msg6 = Message::new();
     msg6.set_id(8).set_message_type(MessageType::Query);

@@ -1,3 +1,34 @@
+# 南门 DNS 4.9.5（内核 1.3.3，versionCode 296）
+
+> **最新版下载**：[APK](https://github.com/nanmenyuze/nanmen/releases/download/v4.9.5/NanmenDNS-4.9.5-official.apk) · [完整源码](https://github.com/nanmenyuze/nanmen/releases/download/v4.9.5/NanmenDNS-4.9.5-source.zip) · [mapping](https://github.com/nanmenyuze/nanmen/releases/download/v4.9.5/NanmenDNS-4.9.5-mapping.zip) · [Release 说明](https://github.com/nanmenyuze/nanmen/releases/tag/v4.9.5)
+> **历史版本**：[4.9.4](https://github.com/nanmenyuze/nanmen/releases/tag/v4.9.4) · [4.9.3](https://github.com/nanmenyuze/nanmen/releases/tag/v4.9.3) · [全部 Release](https://github.com/nanmenyuze/nanmen/releases)
+>
+> 2026-12-07 4.9.5 正式版。4.9.4 后 14 项审计：
+>
+> **DNS 规则解析**
+> ① **前导点被当精确域名，子域漏拦**（`engine.rs`）：`.example.org` 归一化前按后缀处理，父域、一级/多级子域都命中，`notexample.org` 放行；普通裸域名仍精确匹配。
+> ② **裸通配与 Clash payload 在 DNS 入口整段跳过**（`engine.rs`、`ruleset.rs`）：识别 `payload:`、YAML `-` 列表、行内列表与引号；`*.example.org`、`+.example.org` 按后缀载入，混合表不再“整份导入成功、部分条目消失”。
+> ③ **hosts 一行多个域名只拦第一个**（`engine.rs`）：逐个校验并载入同一行的域名，遇到注释停止；按实际成功域名数计数。
+> ④ **有条件的 `@@` 白名单扩成整域放行**（`engine.rs`）：`$third-party`、`$domain` 等 DNS 无法判断的例外明确跳过；`$document`/`$all` 等无额外维度的例外仍按无条件白名单。
+>
+> **规则集来源与策略**
+> ⑤ **换源后重新导入仍走旧策略**（`RuleSetImport.kt`、`Actions.kt`）：按稳定来源 ID 与 URL 共同识别同一来源，原位更新策略并删除重复引用，旧 DIRECT 引用不会再排在前面优先命中。
+> ⑥ **整表 REJECT 仍可能放行**（`Actions.kt`、`engine.rs`、`ConfigStore.kt`、`Dialogs.kt`）：REJECT 导入保留分流引用；DNS 过滤以 `force_block` 载入，表内 DIRECT/PROXY/组名不再当白名单，IP-CIDR/GEOIP 等地址规则跳过并交给连接层。导入提示分别显示实际可用条数、例外数和跳过的地址规则数。
+> ⑦ **规则集页一直显示下载行数**（`Models.kt`、`ConfigStore.kt`、`AppContainer.kt`、`RoutingScreen.kt`、`lib.rs`）：内核按 `ads_file_ids` 的稳定来源 ID 上报加载数；界面分别显示“下载 X 条 · 加载 Y 条”，旧缓存明确标注。
+> ⑧ **IP 规则在 DNS 与连接层优先级不同**（`engine.rs`）：rule 模式下普通 IP-CIDR/IP-CIDR6/GEOIP 延后到域名规则之后登记，不再占位放行本应由后续域名规则拦截的查询；pre-matching 拦截仍保持优先。
+> ⑨ **纯过滤模式把自动降级的直连当白名单**（`engine.rs`）：记录原始 DIRECT 标记；只有用户明确写下的本地 DIRECT 才获得广告过滤豁免，PROXY 降级来的直连不再跳过过滤。
+>
+> **连接层与别名**
+> ⑩ **普通 REJECT 被嗅探域名额外触发**（`engine.rs`）：嗅探来源只查独立广告规则，不再重跑整张 DNS 顺序表；普通分流规则继续按真实上下文判定。
+> ⑪ **CNAME 复查提前认定白名单已生效**（`engine.rs`）：别名复查沿用首次判定确认的放行结果；前面仍有端口/UID 等待判定规则时，本地 DIRECT 不能豁免整条链。
+> ⑫ **`[Host]` 别名查上游少了 rebind 检查**（`dns.rs`）：别名分支复用标准上游应答校验，在构造回包和登记反查前执行重绑定拦截。
+>
+> **规则测试**
+> ⑬ **「测试规则」拿 `0.0.0.0` 当目标 IP**（`lib.rs`、`NativeCore.kt`、`Dialogs.kt`）：未知 IP 作为独立状态；只有提供实际 IP 时才判 IP-CIDR/GEOIP，否则标记“待判定”并明确未参与匹配。
+> ⑭ **热重载失败后仍用刚保存的规则测试**（`Dialogs.kt`）：提供“测试生效配置”和“预览已保存配置”两个入口；生效模式只读 `lastAppliedJson` 快照，已保存模式才重新构建配置。
+>
+> 构建验证：Rust 941、Android 492 全过；lintDebug / lintVitalRelease 0 issues；内核 1.3.3，JNI 40 符号 × 2 ABI；M0 清洁构建、assembleRelease 通过。
+
 # 南门 DNS 4.9.4（内核 1.3.2，versionCode 295）
 
 > **最新版下载**：[APK](https://github.com/nanmenyuze/nanmen/releases/download/v4.9.4/NanmenDNS-4.9.4-official.apk) · [完整源码](https://github.com/nanmenyuze/nanmen/releases/download/v4.9.4/NanmenDNS-4.9.4-source.zip) · [mapping](https://github.com/nanmenyuze/nanmen/releases/download/v4.9.4/NanmenDNS-4.9.4-mapping.zip) · [Release 说明](https://github.com/nanmenyuze/nanmen/releases/tag/v4.9.4)

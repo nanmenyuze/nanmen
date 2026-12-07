@@ -40,10 +40,7 @@ async fn open_stream(node: &Node) -> io::Result<BoxStream> {
 
     let mut stream: BoxStream = if node.reality_public_key.is_some() {
         if transport != "tcp" {
-            return Err(io_err(format!(
-                "VLESS REALITY 不支持 {} 传输",
-                transport
-            )));
+            return Err(io_err(format!("VLESS REALITY 不支持 {} 传输", transport)));
         }
         Box::new(crate::proto::reality::connect(node, Some(&sni)).await?)
     } else if use_tls {
@@ -257,7 +254,10 @@ pub async fn connect(node: &Node, target: Target) -> io::Result<BoxStream> {
             crate::outbound::display_target(&target)
         ),
     );
-    Ok(Box::new(VlessStream { inner: pipe_b, error }))
+    Ok(Box::new(VlessStream {
+        inner: pipe_b,
+        error,
+    }))
 }
 
 /// 建立 VLESS UDP 会话：只写请求头（命令 2 + 唯一目标地址），返回裸流。
@@ -600,7 +600,9 @@ mod tests {
                 }
             }
         });
-        deadline.await.expect("上传没有被完整转发（残余方向被整段取消）");
+        deadline
+            .await
+            .expect("上传没有被完整转发（残余方向被整段取消）");
         assert_eq!(got, 8 * 1024, "残余方向只转发了 {} 字节", got);
         writer.await.unwrap();
         assert!(bridge.await.is_ok());
@@ -616,10 +618,13 @@ mod tests {
         });
         let mut stream: BoxStream = Box::new(client);
         let started = Instant::now();
-        let result = read_response_header_with_timeout(&mut stream, Duration::from_millis(80)).await;
+        let result =
+            read_response_header_with_timeout(&mut stream, Duration::from_millis(80)).await;
         assert!(result.is_err(), "扩展字段停住时响应头必须超时");
-        assert!(started.elapsed() < Duration::from_secs(1), "响应头预算没有被共用");
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "响应头预算没有被共用"
+        );
         writer.abort();
     }
-
 }

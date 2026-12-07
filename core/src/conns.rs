@@ -183,8 +183,20 @@ impl ConnTable {
         mitm: bool,
     ) -> (u64, Arc<ConnMeter>) {
         self.insert_tracked(
-            None, "tcp", uid, domain, dst_ip, dst_port, String::new(), 0, action, rule, node, chain,
-            note, mitm,
+            None,
+            "tcp",
+            uid,
+            domain,
+            dst_ip,
+            dst_port,
+            String::new(),
+            0,
+            action,
+            rule,
+            node,
+            chain,
+            note,
+            mitm,
         )
     }
 
@@ -205,8 +217,8 @@ impl ConnTable {
         note: String,
     ) -> (u64, Arc<ConnMeter>) {
         self.insert_tracked(
-            None, "udp", uid, domain, dst_ip, dst_port, src_ip, src_port, action, rule, node, chain,
-            note, false,
+            None, "udp", uid, domain, dst_ip, dst_port, src_ip, src_port, action, rule, node,
+            chain, note, false,
         )
     }
 
@@ -280,15 +292,11 @@ impl ConnTable {
 
     /// 拨号成功且实际出口与决策不一致时修正归因。
     /// `preferred_node` 保留决策时的首选，界面才能同时展示首选/实际。
-    pub fn update_route(
-        &mut self,
-        id: u64,
-        action: String,
-        node: String,
-        note: Option<String>,
-    ) {
+    pub fn update_route(&mut self, id: u64, action: String, node: String, note: Option<String>) {
         let out = {
-            let Some(c) = self.items.get_mut(&id) else { return };
+            let Some(c) = self.items.get_mut(&id) else {
+                return;
+            };
             let mut changed = false;
             if c.action != action {
                 c.action = action;
@@ -319,7 +327,9 @@ impl ConnTable {
     /// 写入内核采样出的每连接速率（10s 一次，主循环持有写锁时调用）。
     pub fn set_rates(&mut self, id: u64, up_bps: u64, down_bps: u64) {
         let out = {
-            let Some(c) = self.items.get_mut(&id) else { return };
+            let Some(c) = self.items.get_mut(&id) else {
+                return;
+            };
             if c.up_bps == up_bps && c.down_bps == down_bps {
                 return;
             }
@@ -423,7 +433,11 @@ impl ConnTable {
             self.emit_changed();
         }
         let current = self.next_event.saturating_sub(1);
-        let oldest = self.events.front().map(|e| e.seq).unwrap_or(self.next_event);
+        let oldest = self
+            .events
+            .front()
+            .map(|e| e.seq)
+            .unwrap_or(self.next_event);
         let reset = since != 0 && (since > current || since.saturating_add(1) < oldest);
         let full = since == 0 || reset;
         let mut rows: Vec<ConnOut> = Vec::new();
@@ -753,7 +767,11 @@ mod tests {
         meter_a.up.store(4096, Ordering::Relaxed);
         let second = t.json_since(b);
         assert!(second.contains("\"id\":1"));
-        assert!(json_num(&second, "last") >= 2, "游标不能从 2 退回 1：{}", second);
+        assert!(
+            json_num(&second, "last") >= 2,
+            "游标不能从 2 退回 1：{}",
+            second
+        );
         // 下一轮不会重复下发第 1 条。
         let third = t.json_since(json_num(&second, "last"));
         assert!(!third.contains("\"id\":1"));
@@ -859,7 +877,11 @@ mod tests {
         let missed = t.json_since(seen);
         assert!(missed.contains("\"closed\":[2]"), "{}", missed);
         let replay = t.json_since(seen);
-        assert!(replay.contains("\"closed\":[2]"), "关闭事件必须可重放：{}", replay);
+        assert!(
+            replay.contains("\"closed\":[2]"),
+            "关闭事件必须可重放：{}",
+            replay
+        );
         let applied = t.json_since(json_num(&replay, "last"));
         assert!(applied.contains("\"closed\":[]"));
         let _ = a;

@@ -307,9 +307,7 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeStart<'local>(
         // 启动也必须合并这次点击，不能先按旧快照把内核切回 A。
         let json_selection_revision = selection_revision_of_json(&json);
         if SELECTION_REVISION.load(Ordering::Acquire) > json_selection_revision {
-            let changes = SELECTION_CHANGES
-                .lock()
-                .unwrap_or_else(|p| p.into_inner());
+            let changes = SELECTION_CHANGES.lock().unwrap_or_else(|p| p.into_inner());
             for (group, (revision, value)) in changes.iter() {
                 if *revision <= json_selection_revision {
                     continue;
@@ -317,8 +315,7 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeStart<'local>(
                 if group.is_empty() {
                     cfg.selected = Some(value.clone());
                 } else {
-                    cfg.group_selections
-                        .insert(group.clone(), value.clone());
+                    cfg.group_selections.insert(group.clone(), value.clone());
                 }
             }
         }
@@ -417,11 +414,8 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeStart<'local>(
             .iter()
             .map(|(k, v)| (k.clone(), *v as u64))
             .collect();
-        *stats.ads_sources.lock().unwrap_or_else(|p| p.into_inner()) = filter
-            .loaded_by_file
-            .iter()
-            .map(|(k, v)| (k.clone(), *v as u64))
-            .collect();
+        *stats.ads_sources.lock().unwrap_or_else(|p| p.into_inner()) =
+            ads_source_counts(&cfg, &filter);
         outbound::set_bootstrap(cfg.dns.bootstrap.clone());
         let mut dns_cfg = cfg.dns.clone();
         dns_cfg.block_aaaa = cfg.dns.block_aaaa || !cfg.ipv6;
@@ -1503,7 +1497,10 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeSelection<'local>(
         if group.is_empty() || group == "PROXY" {
             cfg.selected.clone().unwrap_or_default()
         } else {
-            cfg.group_selections.get(&group).cloned().unwrap_or_default()
+            cfg.group_selections
+                .get(&group)
+                .cloned()
+                .unwrap_or_default()
         }
     }));
     to_jstring(&mut env, result.unwrap_or_default())
@@ -1535,6 +1532,7 @@ fn udp_route_stamp(cfg: &Config) -> u64 {
         "sniff": cfg.sniff,
         "adsFiles": cfg.ads_files,
         "adsLabels": cfg.ads_file_labels,
+        "adsIds": cfg.ads_file_ids,
         "cnDomains": cfg.cn_domains_file,
         "cnIp": cfg.cn_ip_file,
         "geoip": cfg.geoip_db_file,
@@ -1672,6 +1670,24 @@ fn cn_ip_stamp(cfg: &Config) -> u64 {
 }
 
 /// 热重载能否直接复用旧 DNS 实例：DNS 配置、过滤规则与过滤输入都没变时，
+/// DNS 规则源实际加载条数按稳定来源 ID 上报；快照路径只用于兼容旧壳层。
+fn ads_source_counts(
+    cfg: &Config,
+    filter: &crate::engine::FilterEngine,
+) -> std::collections::HashMap<String, u64> {
+    let mut out = std::collections::HashMap::new();
+    for (path, count) in &filter.loaded_by_file {
+        let key = cfg
+            .ads_file_ids
+            .get(path)
+            .filter(|id| !id.trim().is_empty())
+            .cloned()
+            .unwrap_or_else(|| path.clone());
+        *out.entry(key).or_insert(0) += *count as u64;
+    }
+    out
+}
+
 /// 新建实例只会把旧实例的应答缓存/反查映射复制一遍，并给在途查询制造
 /// 「旧引擎写映射、新引擎决策」的窗口。节点/策略组等无关配置变化应保持实例。
 fn dns_config_reusable(cfg: &Config, previous: &Config, previous_loaded_stamp: u64) -> bool {
@@ -1683,6 +1699,7 @@ fn dns_config_reusable(cfg: &Config, previous: &Config, previous_loaded_stamp: u
         && same_json(&cfg.rule_meta, &previous.rule_meta)
         && same_json(&cfg.ads_files, &previous.ads_files)
         && cfg.ads_file_labels == previous.ads_file_labels
+        && cfg.ads_file_ids == previous.ads_file_ids
         && cfg.block_enabled == previous.block_enabled
         && cfg.block_mode == previous.block_mode
         && cfg.ipv6 == previous.ipv6
@@ -1811,8 +1828,7 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeReloadRules<'local>(
                         selection_merged = true;
                     }
                 } else if cfg.group_selections.get(group) != Some(value) {
-                    cfg.group_selections
-                        .insert(group.clone(), value.clone());
+                    cfg.group_selections.insert(group.clone(), value.clone());
                     selection_merged = true;
                 }
             }
@@ -1986,11 +2002,7 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeReloadRules<'local>(
             .stats
             .ads_sources
             .lock()
-            .unwrap_or_else(|p| p.into_inner()) = filter
-            .loaded_by_file
-            .iter()
-            .map(|(k, v)| (k.clone(), *v as u64))
-            .collect();
+            .unwrap_or_else(|p| p.into_inner()) = ads_source_counts(&cfg, &filter);
         if let Ok(mut d) = engine.ctx.dns.write() {
             *d = new_dns;
         }
@@ -2319,9 +2331,13 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeTestRule<'local>(
         let rules = RuleEngine::from_config(&cfg);
         let strategy = strategy::StrategySet::from_config(&cfg);
         let health = strategy::HealthRegistry::new();
-        let (domain, ip) = match input.parse::<std::net::IpAddr>() {
-            Ok(ip) => (None, ip),
-            Err(_) => (Some(input.as_str()), std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED)),
+        let (domain, ip, ip_known) = match input.parse::<std::net::IpAddr>() {
+            Ok(ip) => (None, ip, true),
+            Err(_) => (
+                Some(input.as_str()),
+                std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED),
+                false,
+            ),
         };
         let filter = build_filter(&cfg);
         let decide = |kind| {
@@ -2339,10 +2355,11 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeTestRule<'local>(
                 decision,
                 domain,
                 &filter,
+                false,
             )
         };
-        let (tcp_action, mut detail, _) = decide(ConnKind::Tcp);
-        let (udp_action, _, _) = decide(ConnKind::Udp);
+        let (tcp_action, mut detail, _, _) = decide(ConnKind::Tcp);
+        let (udp_action, _, _, _) = decide(ConnKind::Udp);
         let rule_action = rules.decision_label(&tcp_action);
         let tcp = resolve_rule_transport(
             &tcp_action,
@@ -2375,6 +2392,9 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeTestRule<'local>(
         if rules.has_uid_rules() {
             issues.push("测试未提供 UID，按应用（UID）规则未参与判定".into());
         }
+        if !ip_known && rules.has_ip_rules() {
+            issues.push("测试未提供目标 IP；IP-CIDR/GEOIP 条件待判定，未参与匹配".into());
+        }
         if !cfg.nodes.is_empty() {
             issues.push("测试使用空节点健康表，运行中的节点回退/熔断结果未参与判定".into());
         }
@@ -2397,6 +2417,7 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeTestRule<'local>(
             "detail": detail,
             "node": tcp.node,
             "simulated": true,
+            "ipKnown": ip_known,
             "nodeLabel": "模拟出口",
             "chain": tcp.chain,
             "tcpAction": tcp.label,
@@ -2491,13 +2512,13 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeVersion<'local>(
     mut env: JNIEnv<'local>,
     _class: JClass<'local>,
 ) -> jstring {
-    to_jstring(&mut env, "1.3.2".into())
+    to_jstring(&mut env, "1.3.3".into())
 }
 
 /// 给发布产物做独立校验用：即使 JNI 入口被裁剪，`llvm-strings` 仍能在
 /// libnanmen_core.so 里读到 `nanmen_core-1.20.25`，不必只信清单文件。
 #[no_mangle]
-pub static NAMU_CORE_VERSION: [u8; 17] = *b"nanmen_core-1.3.2";
+pub static NAMU_CORE_VERSION: [u8; 17] = *b"nanmen_core-1.3.3";
 
 #[cfg(test)]
 mod rule_test_transport_tests {

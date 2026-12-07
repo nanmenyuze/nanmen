@@ -98,9 +98,7 @@ static CACHE_SAVE_LOCKS: Lazy<Mutex<HashMap<String, Arc<Mutex<()>>>>> =
 static CACHE_SAVE_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 fn cache_save_lock(path: &str) -> Arc<Mutex<()>> {
-    let mut locks = CACHE_SAVE_LOCKS
-        .lock()
-        .unwrap_or_else(|p| p.into_inner());
+    let mut locks = CACHE_SAVE_LOCKS.lock().unwrap_or_else(|p| p.into_inner());
     locks
         .entry(path.to_string())
         .or_insert_with(|| Arc::new(Mutex::new(())))
@@ -533,8 +531,7 @@ impl FakeIpPool {
         // Fake-IP 段内，否则恢复后会把这个地址当成可反查的 Fake-IP。
         let valid = match ip {
             IpAddr::V4(v4) => {
-                key.starts_with("4|")
-                    && (FAKE_V4_FIRST..=FAKE_V4_LAST).contains(&u32::from(v4))
+                key.starts_with("4|") && (FAKE_V4_FIRST..=FAKE_V4_LAST).contains(&u32::from(v4))
             }
             IpAddr::V6(v6) => {
                 let seg = v6.segments();
@@ -682,7 +679,11 @@ impl FakeIpPool {
                 if remaining == 0 {
                     return None;
                 }
-                Some((entry.ip, domain.to_string(), remaining.min(u32::MAX as u64) as u32))
+                Some((
+                    entry.ip,
+                    domain.to_string(),
+                    remaining.min(u32::MAX as u64) as u32,
+                ))
             })
             .collect()
     }
@@ -704,15 +705,11 @@ impl FakeIpPool {
             let b_live = b.1.last_seen.saturating_add(b.1.ttl as u64) > now;
             b_live.cmp(&a_live).then(b.1.last_seen.cmp(&a.1.last_seen))
         });
-        let chosen: Vec<(&String, &FakeIpEntry)> =
-            all.into_iter().take(FAKE_SAVE_LIMIT).collect();
+        let chosen: Vec<(&String, &FakeIpEntry)> = all.into_iter().take(FAKE_SAVE_LIMIT).collect();
         let mut saved = serde_json::Map::new();
         let mut detailed = Vec::with_capacity(chosen.len());
         for (key, entry) in chosen {
-            saved.insert(
-                key.clone(),
-                serde_json::Value::String(entry.ip.to_string()),
-            );
+            saved.insert(key.clone(), serde_json::Value::String(entry.ip.to_string()));
             detailed.push(serde_json::json!({
                 "key": key,
                 "ip": entry.ip.to_string(),
@@ -727,8 +724,8 @@ impl FakeIpPool {
             "next6": self.next6,
         });
         let tmp = cache_temp_path(path);
-        let result = std::fs::write(&tmp, json.to_string())
-            .and_then(|_| std::fs::rename(&tmp, path));
+        let result =
+            std::fs::write(&tmp, json.to_string()).and_then(|_| std::fs::rename(&tmp, path));
         match result {
             Ok(()) => self.dirty = false,
             Err(e) => {
@@ -758,7 +755,10 @@ impl FakeIpPool {
                 ) else {
                     continue;
                 };
-                let last_seen = item.get("last_seen").and_then(|n| n.as_u64()).unwrap_or(now);
+                let last_seen = item
+                    .get("last_seen")
+                    .and_then(|n| n.as_u64())
+                    .unwrap_or(now);
                 let ttl = item
                     .get("ttl")
                     .and_then(|n| n.as_u64())
@@ -1275,19 +1275,13 @@ impl DnsEngine {
     pub fn inherit_reverse_from(&self, old: &DnsEngine) {
         // 已经共享同一张表时无需（也不能）再次加锁拷贝。
         if !Arc::ptr_eq(&self.reverse, &old.reverse) {
-            let old = old
-                .reverse
-                .lock()
-                .unwrap_or_else(|p| p.into_inner());
+            let old = old.reverse.lock().unwrap_or_else(|p| p.into_inner());
             if let Ok(mut rev) = self.reverse.lock() {
                 rev.inherit_unexpired(&old);
             }
         }
         if !Arc::ptr_eq(&self.fake_reverse, &old.fake_reverse) {
-            let old = old
-                .fake_reverse
-                .lock()
-                .unwrap_or_else(|p| p.into_inner());
+            let old = old.fake_reverse.lock().unwrap_or_else(|p| p.into_inner());
             if let Ok(mut rev) = self.fake_reverse.lock() {
                 rev.inherit_unexpired(&old);
             }
@@ -1403,9 +1397,7 @@ impl DnsEngine {
         let now = Instant::now();
         let expire = now + Duration::from_secs(5);
         if let Ok(mut map) = self.real_handoff.lock() {
-            map.retain(|_, (_, _, entries)| {
-                entries.iter().any(|(_, exp)| *exp > now)
-            });
+            map.retain(|_, (_, _, entries)| entries.iter().any(|(_, exp)| *exp > now));
             map.insert(
                 id,
                 (
@@ -1450,9 +1442,7 @@ impl DnsEngine {
     fn cleanup_real_handoff(&self) {
         let now = Instant::now();
         if let Ok(mut map) = self.real_handoff.lock() {
-            map.retain(|_, (_, _, entries)| {
-                entries.iter().any(|(_, exp)| *exp > now)
-            });
+            map.retain(|_, (_, _, entries)| entries.iter().any(|(_, exp)| *exp > now));
         }
     }
 
@@ -1696,7 +1686,11 @@ impl DnsEngine {
     /// 直连路径的真实解析：Fake-IP 还原 / 直连域名统一走本引擎上游
     /// （DoH/DoT/UDP + 缓存 + rebind 防护），不经过 Fake-IP 与广告拦截，
     /// 也不再向物理网络系统 DNS 泄露直连域名。
-    pub async fn resolve_real(self: &Arc<Self>, domain: &str, port: u16) -> Option<Vec<SocketAddr>> {
+    pub async fn resolve_real(
+        self: &Arc<Self>,
+        domain: &str,
+        port: u16,
+    ) -> Option<Vec<SocketAddr>> {
         self.resolve_real_inner(domain, port, false, None).await
     }
 
@@ -2257,7 +2251,15 @@ impl DnsEngine {
                                 detail: "AAAA 已关闭".to_string(),
                             }
                         } else {
-                            self.host_alias_response(&req, qtype, &qname, &alias, count_query, accounting).await
+                            self.host_alias_response(
+                                &req,
+                                qtype,
+                                &qname,
+                                &alias,
+                                count_query,
+                                accounting,
+                            )
+                            .await
                         };
                         self.stats
                             .record_local_ms(started.elapsed().as_millis() as u64);
@@ -2336,10 +2338,7 @@ impl DnsEngine {
             .map(|(resp, _)| self.rebind_protection && is_rebind(resp, &qname, &filter))
             .unwrap_or(false);
         if cached_rebind {
-            logging::info(
-                "dns",
-                format!("重绑定防护拦截(缓存复查) {}", qname),
-            );
+            logging::info("dns", format!("重绑定防护拦截(缓存复查) {}", qname));
             self.stats.dns_rebind.fetch_add(1, Ordering::Relaxed);
             if let Ok(mut c) = self.cache.lock() {
                 c.remove(&key);
@@ -2440,7 +2439,10 @@ impl DnsEngine {
                 impl Drop for InflightGuard {
                     fn drop(&mut self) {
                         if let Ok(mut map) = self.engine.inflight.lock() {
-                            if map.get(&self.key).map_or(false, |c| Arc::ptr_eq(c, &self.cell)) {
+                            if map
+                                .get(&self.key)
+                                .map_or(false, |c| Arc::ptr_eq(c, &self.cell))
+                            {
                                 map.remove(&self.key);
                             }
                         }
@@ -2701,7 +2703,11 @@ impl DnsEngine {
                 } else {
                     "放行"
                 },
-                if blocked { "本地拆分·子查询拦截" } else { "本地拆分" },
+                if blocked {
+                    "本地拆分·子查询拦截"
+                } else {
+                    "本地拆分"
+                },
                 started.elapsed().as_millis() as u64,
             );
         }
@@ -2737,8 +2743,7 @@ impl DnsEngine {
                     // 后台刷新也必须过同一套 rebind 检查，否则坏应答会绕过防护进缓存。
                     engine.stats.dns_rebind.fetch_add(1, Ordering::Relaxed);
                     logging::warn("dns", format!("rebind 防护拦截(刷新) {}", qname2));
-                } else if let Some((target, _meta)) =
-                    blocked_cname_target(&r, &filter, qt, &qname2)
+                } else if let Some((target, _meta)) = blocked_cname_target(&r, &filter, qt, &qname2)
                 {
                     // 刷新路径同样要查 CNAME，否则坏应答会先进缓存、绕过首次查询的检查。
                     // 刷新没有客户端，只单独计数，不进 dns_blocked / 命中历史。
@@ -2746,7 +2751,10 @@ impl DnsEngine {
                         .stats
                         .dns_cname_blocked
                         .fetch_add(1, Ordering::Relaxed);
-                    engine.stats.dns_refresh_blocked.fetch_add(1, Ordering::Relaxed);
+                    engine
+                        .stats
+                        .dns_refresh_blocked
+                        .fetch_add(1, Ordering::Relaxed);
                     logging::info(
                         "dns",
                         format!("CNAME 伪装拦截(刷新) {} -> {}", qname2, target),
@@ -3129,7 +3137,10 @@ impl DnsEngine {
                     return None;
                 }
                 const MAX_DOH_BYTES: usize = 65536;
-                if resp.content_length().map_or(false, |len| len > MAX_DOH_BYTES as u64) {
+                if resp
+                    .content_length()
+                    .map_or(false, |len| len > MAX_DOH_BYTES as u64)
+                {
                     return None;
                 }
                 let mut resp = resp;
@@ -3455,7 +3466,9 @@ impl DnsEngine {
                     _ => {}
                 }
             }
-            let bytes = resp.to_vec().unwrap_or_else(|_| self.servfail_response(req));
+            let bytes = resp
+                .to_vec()
+                .unwrap_or_else(|_| self.servfail_response(req));
             return HostAliasReply {
                 bytes,
                 action: "放行",
@@ -3485,16 +3498,23 @@ impl DnsEngine {
         let Ok(msg) = Message::from_vec(&upstream) else {
             return failed();
         };
+        // 别名查上游也必须复用标准应答校验：普通查询和拨号前解析都会
+        // 检查 rebind，别名分支只看 CNAME 会把内网地址直接交给客户端，
+        // 并写入反查表。
+        if self.rebind_protection && is_rebind(&upstream, qname, &filter) {
+            logging::warn("dns", format!("rebind 防护拦截(Host 别名) {}", qname));
+            self.stats.dns_cname_blocked.fetch_add(1, Ordering::Relaxed);
+            return HostAliasReply {
+                bytes: self.blocked_response(req, qtype),
+                action: "拦截",
+                detail: "Host·别名 · rebind 防护".to_string(),
+            };
+        }
         // 上游应答里的 CNAME 目标仍要查（别名链本身已在进入本地/上游分支前查过）。
         if !filter.is_explicit_allow(qname) {
             if let Some((target, meta)) = blocked_cname_target(&upstream, &filter, qtype, qname) {
                 self.stats.dns_cname_blocked.fetch_add(1, Ordering::Relaxed);
-                self.account_block(
-                    count_query,
-                    accounting,
-                    Some(&meta.identity()),
-                    &target,
-                );
+                self.account_block(count_query, accounting, Some(&meta.identity()), &target);
                 logging::info(
                     "dns",
                     format!("CNAME 伪装拦截(Host 别名) {} -> {}", qname, target),
@@ -3540,15 +3560,9 @@ impl DnsEngine {
     fn fake_response(&self, req: &Message, qtype: RecordType, qname: &str) -> Vec<u8> {
         // 分配池与反查表在同一段临界区里更新：否则池刚淘汰的地址可能在
         // 反查删除前被另一个查询重新分配，旧域名映射会把新流带错。
-        let mut pool = self
-            .fake_pool
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
+        let mut pool = self.fake_pool.lock().unwrap_or_else(|p| p.into_inner());
         let (ip, evicted) = pool.allocate(qname, qtype, FAKE_TTL);
-        let mut rev = self
-            .fake_reverse
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
+        let mut rev = self.fake_reverse.lock().unwrap_or_else(|p| p.into_inner());
         for old in evicted {
             rev.remove_ip(old);
         }
@@ -4145,8 +4159,7 @@ impl reqwest::dns::Resolve for BootstrapResolver {
                         })?,
                 }
             };
-            let addrs: reqwest::dns::Addrs =
-                Box::new(std::iter::once(SocketAddr::new(ip, 0)));
+            let addrs: reqwest::dns::Addrs = Box::new(std::iter::once(SocketAddr::new(ip, 0)));
             Ok(addrs)
         })
     }
@@ -4192,7 +4205,11 @@ fn scoped_literal(host: &str, port: u16) -> Option<SocketAddr> {
 
 async fn bootstrap_query_one(bs: IpAddr, ok_name: &Name, qtype: RecordType) -> Option<IpAddr> {
     let mut msg = Message::new();
-    let salt = if qtype == RecordType::AAAA { 0x1337u16 } else { 0u16 };
+    let salt = if qtype == RecordType::AAAA {
+        0x1337u16
+    } else {
+        0u16
+    };
     msg.set_id(((crate::stats::now_ms() & 0xffff) as u16) ^ salt)
         .set_message_type(MessageType::Query)
         .set_op_code(OpCode::Query)
@@ -4684,9 +4701,7 @@ mod tests {
         resp.add_answer(Record::from_rdata(
             Name::from_str("cap.example.com").unwrap(),
             600,
-            RData::A(hickory_proto::rr::rdata::A(Ipv4Addr::new(
-                203, 0, 113, 30,
-            ))),
+            RData::A(hickory_proto::rr::rdata::A(Ipv4Addr::new(203, 0, 113, 30))),
         ));
         c.put("cap".into(), resp.to_vec().unwrap(), 600);
         let (bytes, stale) = c.get("cap", 1).expect("cache hit");
@@ -4798,7 +4813,9 @@ mod tests {
             false,
         );
         e.set_cache_path(Some(path.clone()));
-        let bytes = response_of(&query(1, "retry.example.com")).to_vec().unwrap();
+        let bytes = response_of(&query(1, "retry.example.com"))
+            .to_vec()
+            .unwrap();
         e.cache
             .lock()
             .unwrap()
@@ -4808,7 +4825,10 @@ mod tests {
         assert!(e.cache.lock().unwrap().dirty, "写盘失败必须保留待保存状态");
         std::fs::create_dir_all(&missing).unwrap();
         e.save_cache();
-        assert!(!e.cache.lock().unwrap().dirty, "恢复目录后重试成功应清 dirty");
+        assert!(
+            !e.cache.lock().unwrap().dirty,
+            "恢复目录后重试成功应清 dirty"
+        );
         let saved = std::fs::read_to_string(&path).expect("目录恢复后必须重新落盘");
         assert!(saved.contains("retry.example.com"));
         std::fs::remove_dir_all(&dir).ok();
@@ -5234,9 +5254,7 @@ mod tests {
         resp.add_answer(Record::from_rdata(
             Name::from_str("pub.example.com").unwrap(),
             300,
-            RData::A(hickory_proto::rr::rdata::A(Ipv4Addr::new(
-                10, 0, 0, 1,
-            ))),
+            RData::A(hickory_proto::rr::rdata::A(Ipv4Addr::new(10, 0, 0, 1))),
         ));
         let now = crate::stats::now_ms() / 1000;
         let path = std::env::temp_dir().join(format!(
@@ -5260,10 +5278,18 @@ mod tests {
         .unwrap();
         engine.set_cache_path(Some(path.to_string_lossy().to_string()));
         let cache = engine.cache.lock().unwrap();
-        assert!(!cache.map.contains_key("pub.example.com|1"), "重绑定答案不能从磁盘恢复");
+        assert!(
+            !cache.map.contains_key("pub.example.com|1"),
+            "重绑定答案不能从磁盘恢复"
+        );
         drop(cache);
         assert!(
-            engine.reverse.lock().unwrap().lookup(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1))).is_none(),
+            engine
+                .reverse
+                .lock()
+                .unwrap()
+                .lookup(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)))
+                .is_none(),
             "失效缓存不能补建 IP 反查映射"
         );
         let _ = std::fs::remove_file(path);
@@ -5474,7 +5500,12 @@ mod tests {
         rec.set_record_type(RecordType::SOA);
         resp.add_name_server(rec);
         let key = cache_key("nx.example.com", RecordType::A, DNSClass::IN, false, false);
-        engine.cache_and_reverse(&key, "nx.example.com", RecordType::A, &resp.to_vec().unwrap());
+        engine.cache_and_reverse(
+            &key,
+            "nx.example.com",
+            RecordType::A,
+            &resp.to_vec().unwrap(),
+        );
         let c = engine.cache.lock().unwrap();
         let key = cache_key("nx.example.com", RecordType::A, DNSClass::IN, false, false);
         let entry = c.map.get(&key).expect("negative cached");
@@ -5516,7 +5547,12 @@ mod tests {
             false,
             false,
         );
-        engine.cache_and_reverse(&key, "zero.example.com", RecordType::A, &resp.to_vec().unwrap());
+        engine.cache_and_reverse(
+            &key,
+            "zero.example.com",
+            RecordType::A,
+            &resp.to_vec().unwrap(),
+        );
         let c = engine.cache.lock().unwrap();
         assert!(!c.map.contains_key(&key), "TTL=0 must not be cached");
     }
@@ -5701,10 +5737,10 @@ mod tests {
     #[test]
     fn reverse_ttl_uses_shortest_cname_chain() {
         use super::*;
-        use std::str::FromStr;
         use crate::config::DnsConfig;
         use crate::engine::FilterEngine;
         use crate::stats::Stats;
+        use std::str::FromStr;
         let engine = DnsEngine::new(
             &DnsConfig::default(),
             Arc::new(FilterEngine::new()),
@@ -5744,8 +5780,7 @@ mod tests {
         let mut cfg = DnsConfig::default();
         cfg.hosts
             .insert("alias.example".into(), "target.example".into());
-        cfg.hosts
-            .insert("target.example".into(), "5.6.7.8".into());
+        cfg.hosts.insert("target.example".into(), "5.6.7.8".into());
         cfg.hosts
             .insert("multi.example".into(), "mid.example".into());
         cfg.hosts
@@ -5762,7 +5797,14 @@ mod tests {
         let mut req = query(31, "alias.example");
         req.queries_mut()[0].set_query_type(RecordType::A);
         let bytes = engine
-            .host_alias_response(&req, RecordType::A, "alias.example", "target.example", true, None)
+            .host_alias_response(
+                &req,
+                RecordType::A,
+                "alias.example",
+                "target.example",
+                true,
+                None,
+            )
             .await
             .bytes;
         let msg = Message::from_vec(&bytes).unwrap();
@@ -5785,7 +5827,14 @@ mod tests {
         let mut req = query(32, "multi.example");
         req.queries_mut()[0].set_query_type(RecordType::A);
         let bytes = engine
-            .host_alias_response(&req, RecordType::A, "multi.example", "mid.example", true, None)
+            .host_alias_response(
+                &req,
+                RecordType::A,
+                "multi.example",
+                "mid.example",
+                true,
+                None,
+            )
             .await
             .bytes;
         let msg = Message::from_vec(&bytes).unwrap();
@@ -5896,11 +5945,7 @@ mod tests {
                         .set_response_code(ResponseCode::NoError);
                     for q in req.queries() {
                         resp.add_query(q.clone());
-                        resp.add_answer(Record::from_rdata(
-                            q.name().clone(),
-                            60,
-                            RData::A(A(ip)),
-                        ));
+                        resp.add_answer(Record::from_rdata(q.name().clone(), 60, RData::A(A(ip))));
                     }
                     let _ = sock.send_to(&resp.to_vec().unwrap(), peer).await;
                 }
@@ -5952,21 +5997,28 @@ mod tests {
         rev.insert_exact(ip, "short.example.com", 1);
         // 手动把短 TTL 条目推到过期，验证只清理它自己。
         if let Some(e) = rev.map.get_mut(&ip) {
-            if let Some(d) = e.domains.iter_mut().find(|d| d.domain == "short.example.com") {
+            if let Some(d) = e
+                .domains
+                .iter_mut()
+                .find(|d| d.domain == "short.example.com")
+            {
                 d.expires = Instant::now() - Duration::from_secs(1);
             }
         }
-        assert_eq!(rev.lookup_confident(ip).as_deref(), Some("long.example.com"));
+        assert_eq!(
+            rev.lookup_confident(ip).as_deref(),
+            Some("long.example.com")
+        );
         assert_eq!(rev.lookup(ip).as_deref(), Some("long.example.com"));
     }
 
     #[test]
     fn zero_ttl_refresh_removes_old_cache_entry() {
         use super::*;
-        use std::str::FromStr;
         use crate::config::DnsConfig;
         use crate::engine::FilterEngine;
         use crate::stats::Stats;
+        use std::str::FromStr;
         let engine = DnsEngine::new(
             &DnsConfig::default(),
             Arc::new(FilterEngine::new()),
@@ -5977,7 +6029,11 @@ mod tests {
             false,
         );
         let key = "zero-refresh.example|1";
-        engine.cache.lock().unwrap().put(key.into(), vec![0u8; 12], 60);
+        engine
+            .cache
+            .lock()
+            .unwrap()
+            .put(key.into(), vec![0u8; 12], 60);
         assert!(engine.cache.lock().unwrap().map.contains_key(key));
         let mut msg = Message::new();
         msg.set_message_type(MessageType::Response);
@@ -5991,17 +6047,22 @@ mod tests {
             0,
             RData::A(A(Ipv4Addr::new(203, 0, 113, 22))),
         ));
-        engine.cache_and_reverse(key, "zero-refresh.example", RecordType::A, &msg.to_vec().unwrap());
+        engine.cache_and_reverse(
+            key,
+            "zero-refresh.example",
+            RecordType::A,
+            &msg.to_vec().unwrap(),
+        );
         assert!(!engine.cache.lock().unwrap().map.contains_key(key));
     }
 
     #[test]
     fn cname_nxdomain_uses_soa_negative_ttl_not_alias_ttl() {
         use super::*;
-        use std::str::FromStr;
         use crate::config::DnsConfig;
         use crate::engine::FilterEngine;
         use crate::stats::Stats;
+        use std::str::FromStr;
         let engine = DnsEngine::new(
             &DnsConfig::default(),
             Arc::new(FilterEngine::new()),
@@ -6030,22 +6091,34 @@ mod tests {
             RData::SOA(SOA::new(
                 Name::from_str("ns.example").unwrap(),
                 Name::from_str("hostmaster.example").unwrap(),
-                1, 3600, 600, 86400, 1,
+                1,
+                3600,
+                600,
+                86400,
+                1,
             )),
         ));
-        engine.cache_and_reverse(key, "nx-cname.example", RecordType::A, &msg.to_vec().unwrap());
+        engine.cache_and_reverse(
+            key,
+            "nx-cname.example",
+            RecordType::A,
+            &msg.to_vec().unwrap(),
+        );
         let c = engine.cache.lock().unwrap();
         let e = c.map.get(key).expect("negative cached");
-        assert!(e.orig_ttl <= 1, "NXDOMAIN 必须取 SOA 负缓存 TTL，并受 CNAME 链约束");
+        assert!(
+            e.orig_ttl <= 1,
+            "NXDOMAIN 必须取 SOA 负缓存 TTL，并受 CNAME 链约束"
+        );
     }
 
     #[test]
     fn cname_only_answer_is_negative_for_queried_type() {
         use super::*;
-        use std::str::FromStr;
         use crate::config::DnsConfig;
         use crate::engine::FilterEngine;
         use crate::stats::Stats;
+        use std::str::FromStr;
         let engine = DnsEngine::new(
             &DnsConfig::default(),
             Arc::new(FilterEngine::new()),
@@ -6055,7 +6128,13 @@ mod tests {
             false,
             false,
         );
-        let key = cache_key("cname-only.example", RecordType::AAAA, DNSClass::IN, false, false);
+        let key = cache_key(
+            "cname-only.example",
+            RecordType::AAAA,
+            DNSClass::IN,
+            false,
+            false,
+        );
         let mut msg = Message::new();
         msg.set_message_type(MessageType::Response);
         msg.set_response_code(ResponseCode::NoError);
@@ -6074,7 +6153,11 @@ mod tests {
             RData::SOA(SOA::new(
                 Name::from_str("ns.example").unwrap(),
                 Name::from_str("hostmaster.example").unwrap(),
-                1, 3600, 600, 86400, 2,
+                1,
+                3600,
+                600,
+                86400,
+                2,
             )),
         ));
         engine.cache_and_reverse(
@@ -6187,10 +6270,15 @@ mod tests {
         old.set_fake_path(Some(path.to_string_lossy().into_owned()));
         let (old_ip, _) = match old.fake_pool.lock() {
             Ok(mut p) => p.allocate("old.example", RecordType::A, FAKE_TTL),
-            Err(p) => p.into_inner().allocate("old.example", RecordType::A, FAKE_TTL),
+            Err(p) => p
+                .into_inner()
+                .allocate("old.example", RecordType::A, FAKE_TTL),
         };
         // fake_response 会同步写反查；这里直接操作池，补上同一步。
-        old.fake_reverse.lock().unwrap().insert(old_ip, "old.example", FAKE_TTL);
+        old.fake_reverse
+            .lock()
+            .unwrap()
+            .insert(old_ip, "old.example", FAKE_TTL);
         old.save_state();
 
         let mut fresh = test_dns_engine(true);
@@ -6198,9 +6286,15 @@ mod tests {
         fresh.set_fake_path(Some(path.to_string_lossy().into_owned()));
         let (new_ip, _) = match fresh.fake_pool.lock() {
             Ok(mut p) => p.allocate("new.example", RecordType::A, FAKE_TTL),
-            Err(p) => p.into_inner().allocate("new.example", RecordType::A, FAKE_TTL),
+            Err(p) => p
+                .into_inner()
+                .allocate("new.example", RecordType::A, FAKE_TTL),
         };
-        fresh.fake_reverse.lock().unwrap().insert(new_ip, "new.example", FAKE_TTL);
+        fresh
+            .fake_reverse
+            .lock()
+            .unwrap()
+            .insert(new_ip, "new.example", FAKE_TTL);
         assert_ne!(old_ip, new_ip, "旧引擎已发出的 Fake-IP 不能被新引擎重发");
         assert_ne!(old_ip, "198.18.0.1".parse::<IpAddr>().unwrap());
         let guard = fresh.fake_reverse.lock().unwrap();
@@ -6220,10 +6314,16 @@ mod tests {
             let ip = IpAddr::V4(Ipv4Addr::from(0xC6120001 + i));
             rev.insert(ip, &format!("d{}.example", i), FAKE_TTL);
         }
-        assert!(rev.lookup(first).is_some(), "第 8194 条插入后旧映射仍在 TTL 内");
+        assert!(
+            rev.lookup(first).is_some(),
+            "第 8194 条插入后旧映射仍在 TTL 内"
+        );
         assert_eq!(rev.map.len(), 8_194);
         drop(rev);
-        assert!(engine.reverse.lock().unwrap().map.is_empty(), "真实反查表不能被 Fake-IP 污染");
+        assert!(
+            engine.reverse.lock().unwrap().map.is_empty(),
+            "真实反查表不能被 Fake-IP 污染"
+        );
     }
 
     /// IPv6 游标回卷后跳过仍被占用的地址，不能把同一地址发给两个域名。
@@ -6259,7 +6359,10 @@ mod tests {
         let _ = pool.allocate("retry.example", RecordType::A, FAKE_TTL);
         pool.save(path.to_string_lossy().as_ref());
         assert!(pool.dirty, "rename 失败后不能清待写标记");
-        assert!(!path.with_extension("json.tmp").exists(), "失败后要清掉临时文件");
+        assert!(
+            !path.with_extension("json.tmp").exists(),
+            "失败后要清掉临时文件"
+        );
 
         std::fs::remove_dir_all(&path).unwrap();
         pool.save(path.to_string_lossy().as_ref());
@@ -6298,7 +6401,10 @@ mod tests {
             .iter()
             .filter_map(|e| e["key"].as_str())
             .collect();
-        assert!(keys.contains(&"4|hot.example"), "热门域名不能因首次分配早而被挤掉");
+        assert!(
+            keys.contains(&"4|hot.example"),
+            "热门域名不能因首次分配早而被挤掉"
+        );
         assert_eq!(keys.len(), FAKE_SAVE_LIMIT);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -6367,8 +6473,7 @@ mod tests {
         let resp = engine.resolve(&req.to_vec().unwrap()).await.unwrap();
         let msg = Message::from_vec(&resp).unwrap();
         assert_eq!(msg.response_code(), ResponseCode::NXDomain);
-        let rows: Vec<serde_json::Value> =
-            serde_json::from_str(&dns_log::json_snapshot()).unwrap();
+        let rows: Vec<serde_json::Value> = serde_json::from_str(&dns_log::json_snapshot()).unwrap();
         let mine: Vec<&serde_json::Value> = rows
             .iter()
             .filter(|r| r["domain"] == "alias-log.example")
@@ -6433,8 +6538,7 @@ mod tests {
         let resp = engine.resolve(&req.to_vec().unwrap()).await.unwrap();
         let msg = Message::from_vec(&resp).unwrap();
         assert_eq!(msg.response_code(), ResponseCode::NXDomain);
-        let rows: Vec<serde_json::Value> =
-            serde_json::from_str(&dns_log::json_snapshot()).unwrap();
+        let rows: Vec<serde_json::Value> = serde_json::from_str(&dns_log::json_snapshot()).unwrap();
         let row = rows
             .iter()
             .find(|r| r["domain"] == "fallback-nxdomain.example")
@@ -6505,8 +6609,7 @@ mod tests {
             .await
             .expect("直连真实解析必须返回地址");
         assert_eq!(addrs, vec!["93.184.216.34:443".parse().unwrap()]);
-        let rows: Vec<serde_json::Value> =
-            serde_json::from_str(&dns_log::json_snapshot()).unwrap();
+        let rows: Vec<serde_json::Value> = serde_json::from_str(&dns_log::json_snapshot()).unwrap();
         let row = rows
             .iter()
             .find(|r| r["domain"] == "direct-log.example")
@@ -6518,5 +6621,4 @@ mod tests {
         assert!(detail.contains("NOERROR"), "detail={detail}");
         assert!(row["ms"].as_u64().is_some());
     }
-
 }

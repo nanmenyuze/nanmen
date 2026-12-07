@@ -80,7 +80,7 @@ fn is_trailing(token: &str) -> bool {
     TRAILING_OPTIONS.contains(&token.trim().to_ascii_lowercase().as_str())
 }
 
-fn unquote(text: &str) -> String {
+pub(crate) fn unquote(text: &str) -> String {
     text.trim()
         .trim_matches('"')
         .trim_matches('\'')
@@ -185,7 +185,7 @@ pub(crate) fn split_line(raw: &str, require_action: bool) -> Option<Line> {
 }
 
 /// Clash 行内写法 `payload: ['DOMAIN,a', 'DOMAIN,b']` 拆分。
-fn split_inline_list(line: &str) -> Vec<String> {
+pub(crate) fn split_inline_list(line: &str) -> Vec<String> {
     if !line.contains("', '") && !line.contains("\", \"") {
         return vec![line.to_string()];
     }
@@ -610,7 +610,9 @@ pub fn load_shared(
             };
         }
     };
-    let report = load_text(path, &text, domain_set, action, source, base_meta, slot, no_resolve);
+    let report = load_text(
+        path, &text, domain_set, action, source, base_meta, slot, no_resolve,
+    );
     if report.format == "missing" {
         // 读取失败（权限/文件暂不可读）不写缓存：恢复可读后必须能重新加载，
         // 不能一直返回 0 条。
@@ -1153,7 +1155,8 @@ DOMAIN-SUFFIX,ext.example,PROXY,extended-matching
         // 等长正文 + 保留 mtime：stat 完全没变，但缓存必须按新正文失效。
         std::fs::write(&path, "b.example\n").unwrap();
         let f = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
-        f.set_times(std::fs::FileTimes::new().set_modified(mtime)).unwrap();
+        f.set_times(std::fs::FileTimes::new().set_modified(mtime))
+            .unwrap();
         let second = load_shared(p, false, "direct", None, None, 0, false);
         assert_eq!(second.rules.len(), 1);
         assert_eq!(second.rules[0].value, "b.example");

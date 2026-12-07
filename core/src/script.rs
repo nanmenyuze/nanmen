@@ -1103,18 +1103,19 @@ impl ScriptStore {
             .unwrap_or_default();
         Self {
             file,
-            state: Mutex::new(ScriptStoreState {
-                map,
-                serial: 0,
-            }),
+            state: Mutex::new(ScriptStoreState { map, serial: 0 }),
         }
     }
 
     /// 备份恢复覆盖 store.json 后，把同一进程内共享实例的内存表重新读盘。
     /// 不能新建实例：旧引擎仍持有原 Arc，新建会让两份内存表写同一个文件。
     pub fn reload(&self) -> bool {
-        let Some(file) = self.file.as_deref() else { return false };
-        let Ok(text) = std::fs::read_to_string(file) else { return false };
+        let Some(file) = self.file.as_deref() else {
+            return false;
+        };
+        let Ok(text) = std::fs::read_to_string(file) else {
+            return false;
+        };
         let Ok(map) = serde_json::from_str::<HashMap<String, String>>(&text) else {
             return false;
         };
@@ -1990,12 +1991,7 @@ fn drive_events(
             }
             return None;
         }
-        let next_at = timers
-            .lock()
-            .unwrap()
-            .iter()
-            .map(|t| t.at)
-            .min();
+        let next_at = timers.lock().unwrap().iter().map(|t| t.at).min();
         if next_at.is_some_and(|at| at <= now) {
             let entry = {
                 let mut q = timers.lock().unwrap();
@@ -2098,8 +2094,8 @@ pub fn run_script(
             };
         }
     };
-    let deadline = Instant::now()
-        + Duration::from_millis(options.timeout_ms.max(50).min(MAX_TIMEOUT_MS));
+    let deadline =
+        Instant::now() + Duration::from_millis(options.timeout_ms.max(50).min(MAX_TIMEOUT_MS));
     run_script_with_runtime(&rt, source, phase, message, options, deadline, None)
 }
 
@@ -2160,9 +2156,7 @@ fn run_script_with_runtime(
         };
     }
     let mut budget_options = options.clone();
-    budget_options.timeout_ms = remaining
-        .as_millis()
-        .clamp(1, MAX_TIMEOUT_MS as u128) as u64;
+    budget_options.timeout_ms = remaining.as_millis().clamp(1, MAX_TIMEOUT_MS as u128) as u64;
     let options = &budget_options;
     let started = now;
     let timeout = remaining;
@@ -2183,10 +2177,7 @@ fn run_script_with_runtime(
             .as_ref()
             .map(|flag| flag.load(Ordering::Relaxed))
             .unwrap_or(false);
-        if !cancelled
-            && !finished_flag.load(Ordering::Relaxed)
-            && Instant::now() >= deadline
-        {
+        if !cancelled && !finished_flag.load(Ordering::Relaxed) && Instant::now() >= deadline {
             interrupted_flag.store(true, Ordering::Relaxed);
             true
         } else if cancelled && !finished_flag.load(Ordering::Relaxed) {
@@ -2391,13 +2382,10 @@ fn run_script_with_runtime(
                 }
                 let k = key.0.clone().unwrap_or_else(|| key_write.clone());
                 if value.is_undefined() || value.is_null() {
-                    st_write.remove_checked(&k, || {
-                        script_can_mutate(write_deadline, &write_cancel)
-                    })
+                    st_write.remove_checked(&k, || script_can_mutate(write_deadline, &write_cancel))
                 } else if let Some(v) = value_string(&value) {
-                    st_write.write_checked(v, k, || {
-                        script_can_mutate(write_deadline, &write_cancel)
-                    })
+                    st_write
+                        .write_checked(v, k, || script_can_mutate(write_deadline, &write_cancel))
                 } else {
                     false
                 }
@@ -2413,12 +2401,10 @@ fn run_script_with_runtime(
                     return false;
                 }
                 match key.0 {
-                    Some(k) => st_remove.remove_checked(&k, || {
-                        script_can_mutate(remove_deadline, &remove_cancel)
-                    }),
-                    None => st_remove.clear_checked(|| {
-                        script_can_mutate(remove_deadline, &remove_cancel)
-                    }),
+                    Some(k) => st_remove
+                        .remove_checked(&k, || script_can_mutate(remove_deadline, &remove_cancel)),
+                    None => st_remove
+                        .clear_checked(|| script_can_mutate(remove_deadline, &remove_cancel)),
                 }
             }),
         )?;
@@ -2535,8 +2521,9 @@ fn run_script_with_runtime(
     // 仍是 JS 代码，旧实现先停表再读，getter 死循环会永久占住 QuickJS 工作线程。
     let timed_out_before_readback =
         interrupted.load(Ordering::Relaxed) || Instant::now() >= deadline;
-    let host_objects_ready =
-        !timed_out_before_readback && req_p.is_some() && (phase != ScriptPhase::Response || resp_p.is_some());
+    let host_objects_ready = !timed_out_before_readback
+        && req_p.is_some()
+        && (phase != ScriptPhase::Response || resp_p.is_some());
     let read_res = if host_objects_ready {
         context.with(|ctx| {
             let phase_base = message;
@@ -2615,7 +2602,10 @@ fn run_script_with_runtime(
     out.notification_items = stats.notification_items.lock().unwrap().clone();
     // 通知也是持久化副作用：调用方已放弃/已超时/工作线程被取消时，
     // 此前收集到的通知不能继续入队，否则用户会收到一条已被判超时任务的提醒。
-    if !out.timed_out && script_can_mutate(deadline, &cancelled) && !interrupted.load(Ordering::Relaxed) {
+    if !out.timed_out
+        && script_can_mutate(deadline, &cancelled)
+        && !interrupted.load(Ordering::Relaxed)
+    {
         append_notification_queue(options, &out.notification_items);
     } else {
         out.notifications.clear();
@@ -3364,7 +3354,7 @@ mod tests {
                 source: "$done({});".into(),
                 enable: false,
                 ..Default::default()
-        },
+            },
             // 关掉的坏脚本不该报 unsupported：enable 优先级高于语法校验，
             // 否则界面会把「用户主动关掉」误显示成「语法不支持」。
             ScriptRuleConf {
@@ -3696,9 +3686,8 @@ mod tests {
             let (mut s, _) = listener.accept().unwrap();
             let mut buf = [0u8; 1024];
             let _ = s.read(&mut buf);
-            let _ = s.write_all(
-                b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
-            );
+            let _ =
+                s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
         });
         let source = format!(
             r#"$httpClient.get("http://{addr}/x", function(err, resp, data) {{
@@ -4084,40 +4073,40 @@ mod tests {
     }
 }
 
-    #[test]
-    fn hot_reload_reuses_store_by_path_without_losing_keys() {
-        let dir = std::env::temp_dir().join(format!("namu_store_shared_{}", std::process::id()));
-        let _ = std::fs::create_dir_all(&dir);
-        let path = dir.join("store.json");
-        let _ = std::fs::remove_file(&path);
-        let path_str = path.to_string_lossy().to_string();
-        let first = ScriptEngine::from_config(&[], &path_str);
-        assert!(first.store.write("v1".into(), "k1".into()));
-        // 模拟热重载：第二个引擎必须拿到同一实例，否则它写 k2 时会把 k1 覆盖掉。
-        let second = ScriptEngine::from_config(&[], &path_str);
-        assert!(second.store.write("v2".into(), "k2".into()));
-        let reopened = ScriptStore::new(&path_str);
-        assert_eq!(reopened.read("k1"), Some("v1".into()));
-        assert_eq!(reopened.read("k2"), Some("v2".into()));
-        let _ = std::fs::remove_file(&path);
-        let _ = std::fs::remove_dir(&dir);
-    }
+#[test]
+fn hot_reload_reuses_store_by_path_without_losing_keys() {
+    let dir = std::env::temp_dir().join(format!("namu_store_shared_{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    let path = dir.join("store.json");
+    let _ = std::fs::remove_file(&path);
+    let path_str = path.to_string_lossy().to_string();
+    let first = ScriptEngine::from_config(&[], &path_str);
+    assert!(first.store.write("v1".into(), "k1".into()));
+    // 模拟热重载：第二个引擎必须拿到同一实例，否则它写 k2 时会把 k1 覆盖掉。
+    let second = ScriptEngine::from_config(&[], &path_str);
+    assert!(second.store.write("v2".into(), "k2".into()));
+    let reopened = ScriptStore::new(&path_str);
+    assert_eq!(reopened.read("k1"), Some("v1".into()));
+    assert_eq!(reopened.read("k2"), Some("v2".into()));
+    let _ = std::fs::remove_file(&path);
+    let _ = std::fs::remove_dir(&dir);
+}
 
-    #[test]
-    fn timed_out_or_cancelled_script_cannot_mutate_store() {
-        let past = Instant::now() - Duration::from_millis(1);
-        assert!(!script_can_mutate(past, &None));
-        let cancel = Arc::new(AtomicBool::new(true));
-        assert!(!script_can_mutate(
-            Instant::now() + Duration::from_secs(1),
-            &Some(cancel),
-        ));
-        let live = Arc::new(AtomicBool::new(false));
-        assert!(script_can_mutate(
-            Instant::now() + Duration::from_secs(1),
-            &Some(live),
-        ));
-    }
+#[test]
+fn timed_out_or_cancelled_script_cannot_mutate_store() {
+    let past = Instant::now() - Duration::from_millis(1);
+    assert!(!script_can_mutate(past, &None));
+    let cancel = Arc::new(AtomicBool::new(true));
+    assert!(!script_can_mutate(
+        Instant::now() + Duration::from_secs(1),
+        &Some(cancel),
+    ));
+    let live = Arc::new(AtomicBool::new(false));
+    assert!(script_can_mutate(
+        Instant::now() + Duration::from_secs(1),
+        &Some(live),
+    ));
+}
 
 #[cfg(test)]
 mod body_known_tests {
@@ -4468,6 +4457,9 @@ mod request_body_for_response_tests {
             },
         );
         assert_ne!(out.message.body, "should-not-run");
-        assert!(out.error.as_deref().unwrap_or("").contains("失效"), "{out:?}");
+        assert!(
+            out.error.as_deref().unwrap_or("").contains("失效"),
+            "{out:?}"
+        );
     }
 }
