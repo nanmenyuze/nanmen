@@ -819,8 +819,11 @@ class NamuVpnService : VpnService() {
                 val tBuild0 = android.os.SystemClock.elapsedRealtime()
                 // 候选配置生成失败也要走下面的「上次成功快照」分支；不能在这里直接
                 // startFailed 返回，否则一份写坏的当前配置会把可用回滚点一起跳过。
+                // 全程用 JSONObject：MTU 回填、冻结快照都在这份对象上做，
+                // 只在真正要下发给内核时序列化一次。旧链路是
+                // 序列化 → 解析 → 序列化 → 解析 来回倒 1.9 MB。
                 val candidate = runCatching {
-                    ConfigStore.buildNative(
+                    ConfigStore.buildNativeObject(
                         this,
                         cfg,
                         attempt.profileName,
@@ -828,17 +831,24 @@ class NamuVpnService : VpnService() {
                         attempt.module,
                     )
                 }.getOrNull()
-                val json = candidate?.let {
-                    if (applied.spec.mtu == tunnelSpec(cfg, module = attempt.module).mtu) it
-                    else JSONObject(it).put("mtu", applied.spec.mtu).toString()
+                if (candidate != null &&
+                    applied.spec.mtu != tunnelSpec(cfg, module = attempt.module).mtu
+                ) {
+                    candidate.put("mtu", applied.spec.mtu)
                 }
                 // 回滚必须绑定「当时的规则内容」：只存路径时，规则文件被新版覆盖后
                 // 重放旧 JSON 实际加载的是新规则。快照写失败仍可尝试旧快照。
                 val tFreeze0 = android.os.SystemClock.elapsedRealtime()
-                val rollbackJson = json?.let { ConfigStore.freezeRollbackRules(this, it) }
+                val frozen = candidate?.let { ConfigStore.freezeRollbackRules(this, it) }
                 val freezeMs = android.os.SystemClock.elapsedRealtime() - tFreeze0
+                val tJson0 = android.os.SystemClock.elapsedRealtime()
+                val json = frozen?.toString()
+                val jsonMs = android.os.SystemClock.elapsedRealtime() - tJson0
                 val buildDetail = buildString {
-                    if (candidate != null) append(ConfigStore.lastBuildDetail)
+                    if (candidate != null) {
+                        append(ConfigStore.lastBuildDetail)
+                        append(" · 序列化 ").append(jsonMs).append(" ms")
+                    }
                     if (ConfigStore.lastFreezeDetail.isNotBlank()) {
                         if (isNotEmpty()) append("｜")
                         append("回滚快照 ").append(ConfigStore.lastFreezeDetail)
@@ -848,9 +858,12 @@ class NamuVpnService : VpnService() {
 
                 // 冷启动恢复：先按用户当前配置起（上面已经试过），起不来才回退到
                 // 同一方案上次成功落盘的配置。顺序不能反——先回退等于新配置永不生效。
-                var liveJson: String? = rollbackJson
+                var liveJson: String? = json
                 var rolledBackAtBoot = false
                 var nativeStartMs = 0L
+                // 「其他」段的主要开销：回滚快照落盘与 DNS 生效记录（都要再摸一遍 1.9 MB）
+                var commitMs = 0L
+                var dnsRecordMs = 0L
                 val nativeStartBegin = android.os.SystemClock.elapsedRealtime()
                 val ok = synchronized(nativeLock) {
                     // 内核加载的就是这次冻结的内容：实际生效规则 == 回滚快照。
@@ -918,12 +931,14 @@ class NamuVpnService : VpnService() {
                         tun = pfd
                         uncommitted = null
                         activeTunnel = appliedTun.spec
+                        val tCommit = android.os.SystemClock.elapsedRealtime()
                         ConfigStore.commitRollback(
                             this,
                             commitJson,
                             attempt.profileName,
                             appliedTun.spec,
                         )
+                        commitMs = android.os.SystemClock.elapsedRealtime() - tCommit
                         lastGoodJson = commitJson
                         // 冷启动回退到的是快照 JSON，不是当前 cfg；这里保留 null
                         // 让下次切网优先走“上一份成功 JSON + 重新解析 DNS”的分支。
@@ -933,7 +948,9 @@ class NamuVpnService : VpnService() {
                         running = true
                         starting = false
                         currentNetwork = appliedTun.network ?: currentNetwork
+                        val tDns = android.os.SystemClock.elapsedRealtime()
                         recordDnsApplied(commitJson)
+                        dnsRecordMs = android.os.SystemClock.elapsedRealtime() - tDns
                         if (rolledBackAtBoot) {
                             messages.show("当前配置无法启动，已回退到上次成功配置")
                             ApplyCoordinator.onServiceResult(
@@ -967,13 +984,21 @@ class NamuVpnService : VpnService() {
                     }
                 }
                 val tNative1 = android.os.SystemClock.elapsedRealtime()
+                val detail = buildString {
+                    append(buildDetail)
+                    if (commitMs > 0L || dnsRecordMs > 0L) {
+                        if (isNotEmpty()) append("｜")
+                        append("收尾 落盘 ").append(commitMs).append(" ms · DNS 记录 ")
+                            .append(dnsRecordMs).append(" ms")
+                    }
+                }
                 val startupTiming = com.namu.dns.core.runtime.StartupTiming(
                     tunMs = tBuild0 - startedAt,
                     buildNativeMs = tBuild1 - tBuild0,
                     nativeStartMs = nativeStartMs,
                     totalMs = tNative1 - startedAt,
                     configKb = (json?.length ?: lastGoodJson?.length ?: 0) / 1024,
-                    buildDetail = buildDetail,
+                    buildDetail = detail,
                     freezeMs = freezeMs,
                 )
                 android.util.Log.i(

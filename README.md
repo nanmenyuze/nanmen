@@ -1,3 +1,19 @@
+# 南门 DNS 4.9.11（内核 1.3.5，versionCode 302）
+
+> **最新版下载**：[APK](https://github.com/nanmenyuze/nanmen/releases/download/v4.9.11/NanmenDNS-4.9.11-official.apk) · [完整源码](https://github.com/nanmenyuze/nanmen/releases/download/v4.9.11/NanmenDNS-4.9.11-source.zip) · [mapping](https://github.com/nanmenyuze/nanmen/releases/download/v4.9.11/NanmenDNS-4.9.11-mapping.zip) · [Release 说明](https://github.com/nanmenyuze/nanmen/releases/tag/v4.9.11)
+> **历史版本**：[4.9.10](https://github.com/nanmenyuze/nanmen/releases/tag/v4.9.10) · [4.9.9](https://github.com/nanmenyuze/nanmen/releases/tag/v4.9.9) · [全部 Release](https://github.com/nanmenyuze/nanmen/releases)
+>
+> 2026-12-08 4.9.11 正式版。4.9.10 复测：buildNative 已降到 **374 ms**，配置只序列化/解析了一遍的假设被打破——壳层剩下的钱主要花在 1.9 MB JSON 的来回倒手上。
+>
+> **配置 JSON 只走一趟**
+> ① **`buildNativeObject`**（`ConfigStore`）：构建直接产出 `JSONObject`，MTU 回填、冻结快照都在这份对象上做，只在真正下发给内核时 `toString()` 一次。旧链路是「序列化 → 解析 → 序列化 → 解析」来回倒 1.9 MB。
+> ② **冻结接受对象**：`freezeRollbackRules(context, JSONObject)` 直接改写对象并返回，不再解析第二遍、也不再自己做一次 `toString()`。字符串入口保留给导出与旧调用方。
+>
+> **诊断**
+> ③ **「其他」段分项**：新增「收尾 落盘 X ms · DNS 记录 Y ms」，覆盖回滚快照落盘（两代约 3.8 MB）与 DNS 生效记录这两处同样要摸 1.9 MB 的动作。
+>
+> 构建验证：Android 502 全过；内核沿用 1.3.5（未改 Rust）；M0 清洁构建、assembleRelease 通过。
+
 # 南门 DNS 4.9.10（内核 1.3.5，versionCode 301）
 
 > **最新版下载**：[APK](https://github.com/nanmenyuze/nanmen/releases/download/v4.9.10/NanmenDNS-4.9.10-official.apk) · [完整源码](https://github.com/nanmenyuze/nanmen/releases/download/v4.9.10/NanmenDNS-4.9.10-source.zip) · [mapping](https://github.com/nanmenyuze/nanmen/releases/download/v4.9.10/NanmenDNS-4.9.10-mapping.zip) · [Release 说明](https://github.com/nanmenyuze/nanmen/releases/tag/v4.9.10)

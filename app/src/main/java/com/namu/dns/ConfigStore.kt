@@ -432,13 +432,18 @@ object ConfigStore {
         var writeMs = 0L
     }
 
-    fun buildNative(
+    /**
+     * 生成内核配置并直接返回对象：启动链路要用它做 MTU 回填、冻结快照，
+     * 每次都 `toString()` → `JSONObject(...)` 往返一次 1.9 MB 是纯浪费。
+     * 需要字符串的调用方仍用 [buildNative]。
+     */
+    internal fun buildNativeObject(
         context: Context,
         cfg: AppConfig,
         profileName: String = ConfigFileStore.activeName(context),
         network: android.net.Network? = null,
         module: ModuleSnapshot? = null,
-    ): String {
+    ): JSONObject {
         val dir = context.filesDir
         // 一次构建固定使用同一个模块版本：不能用当前指针逐个文件取路径，
         // 否则构建中途发布新版本会拼出「新聚合 + 旧依赖」的混合配置。
@@ -1010,11 +1015,23 @@ object ConfigStore {
         // 离线国家/ASN 段表；文件缺失时内核只保留 CN（cnip 兜底）并在日志说明。
         root.put("geoip_db_file", File(dir, "geoip_v4.bin").absolutePath)
         root.put("asn_db_file", File(dir, "asn_v4.bin").absolutePath)
-        val tJson0 = nowMs()
-        val json = root.toString()
-        val jsonMs = nowMs() - tJson0
         lastBuildDetail = "规则集摘要 ${digestMs} ms · 分流展开 ${rulesMs} ms" +
-            "（规则集 ${prepareMs} · HTTP 下沉 ${sinksMs}）· 序列化 ${jsonMs} ms"
+            "（规则集 ${prepareMs} · HTTP 下沉 ${sinksMs}）"
+        return root
+    }
+
+    /** 兼容入口：需要 JSON 文本的调用方（导出、诊断、旧链路）继续用这个。 */
+    fun buildNative(
+        context: Context,
+        cfg: AppConfig,
+        profileName: String = ConfigFileStore.activeName(context),
+        network: android.net.Network? = null,
+        module: ModuleSnapshot? = null,
+    ): String {
+        val tJson0 = nowMs()
+        val root = buildNativeObject(context, cfg, profileName, network, module)
+        val json = root.toString()
+        lastBuildDetail = lastBuildDetail + " · 序列化 ${nowMs() - tJson0} ms"
         return json
     }
 
@@ -1027,12 +1044,18 @@ object ConfigStore {
      * 二进制段表（geoip/asn/cnip）与 cn_domains 不进快照：它们由规则同步
      * 整体替换、体积大，回滚语义在验收说明里单独标注。
      */
-    fun freezeRollbackRules(context: Context, json: String): String? {
+    fun freezeRollbackRules(context: Context, json: String): String? =
+        runCatching { JSONObject(json) }.getOrNull()
+            ?.let { freezeRollbackRules(context, it) }
+            ?.toString()
+
+    /** 对象入口：构建配置的那份对象直接冻结，省掉一次 1.9 MB 的解析与序列化。 */
+    fun freezeRollbackRules(context: Context, root: JSONObject): JSONObject? {
         // 规则集缓存可能已由内核/壳层展开成 UID。冻结前先把原文补成 `.orig`，
         // 否则快照里的 `.src` 会是 UID 副本，回滚到应用重装后的设备仍然失效。
         val tPrepare = nowMs()
         runCatching {
-            JSONObject(json).optJSONArray("rules")?.let { rules ->
+            root.optJSONArray("rules")?.let { rules ->
                 for (i in 0 until rules.length()) {
                     val rule = rules.optJSONObject(i) ?: continue
                     if (rule.optString("type", "").uppercase() !in setOf("RULE-SET", "DOMAIN-SET")) continue
@@ -1044,7 +1067,7 @@ object ConfigStore {
             }
         }
         val prepareMs = nowMs() - tPrepare
-        val frozen = freezeRollbackRules(File(context.filesDir, "rollback"), json)
+        val frozen = freezeRollbackRules(File(context.filesDir, "rollback"), root)
         if (frozen != null && lastFreezeDetail.isNotBlank()) {
             lastFreezeDetail = "原文补齐 $prepareMs ms｜$lastFreezeDetail"
         }
@@ -1058,12 +1081,26 @@ object ConfigStore {
      * 会改掉「回滚」实际加载的内容。
      */
     internal fun freezeRollbackRules(snapshotDir: File, json: String): String? {
+        val tParse = nowMs()
+        val parsed = try {
+            JSONObject(json)
+        } catch (_: Throwable) {
+            return null
+        }
+        val parseMs = nowMs() - tParse
+        return freezeRollbackRules(snapshotDir, parsed)?.let { frozen ->
+            if (lastFreezeDetail.isNotBlank()) {
+                lastFreezeDetail = "解析 $parseMs ms｜$lastFreezeDetail"
+            }
+            frozen.toString()
+        }
+    }
+
+    /** 冻结核心：直接改写传入的对象并返回它（调用方不再复用它时最省）。 */
+    internal fun freezeRollbackRules(snapshotDir: File, root: JSONObject): JSONObject? {
         val stats = FreezeStats()
         lastFreezeDetail = ""
         return try {
-            val tParse = nowMs()
-            val root = JSONObject(json)
-            stats.parseMs = nowMs() - tParse
             if (!snapshotDir.isDirectory && !snapshotDir.mkdirs()) return null
             // ① 广告/过滤源：ads_files 整组换成快照路径。
             val files = root.optJSONArray("ads_files")
@@ -1137,12 +1174,10 @@ object ConfigStore {
                 }
             }
             // 冻结只负责产出快照，不清理：清理统一放在内核确认后的 commitRollback。
-            val tSerialize = nowMs()
-            val frozenJson = root.toString()
+            // 序列化交给调用方（对象链路只序列化一次），这里不再额外 toString。
             lastFreezeDetail = "冻结 ${stats.files} 份 · 哈希 ${stats.hashMs} ms · " +
-                "比对 ${stats.compareMs} ms · 写入 ${stats.writeMs} ms · " +
-                "解析 ${stats.parseMs} ms · 序列化 ${nowMs() - tSerialize} ms"
-            frozenJson
+                "比对 ${stats.compareMs} ms · 写入 ${stats.writeMs} ms"
+            root
         } catch (_: Throwable) {
             null
         }
