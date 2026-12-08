@@ -1,3 +1,19 @@
+# 南门 DNS 4.9.10（内核 1.3.5，versionCode 301）
+
+> **最新版下载**：[APK](https://github.com/nanmenyuze/nanmen/releases/download/v4.9.10/NanmenDNS-4.9.10-official.apk) · [完整源码](https://github.com/nanmenyuze/nanmen/releases/download/v4.9.10/NanmenDNS-4.9.10-source.zip) · [mapping](https://github.com/nanmenyuze/nanmen/releases/download/v4.9.10/NanmenDNS-4.9.10-mapping.zip) · [Release 说明](https://github.com/nanmenyuze/nanmen/releases/tag/v4.9.10)
+> **历史版本**：[4.9.9](https://github.com/nanmenyuze/nanmen/releases/tag/v4.9.9) · [4.9.8](https://github.com/nanmenyuze/nanmen/releases/tag/v4.9.8) · [全部 Release](https://github.com/nanmenyuze/nanmen/releases)
+>
+> 2026-12-08 4.9.10 正式版。4.9.9 复测：回滚快照 265 ms 里「哈希 0 · 比对 11 · 写入 0」，说明时间不在冻结本身，而在冻结前后的准备与 JSON 往返；这一版补上分项并顺手砍掉两处白干的活。
+>
+> **回滚快照**
+> ① **伴生 `.src` 不再无条件重写**（`ConfigStore.freezeRollbackRules`）：原文没变时，10 万行的表每次启动还要写一遍 3 MB 的 `.src`。现在先比 SHA-256，一致就跳过写盘。
+> ② **冻结分项补齐**：新增「原文补齐 / 解析 / 序列化」，与原有的冻结份数、哈希、比对、写入并列，下一份报告就能定位那 250 ms 花在哪一段。
+>
+> **分流展开**
+> ③ **包名规则预筛换 token**：`PROCESS-NAME` / `APP-NAME` / `APP,` 三个 token 都不出现就整份跳过。旧写法查 `APP`、`PROCESS`，国内直连里一条 `apple.com` 就会让它逐行扫十万行。
+>
+> 构建验证：Android 502 全过；内核沿用 1.3.5（未改 Rust）；M0 清洁构建、assembleRelease 通过。
+
 # 南门 DNS 4.9.9（内核 1.3.5，versionCode 300）
 
 > **最新版下载**：[APK](https://github.com/nanmenyuze/nanmen/releases/download/v4.9.9/NanmenDNS-4.9.9-official.apk) · [完整源码](https://github.com/nanmenyuze/nanmen/releases/download/v4.9.9/NanmenDNS-4.9.9-source.zip) · [mapping](https://github.com/nanmenyuze/nanmen/releases/download/v4.9.9/NanmenDNS-4.9.9-mapping.zip) · [Release 说明](https://github.com/nanmenyuze/nanmen/releases/tag/v4.9.9)

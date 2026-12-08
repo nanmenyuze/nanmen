@@ -227,10 +227,12 @@ internal object AppRuleSetRewriter {
     }
 
     internal fun hasAppRule(text: String): Boolean {
-        // 三种类型分别含「APP」「PROCESS」：正文里这两个词都没有时
-        // 不必逐行解析十万行（国内直连这类纯域名表就是这种情况）。
-        if (!text.contains("APP", ignoreCase = true) &&
-            !text.contains("PROCESS", ignoreCase = true)
+        // 规则类型一定带逗号（`APP,`、`APP-NAME,`、`PROCESS-NAME,`）。正文里
+        // 这三个 token 都不出现时不必逐行解析十万行——国内直连那种纯域名表
+        // 即使有 apple.com，也不含 `APP,`，能整份跳过。
+        if (!text.contains("PROCESS-NAME", ignoreCase = true) &&
+            !text.contains("APP-NAME", ignoreCase = true) &&
+            !text.contains("APP,", ignoreCase = true)
         ) {
             return false
         }

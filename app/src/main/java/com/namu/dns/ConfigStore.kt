@@ -425,6 +425,8 @@ object ConfigStore {
     /** 冻结一趟的累计耗时，只在冻结线程内使用。 */
     private class FreezeStats {
         var files = 0
+        var parseMs = 0L
+        var serializeMs = 0L
         var hashMs = 0L
         var compareMs = 0L
         var writeMs = 0L
@@ -1028,6 +1030,7 @@ object ConfigStore {
     fun freezeRollbackRules(context: Context, json: String): String? {
         // 规则集缓存可能已由内核/壳层展开成 UID。冻结前先把原文补成 `.orig`，
         // 否则快照里的 `.src` 会是 UID 副本，回滚到应用重装后的设备仍然失效。
+        val tPrepare = nowMs()
         runCatching {
             JSONObject(json).optJSONArray("rules")?.let { rules ->
                 for (i in 0 until rules.length()) {
@@ -1040,7 +1043,12 @@ object ConfigStore {
                 }
             }
         }
-        return freezeRollbackRules(File(context.filesDir, "rollback"), json)
+        val prepareMs = nowMs() - tPrepare
+        val frozen = freezeRollbackRules(File(context.filesDir, "rollback"), json)
+        if (frozen != null && lastFreezeDetail.isNotBlank()) {
+            lastFreezeDetail = "原文补齐 $prepareMs ms｜$lastFreezeDetail"
+        }
+        return frozen
     }
 
     /**
@@ -1053,7 +1061,9 @@ object ConfigStore {
         val stats = FreezeStats()
         lastFreezeDetail = ""
         return try {
+            val tParse = nowMs()
             val root = JSONObject(json)
+            stats.parseMs = nowMs() - tParse
             if (!snapshotDir.isDirectory && !snapshotDir.mkdirs()) return null
             // ① 广告/过滤源：ads_files 整组换成快照路径。
             val files = root.optJSONArray("ads_files")
@@ -1099,7 +1109,15 @@ object ConfigStore {
                     val original = File("$value.orig")
                     if (original.isFile) {
                         val text = RuleFileCache.text(original) ?: return null
-                        if (!writeAtomicPublic(File("$target.src"), text)) return null
+                        val srcFile = File("$target.src")
+                        // 原文没变就不重写伴生 `.src`：10 万行的表每次启动写一遍
+                        // 3 MB，内容却和上次完全一样。
+                        val sameAsFrozen = srcFile.isFile &&
+                            RuleFileCache.digestOnly(srcFile)?.equals(RuleFileCache.digest(original)) == true
+                        if (!sameAsFrozen) {
+                            if (!writeAtomicPublic(srcFile, text)) return null
+                            RuleFileCache.put(srcFile, text)
+                        }
                     } else if (
                         File("$value.uid").isFile ||
                         RuleFileCache.text(File(value))?.let {
@@ -1119,9 +1137,12 @@ object ConfigStore {
                 }
             }
             // 冻结只负责产出快照，不清理：清理统一放在内核确认后的 commitRollback。
+            val tSerialize = nowMs()
+            val frozenJson = root.toString()
             lastFreezeDetail = "冻结 ${stats.files} 份 · 哈希 ${stats.hashMs} ms · " +
-                "比对 ${stats.compareMs} ms · 写入 ${stats.writeMs} ms"
-            root.toString()
+                "比对 ${stats.compareMs} ms · 写入 ${stats.writeMs} ms · " +
+                "解析 ${stats.parseMs} ms · 序列化 ${nowMs() - tSerialize} ms"
+            frozenJson
         } catch (_: Throwable) {
             null
         }
