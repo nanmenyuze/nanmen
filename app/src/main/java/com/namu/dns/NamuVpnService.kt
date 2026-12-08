@@ -837,7 +837,13 @@ class NamuVpnService : VpnService() {
                 val tFreeze0 = android.os.SystemClock.elapsedRealtime()
                 val rollbackJson = json?.let { ConfigStore.freezeRollbackRules(this, it) }
                 val freezeMs = android.os.SystemClock.elapsedRealtime() - tFreeze0
-                val buildDetail = if (candidate != null) ConfigStore.lastBuildDetail else ""
+                val buildDetail = buildString {
+                    if (candidate != null) append(ConfigStore.lastBuildDetail)
+                    if (ConfigStore.lastFreezeDetail.isNotBlank()) {
+                        if (isNotEmpty()) append("｜")
+                        append("回滚快照 ").append(ConfigStore.lastFreezeDetail)
+                    }
+                }
                 val tBuild1 = android.os.SystemClock.elapsedRealtime()
 
                 // 冷启动恢复：先按用户当前配置起（上面已经试过），起不来才回退到

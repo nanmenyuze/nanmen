@@ -32,6 +32,8 @@ internal object RuleFileCache {
     // accessOrder=true：读一次就提到队尾，淘汰时先掉最久没用的。
     private val entries = LinkedHashMap<String, Entry>(16, 0.75f, true)
     private var textChars = 0L
+    /** 只存哈希的条目（长度、mtime、SHA-256），体积可忽略。 */
+    private val hashCache = LinkedHashMap<String, Triple<Long, Long, String>>()
 
     /** 读正文；文件不可读返回 null（与 `File.readText` 失败同语义）。 */
     @Synchronized
@@ -52,6 +54,32 @@ internal object RuleFileCache {
             .joinToString("") { "%02x".format(it) }
         entries[file.absolutePath]?.digest = hash
         return hash
+    }
+
+    /**
+     * 只算摘要、不留正文。回滚快照的字节比对每次启动都要读一份 3 MB 的旧快照，
+     * 连同一进程里的重连在内只该算一次。
+     */
+    @Synchronized
+    fun digestOnly(file: File): String? {
+        val key = file.absolutePath
+        val length = file.length()
+        val mtime = file.lastModified()
+        hashCache[key]?.let { (l, m, d) -> if (l == length && m == mtime) return d }
+        val digest = runCatching {
+            val md = MessageDigest.getInstance("SHA-256")
+            file.inputStream().use { input ->
+                val buffer = ByteArray(64 * 1024)
+                while (true) {
+                    val read = input.read(buffer)
+                    if (read <= 0) break
+                    md.update(buffer, 0, read)
+                }
+            }
+            md.digest().joinToString("") { "%02x".format(it) }
+        }.getOrNull() ?: return null
+        hashCache[key] = Triple(length, mtime, digest)
+        return digest
     }
 
     /** 是否含可展开的包名规则（[AppRuleSetRewriter.hasAppRule] 的缓存结果）。 */
@@ -76,7 +104,9 @@ internal object RuleFileCache {
 
     @Synchronized
     fun drop(file: File) {
-        val removed = entries.remove(file.absolutePath) ?: return
+        val key = file.absolutePath
+        hashCache.remove(key)
+        val removed = entries.remove(key) ?: return
         textChars -= removed.text?.length ?: 0
     }
 
@@ -84,6 +114,7 @@ internal object RuleFileCache {
     @Synchronized
     fun clear() {
         entries.clear()
+        hashCache.clear()
         textChars = 0L
     }
 

@@ -415,6 +415,21 @@ object ConfigStore {
     @Volatile
     internal var lastBuildDetail: String = ""
 
+    /** 单调时钟毫秒：不用 SystemClock，纯文件路径的单测也能覆盖计时分支。 */
+    private fun nowMs(): Long = System.nanoTime() / 1_000_000
+
+    /** 上一次回滚快照的分项（份数 / 哈希 / 比对 / 写入，毫秒）。 */
+    @Volatile
+    internal var lastFreezeDetail: String = ""
+
+    /** 冻结一趟的累计耗时，只在冻结线程内使用。 */
+    private class FreezeStats {
+        var files = 0
+        var hashMs = 0L
+        var compareMs = 0L
+        var writeMs = 0L
+    }
+
     fun buildNative(
         context: Context,
         cfg: AppConfig,
@@ -494,7 +509,7 @@ object ConfigStore {
             })
         })
         // 分项计时：这三段是壳层启动的主要开销，诊断里要能看到各自多少。
-        val tDigest0 = android.os.SystemClock.elapsedRealtime()
+        val tDigest0 = nowMs()
         val appliedRuleSets = JSONArray().apply {
             GlobalRuleStore.enabledRuleSets().forEach { src ->
                 put(JSONObject().apply {
@@ -508,7 +523,7 @@ object ConfigStore {
                 })
             }
         }
-        val digestMs = android.os.SystemClock.elapsedRealtime() - tDigest0
+        val digestMs = nowMs() - tDigest0
         root.put("applied_rule_sets", appliedRuleSets)
         // 仅过滤/DNS-only 全部直连，节点不参与转发：不下发节点表，
         // 节点表的问题（重名、坏字段、订阅残留）不再拖累这两种模式的启动。
@@ -704,7 +719,9 @@ object ConfigStore {
         // ② 规则源展开条目自带归因 meta：否则 prepareRoutingRule 兜底归到 config，
         // 内核 per-source 计数拿不到规则源 id，UI 条数绑不上。
         var ruleSetMetaOrder = 0L
-        val tRules0 = android.os.SystemClock.elapsedRealtime()
+        val tRules0 = nowMs()
+        var prepareMs = 0L
+        var sinksMs = 0L
         root.put("rules", JSONArray().apply {
             val modules = (0 until (moduleRules?.length() ?: 0)).mapNotNull { i ->
                 moduleRules?.optJSONObject(i)?.let(RuleItem::fromJson)
@@ -732,7 +749,9 @@ object ConfigStore {
                     }
                     val label = source?.name?.ifBlank { rule.value }?.let { "规则集 $it" }
                         ?: rule.source.ifBlank { "规则集 ${file.name}" }
+                    val tPrepare0 = nowMs()
                     val content = AppRuleSetRewriter.prepareFile(context, file)
+                    prepareMs += nowMs() - tPrepare0
                     if (content.isNullOrBlank()) {
                         android.util.Log.w("NamuRules", "规则集内容为空：${rule.value}")
                         return@flatMap emptyList()
@@ -743,9 +762,11 @@ object ConfigStore {
                     // 模块自带规则集沿用旧语义（只参与分流），只有订阅/配置里的
                     // 规则源才把 HTTP 两类下沉 MITM，避免顺手改变模块行为。
                     if (!fileBacked) {
+                        val tSinks0 = nowMs()
                         RuleSetExpander.expandHttpSinks(rule.type, content, label, expandCache).forEach {
                             ruleSetHttpSinks.add(it to source)
                         }
+                        sinksMs += nowMs() - tSinks0
                     }
                     listOf(
                         rule.copy(
@@ -775,7 +796,7 @@ object ConfigStore {
                 expanded
             }.forEach { put(it.toJson()) }
         })
-        val rulesMs = android.os.SystemClock.elapsedRealtime() - tRules0
+        val rulesMs = nowMs() - tRules0
         // MITM 分区：active 配置 + 启用模块合并。内核 1.11 消费；
         // url_rewrites/header_rewrites 下发原始模块规则行，由内核统一解析成结构化规则。
         val mitmMeta = LinkedHashMap<String, RuleMeta>()
@@ -987,10 +1008,11 @@ object ConfigStore {
         // 离线国家/ASN 段表；文件缺失时内核只保留 CN（cnip 兜底）并在日志说明。
         root.put("geoip_db_file", File(dir, "geoip_v4.bin").absolutePath)
         root.put("asn_db_file", File(dir, "asn_v4.bin").absolutePath)
-        val tJson0 = android.os.SystemClock.elapsedRealtime()
+        val tJson0 = nowMs()
         val json = root.toString()
-        val jsonMs = android.os.SystemClock.elapsedRealtime() - tJson0
-        lastBuildDetail = "规则集摘要 ${digestMs} ms · 分流展开 ${rulesMs} ms · 序列化 ${jsonMs} ms"
+        val jsonMs = nowMs() - tJson0
+        lastBuildDetail = "规则集摘要 ${digestMs} ms · 分流展开 ${rulesMs} ms" +
+            "（规则集 ${prepareMs} · HTTP 下沉 ${sinksMs}）· 序列化 ${jsonMs} ms"
         return json
     }
 
@@ -1028,6 +1050,8 @@ object ConfigStore {
      * 会改掉「回滚」实际加载的内容。
      */
     internal fun freezeRollbackRules(snapshotDir: File, json: String): String? {
+        val stats = FreezeStats()
+        lastFreezeDetail = ""
         return try {
             val root = JSONObject(json)
             if (!snapshotDir.isDirectory && !snapshotDir.mkdirs()) return null
@@ -1045,7 +1069,7 @@ object ConfigStore {
                         frozen.put(path)
                         continue
                     }
-                    val target = freezeOneFile(snapshotDir, File(path)) ?: return null
+                    val target = freezeOneFile(snapshotDir, File(path), stats) ?: return null
                     frozen.put(target)
                     labels?.optString(path)?.takeIf { it.isNotBlank() }?.let {
                         frozenLabels.put(target, it)
@@ -1068,7 +1092,7 @@ object ConfigStore {
                     if (type != "RULE-SET" && type != "DOMAIN-SET") continue
                     val value = rule.optString("value", "")
                     if (!value.startsWith("/")) continue
-                    val target = freezeOneFile(snapshotDir, File(value)) ?: return null
+                    val target = freezeOneFile(snapshotDir, File(value), stats) ?: return null
                     // 规则集缓存可能已被 AppRuleSetRewriter 原地展开成数字 UID；
                     // 同目录的 .orig 才是带包名的原文。冻结时一并保存原文，
                     // 回放时按当前 UID 重新生成，避免应用重装后沿用旧 UID。
@@ -1095,6 +1119,8 @@ object ConfigStore {
                 }
             }
             // 冻结只负责产出快照，不清理：清理统一放在内核确认后的 commitRollback。
+            lastFreezeDetail = "冻结 ${stats.files} 份 · 哈希 ${stats.hashMs} ms · " +
+                "比对 ${stats.compareMs} ms · 写入 ${stats.writeMs} ms"
             root.toString()
         } catch (_: Throwable) {
             null
@@ -1102,33 +1128,55 @@ object ConfigStore {
     }
 
     /** 按内容哈希把一份规则文件冻结进快照目录，返回快照绝对路径；失败返回 null。 */
-    private fun freezeOneFile(snapshotDir: File, src: File): String? {
+    private fun freezeOneFile(snapshotDir: File, src: File, stats: FreezeStats): String? {
         if (!src.isFile) return null
-        // 只读一次：同一批字节同时用于哈希与写临时文件。
+        stats.files++
         // 这次启动的构建已经读过同一份规则集，直接复用缓存正文；编码后的
-        // 长度与文件对不上（非法 UTF-8/含 BOM 之外的差异）才回落到读盘。
-        val cached = RuleFileCache.text(src)?.toByteArray()
-        val bytes = cached?.takeIf { it.size.toLong() == src.length() }
+        // 长度与文件对不上（非法 UTF-8 等）才回落到读盘。
+        val cached = RuleFileCache.text(src)
+        val bytes = cached?.toByteArray()?.takeIf { it.size.toLong() == src.length() }
             ?: runCatching { src.readBytes() }.getOrNull()
             ?: return null
-        val digest = java.security.MessageDigest.getInstance("SHA-256")
-            .digest(bytes)
-            .joinToString("") { "%02x".format(it) }
+        val digest = if (cached != null) {
+            // 摘要已在 applied_rule_sets 那段算过，不必对 3 MB 再算一遍。
+            RuleFileCache.digest(src) ?: sha256(bytes, stats)
+        } else {
+            sha256(bytes, stats)
+        }
         val dst = File(snapshotDir, "$digest.rule")
         // 目标文件可能在上次回滚时被 `.src` 按新 UID 重写过；哈希文件名相同
-        // 不代表内容仍等于本次输入，必须按字节比较后再决定是否重写。
-        val same = dst.isFile && dst.length() == bytes.size.toLong() &&
-            runCatching { dst.readBytes().contentEquals(bytes) }.getOrDefault(false)
+        // 不代表内容仍等于本次输入。比对用 dst 的摘要缓存：同一进程里重连时
+        // 旧快照没动过就不必再读一遍 3 MB（SHA-256 相等即字节相等）。
+        val same = if (dst.isFile && dst.length() == bytes.size.toLong()) {
+            val tCompare = nowMs()
+            val sameContent = RuleFileCache.digestOnly(dst)?.equals(digest) == true
+            stats.compareMs += nowMs() - tCompare
+            sameContent
+        } else {
+            false
+        }
         if (!same) {
+            val tWrite = nowMs()
             val tmp = File.createTempFile("rule-", ".tmp", snapshotDir)
             try {
                 tmp.writeBytes(bytes)
                 if (!tmp.renameTo(dst)) return null
+                RuleFileCache.drop(dst)
             } finally {
                 tmp.delete()
             }
+            stats.writeMs += nowMs() - tWrite
         }
         return dst.absolutePath
+    }
+
+    private fun sha256(bytes: ByteArray, stats: FreezeStats): String {
+        val t = nowMs()
+        val digest = java.security.MessageDigest.getInstance("SHA-256")
+            .digest(bytes)
+            .joinToString("") { "%02x".format(it) }
+        stats.hashMs += nowMs() - t
+        return digest
     }
 
     /**

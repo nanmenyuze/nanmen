@@ -1,3 +1,23 @@
+# 南门 DNS 4.9.9（内核 1.3.5，versionCode 300）
+
+> **最新版下载**：[APK](https://github.com/nanmenyuze/nanmen/releases/download/v4.9.9/NanmenDNS-4.9.9-official.apk) · [完整源码](https://github.com/nanmenyuze/nanmen/releases/download/v4.9.9/NanmenDNS-4.9.9-source.zip) · [mapping](https://github.com/nanmenyuze/nanmen/releases/download/v4.9.9/NanmenDNS-4.9.9-mapping.zip) · [Release 说明](https://github.com/nanmenyuze/nanmen/releases/tag/v4.9.9)
+> **历史版本**：[4.9.8](https://github.com/nanmenyuze/nanmen/releases/tag/v4.9.8) · [4.9.7](https://github.com/nanmenyuze/nanmen/releases/tag/v4.9.7) · [全部 Release](https://github.com/nanmenyuze/nanmen/releases)
+>
+> 2026-12-08 4.9.9 正式版。4.9.8 真机复测：启动 1742 → **1428 ms**，buildNative 984 → **655 ms**。这一版继续削剩下的两块：
+>
+> **分流展开（338 ms）**
+> ① 包名规则判定不再重复扫描（`AppRuleSetRewriter`）：`prepareFile` 刚判过「有没有包名规则」，`rewrite` 又对同一份 3 MB 正文扫一遍；现在把判定结果传进去，一次启动每份规则集只扫一次。
+> ② 判定前先做单词预筛：三种类型分别含 `APP` / `PROCESS`，正文里两个词都没有时直接返回，纯域名表不再逐行解析十万行。
+>
+> **回滚快照（267 ms）**
+> ③ 摘要复用（`ConfigStore.freezeOneFile`）：快照文件名就是正文 SHA-256，这段摘要 `applied_rule_sets` 已算过，不再对同一批字节算第二遍。
+> ④ 旧快照比对走摘要缓存（`RuleFileCache.digestOnly`）：比对改为「哈希相等即字节相等」，同一进程重连时旧快照没动过就直接命中，不再每次读 3 MB 回来逐字节比。
+>
+> **诊断**
+> ⑤ `buildNative 分项` 细化到「规则集 / HTTP 下沉」与「冻结份数 · 哈希 · 比对 · 写入」，下一轮能直接看出钱花在读、算还是写。
+>
+> 构建验证：Android 502 全过；内核沿用 1.3.5（未改 Rust）；M0 清洁构建、assembleRelease 通过。
+
 # 南门 DNS 4.9.8（内核 1.3.5，versionCode 299）
 
 > **最新版下载**：[APK](https://github.com/nanmenyuze/nanmen/releases/download/v4.9.8/NanmenDNS-4.9.8-official.apk) · [完整源码](https://github.com/nanmenyuze/nanmen/releases/download/v4.9.8/NanmenDNS-4.9.8-source.zip) · [mapping](https://github.com/nanmenyuze/nanmen/releases/download/v4.9.8/NanmenDNS-4.9.8-mapping.zip) · [Release 说明](https://github.com/nanmenyuze/nanmen/releases/tag/v4.9.8)

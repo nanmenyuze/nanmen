@@ -28,13 +28,19 @@ internal object AppRuleSetRewriter {
         rewrite(text) { pkg -> AppUidResolver.uidOf(context, pkg) }
 
     /** 纯逻辑入口：测试可注入包名→UID 解析器。 */
-    internal fun rewrite(text: String, resolve: (String) -> Int?): Result {
+    internal fun rewrite(text: String, resolve: (String) -> Int?): Result =
+        rewrite(text, resolve, hasApp = hasAppRule(text))
+
+    /**
+     * 已知正文含包名规则时跳过预筛扫描。
+     *
+     * 预检与 [hasAppRule] 同口径：旧的 `text.lowercase()` 会为十万行正文复制
+     * 一份全小写副本（3 MB 表约 10 ms + 一次 GC 压力），而判定条件完全一样。
+     * 调用方（[prepareFile]）刚判过一次，不要再扫第二遍 3 MB。
+     */
+    internal fun rewrite(text: String, resolve: (String) -> Int?, hasApp: Boolean): Result {
         if (text.isBlank()) return Result(text, changed = false, resolved = 0, unresolved = emptyList())
-        // 预筛与 [hasAppRule] 同口径：旧的 `text.lowercase()` 会为十万行正文复制
-        // 一份全小写副本（3 MB 表约 10 ms + 一次 GC 压力），而判定条件完全一样。
-        if (!hasAppRule(text)) {
-            return Result(text, changed = false, resolved = 0, unresolved = emptyList())
-        }
+        if (!hasApp) return Result(text, changed = false, resolved = 0, unresolved = emptyList())
         val hadTrailingNewline = text.endsWith("\n")
         val out = StringBuilder(text.length + 32)
         val unresolved = LinkedHashSet<String>()
@@ -152,13 +158,17 @@ internal object AppRuleSetRewriter {
         val originalFile = File(file.parentFile, file.name + ".orig")
         val markerFile = File(file.parentFile, file.name + ".uid")
         val marker = RuleFileCache.text(markerFile)
+        val fileHasApp = RuleFileCache.hasAppRule(file)
+        val sourceHasApp: Boolean
         val sourceText = if (marker != null && fileText == marker && originalFile.isFile) {
+            sourceHasApp = RuleFileCache.hasAppRule(originalFile)
             RuleFileCache.text(originalFile) ?: fileText
         } else {
             // 当前文件是刚下载的原文（或首轮缓存）：先把原文留档。
             // 必须先确认原文落盘成功，再发布 UID 副本；否则写失败后缓存只剩
             // 数字 UID，应用重装或 304 时没有包名可重新解析。
-            if (RuleFileCache.hasAppRule(file)) {
+            sourceHasApp = fileHasApp
+            if (fileHasApp) {
                 val existing = RuleFileCache.text(originalFile)
                 if (existing != fileText) {
                     if (!ConfigStore.writeAtomicPublic(originalFile, fileText)) {
@@ -170,7 +180,7 @@ internal object AppRuleSetRewriter {
             }
             fileText
         }
-        val result = rewrite(context, sourceText)
+        val result = rewrite(sourceText, { pkg -> AppUidResolver.uidOf(context, pkg) }, sourceHasApp)
         if (result.unresolved.isNotEmpty()) {
             Log.w(
                 "NamuRules",
@@ -180,7 +190,7 @@ internal object AppRuleSetRewriter {
         }
         val needsWrite = result.changed || sourceText != fileText
         if (!needsWrite) {
-            if (!RuleFileCache.hasAppRule(file)) {
+            if (!fileHasApp) {
                 runCatching { markerFile.delete() }
                 runCatching { originalFile.delete() }
                 RuleFileCache.drop(markerFile)
@@ -217,6 +227,13 @@ internal object AppRuleSetRewriter {
     }
 
     internal fun hasAppRule(text: String): Boolean {
+        // 三种类型分别含「APP」「PROCESS」：正文里这两个词都没有时
+        // 不必逐行解析十万行（国内直连这类纯域名表就是这种情况）。
+        if (!text.contains("APP", ignoreCase = true) &&
+            !text.contains("PROCESS", ignoreCase = true)
+        ) {
+            return false
+        }
         val types = APP_TYPES.map { it.uppercase() }
         return text.lineSequence().any { raw ->
             var body = raw.trimStart()
