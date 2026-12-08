@@ -84,10 +84,16 @@ class AppContainer(val context: Context) {
         GlobalRuleStore.update(context) { st ->
             var changed = false
             val next = st.ruleSets.map { src ->
-                val k = kernelLines(src)
-                if (k != null && k != src.loadedLines) {
+                // 内核统计可能是上一版配置的滞后快照。只有 URL + updatedAt
+                // 与已应用快照一致的来源才能认领计数；换源/改正文/停用后先清空，
+                // 等新版本确认加载再显示。
+                val belongs = src.enabled && ApplyCoordinator.appliedRuleSetBinding(src)
+                val k = if (belongs) kernelLines(src) else null
+                // 已应用但本帧还没上报该源时保持「等待」，不能沿用上一版计数。
+                val wanted = k ?: -1
+                if (wanted != src.loadedLines) {
                     changed = true
-                    src.copy(loadedLines = k)
+                    src.copy(loadedLines = wanted)
                 } else {
                     src
                 }
@@ -107,8 +113,10 @@ class AppContainer(val context: Context) {
             var cfgChanged = false
             val rs = cur.ruleSources.map { src ->
                 val now = byId[src.id]?.takeIf { it.url == src.url }?.loadedLines
-                if (now != null && now >= 0 && now != src.loadedLines) {
+                if (now != null && now != src.loadedLines) {
                     cfgChanged = true
+                    // -1 也要写回：换源/改正文后必须把页面旧计数清掉，
+                    // 等新版本内核确认后再显示。
                     src.copy(loadedLines = now)
                 } else {
                     src

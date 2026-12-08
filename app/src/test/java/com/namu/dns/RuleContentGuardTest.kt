@@ -187,6 +187,15 @@ class RuleContentGuardTest {
     }
 
     @Test
+    fun `hosts line counts every domain like kernel add_line`() {
+        assertEquals(2, RuleContentGuard.dnsUsableCount("0.0.0.0 a.example b.example"))
+        assertEquals(3, RuleContentGuard.dnsUsableCount("127.0.0.1 a.example b.example c.example # note"))
+        assertEquals(2, RuleContentGuard.dnsUsableCount("::1 a.example b.example # c.example"))
+        // 注释后的域名词不能被当成规则；无效域名不计。
+        assertEquals(1, RuleContentGuard.dnsUsableCount("0.0.0.0 good.example bad"))
+    }
+
+    @Test
     fun `rust unsupported regex is rejected on sync and singbox entries too`() {
         // 评审 R5：4.1.5 只堵了导入/换源两个入口。日常同步走 DnsRuleContent，
         // sing-box JSON 的 domain_regex 只看 JVM —— 同一份 `(?=ads)` 仍能从

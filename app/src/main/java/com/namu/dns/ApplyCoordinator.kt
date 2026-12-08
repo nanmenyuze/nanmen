@@ -77,6 +77,33 @@ object ApplyCoordinator {
         lastResult = ApplyResult(false, "等待网络", System.currentTimeMillis())
     }
 
+    /** 内核计数归属校验：只认 URL 和内容版本都等于已应用快照的来源。 */
+    internal fun appliedRuleSetBinding(src: RuleSource): Boolean {
+        val a = appliedRuleSetEntry(src.id) ?: return false
+        return a.optString("url") == src.url &&
+            a.has("updated_at") &&
+            a.optLong("updated_at", -1L) == src.updatedAt
+    }
+
+    /** 诊断用完整内容版本校验；正文摘要能识别同 updatedAt 的原地改写。 */
+    internal fun appliedRuleSetVersion(context: Context, src: RuleSource): Boolean {
+        val a = appliedRuleSetEntry(src.id) ?: return false
+        return a.optString("url") == src.url &&
+            a.has("updated_at") &&
+            a.optLong("updated_at", -1L) == src.updatedAt &&
+            a.optString("digest") == ConfigStore.ruleSetDigest(context, src.url)
+    }
+
+    private fun appliedRuleSetEntry(id: String): JSONObject? {
+        val root = runCatching { JSONObject(lastAppliedJson ?: "") }.getOrNull() ?: return null
+        val arr = root.optJSONArray("applied_rule_sets") ?: return null
+        for (i in 0 until arr.length()) {
+            val o = arr.optJSONObject(i) ?: continue
+            if (o.optString("id") == id) return o
+        }
+        return null
+    }
+
     /** 诊断摘要：内核实际生效的 DNS 配置 / 已加载模块与规则数 / 最近应用结果。 */
     fun kernelStateSummary(context: Context): List<String> {
         val out = mutableListOf<String>()
@@ -137,12 +164,27 @@ object ApplyCoordinator {
 
         // 当前保存值只作为「待应用」展示，不能与上面的已生效快照混在一起。
         val currentModuleIds = GlobalRuleStore.enabledModules().map { it.id }.toSet()
-        val currentRuleSetIds = GlobalRuleStore.enabledRuleSets().map { it.id }.toSet()
+        val currentRuleSets = GlobalRuleStore.enabledRuleSets()
+        val currentRuleSetIds = currentRuleSets.map { it.id }.toSet()
+        val appliedModuleVersion = json?.optJSONObject("applied_modules")?.optString("version").orEmpty()
+        val currentModuleVersion = ConfigStore.moduleSnapshot(context).version?.name.orEmpty()
+        val moduleSame = hasModuleMeta &&
+            currentModuleIds == appliedModuleIds &&
+            currentModuleVersion == appliedModuleVersion
+        val ruleSetMetaComplete = hasRuleSetMeta && json?.optJSONArray("applied_rule_sets")?.let { a ->
+            (0 until a.length()).all { i ->
+                val o = a.optJSONObject(i) ?: return@all false
+                o.has("updated_at") && o.has("digest")
+            }
+        } == true
+        val ruleSetSame = hasRuleSetMeta && ruleSetMetaComplete &&
+            currentRuleSets.all { appliedRuleSetVersion(context, it) } &&
+            currentRuleSetIds == appliedRuleSetIds
         out.add(
             "待应用模块：${currentModuleIds.size} 个" +
                 if (json != null && json.length() > 0) {
                     if (!hasModuleMeta) "（旧快照未记录）"
-                    else if (currentModuleIds == appliedModuleIds) "（与生效一致）"
+                    else if (moduleSame) "（与生效一致）"
                     else "（与生效不一致，等待应用）"
                 } else "",
         )
@@ -150,7 +192,8 @@ object ApplyCoordinator {
             "待应用规则集：${currentRuleSetIds.size} 个" +
                 if (json != null && json.length() > 0) {
                     if (!hasRuleSetMeta) "（旧快照未记录）"
-                    else if (currentRuleSetIds == appliedRuleSetIds) "（与生效一致）"
+                    else if (!ruleSetMetaComplete) "（旧快照未记录内容版本）"
+                    else if (ruleSetSame) "（与生效一致）"
                     else "（与生效不一致，等待应用）"
                 } else "",
         )
@@ -158,6 +201,9 @@ object ApplyCoordinator {
         out.add("本地规则：${g.localRules.size} 条（启用=${g.localRulesEnabled}），本地拦截域名：${g.localAds.size} 条")
         out.add("本地重写与脚本：${GlobalRuleStore.mitmCount(g.localMitm)} 条（启用=${g.localMitmEnabled}），来源方案重写项：${g.extraMitm.size} 个")
         val r = lastResult
+        if (r != null && !r.ok && lastAppliedJson != null) {
+            out.add("最近一次新版本应用失败，继续运行已生效的旧版本")
+        }
         out.add(
             if (r == null) "最近应用：无记录"
             else "最近应用：${if (r.ok) "成功" else "失败"} · ${r.message} · ${java.text.SimpleDateFormat("MM-dd HH:mm:ss", java.util.Locale.US).format(java.util.Date(r.at))}",

@@ -16,11 +16,18 @@ object RuleSetImport {
         val exceptions: Int,
         val skippedAddress: Int,
         val block: Boolean,
+        /** 连接层（IP/CIDR/PORT 等）可用条数；纯地址表按整表 REJECT 分流。 */
+        val connectionUsable: Int = 0,
+        /** true = 没有 DNS 可用条目，只能在非 DNS-only 模式下由分流引用执行。 */
+        val dnsOnlyInapplicable: Boolean = false,
     ) {
-        fun message(): String = if (block) {
-            "已导入 $lines 行；DNS 过滤实际可用 $dnsUsable 条，表内例外 $exceptions 条已按整表 REJECT 覆盖，地址类规则 $skippedAddress 条交给分流引用"
-        } else {
-            "已导入 $lines 行"
+        fun message(): String = when {
+            block && dnsOnlyInapplicable ->
+                "已导入 $lines 行；DNS 过滤无可用域名规则，已按整表 REJECT 接入分流" +
+                    "（仅 DNS 模式下无法执行，连接层可用 $connectionUsable 条）"
+            block ->
+                "已导入 $lines 行；DNS 过滤实际可用 $dnsUsable 条，表内例外 $exceptions 条已按整表 REJECT 覆盖，地址类规则 $skippedAddress 条交给分流引用"
+            else -> "已导入 $lines 行"
         }
     }
 

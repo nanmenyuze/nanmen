@@ -516,9 +516,12 @@ internal object RuleContentGuard {
 
             // hosts 行必须先判：内核 add_line 认 `0.0.0.0 ads.example`，
             // 先进 TYPE 分支会把它当成类型 "0.0.0.0" 丢掉，换源被误拒。
-            val fields = line.split(Regex("[ \\t]+")).filter { it.isNotEmpty() }
-            if (fields.size >= 2 && fields[0] in HOSTS_SINKS && isDomainForDns(fields[1])) {
-                n++
+            // hosts 行按内核口径统计：一行 `0.0.0.0 a b # note` 的每个域名
+            // 都会被内核加载，不能只看第二个字段。
+            val hostLine = line.substringBefore('#').trim()
+            val fields = hostLine.split(Regex("[ \\t]+")).filter { it.isNotEmpty() }
+            if (fields.size >= 2 && fields[0] in HOSTS_SINKS) {
+                n += countHostDomains(fields)
                 continue
             }
 
@@ -628,6 +631,20 @@ internal object RuleContentGuard {
         return n
     }
 
+    /** hosts 行中第二个字段起的有效域名数；遇到 `#`/`!` 注释停止。 */
+    private fun countHostDomains(fields: List<String>): Int {
+        var n = 0
+        for (i in 1 until fields.size) {
+            val token = fields[i]
+            if (token.startsWith("#") || token.startsWith("!") || token.startsWith(";") ||
+                token.startsWith("//")
+            ) break
+            val host = token.trim('"').trim('\'').trimStart('.')
+            if (isDomainForDns(host)) n++
+        }
+        return n
+    }
+
     private val SINGBOX_DOMAIN_KEYS = setOf("domain", "domain_suffix", "domain_keyword", "domain_regex")
 
     private fun textCount(body: String, domainSet: Boolean): Int {
@@ -663,11 +680,9 @@ internal object RuleContentGuard {
                 }
                 // hosts 行：`0.0.0.0 example.com`（内核 add_line 认这三个黑洞地址）。
                 // 只按空格/制表符切，不能把 hosts 当成「含空白的非法域名」丢掉。
-                val hostFields = e.split(Regex("\\s+"))
-                if (hostFields.size >= 2 && hostFields[0] in HOSTS_SINKS &&
-                    DOMAIN_RE.matches(hostFields[1].trimStart('.'))
-                ) {
-                    n++
+                val hostFields = e.substringBefore('#').trim().split(Regex("\\s+"))
+                if (hostFields.size >= 2 && hostFields[0] in HOSTS_SINKS) {
+                    n += countHostDomains(hostFields)
                     continue
                 }
                 if (RULE_TYPES.any { e.startsWith(it, ignoreCase = true) } && ',' in e) {

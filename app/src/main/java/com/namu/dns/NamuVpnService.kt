@@ -634,14 +634,41 @@ class NamuVpnService : VpnService() {
         }
         if (lines.isEmpty()) return
 
-        val remaining = ArrayList<String>()
-        val nm = NotificationManagerCompat.from(this)
+        // 每条通知入队时分配并持久化唯一 ID。不能拿正文 hash 当通知 ID：
+        // 两条内容相同的脚本通知会互相覆盖，用户只能看到后一条。
+        // 这里在移入 drain 时补 ID，并在投递前先写回，重试沿用同一个 ID。
+        val rows = ArrayList<String>(lines.size)
+        val seenIds = HashSet<String>()
+        var normalized = false
         for (line in lines) {
             val o = runCatching { JSONObject(line) }.getOrNull()
             if (o == null) {
-                // 坏行无法投递，丢弃避免堵住后面的 backlog；其余行继续。
-                continue
+                normalized = true
+                continue // 坏行丢弃，避免堵住后面的 backlog
             }
+            var id = o.optString("id").trim()
+            if (id.isEmpty() || !seenIds.add(id)) {
+                id = java.util.UUID.randomUUID().toString()
+                o.put("id", id)
+                seenIds.add(id)
+                normalized = true
+            }
+            rows.add(o.toString())
+        }
+        if (rows.isEmpty()) {
+            // 没有可投递记录：只清理坏行，保留空 drain。
+            writeScriptDrain(emptyList())
+            return
+        }
+        // 必须先持久化补好的 ID 再通知；否则崩溃后重试会生成新 ID，
+        // 同一个队列项可能变成两条系统通知。
+        if (normalized && !writeScriptDrain(rows)) return
+
+        val remaining = ArrayList<String>()
+        val nm = NotificationManagerCompat.from(this)
+        for (line in rows) {
+            val o = runCatching { JSONObject(line) }.getOrNull() ?: continue
+            val id = o.optString("id")
             val ok = runCatching {
                 val title = o.optString("title").ifBlank { "脚本通知" }
                 val subtitle = o.optString("subtitle")
@@ -658,24 +685,29 @@ class NamuVpnService : VpnService() {
                     .setPriority(NotificationCompat.PRIORITY_DEFAULT)
                     .setSubText(script.ifBlank { "南门DNS 脚本" })
                     .build()
-                // 完整 hash 作为通知 ID；同一条重试覆盖自己，不同条不再撞八个槽。
-                nm.notify(SCRIPT_NOTIF_ID + (line.hashCode() and 0x0FFFFFFF), notif)
+                // 唯一 ID 决定系统通知槽：重试覆盖自己，不同条各自独立。
+                nm.notify(SCRIPT_NOTIF_ID + (id.hashCode() and 0x0FFFFFFF), notif)
             }.isSuccess
             if (!ok) remaining.add(line)
         }
 
         // 只移除已成功投递的行；写临时文件再原子替换，崩溃时最多重复、不丢。
-        runCatching {
-            val tmp = File(filesDir, "script_notifications.drain.tmp")
-            tmp.writeText(if (remaining.isEmpty()) "" else remaining.joinToString("\n", postfix = "\n"))
-            java.nio.file.Files.move(
-                tmp.toPath(),
-                drain.toPath(),
-                java.nio.file.StandardCopyOption.REPLACE_EXISTING,
-                java.nio.file.StandardCopyOption.ATOMIC_MOVE,
-            )
-        }
+        writeScriptDrain(remaining)
     }
+
+    /** 原子写 drain；返回 false 时保留旧文件，调用方不得当作已投递。 */
+    private fun writeScriptDrain(rows: List<String>): Boolean = runCatching {
+        val drain = File(filesDir, "script_notifications.drain")
+        val tmp = File(filesDir, "script_notifications.drain.tmp")
+        tmp.writeText(if (rows.isEmpty()) "" else rows.joinToString("\n", postfix = "\n"))
+        java.nio.file.Files.move(
+            tmp.toPath(),
+            drain.toPath(),
+            java.nio.file.StandardCopyOption.REPLACE_EXISTING,
+            java.nio.file.StandardCopyOption.ATOMIC_MOVE,
+        )
+        true
+    }.getOrDefault(false)
 
     // 三个 PendingIntent 内容固定：缓存复用，避免每次刷新通知都做三次跨进程 Binder 调用。
     private val openIntent: PendingIntent by lazy {
@@ -856,7 +888,7 @@ class NamuVpnService : VpnService() {
                                     .toString(),
                                 appliedTun.network,
                             )
-                            if (startNative(pfd, recovered)) {
+                            if (recovered != null && startNative(pfd, recovered)) {
                                 started = true
                                 liveJson = recovered
                                 rolledBackAtBoot = true
@@ -1112,6 +1144,7 @@ class NamuVpnService : VpnService() {
         // 回滚到的旧配置可能仍在「跟随系统 DNS」：切网后必须按当前底层网络
         // 重新解析，否则内核会继续用上一张网络的地址。
         val prev = ConfigStore.refreshFollowedDns(this, prevRaw, currentNetwork)
+            ?: return false
         if (activeTunnel?.mode != failedMode) return false
         return synchronized(nativeLock) {
             if (!isCurrent(gen) || !running || nativeOwner !== this) return@synchronized false
@@ -1197,7 +1230,9 @@ class NamuVpnService : VpnService() {
         network: Network?,
     ): String? {
         if (snapshot == null || spec == null) return null
-        val json = ConfigStore.refreshFollowedDns(this, snapshot, network) ?: snapshot
+        // 规则集原文无法重建时 refresh 返回 null：必须中止这次恢复，
+        // 不能退回到仍带旧 UID 的快照。
+        val json = ConfigStore.refreshFollowedDns(this, snapshot, network) ?: return null
         if (!NativeCore.nativeValidateConfig(json)) return null
         val pfd = try {
             buildTun(spec, network)

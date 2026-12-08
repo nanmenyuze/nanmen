@@ -1,3 +1,28 @@
+# 南门 DNS 4.9.6（内核 1.3.4，versionCode 297）
+
+> **最新版下载**：[APK](https://github.com/nanmenyuze/nanmen/releases/download/v4.9.6/NanmenDNS-4.9.6-official.apk) · [完整源码](https://github.com/nanmenyuze/nanmen/releases/download/v4.9.6/NanmenDNS-4.9.6-source.zip) · [mapping](https://github.com/nanmenyuze/nanmen/releases/download/v4.9.6/NanmenDNS-4.9.6-mapping.zip) · [Release 说明](https://github.com/nanmenyuze/nanmen/releases/tag/v4.9.6)
+> **历史版本**：[4.9.5](https://github.com/nanmenyuze/nanmen/releases/tag/v4.9.5) · [4.9.4](https://github.com/nanmenyuze/nanmen/releases/tag/v4.9.4) · [全部 Release](https://github.com/nanmenyuze/nanmen/releases)
+>
+> 2026-12-08 4.9.6 正式版。4.9.5 后 10 项审计：
+>
+> **规则解析与回滚**
+> ① **Clash 行内列表递归导致内核退出**（`engine.rs`、`ruleset.rs`）：共用行内列表解析器，先识别 `payload:`、方括号列表和普通行，再逐项解析；解析不出的条目跳过并记录，移除把整行重新交给自身的递归。`[DOMAIN,a]`、`[DOMAIN,a,no-resolve]` 不再被拆坏。
+> ② **规则集回滚失败后仍删除备份**（`Actions.kt`）：导入、换源和后台同步共用提交锁；新缓存先暂存并校验，再替换正式文件。回滚时校验旧文件已恢复，成功后才删备份；还原失败保留副本并明确报错。
+> ③ **晚到的 304 写回旧同步状态**（`Actions.kt`）：下载开始时记录模块版本与校验元数据，提交时统一复核。正文更新、依赖更新、仅更新元数据的 304 走同一检查；期间发生重导入或换源就丢弃旧结果，保留新版本的 ETag 和状态。
+> ④ **热重载失败仍显示「与生效一致」**（`ConfigStore.kt`、`ApplyCoordinator.kt`）：已应用快照记录模块版本、规则源地址、更新时间和正文摘要；诊断页按内容版本比较。应用失败时继续显示实际运行的旧版本，并标明新版本应用失败。
+> ⑤ **规则集加载条数串到新版本**（`AppContainer.kt`、`Actions.kt`）：按规则源 ID 和已应用版本绑定内核计数；换源或改正文后显示「待应用」，停用后清掉旧计数，等对应版本确认加载后再显示条数。
+>
+> **导入与预览口径**
+> ⑥ **整表 REJECT 的导入校验与加载口径不同**（`Actions.kt`、`RuleSetImport.kt`）：按最终策略分别统计 DNS 可拦条目和连接层规则。纯 IP、CIDR 表允许按 REJECT 导入分流，并提示仅 DNS 模式下无法执行；两层都没有有效规则时拒绝替换旧源。
+> ⑦ **多域名 hosts 预览少计**（`RuleSetExpander.kt`）：预览复用内核计数口径，每行逐个统计有效域名，遇到注释停止；导入提示、换源校验和实际加载用同一组规则样例对照。
+> ⑧ **回滚规则集仍可能用旧 UID**（`ConfigStore.kt`、`NamuVpnService.kt`）：回放时用快照里的包名原文重新解析 UID，确认新副本写盘成功后再应用。原文读不到或重写失败时，明确报出该规则集并中止该快照的应用；用户直接写入的数字 UID 保持原语义。
+>
+> **发布事务与通知**
+> ⑨ **删除模块时导出可能缺正文**（`Actions.kt`）：把模块删除纳入和导入、同步相同的发布事务。导出从同一版本读取清单和正文，并在前后校验版本；检测到并发删除就重读整份快照。
+> ⑩ **相同内容的脚本通知互相覆盖**（`NamuVpnService.kt`）：每条通知入队时生成并持久化唯一 ID。重试沿用该 ID，两条独立通知各有自己的 ID；投递成功后再移除队列记录。
+>
+> 构建验证：Rust 943、Android 497 全过；lintDebug / lintVitalRelease 0 errors / 0 warnings；内核 1.3.4，JNI 40 符号 × 2 ABI；M0 清洁构建、assembleRelease 通过。
+
 # 南门 DNS 4.9.5（内核 1.3.3，versionCode 296）
 
 > **最新版下载**：[APK](https://github.com/nanmenyuze/nanmen/releases/download/v4.9.5/NanmenDNS-4.9.5-official.apk) · [完整源码](https://github.com/nanmenyuze/nanmen/releases/download/v4.9.5/NanmenDNS-4.9.5-source.zip) · [mapping](https://github.com/nanmenyuze/nanmen/releases/download/v4.9.5/NanmenDNS-4.9.5-mapping.zip) · [Release 说明](https://github.com/nanmenyuze/nanmen/releases/tag/v4.9.5)

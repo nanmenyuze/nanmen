@@ -13,6 +13,9 @@ import org.json.JSONObject
 import java.io.File
 
 object ConfigStore {
+    /** 回滚快照的规则集原文缺失/重写失败：必须中止整份快照，不能用旧 UID。 */
+    class RollbackRuleSetException(message: String) : IllegalStateException(message)
+
     /** 模块正文/依赖/聚合按版本目录发布；此锁保证同一时刻只有一个重建在抓取快照。 */
     private val moduleBuildLock = Any()
     /** 模块「正文 + 清单 + 聚合」发布代次；导出用它在读前读后校验同一版本。 */
@@ -398,6 +401,15 @@ object ConfigStore {
                 ?.let { it.optString("ipv6").equals("true", true) || it.optString("ipv6") == "1" }
             ?: true
 
+    /** 规则集正文摘要；读取失败返回空串，诊断按「未记录」处理。 */
+    internal fun ruleSetDigest(context: Context, url: String): String = runCatching {
+        val f = globalRuleSetFile(context, url)
+        if (!f.isFile) return@runCatching ""
+        java.security.MessageDigest.getInstance("SHA-256")
+            .digest(f.readBytes())
+            .joinToString("") { "%02x".format(it) }
+    }.getOrDefault("")
+
     fun buildNative(
         context: Context,
         cfg: AppConfig,
@@ -483,6 +495,9 @@ object ConfigStore {
                     put("name", src.name)
                     put("url", src.url)
                     put("routing_only", src.routingOnly)
+                    // 内容版本：仅比较启用名单会把「同 ID 换源/改正文」误判成已生效。
+                    put("updated_at", src.updatedAt)
+                    put("digest", ruleSetDigest(context, src.url))
                 })
             }
         })
@@ -1225,8 +1240,9 @@ object ConfigStore {
      * 只改内核实际使用的 dns.upstream/fallback，原始表达式保留在隐藏字段里，
      * 这样冷启动回滚和切网重建都不会沿用上一张网络的地址。
      */
-    fun refreshFollowedDns(context: Context, json: String, network: android.net.Network?): String {
-        return runCatching {
+    fun refreshFollowedDns(context: Context, json: String, network: android.net.Network?): String? {
+        return try {
+        runCatching {
             val root = JSONObject(json)
             val dnsObj = root.optJSONObject("dns")
             val followsSystem = root.has("_raw_dns_upstream") || root.has("_raw_dns_fallback")
@@ -1287,7 +1303,16 @@ object ConfigStore {
                 )
             }
             root.toString()
-        }.getOrDefault(json)
+        }.getOrElse { e ->
+            // 规则集原文缺失/重写失败必须让回滚整体中止；其他 DNS/UID 解析异常
+            // 仍按旧行为回退原文，避免一次网络切换阻断已有配置。
+            if (e is RollbackRuleSetException) throw e
+            json
+        }
+        } catch (e: RollbackRuleSetException) {
+            android.util.Log.e("NamuUid", e.message ?: "回滚规则集原文不可用，已中止该快照")
+            null
+        }
     }
 
     /**
@@ -1362,21 +1387,36 @@ object ConfigStore {
     internal fun refreshFrozenRuleSets(root: JSONObject, resolve: (String) -> Int?): Int {
         val rules = root.optJSONArray("rules") ?: return 0
         var unresolved = 0
+        val pending = mutableListOf<Pair<File, String>>()
         for (i in 0 until rules.length()) {
             val rule = rules.optJSONObject(i) ?: continue
             val type = rule.optString("type", "").uppercase()
             if (type != "RULE-SET" && type != "DOMAIN-SET") continue
             val value = rule.optString("value", "")
             if (!value.startsWith("/")) continue
-            val source = File("$value.src")
-            if (!source.isFile) continue
-            val text = runCatching { source.readText() }.getOrNull() ?: continue
-            val result = AppRuleSetRewriter.rewrite(text, resolve)
-            unresolved += result.unresolved.size
             val target = File(value)
             val current = runCatching { target.readText() }.getOrNull()
-            if (result.text != current && !writeAtomicPublic(target, result.text)) {
-                android.util.Log.w("NamuUid", "回滚规则集 ${target.name} 重新展开失败，继续使用旧快照")
+            val source = File("$value.src")
+            if (!source.isFile) {
+                // 纯数字 UID 表没有 `.src` 是正常的，保持原语义；但只要还有包名
+                // 规则却读不到原文，就绝不能把旧 UID 快照拿去应用。
+                if (current != null && AppRuleSetRewriter.hasAppRule(current)) {
+                    throw RollbackRuleSetException("回滚规则集缺少原文：${target.name}")
+                }
+                continue
+            }
+            val text = runCatching { source.readText() }.getOrNull()
+                ?: throw RollbackRuleSetException("回滚规则集原文读取失败：${target.name}")
+            val result = AppRuleSetRewriter.rewrite(text, resolve)
+            unresolved += result.unresolved.size
+            if (result.text != current) pending.add(target to result.text)
+        }
+        // 先完成全部读取/改写，再统一写盘；中途任一失败不产生半套新 UID。
+        pending.forEach { (target, text) ->
+            if (!writeAtomicPublic(target, text) ||
+                runCatching { target.readText() == text }.getOrDefault(false).not()
+            ) {
+                throw RollbackRuleSetException("回滚规则集重新展开写盘失败：${target.name}")
             }
         }
         return unresolved

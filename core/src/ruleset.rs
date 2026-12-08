@@ -184,22 +184,93 @@ pub(crate) fn split_line(raw: &str, require_action: bool) -> Option<Line> {
     })
 }
 
-/// Clash 行内写法 `payload: ['DOMAIN,a', 'DOMAIN,b']` 拆分。
-pub(crate) fn split_inline_list(line: &str) -> Vec<String> {
-    if !line.contains("', '") && !line.contains("\", \"") {
-        return vec![line.to_string()];
+/// 解析 Clash 行内列表：`payload: ['DOMAIN,a', 'DOMAIN,b']`。
+/// 返回 `None` 表示这行不是行内列表；返回 `Some([])` 表示列表为空。
+/// 调用方必须逐项再解析，绝不能把原行重新交给自身，否则 `[DOMAIN,a]`
+/// 这种没有引号分隔符的写法会无限递归并让内核退出。
+pub(crate) fn inline_list_entries(line: &str) -> Option<Vec<String>> {
+    let mut text = line.trim();
+    // Clash 简写：`payload: ['DOMAIN,a', 'DOMAIN,b']`。前缀必须在找括号前
+    // 剥掉，否则首项会带上 `payload: [`、末项带上 `]`，看似解析成功却全是坏条目。
+    if let Some(head) = text.get(..8) {
+        if head.eq_ignore_ascii_case("payload:") {
+            text = text[8..].trim();
+        }
     }
-    let text = line.replace("\", \"", "', '");
-    text.split("', '")
-        .map(|p| {
-            p.trim_matches(',')
-                .trim_matches('\'')
-                .trim_matches('"')
-                .trim()
-                .to_string()
-        })
-        .filter(|p| !p.is_empty())
-        .collect()
+    if text.is_empty() {
+        return Some(Vec::new());
+    }
+    let has_bracket = text.starts_with('[') && text.ends_with(']');
+    let quoted_sep = text.contains("', '") || text.contains("\", \"");
+    if !has_bracket && !quoted_sep {
+        return None;
+    }
+    let body = if has_bracket {
+        &text[1..text.len() - 1]
+    } else {
+        text
+    };
+    // `[Rule]`、`[Host]` 是段名，不是列表；只有含逗号/引号的方括号
+    // 才按行内列表继续拆，避免把段名当成一条规则。
+    if has_bracket && !body.contains(',') && !body.contains('\'') && !body.contains('"') {
+        return None;
+    }
+    // 方括号里没有引号时，逗号是规则自身的字段分隔符（`[DOMAIN,a]`），
+    // 不是列表分隔符；整段按单条规则处理，绝不能拆成 `DOMAIN` 和 `a`。
+    let quoted = body.contains('\'') || body.contains('"');
+    if has_bracket && !quoted && !quoted_sep {
+        return Some(vec![body.trim().to_string()]);
+    }
+    let mut entries = Vec::new();
+    let mut current = String::new();
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    for ch in body.chars() {
+        if escaped {
+            current.push(ch);
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' {
+            escaped = true;
+            current.push(ch);
+            continue;
+        }
+        if let Some(q) = quote {
+            current.push(ch);
+            if ch == q {
+                quote = None;
+            }
+            continue;
+        }
+        match ch {
+            '\'' | '"' => {
+                quote = Some(ch);
+                current.push(ch);
+            }
+            ',' => {
+                entries.push(current.trim().to_string());
+                current.clear();
+            }
+            _ => current.push(ch),
+        }
+    }
+    if quote.is_some() {
+        return None;
+    }
+    entries.push(current.trim().to_string());
+    Some(
+        entries
+            .into_iter()
+            .map(|e| e.trim().trim_matches('\'').trim_matches('"').trim().to_string())
+            .filter(|e| !e.is_empty())
+            .collect(),
+    )
+}
+
+/// 兼容旧调用：不是行内列表时按单条原行处理。
+pub(crate) fn split_inline_list(line: &str) -> Vec<String> {
+    inline_list_entries(line).unwrap_or_else(|| vec![line.trim().to_string()])
 }
 
 /// `.srs` 或其它二进制内容：控制字符占比过高即判定二进制，避免把中文注释误判。
@@ -434,12 +505,18 @@ fn parse_text(content: &str, b: &mut Builder) {
         if let Some(rest) = line.strip_prefix("- ") {
             line = rest.trim();
         }
-        // 只剥「整行就是列表」的外层方括号。旧实现只要行尾是 `]` 就剥，
-        // 会把正则值末尾的 `[ab]` 当列表括号截掉，变成无效正则。
-        if line.starts_with('[') && line.ends_with(']') {
-            line = line.trim_start_matches('[').trim_end_matches(']').trim();
-        }
-        for entry in split_inline_list(line) {
+        // 行内列表必须由共用解析器一次性拆开再逐项解析。`[DOMAIN,a]`
+        // 没有 `', '` 分隔符，旧实现会把整行原样返回，调用方再解析时
+        // 无限递归，最终内核栈溢出退出。
+        let entries = match inline_list_entries(line) {
+            Some(v) => v,
+            None if line.starts_with('[') || line.ends_with(']') => {
+                b.skipped += 1;
+                continue;
+            }
+            None => vec![line.to_string()],
+        };
+        for entry in entries {
             let e = unquote(&entry);
             if e.is_empty() {
                 b.skipped += 1;
@@ -969,6 +1046,26 @@ payload:
         assert_eq!(r.rules.len(), 2);
         assert_eq!(r.rules[0].value, "a.com");
         assert_eq!(r.rules[1].action, "block");
+    }
+
+    #[test]
+    fn inline_list_parser_handles_payload_and_brackets() {
+        assert_eq!(
+            inline_list_entries("payload: ['DOMAIN,a.com', 'DOMAIN,b.com']").unwrap(),
+            vec!["DOMAIN,a.com", "DOMAIN,b.com"]
+        );
+        assert_eq!(inline_list_entries("[DOMAIN,a.com]").unwrap(), vec!["DOMAIN,a.com"]);
+        assert_eq!(inline_list_entries("[DOMAIN,a.com,no-resolve]").unwrap(), vec!["DOMAIN,a.com,no-resolve"]);
+        assert_eq!(inline_list_entries("[Rule]"), None);
+        assert_eq!(inline_list_entries("[DOMAIN,a.com"), None);
+    }
+
+    #[test]
+    fn bracketed_single_rule_does_not_recurse() {
+        let r = load_from_text("[DOMAIN,a.com]\n", false, "block", 1);
+        assert_eq!(r.rules.len(), 1);
+        assert_eq!(r.rules[0].value, "a.com");
+        assert_eq!(r.skipped, 0);
     }
 
     #[test]

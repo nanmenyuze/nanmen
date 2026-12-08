@@ -38,6 +38,13 @@ object Actions {
         return if (k >= 0) k else RuleContentGuard.dnsUsableCount(text)
     }
 
+    /** 连接层可用条数：用于纯 IP/CIDR 表的整表 REJECT 分流。 */
+    private fun countConnectionUsable(text: String, kind: String): Int {
+        val domainSet = kind == "DOMAIN-SET"
+        val native = KernelRuleCount.route(text, domainSet)
+        return if (native >= 0) native else RuleContentGuard.count(text, kind)
+    }
+
     private val settings get() = App.container.settings
     private val runtime get() = App.container.runtime
     private val messages get() = App.container.messages
@@ -1313,6 +1320,8 @@ object Actions {
     ): RuleSyncResult = withContext(Dispatchers.IO) { ruleSyncLock.withLock { syncSelectedRuleSources(sources) } }
 
     private val ruleSyncLock = Mutex()
+    /** 导入、换源、后台同步共用：规则缓存换入与清单提交必须串行。 */
+    private val ruleSetCommitLock = Mutex()
 
     private suspend fun syncSelectedRuleSources(sources: List<RuleSource>?): RuleSyncResult {
         val selected = sources ?: GlobalRuleStore.state.ruleSets
@@ -1364,7 +1373,9 @@ object Actions {
                             src.name,
                             src.url,
                         ),
-                        updatedAt = now,
+                        // 304 只刷新校验元数据，内容版本保持不变；否则已应用
+                        // 快照的 updated_at 会永远对不上，加载条数被误判成待应用。
+                        updatedAt = src.updatedAt,
                         lastAttemptAt = now,
                         lines = cachedLines,
                         error = "",
@@ -1441,6 +1452,8 @@ object Actions {
                     lastModified = fetched.headers["last-modified"] ?: "",
                     cacheBytes = stagedFile.length(),
                     format = fmt,
+                    // 正文换入后旧的内核计数不再属于这个版本。
+                    loadedLines = -1,
                 )
             } catch (e: CancellationException) {
                 stagedFile?.delete()
@@ -1480,10 +1493,25 @@ object Actions {
                 }
                 if (!ConfigStore.commitTempPublic(temp, target)) {
                     temp.delete()
-                    backup?.delete()
-                    errors.add("${r.displayName}: 规则缓存提交失败，已保留旧缓存")
+                    // moveReplace 可能已换入新文件后才在长度校验处失败；此时
+                    // 必须把备份还原并校验，还原成功才能删备份。失败则保留副本。
+                    val restored = if (backup != null) {
+                        runCatching {
+                            backup.copyTo(target, overwrite = true)
+                            target.isFile && target.readBytes().contentEquals(backup.readBytes())
+                        }.getOrDefault(false)
+                    } else {
+                        !target.exists() || target.delete()
+                    }
+                    val detail = if (restored) {
+                        backup?.delete()
+                        "规则缓存提交失败，已保留旧缓存"
+                    } else {
+                        "规则缓存提交失败，且回滚未完成，已保留备份"
+                    }
+                    errors.add("${r.displayName}: $detail")
                     results[r.id] = r.copy(
-                        error = "规则缓存提交失败",
+                        error = detail,
                         stale = target.exists() && target.length() > 0,
                         cacheBytes = if (target.exists()) target.length() else 0,
                     )
@@ -1500,10 +1528,15 @@ object Actions {
                 val merged = st.ruleSets.mapNotNull { source ->
                     val r = results[source.id] ?: return@mapNotNull source
                     val base = baseUpdatedAt[source.id] ?: source.updatedAt
+                    val started = startedById[source.id]
                     val urlChanged = r.url != source.url
-                    val startedUrl = startedById[source.id]?.url
-                    // 同步期间源被删/改版本，旧结果不能提交。
-                    if (source.updatedAt > base) {
+                    val startedUrl = started?.url
+                    val metadataChanged = started != null &&
+                        (source.etag != started.etag || source.lastModified != started.lastModified)
+                    // 下载开始时记录来源版本；提交时统一复核。正文更新、依赖更新
+                    // 和只刷新 ETag 的 304 都必须过这道检查：手动导入/换源/改校验字段
+                    // 后，晚到的旧请求不能把新版本的状态写回去。
+                    if (source.updatedAt != base || source.url != startedUrl || metadataChanged) {
                         staged.remove(source.id)?.delete()
                         return@mapNotNull source
                     }
@@ -1551,13 +1584,17 @@ object Actions {
                 for ((target, backup) in committed.asReversed()) {
                     try {
                         if (backup != null && backup.exists()) {
-                            if (!ConfigStore.commitTempPublic(backup, target)) {
+                            val ok = runCatching {
+                                backup.copyTo(target, overwrite = true)
+                                target.isFile && target.readBytes().contentEquals(backup.readBytes())
+                            }.getOrDefault(false)
+                            if (!ok) {
                                 rollbackFailures++
                                 continue
                             }
-                            if (backup.exists()) backup.delete()
+                            backup.delete()
                         } else if (backup == null) {
-                            target.delete()
+                            if (target.exists() && !target.delete()) rollbackFailures++
                         }
                     } catch (_: Exception) {
                         rollbackFailures++
@@ -2605,6 +2642,7 @@ object Actions {
                 if (!keep) tx.close()
             }
         }
+        ruleSetCommitLock.withLock {
         withContext(Dispatchers.Main) {
           ConfigStore.withModulePublish {
             // 提交前以主线程当前状态为准：下载期间删除模块或改 URL 的，
@@ -2711,6 +2749,7 @@ object Actions {
                 }
             }
           }
+        }
         } finally {
             // 取消/异常：未提交的暂存文件全部清理，正式模块文件不动。
             stagedModules.values.forEach { runCatching { it.tx.close() } }
@@ -2772,11 +2811,15 @@ object Actions {
     }
 
     suspend fun deleteModule(id: String) = withContext(Dispatchers.Main) {
-        val rulesBefore = GlobalRuleStore.state
-        GlobalRuleStore.update(App.context) { st -> st.copy(modules = st.modules.filterNot { it.id == id }) }
-        if (!rebuildModulesOrRestore(rulesBefore, null, "模块规则写入失败，删除已取消")) return@withContext
-        runCatching { ConfigStore.moduleFile(App.context, id).delete() }
-        if (runtime.current().connected) ApplyCoordinator.requestApply(App.context, "配置变更")
+        // 删除和导入/后台同步共用发布事务：导出若在「清单已删、正文文件还在」
+        // 或「正文已删、清单还没写完」的窗口读到半套版本，会生成缺正文的备份。
+        ConfigStore.withModulePublish {
+            val rulesBefore = GlobalRuleStore.state
+            GlobalRuleStore.update(App.context) { st -> st.copy(modules = st.modules.filterNot { it.id == id }) }
+            if (!rebuildModulesOrRestore(rulesBefore, null, "模块规则写入失败，删除已取消")) return@withModulePublish
+            runCatching { ConfigStore.moduleFile(App.context, id).delete() }
+            if (runtime.current().connected) ApplyCoordinator.requestApply(App.context, "配置变更")
+        }
     }
 
     private suspend fun applyRemoteConfig(o: JSONObject, url: String, profileName: String): Pair<AppConfig, List<RuleSource>> = withContext(Dispatchers.Main) {
@@ -3193,11 +3236,20 @@ object Actions {
         // 结果是「导入成功、实际 0 条」，原本拦住的广告域名被静默放行。
         val actionLower = action.trim().lowercase()
         val isBlock = actionLower == "block" || actionLower == "deny" || actionLower.startsWith("reject")
-        if (isBlock) {
-            check(countDnsUsable(text) > 0) {
+        val dnsUsable = countDnsUsable(text)
+        val connectionUsable = countConnectionUsable(text, guardKind)
+        check(dnsUsable > 0 || connectionUsable > 0) {
+            "规则集在 DNS 过滤和连接层都没有可用规则（可能是错误页或不受支持的格式）"
+        }
+        // 纯 IP/CIDR 表在 DNS 层天然没有条目，但连接层可以整表 REJECT；
+        // 只要有一层可用就允许导入，纯连接层时改为分流源。
+        val connectionOnly = isBlock && dnsUsable == 0 && connectionUsable > 0
+        if (isBlock && !connectionOnly) {
+            check(dnsUsable > 0) {
                 "该列表只含 IP-CIDR/GEOIP/端口等分流规则，DNS 拦截层无法使用；请改用分流规则集导入"
             }
         }
+        ruleSetCommitLock.withLock {
         val file = ConfigStore.globalRuleSetFile(App.context, target)
         val hadPrev = file.exists()
         val prevBackup = if (hadPrev) {
@@ -3210,10 +3262,12 @@ object Actions {
         val cacheWritten = ConfigStore.writeAtomicPublic(file, text) &&
             runCatching { file.readText() == text }.getOrDefault(false)
         if (!cacheWritten) {
-            restoreRuleSetCache(file, hadPrev, prevBackup)
-            throw IllegalStateException("规则缓存写入失败")
+            val restored = restoreRuleSetCache(file, hadPrev, prevBackup)
+            throw IllegalStateException(
+                if (restored) "规则缓存写入失败" else "规则缓存写入失败，且回滚未完成，已保留备份",
+            )
         }
-        val routing = !isBlockAction(action)
+        val routing = !isBlockAction(action) || connectionOnly
         withContext(Dispatchers.Main) {
             // 3.8.9：一个 URL 只保留一条源（id 是 URL 哈希，同 URL 异策略复用并切换 routingOnly）。
             val rulesBefore = GlobalRuleStore.state
@@ -3236,8 +3290,11 @@ object Actions {
                 )
             }
             if (!manifestWritten) {
-                withContext(Dispatchers.IO) { restoreRuleSetCache(file, hadPrev, prevBackup) }
-                throw IllegalStateException("规则清单写入失败，本次规则集导入未生效")
+                val restored = withContext(Dispatchers.IO) { restoreRuleSetCache(file, hadPrev, prevBackup) }
+                throw IllegalStateException(
+                    if (restored) "规则清单写入失败，本次规则集导入未生效"
+                    else "规则清单写入失败，且回滚未完成，已保留备份",
+                )
             }
             val sourceId = GlobalRuleStore.state.ruleSets
                 .firstOrNull { it.url == target }?.id
@@ -3258,8 +3315,11 @@ object Actions {
                 )
             }
             if (!rebuildModulesOrRestore(rulesBefore, cfgBefore, "模块规则写入失败，本次规则集导入未生效")) {
-                withContext(Dispatchers.IO) { restoreRuleSetCache(file, hadPrev, prevBackup) }
-                throw IllegalStateException("模块规则写入失败，本次规则集导入未生效")
+                val restored = withContext(Dispatchers.IO) { restoreRuleSetCache(file, hadPrev, prevBackup) }
+                throw IllegalStateException(
+                    if (restored) "模块规则写入失败，本次规则集导入未生效"
+                    else "模块规则写入失败，且回滚未完成，已保留备份",
+                )
             }
             withContext(Dispatchers.IO) { runCatching { prevBackup?.delete() } }
             if (runtime.current().connected) ApplyCoordinator.requestApply(App.context, "规则集导入")
@@ -3271,7 +3331,10 @@ object Actions {
             exceptions = preview.exceptions,
             skippedAddress = preview.skippedAddress,
             block = isBlock,
+            connectionUsable = connectionUsable,
+            dnsOnlyInapplicable = connectionOnly,
         )
+        }
     }
 
     /**
@@ -3286,13 +3349,26 @@ object Actions {
         return a == "block" || a == "deny" || a.startsWith("reject")
     }
 
-    /** 规则集缓存回滚：有旧文件就还原，没有就删掉本次新建，并清掉回滚副本。 */
-    private fun restoreRuleSetCache(file: File, hadPrev: Boolean, backup: File?) {
-        runCatching {
-            if (backup != null && backup.exists()) backup.copyTo(file, overwrite = true)
-            else if (!hadPrev) file.delete()
+    /**
+     * 规则集缓存回滚：有旧文件必须还原并逐字节校验，成功后才删除回滚副本。
+     * 返回 false 时保留副本，调用方必须中止并明确报错，不能把「还原失败」
+     * 当成「已回滚」继续删备份。
+     */
+    private fun restoreRuleSetCache(file: File, hadPrev: Boolean, backup: File?): Boolean {
+        if (hadPrev) {
+            if (backup == null || !backup.isFile) return false
+            val restored = runCatching {
+                backup.copyTo(file, overwrite = true)
+                file.isFile && file.readBytes().contentEquals(backup.readBytes())
+            }.getOrDefault(false)
+            if (!restored) return false
+            runCatching { backup.delete() }
+            return !backup.exists()
         }
+        val removed = runCatching { !file.exists() || file.delete() }.getOrDefault(false)
+        if (!removed) return false
         runCatching { backup?.delete() }
+        return true
     }
 
     suspend fun replaceRuleSetUrl(id: String, newUrl: String): RuleSetImport.ImportSummary = withContext(Dispatchers.IO) {
@@ -3315,13 +3391,21 @@ object Actions {
         validateRules(text)
         val guardKind = if (detectRuleSourceFormat(text, old.format) == "domain") "DOMAIN-SET" else "RULE-SET"
         check(RuleContentGuard.count(text, guardKind) > 0) { "规则集解析不出任何规则（可能是错误页或不受支持的格式）" }
-        // 换到 DNS 过滤源时同样要求有可用域名规则，否则原源退出生效列表、广告重新放行。
+        val dnsUsable = countDnsUsable(text)
+        val connectionUsable = countConnectionUsable(text, guardKind)
+        check(dnsUsable > 0 || connectionUsable > 0) {
+            "新来源在 DNS 过滤和连接层都没有可用规则（可能是错误页或不受支持的格式）"
+        }
+        // 换到 DNS 过滤源时通常要求有可用域名规则；纯 IP/CIDR 表是例外，
+        // 它没有 DNS 条目，但可以整表 REJECT 接入分流。
         val willBeDns = if (ref != null) isBlockAction(ref.action) else !old.routingOnly
-        if (willBeDns) {
-            check(countDnsUsable(text) > 0) {
+        val connectionOnly = willBeDns && dnsUsable == 0 && connectionUsable > 0
+        if (willBeDns && !connectionOnly) {
+            check(dnsUsable > 0) {
                 "新来源只含 IP-CIDR/GEOIP/端口等分流规则，DNS 拦截层用不了；换源已取消，原来源保持不变"
             }
         }
+        ruleSetCommitLock.withLock {
         val file = ConfigStore.globalRuleSetFile(App.context, target)
         val hadPrev = file.exists()
         val prevBackup = if (hadPrev) {
@@ -3334,10 +3418,12 @@ object Actions {
         val cacheWritten = ConfigStore.writeAtomicPublic(file, text) &&
             runCatching { file.readText() == text }.getOrDefault(false)
         if (!cacheWritten) {
-            restoreRuleSetCache(file, hadPrev, prevBackup)
-            throw IllegalStateException("规则缓存写入失败")
+            val restored = restoreRuleSetCache(file, hadPrev, prevBackup)
+            throw IllegalStateException(
+                if (restored) "规则缓存写入失败" else "规则缓存写入失败，且回滚未完成，已保留备份",
+            )
         }
-        val routing = if (ref != null) !isBlockAction(ref.action) else old.routingOnly
+        val routing = (if (ref != null) !isBlockAction(ref.action) else old.routingOnly) || connectionOnly
         // 新地址若已存在另一条源，换源后要合并掉重复项，引用统一迁到稳定 ID。
         val duplicate = GlobalRuleStore.state.ruleSets.firstOrNull { it.id != old.id && it.url == target }
         withContext(Dispatchers.Main) {
@@ -3356,6 +3442,7 @@ object Actions {
                 error = "",
                 stale = false,
                 notModified = false,
+                loadedLines = -1,
                 etag = "",
                 lastModified = "",
                 name = RuleSetImport.resolvedName(text, old.name, target),
@@ -3375,16 +3462,22 @@ object Actions {
                 )
             }
             if (!manifestWritten) {
-                withContext(Dispatchers.IO) { restoreRuleSetCache(file, hadPrev, prevBackup) }
-                throw IllegalStateException("规则清单写入失败，本次换源未生效")
+                val restored = withContext(Dispatchers.IO) { restoreRuleSetCache(file, hadPrev, prevBackup) }
+                throw IllegalStateException(
+                    if (restored) "规则清单写入失败，本次换源未生效"
+                    else "规则清单写入失败，且回滚未完成，已保留备份",
+                )
             }
             // 稳定 ID 引用：URL 只作为来源属性原位更新，引用行不再跟着地址漂移。
             settings.update { cfg ->
                 cfg.copy(rules = RuleSetImport.rewireReferences(cfg.rules, oldValues, stableId))
             }
             if (!rebuildModulesOrRestore(rulesBefore, cfgBefore, "模块规则写入失败，本次换源未生效")) {
-                withContext(Dispatchers.IO) { restoreRuleSetCache(file, hadPrev, prevBackup) }
-                throw IllegalStateException("模块规则写入失败，本次换源未生效")
+                val restored = withContext(Dispatchers.IO) { restoreRuleSetCache(file, hadPrev, prevBackup) }
+                throw IllegalStateException(
+                    if (restored) "模块规则写入失败，本次换源未生效"
+                    else "模块规则写入失败，且回滚未完成，已保留备份",
+                )
             }
             withContext(Dispatchers.IO) { runCatching { prevBackup?.delete() } }
             // 所有配置方案一起迁移：只改当前方案会让切回旧方案时引用悬空。
@@ -3397,8 +3490,11 @@ object Actions {
             dnsUsable = preview.usable,
             exceptions = preview.exceptions,
             skippedAddress = preview.skippedAddress,
-            block = !routing,
+            block = if (ref != null) isBlockAction(ref.action) else !old.routingOnly,
+            connectionUsable = connectionUsable,
+            dnsOnlyInapplicable = connectionOnly,
         )
+        }
     }
 
     /** 把 configs 目录下各 .conf 中指向旧 URL/旧 ID 的规则引用统一迁到稳定来源 ID。 */
@@ -3411,7 +3507,12 @@ object Actions {
     }
 
     suspend fun setRuleSetEnabled(id: String, on: Boolean) {
-        applyGlobal { st -> st.copy(ruleSets = st.ruleSets.map { if (it.id == id) it.copy(enabled = on) else it }) }
+        applyGlobal { st ->
+            st.copy(ruleSets = st.ruleSets.map {
+                // 启停都会改变内核实际加载集合；旧计数先清空，等新快照确认。
+                if (it.id == id) it.copy(enabled = on, loadedLines = -1) else it
+            })
+        }
         val source = GlobalRuleStore.state.ruleSets.firstOrNull { it.id == id && it.routingOnly && it.enabled }
         if (on && source != null && ConfigStore.globalRuleSetFile(App.context, source.url).length() == 0L) {
             syncRuleSources(listOf(source)).errors.firstOrNull()?.let { messages.show(it) }

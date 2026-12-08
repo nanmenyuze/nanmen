@@ -175,4 +175,21 @@ class RuleSetImportTest {
         assertEquals("", RuleSetImport.declaredName(text))
         assertEquals("a", RuleSetImport.resolvedName(text, "", "https://x/a.txt"))
     }
+    @Test
+    fun connectionOnlyRejectSummaryExplainsDnsOnlyLimit() {
+        val summary = RuleSetImport.ImportSummary(
+            lines = 12,
+            dnsUsable = 0,
+            exceptions = 0,
+            skippedAddress = 12,
+            block = true,
+            connectionUsable = 12,
+            dnsOnlyInapplicable = true,
+        )
+        val text = summary.message()
+        assertTrue(text.contains("仅 DNS 模式"))
+        assertTrue(text.contains("整表 REJECT"))
+        assertTrue(text.contains("连接层可用 12 条"))
+    }
+
 }

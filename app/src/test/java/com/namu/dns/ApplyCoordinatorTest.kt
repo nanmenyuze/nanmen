@@ -48,4 +48,17 @@ class ApplyCoordinatorTest {
         assertEquals("""{"app":"rollback"}""", ApplyCoordinator.lastAppliedJson)
         assertFalse(ApplyCoordinator.lastResult?.ok ?: true)
     }
+    @Test
+    fun kernelCountsBindOnlyToAppliedRuleSetVersion() {
+        ApplyCoordinator.registerRequest(true, "应用规则集")
+        val revision = ApplyCoordinator.currentRevision()
+        val applied = """{"applied_rule_sets":[{"id":"m1","url":"https://x/a","updated_at":42}]}"""
+        ApplyCoordinator.onServiceResult(revision, true, "应用成功", applied)
+        val src = RuleSource(id = "m1", url = "https://x/a", updatedAt = 42L)
+        assertTrue(ApplyCoordinator.appliedRuleSetBinding(src))
+        assertFalse(ApplyCoordinator.appliedRuleSetBinding(src.copy(updatedAt = 43L)))
+        assertFalse(ApplyCoordinator.appliedRuleSetBinding(src.copy(url = "https://x/b")))
+        assertFalse(ApplyCoordinator.appliedRuleSetBinding(src.copy(id = "m2")))
+    }
+
 }

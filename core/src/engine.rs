@@ -592,8 +592,19 @@ impl FilterEngine {
         if let Some(rest) = line.strip_prefix("- ") {
             line = rest.trim();
         }
-        if line.starts_with('[') && line.ends_with(']') {
-            for entry in crate::ruleset::split_inline_list(line) {
+        if let Some(entries) = crate::ruleset::inline_list_entries(line) {
+            if entries.is_empty() {
+                self.skipped += 1;
+                self.skipped_other += 1;
+            }
+            for entry in entries {
+                // 共用解析器保证 entry 不再带外层括号；这里再兜底一次，
+                // 绝不允许把原行重新交给自身。
+                if entry.trim() == line.trim() {
+                    self.skipped += 1;
+                    self.skipped_other += 1;
+                    continue;
+                }
                 self.add_line_with(&entry, force_block);
             }
             return;

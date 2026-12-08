@@ -4,6 +4,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.fail
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Rule
@@ -254,4 +255,32 @@ class RollbackSnapshotTest {
         ConfigStore.freezeRollbackRules(dir, json)
         assertEquals("UID,10001,DIRECT\n", File(snapshot).readText())
     }
+    @Test
+    fun missingOriginalAbortsFrozenRuleSetInsteadOfReusingOldUid() {
+        val snapshot = File(tmp.root, "rollback").apply { mkdirs() }.resolve("abc.rule")
+        snapshot.writeText("PROCESS-NAME,com.example,DIRECT\n")
+        val root = JSONObject().put(
+            "rules",
+            JSONArray().put(JSONObject().put("type", "RULE-SET").put("value", snapshot.absolutePath)),
+        )
+        try {
+            ConfigStore.refreshFrozenRuleSets(root) { 20002 }
+            fail("缺少原文时必须中止快照，不能继续用旧 UID")
+        } catch (e: ConfigStore.RollbackRuleSetException) {
+            assertTrue(e.message.orEmpty().contains("缺少原文"))
+        }
+    }
+
+    @Test
+    fun numericUidOnlySnapshotKeepsSemantics() {
+        val snapshot = File(tmp.root, "rollback").apply { mkdirs() }.resolve("uid.rule")
+        snapshot.writeText("UID,10001,DIRECT\n")
+        val root = JSONObject().put(
+            "rules",
+            JSONArray().put(JSONObject().put("type", "RULE-SET").put("value", snapshot.absolutePath)),
+        )
+        assertEquals(0, ConfigStore.refreshFrozenRuleSets(root) { 20002 })
+        assertEquals("UID,10001,DIRECT\n", snapshot.readText())
+    }
+
 }
