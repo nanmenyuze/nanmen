@@ -247,7 +247,7 @@ fun MitmScreen(certificateOnly: Boolean) {
                 SettingsRow(
                     "握手失败自动放行",
                     value = stats.mitmFailed.toString(),
-                    subtitle = "证书绑定等场景：域名临时放行 5 分钟，不会断网",
+                    subtitle = "证书绑定只放弃失败的那条通道，同域名其余照常解密；首次 1 分钟，反复命中逐次加长至 30 分钟",
                 )
                 SettingsRow(
                     "QUIC 拦截回落 TCP",

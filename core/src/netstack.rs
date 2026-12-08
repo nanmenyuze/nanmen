@@ -3733,7 +3733,7 @@ async fn run_inner(fd: RawFd, ctx: Arc<Ctx>) -> io::Result<()> {
                         }
                         let dns_could_match = domain
                             .as_deref()
-                            .map(|host| mitm.should_mitm_uid(host, client_uid))
+                            .map(|host| mitm.should_mitm_uid_ip(host, client_uid, local_ip))
                             .unwrap_or(true);
                         if sni.is_none()
                             && n < peek_limit
@@ -3987,7 +3987,11 @@ async fn run_inner(fd: RawFd, ctx: Arc<Ctx>) -> io::Result<()> {
                     // 必须逐条可见，否则诊断只能看到改写数不涨却找不到原因。
                     if !dns_conn && port == 443 {
                         if let Some(d) = mitm_host.as_deref() {
-                            if let Some(left) = mitm_state.engine.bypass_remaining(d, client_uid) {
+                            if let Some(left) = mitm_state.engine.bypass_remaining_ip(
+                                d,
+                                client_uid,
+                                Some(local_ip),
+                            ) {
                                 ctx.stats.mitm_bypassed.fetch_add(1, Ordering::Relaxed);
                                 logging::info(
                                     "mitm",
@@ -4007,7 +4011,7 @@ async fn run_inner(fd: RawFd, ctx: Arc<Ctx>) -> io::Result<()> {
                             .is_none()
                         && mitm_host
                             .as_deref()
-                            .map(|d| mitm_state.should_mitm_uid(d, client_uid))
+                            .map(|d| mitm_state.should_mitm_uid_ip(d, client_uid, local_ip))
                             .unwrap_or(false);
                     if mitm_hit {
                         let (a, b) = tokio::io::duplex(MITM_DUPLEX_CAP);
@@ -5079,7 +5083,8 @@ async fn run_inner(fd: RawFd, ctx: Arc<Ctx>) -> io::Result<()> {
                 } else {
                     None
                 };
-                if mitm_host.is_some_and(|host| ctx.mitm().should_mitm_uid(host, uid)) {
+                if mitm_host.is_some_and(|host| ctx.mitm()
+                        .should_mitm_uid_ip(host, uid, IpAddr::from(dst.addr))) {
                     ctx.stats.mitm_quic_blocked.fetch_add(1, Ordering::Relaxed);
                     udp_clients.remove(&key);
                     continue;

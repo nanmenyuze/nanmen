@@ -294,14 +294,14 @@ object Diagnostics {
             )
             val bypassHosts = statsJson.optString("mitmBypassHosts")
             if (bypassHosts.isNotEmpty()) {
-                sb.appendLine("MITM 临时放行域名（此间完全不解密）：$bypassHosts")
+                sb.appendLine("MITM 临时放行通道（此间完全不解密）：$bypassHosts")
             } else {
-                sb.appendLine("MITM 临时放行域名：无（当前无域名处于放行窗口）")
+                sb.appendLine("MITM 临时放行通道：无（当前无通道处于放行窗口）")
             }
             // 窗口结束后 bypass 表会整条删掉，只靠上面这行会变成空串；历史环补上最近 1h。
             val bypassHistory = statsJson.optString("mitmBypassHistory")
             if (bypassHistory.isNotEmpty()) {
-                sb.appendLine("MITM 放行历史（最近 1h，含次数）：$bypassHistory")
+                sb.appendLine("MITM 放行历史（最近 1h，含次数；@ip 表示只放行该通道）：$bypassHistory")
             }
             val scopeDropped = statsJson.optString("mitmScopeDroppedHosts")
             if (scopeDropped.isNotEmpty()) {

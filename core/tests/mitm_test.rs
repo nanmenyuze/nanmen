@@ -1506,6 +1506,9 @@ async fn mitm_handshake_failure_marks_bypass() {
         port: 443,
         domain: Some("pinned.test.local".into()),
     };
+    // 放行粒度是 (UID, 域名, 目的IP)：这里另取一个地址代表同域名的主栈通道。
+    let tg_ip: std::net::IpAddr = target.ip;
+    let other_ip: std::net::IpAddr = "127.0.0.2".parse().unwrap();
 
     let mut roots = rustls::RootCertStore::empty();
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
@@ -1541,8 +1544,8 @@ async fn mitm_handshake_failure_marks_bypass() {
         assert!(result.is_err());
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         assert!(
-            state.should_mitm_uid("pinned.test.local", Some(10001)),
-            "第 {} 次失败不应封域名",
+            state.should_mitm_uid_ip("pinned.test.local", Some(10001), tg_ip),
+            "第 {} 次失败不应封通道",
             i
         );
         assert_eq!(stats.mitm_failed.load(Ordering::Relaxed), i);
@@ -1569,8 +1572,14 @@ async fn mitm_handshake_failure_marks_bypass() {
     let result = connector.connect(name.clone(), client_side).await;
     assert!(result.is_err());
     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-    assert!(!state.should_mitm_uid("pinned.test.local", Some(10001)));
-    assert!(state.should_mitm_uid("pinned.test.local", Some(10002)));
+    // 只有这条通道被放行：同域名其他目的地址、其他 App 继续解密。
+    assert!(!state.should_mitm_uid_ip("pinned.test.local", Some(10001), tg_ip));
+    assert!(
+        state.should_mitm_uid_ip("pinned.test.local", Some(10001), other_ip),
+        "同域名的其他通道不能被一起停掉"
+    );
+    assert!(state.should_mitm_uid_ip("pinned.test.local", Some(10002), tg_ip));
+    assert!(state.should_mitm_uid("pinned.test.local", Some(10001)), "域名级入口不应被通道级放行带偏");
     assert_eq!(stats.mitm_failed.load(Ordering::Relaxed), 3);
     let _ = std::fs::remove_file(&ca_path);
 }

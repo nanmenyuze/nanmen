@@ -1,6 +1,5 @@
 package com.namu.dns.core.repository
 
-import android.os.SystemClock
 import com.namu.dns.NativeCore
 import com.namu.dns.StatsData
 import com.namu.dns.core.runtime.RuntimeRepository
@@ -52,7 +51,9 @@ object NativeStatsSource : StatsSource {
 class DefaultStatsRepository(
     private val runtime: RuntimeRepository,
     private val source: StatsSource = NativeStatsSource,
-    private val now: () -> Long = { SystemClock.elapsedRealtime() },
+    // 只用 elapsedRealtime 的相对差值；换成 nanoTime 后纯 JVM 单测也能跑，
+    // 否则后台轮询协程会在 SystemClock 未 mock 时抛异常（被吞掉但污染日志）。
+    private val now: () -> Long = { System.nanoTime() / 1_000_000 },
     private val pollIntervalMs: Long = 1000L,
     private val backgroundPollIntervalMs: Long = 15_000L,
     autoPoll: Boolean = true,

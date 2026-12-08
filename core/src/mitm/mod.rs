@@ -485,6 +485,16 @@ impl MitmState {
         self.active() && self.engine.should_mitm_uid(host, uid)
     }
 
+    /// 归属 + 目的 IP：被 pin 的通道只放行自己那条，同域名其他地址照常解密。
+    pub fn should_mitm_uid_ip(
+        &self,
+        host: &str,
+        uid: Option<u32>,
+        dst: std::net::IpAddr,
+    ) -> bool {
+        self.active() && self.engine.should_mitm_uid_ip(host, uid, Some(dst))
+    }
+
     pub fn app_allows(&self, uid: Option<u32>) -> bool {
         self.engine.app_allows(uid)
     }
@@ -1815,7 +1825,7 @@ fn is_client_tls_abort(err: &io::Error) -> bool {
 /// 「连续」必须靠成功握手清零来保证：一旦该域名有一次握手成功，说明它本来就能
 /// 解密，之前那几次失败只能是偶发参数不兼容，累计计数立刻作废，否则零散的失败
 /// 会在窗口内攒到阈值，反而比单次封禁更容易误封。
-fn should_bypass_host(uid: Option<u32>, host: &str) -> bool {
+fn should_bypass_host(uid: Option<u32>, host: &str, dst: Option<std::net::IpAddr>) -> bool {
     const WINDOW: Duration = Duration::from_secs(120);
     const THRESHOLD: u32 = 3;
 
@@ -1829,15 +1839,18 @@ fn should_bypass_host(uid: Option<u32>, host: &str) -> bool {
     };
     let now = Instant::now();
     g.retain(|_, (_, t)| now.saturating_duration_since(*t) < WINDOW);
-    let key = (uid, host.to_ascii_lowercase());
+    // 计数按 (UID, 域名, 目的 IP)：只有「这条通道」反复失败才算数，
+    // 一个 App 在不同地址上各失败一次不该把整条通道判死。
+    let key = (uid, host.to_ascii_lowercase(), dst);
     let e = g.entry(key).or_insert((0, now));
     e.0 = e.0.saturating_add(1);
     e.1 = now;
     e.0 >= THRESHOLD
 }
 
-/// 握手成功即清零该 (UID, 域名) 的失败计数：连续的判定只能由「中间没成功过」保证。
-fn clear_host_streak(uid: Option<u32>, host: &str) {
+/// 握手成功即清零该 (UID, 域名, 目的 IP) 的失败计数：
+/// 连续的判定只能由「中间没成功过」保证。
+fn clear_host_streak(uid: Option<u32>, host: &str, dst: Option<std::net::IpAddr>) {
     let Some(uid) = uid else { return };
     let Some(table) = STREAK.get() else {
         return;
@@ -1846,10 +1859,11 @@ fn clear_host_streak(uid: Option<u32>, host: &str) {
         Ok(g) => g,
         Err(p) => p.into_inner(),
     };
-    g.remove(&(uid, host.to_ascii_lowercase()));
+    g.remove(&(uid, host.to_ascii_lowercase(), dst));
 }
 
-static STREAK: OnceLock<Mutex<HashMap<(u32, String), (u32, Instant)>>> = OnceLock::new();
+static STREAK: OnceLock<Mutex<HashMap<(u32, String, Option<std::net::IpAddr>), (u32, Instant)>>> =
+    OnceLock::new();
 
 fn log_conn_summary(conn_id: u64, host: &str, trace: &ConnTrace, t0: Instant) {
     let reqs = trace.reqs.load(Ordering::Relaxed);
@@ -1918,22 +1932,23 @@ pub async fn handle<S>(
             // （CertificateUnknown），一次失败就放行 300s，会让其后 41 个连接全部不解密，
             // 表现为「改写一阵失效、过一阵又好了」。只有短时间连续失败才认定该域名
             // 确实无法解密。
-            if !should_bypass_host(client_uid, &host) {
+            if !should_bypass_host(client_uid, &host, Some(target.ip)) {
                 logging::info(
                     "mitm",
                     format!(
-                        "#{} {} 本地 TLS 握手失败（单条跳过，不封域名）: {}",
+                        "#{} {} 本地 TLS 握手失败（单条跳过，不封通道）: {}",
                         conn_id, host, e
                     ),
                 );
                 return;
             }
-            state.engine.mark_bypass(client_uid, &host);
+            // 只放行这条通道：同一个 App 的主栈、同一域名的其他地址继续解密。
+            state.engine.mark_bypass_ip(client_uid, &host, target.ip);
             logging::warn(
                 "mitm",
                 format!(
-                    "#{} {} 本地 TLS 握手失败（可能证书绑定），临时放行: {}",
-                    conn_id, host, e
+                    "#{} {}@{} 本地 TLS 握手失败（可能证书绑定），只放行这条通道: {}",
+                    conn_id, host, target.ip, e
                 ),
             );
             return;
@@ -1953,7 +1968,7 @@ pub async fn handle<S>(
     ctx.stats.mitm_conns.fetch_add(1, Ordering::Relaxed);
     host_stats::record(&host, host_stats::Metric::Conn);
     // 握手成功说明该 (UID, 域名) 本来就能解密，之前零散的失败计数立即作废。
-    clear_host_streak(client_uid, &host);
+    clear_host_streak(client_uid, &host, Some(target.ip));
     let t0 = Instant::now();
     let trace = Arc::new(ConnTrace::default());
     // ALPN 协商到 h2 时走 HTTP/2 分流；HTTP/1.1 继续走原有解析/改写路径。
@@ -4140,33 +4155,34 @@ mod tls_abort_tests {
     }
 }
 
-/// 连续失败才封域名：单次失败跳过当前连接即可。
+/// 连续失败才封通道：单次失败跳过当前连接即可。
 #[test]
 fn bypass_needs_three_consecutive_failures() {
     let host = "streak-consecutive.test";
     let uid = Some(10001);
-    clear_host_streak(uid, host);
-    assert!(!should_bypass_host(uid, host), "第 1 次失败不应封域名");
-    assert!(!should_bypass_host(uid, host), "第 2 次失败不应封域名");
-    assert!(should_bypass_host(uid, host), "第 3 次连续失败应封域名");
-    clear_host_streak(uid, host);
+    let ip = Some(std::net::IpAddr::from([203, 0, 113, 7]));
+    clear_host_streak(uid, host, ip);
+    assert!(!should_bypass_host(uid, host, ip), "第 1 次失败不应封通道");
+    assert!(!should_bypass_host(uid, host, ip), "第 2 次失败不应封通道");
+    assert!(should_bypass_host(uid, host, ip), "第 3 次连续失败应封通道");
+    clear_host_streak(uid, host, ip);
 }
 
-/// 中间成功过一次就说明该域名本来能解密，累计计数必须作废；
+/// 中间成功过一次就说明该通道本来能解密，累计计数必须作废；
 /// 否则零散失败会在窗口内攒到阈值，反而比单次封禁更容易误封。
 #[test]
 fn success_resets_failure_streak() {
     let host = "streak-reset.test";
     let uid = Some(10001);
-    clear_host_streak(uid, host);
-    assert!(!should_bypass_host(uid, host));
-    assert!(!should_bypass_host(uid, host));
+    clear_host_streak(uid, host, None);
+    assert!(!should_bypass_host(uid, host, None));
+    assert!(!should_bypass_host(uid, host, None));
     // 握手成功
-    clear_host_streak(uid, host);
-    assert!(!should_bypass_host(uid, host), "成功清零后重新计数");
-    assert!(!should_bypass_host(uid, host));
-    assert!(should_bypass_host(uid, host), "清零后要重新攒满 3 次");
-    clear_host_streak(uid, host);
+    clear_host_streak(uid, host, None);
+    assert!(!should_bypass_host(uid, host, None), "成功清零后重新计数");
+    assert!(!should_bypass_host(uid, host, None));
+    assert!(should_bypass_host(uid, host, None), "清零后要重新攒满 3 次");
+    clear_host_streak(uid, host, None);
 }
 
 /// 同域名不同 App 的失败不能互串：A 被证书拒绝，B 仍应正常解密。
@@ -4175,17 +4191,36 @@ fn bypass_streak_is_isolated_per_uid() {
     let host = "streak-isolation.test";
     let a = Some(10001);
     let b = Some(10002);
-    clear_host_streak(a, host);
-    clear_host_streak(b, host);
+    clear_host_streak(a, host, None);
+    clear_host_streak(b, host, None);
     for i in 0..3 {
-        assert_eq!(should_bypass_host(a, host), i == 2, "A 第 {} 次", i + 1);
+        assert_eq!(should_bypass_host(a, host, None), i == 2, "A 第 {} 次", i + 1);
     }
-    assert!(should_bypass_host(a, host), "A 连续失败应只封 A");
-    assert!(!should_bypass_host(b, host), "B 不应继承 A 的失败");
-    clear_host_streak(a, host);
-    clear_host_streak(b, host);
+    assert!(should_bypass_host(a, host, None), "A 连续失败应只封 A");
+    assert!(!should_bypass_host(b, host, None), "B 不应继承 A 的失败");
+    clear_host_streak(a, host, None);
+    clear_host_streak(b, host, None);
     // UID 未知时只看当前连接：不查、不写共享放行状态。
-    assert!(!should_bypass_host(None, host));
+    assert!(!should_bypass_host(None, host, None));
+}
+
+/// 同一 App 的不同目的地址各自计数：只有真的那条通道反复失败才封它。
+/// 这正是京东那种「主栈正常、服务详情单独 pin」的判据。
+#[test]
+fn bypass_streak_is_isolated_per_channel() {
+    let host = "streak-channel.test";
+    let uid = Some(10001);
+    let api = Some(std::net::IpAddr::from([203, 0, 113, 10]));
+    let pinned = Some(std::net::IpAddr::from([203, 0, 113, 11]));
+    clear_host_streak(uid, host, api);
+    clear_host_streak(uid, host, pinned);
+    assert!(!should_bypass_host(uid, host, pinned));
+    assert!(!should_bypass_host(uid, host, api), "另一个地址的失败不参与计数");
+    assert!(!should_bypass_host(uid, host, pinned));
+    assert!(should_bypass_host(uid, host, pinned), "被 pin 的通道第三次失败应封自己");
+    assert!(!should_bypass_host(uid, host, api), "主栈地址不受影响");
+    clear_host_streak(uid, host, api);
+    clear_host_streak(uid, host, pinned);
 }
 
 #[cfg(test)]

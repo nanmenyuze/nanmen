@@ -688,14 +688,33 @@ pub struct MitmEngine {
     /// 编译失败被跳过的规则数（模块预览/日志用）。
     pub skipped_rules: usize,
     fail_open_ttl: Duration,
-    /// 临时放行必须按 (UID, 域名) 隔离：同一个域名可能同时被多个 App 使用，
-    /// 一个 App 的证书绑定失败不能把另一个本来能解密的 App 一起停掉。
+    /// 临时放行必须按 (UID, 域名, 目的 IP) 隔离：同一个域名可能同时被多个 App
+    /// 使用，一个 App 的证书绑定失败不能把另一个本来能解密的 App 一起停掉；
+    /// 同一个 App 也可能只有某一条通道自带 pin（独立 TLS 栈 / 指定 IP 的专用域名），
+    /// 域名级放行会把它旁边正常的主栈一起停掉——表现就是「模块看着开着，
+    /// 只有部分接口被丢弃」。第三段为 None 表示域名级（该域名所有 IP）。
     /// 归属未知时不允许写这里——未知 UID 只处理当前连接，不能扩大放行范围。
-    bypass: Mutex<HashMap<(u32, String), Instant>>,
+    bypass: Mutex<HashMap<BypassKey, Instant>>,
     /// 放行历史：`bypass` 窗口一过就整条删掉，导出瞬间若窗口已结束就只剩空串。
-    /// 这里单独留一小时的历史环（UID + 域名 + 次数 + 最近时间），与「当前窗口」互补。
-    bypass_history: Mutex<HashMap<(u32, String), BypassRecord>>,
+    /// 这里单独留一小时的历史环（UID + 域名 + 目的 IP + 次数 + 最近时间），
+    /// 与「当前窗口」互补；次数也用来给重复命中的通道加长窗口。
+    bypass_history: Mutex<HashMap<BypassKey, BypassRecord>>,
 }
+
+/// 诊断文案里的通道后缀：`@1.2.3.4` 表示只放行这条地址，`*` 表示整个域名。
+fn channel_suffix(dst: &str) -> String {
+    if dst == "*" {
+        "(*)".to_string()
+    } else {
+        format!("@{}", dst)
+    }
+}
+
+/// 放行键：UID + 小写域名 + 目的 IP；None 表示该域名所有地址。
+type BypassKey = (u32, String, Option<std::net::IpAddr>);
+
+/// 放行窗口上限：同一条通道反复命中说明它确实无法解密，不必每分钟重试三次。
+const BYPASS_TTL_CAP: Duration = Duration::from_secs(1800);
 
 /// 放行历史条目；`first` 只用于判断是否还在保留期内，对外只报次数与最近时间。
 #[derive(Clone, Copy)]
@@ -912,9 +931,20 @@ impl MitmEngine {
 
     /// 带 App 归属的判定：先过 App 范围与金融保护，再过域名规则。
     pub fn should_mitm_uid(&self, host: &str, uid: Option<u32>) -> bool {
+        self.should_mitm_uid_ip(host, uid, None)
+    }
+
+    /// 再带上目的 IP：只跳过「这个 App 连这个地址」这条通道，
+    /// 同域名其他 App、同 App 同域名的其他地址照常解密。
+    pub fn should_mitm_uid_ip(
+        &self,
+        host: &str,
+        uid: Option<u32>,
+        dst: Option<std::net::IpAddr>,
+    ) -> bool {
         self.app_scope.allows(uid)
             && self.finance_bypass(uid, Some(host)).is_none()
-            && self.should_mitm_host_uid(host, uid)
+            && self.should_mitm_host_uid(host, uid, dst)
     }
 
     /// 金融保护排除原因；返回 Some 时调用方不得进入 MITM。
@@ -928,7 +958,12 @@ impl MitmEngine {
         self.app_scope.allows(uid)
     }
 
-    fn should_mitm_host_uid(&self, host: &str, uid: Option<u32>) -> bool {
+    fn should_mitm_host_uid(
+        &self,
+        host: &str,
+        uid: Option<u32>,
+        dst: Option<std::net::IpAddr>,
+    ) -> bool {
         if !self.enabled || self.hosts.is_empty() || self.skip.matches(host) {
             return false;
         }
@@ -938,35 +973,61 @@ impl MitmEngine {
         // 归属未知：只处理当前连接。没有 UID 就无法确认是谁的证书失败，
         // 不能把同域名的其他 App 一起拉进 fail-open。
         let Some(uid) = uid else { return true };
-        let key = (uid, host.to_ascii_lowercase());
+        let host = host.to_ascii_lowercase();
         let mut g = match self.bypass.lock() {
             Ok(g) => g,
             Err(p) => p.into_inner(),
         };
-        if let Some(until) = g.get(&key) {
-            if Instant::now() < *until {
-                return false;
+        let now = Instant::now();
+        // 先看这条通道，再看域名级：域名级是「整个域名都不行」时才会写入的。
+        let channel: BypassKey = (uid, host.clone(), dst);
+        let domain: BypassKey = (uid, host, None);
+        for key in [channel, domain] {
+            if let Some(until) = g.get(&key).copied() {
+                if now < until {
+                    return false;
+                }
+                g.remove(&key);
             }
-            g.remove(&key);
         }
         true
     }
 
     /// TLS 握手失败（cert pinning / 只支持 h2 等）：按 (UID, 域名) 临时放行，
     /// 同一 App 重试即恢复透明转发；同域名的其他 App 不受影响。
+    /// 没有目的 IP 时才会走这个域名级入口；能拿到 IP 的调用方用 [mark_bypass_ip]。
     pub fn mark_bypass(&self, uid: Option<u32>, host: &str) {
+        self.mark_bypass_key(uid, host, None);
+    }
+
+    /// 按 (UID, 域名, 目的 IP) 放行：只放弃被 pin 的那条通道，其余照常解密。
+    pub fn mark_bypass_ip(&self, uid: Option<u32>, host: &str, dst: std::net::IpAddr) {
+        self.mark_bypass_key(uid, host, Some(dst));
+    }
+
+    fn mark_bypass_key(&self, uid: Option<u32>, host: &str, dst: Option<std::net::IpAddr>) {
         // 未知归属不能落域名级放行：否则一个 App 的失败会扩大到整个域名。
         let Some(uid) = uid else { return };
         let host = host.to_ascii_lowercase();
-        let key = (uid, host.clone());
+        let key: BypassKey = (uid, host, dst);
         let now = Instant::now();
+        // 同一通道反复命中：窗口按次数翻倍（封顶 30 分钟）。证书绑定是稳定属性，
+        // 每次窗口过期都重来三遍握手失败，表现就是「每隔一阵卡一下」。
+        let repeats = {
+            let h = match self.bypass_history.lock() {
+                Ok(h) => h,
+                Err(p) => p.into_inner(),
+            };
+            h.get(&key).map(|r| r.count).unwrap_or(0)
+        };
+        let ttl = self.fail_open_ttl.saturating_mul(1u32 << repeats.min(8)).min(BYPASS_TTL_CAP);
         {
             let mut g = match self.bypass.lock() {
                 Ok(g) => g,
                 Err(p) => p.into_inner(),
             };
             g.retain(|_, until| *until > now);
-            g.insert(key.clone(), now + self.fail_open_ttl);
+            g.insert(key.clone(), now + ttl);
         }
         // 历史环必须在窗口结束后仍然可用：bypass 表过期即删，这里只按 1h 保留期淘汰。
         let mut h = match self.bypass_history.lock() {
@@ -1001,12 +1062,13 @@ impl MitmEngine {
         };
         let now = Instant::now();
         h.retain(|_, r| now.duration_since(r.last) < BYPASS_HISTORY_TTL);
-        let mut items: Vec<(u32, String, u32, u64)> = h
+        let mut items: Vec<(u32, String, String, u32, u64)> = h
             .iter()
-            .map(|((uid, host), r)| {
+            .map(|((uid, host, dst), r)| {
                 (
                     *uid,
                     host.clone(),
+                    dst.map(|ip| ip.to_string()).unwrap_or_else(|| "*".into()),
                     r.count,
                     now.duration_since(r.last).as_secs(),
                 )
@@ -1015,8 +1077,8 @@ impl MitmEngine {
         items.sort();
         items
             .iter()
-            .map(|(uid, host, count, ago)| {
-                format!("{}(uid={},{}次，最近{}s前)", host, uid, count, ago)
+            .map(|(uid, host, dst, count, ago)| {
+                format!("{}{}(uid={},{}次，最近{}s前)", host, channel_suffix(dst), uid, count, ago)
             })
             .collect::<Vec<_>>()
             .join("、")
@@ -1025,19 +1087,42 @@ impl MitmEngine {
     /// 该 (UID, 域名) 当前是否处于临时放行（fail-open）窗口；返回剩余秒数。
     /// 单独暴露是为了让连接日志与诊断能直接说清「这条为什么没解密」。
     pub fn bypass_remaining(&self, host: &str, uid: Option<u32>) -> Option<u64> {
+        self.bypass_remaining_ip(host, uid, None)
+    }
+
+    /// 带上目的 IP：返回该通道（或域名级）放行窗口的剩余秒数，取较长的那个。
+    pub fn bypass_remaining_ip(
+        &self,
+        host: &str,
+        uid: Option<u32>,
+        dst: Option<std::net::IpAddr>,
+    ) -> Option<u64> {
         let uid = uid?;
-        let key = (uid, host.to_ascii_lowercase());
+        let host = host.to_ascii_lowercase();
         let g = match self.bypass.lock() {
             Ok(g) => g,
             Err(p) => p.into_inner(),
         };
-        let until = *g.get(&key)?;
         let now = Instant::now();
-        if until > now {
-            Some((until - now).as_secs().max(1))
-        } else {
-            None
+        let mut best: Option<u64> = None;
+        for key in [(uid, host.clone(), dst), (uid, host, None)] {
+            if let Some(until) = g.get(&key).copied() {
+                if until > now {
+                    let left = (until - now).as_secs().max(1);
+                    best = Some(best.map_or(left, |b: u64| b.max(left)));
+                }
+            }
         }
+        best
+    }
+
+    /// 最近 1h 内因哪条通道被放行过的条目数（诊断用）。
+    pub fn bypass_history_len(&self) -> usize {
+        let h = match self.bypass_history.lock() {
+            Ok(h) => h,
+            Err(p) => p.into_inner(),
+        };
+        h.len()
     }
 
     /// 当前处于临时放行窗口的 (UID, 域名) 快照。
@@ -1048,14 +1133,21 @@ impl MitmEngine {
         };
         let now = Instant::now();
         g.retain(|_, until| *until > now);
-        let mut items: Vec<(u32, String, u64)> = g
+        let mut items: Vec<(u32, String, String, u64)> = g
             .iter()
-            .map(|((uid, h), until)| (*uid, h.clone(), (*until - now).as_secs().max(1)))
+            .map(|((uid, h, dst), until)| {
+                (
+                    *uid,
+                    h.clone(),
+                    dst.map(|ip| ip.to_string()).unwrap_or_else(|| "*".into()),
+                    (*until - now).as_secs().max(1),
+                )
+            })
             .collect();
         items.sort();
         items
             .iter()
-            .map(|(uid, h, s)| format!("{}(uid={},剩{}s)", h, uid, s))
+            .map(|(uid, h, dst, s)| format!("{}{}(uid={},剩{}s)", h, channel_suffix(dst), uid, s))
             .collect::<Vec<_>>()
             .join("、")
     }
@@ -2091,14 +2183,90 @@ mod bypass_snapshot_tests {
         assert!(left >= 299 && left <= 300, "剩余 {}", left);
         assert!(e
             .bypass_snapshot()
-            .contains("app.bilibili.com(uid=10001,剩"));
+            .contains("app.bilibili.com(*)(uid=10001,剩"));
         // 放行窗口内该域名不得进入 MITM；其他 UID 不受影响。
         assert!(!e.should_mitm_uid("app.bilibili.com", uid));
         assert!(e.should_mitm_uid("app.bilibili.com", Some(10002)));
         assert_eq!(
             e.bypass_history_snapshot(),
-            "app.bilibili.com(uid=10001,1次，最近0s前)"
+            "app.bilibili.com(*)(uid=10001,1次，最近0s前)"
         );
+    }
+
+    /// 通道级放行只跳过自己那条地址：同域名的主栈与其他地址继续解密。
+    /// 对应「京东主栈正常、服务详情单独 pin」这类只坏一条接口的场景。
+    #[test]
+    fn channel_bypass_only_skips_its_own_ip() {
+        let cfg = MitmConfig {
+            enabled: true,
+            hostnames: vec!["api.jd.com".into()],
+            fail_open_ttl: 300,
+            ..Default::default()
+        };
+        let e = MitmEngine::from_config(&cfg);
+        let uid = Some(10123);
+        let api: std::net::IpAddr = [203, 0, 113, 10].into();
+        let pinned: std::net::IpAddr = [203, 0, 113, 11].into();
+        assert!(e.should_mitm_uid_ip("api.jd.com", uid, Some(api)));
+        assert!(e.should_mitm_uid_ip("api.jd.com", uid, Some(pinned)));
+
+        e.mark_bypass_ip(uid, "api.jd.com", pinned);
+        assert!(
+            !e.should_mitm_uid_ip("api.jd.com", uid, Some(pinned)),
+            "被 pin 的通道必须放行"
+        );
+        assert!(
+            e.should_mitm_uid_ip("api.jd.com", uid, Some(api)),
+            "同域名的主栈地址不能被一起停掉"
+        );
+        // 其他 App 用同一域名也不受影响。
+        assert!(e.should_mitm_uid_ip("api.jd.com", Some(10002), Some(pinned)));
+
+        let snap = e.bypass_snapshot();
+        assert!(snap.contains("api.jd.com@203.0.113.11(uid=10123"), "snap={}", snap);
+        assert!(
+            e.bypass_remaining_ip("api.jd.com", uid, Some(pinned)).is_some(),
+            "通道级窗口必须可查"
+        );
+        assert!(e.bypass_remaining_ip("api.jd.com", uid, Some(api)).is_none());
+    }
+
+    /// 域名级放行（拿不到目的 IP 时的兜底）仍然对整个域名生效。
+    #[test]
+    fn domain_level_bypass_still_covers_all_ips() {
+        let cfg = MitmConfig {
+            enabled: true,
+            hostnames: vec!["cdn.example.com".into()],
+            fail_open_ttl: 300,
+            ..Default::default()
+        };
+        let e = MitmEngine::from_config(&cfg);
+        let uid = Some(10001);
+        e.mark_bypass(uid, "cdn.example.com");
+        for ip in [[203, 0, 113, 1], [203, 0, 113, 2]] {
+            assert!(!e.should_mitm_uid_ip("cdn.example.com", uid, Some(ip.into())));
+        }
+    }
+
+    /// 同一通道反复命中时窗口翻倍：证书绑定是稳定属性，不该每分钟重试三遍。
+    #[test]
+    fn repeated_bypass_widens_the_window() {
+        let cfg = MitmConfig {
+            enabled: true,
+            hostnames: vec!["pin.example.com".into()],
+            fail_open_ttl: 60,
+            ..Default::default()
+        };
+        let e = MitmEngine::from_config(&cfg);
+        let uid = Some(10001);
+        let ip: std::net::IpAddr = [203, 0, 113, 9].into();
+        e.mark_bypass_ip(uid, "pin.example.com", ip);
+        let first = e.bypass_remaining_ip("pin.example.com", uid, Some(ip)).unwrap();
+        assert!(first <= 60, "首轮不应超过基础窗口: {}", first);
+        e.mark_bypass_ip(uid, "pin.example.com", ip);
+        let second = e.bypass_remaining_ip("pin.example.com", uid, Some(ip)).unwrap();
+        assert!(second > first, "重复命中要加长窗口: {} -> {}", first, second);
+        assert!(second <= BYPASS_TTL_CAP.as_secs(), "窗口不能无限涨");
     }
 
     /// 窗口结束后 bypass 表会整条删掉，历史环仍要能报出「谁被停过解密、几次」。
@@ -2117,16 +2285,17 @@ mod bypass_snapshot_tests {
         e.mark_bypass(uid, "APP.BILIBILI.COM");
         let history = e.bypass_history_snapshot();
         assert!(
-            history.contains("app.bilibili.com(uid=10001,2次"),
+            history.contains("app.bilibili.com(*)(uid=10001,2次"),
             "history={}",
             history
         );
         // 等窗口过期：当前窗口消失，历史仍在（同一域名只留一行）。
-        std::thread::sleep(std::time::Duration::from_millis(1100));
+        // 第二次命中把窗口翻倍到 2s，这里等过最长的那个窗口。
+        std::thread::sleep(std::time::Duration::from_millis(2300));
         assert_eq!(e.bypass_snapshot(), "");
         let after = e.bypass_history_snapshot();
         assert!(
-            after.contains("app.bilibili.com(uid=10001,2次"),
+            after.contains("app.bilibili.com(*)(uid=10001,2次"),
             "after={}",
             after
         );

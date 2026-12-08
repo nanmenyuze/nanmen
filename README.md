@@ -1,3 +1,18 @@
+# 南门 DNS 4.9.12（内核 1.3.6，versionCode 303）
+
+> **最新版下载**：[APK](https://github.com/nanmenyuze/nanmen/releases/download/v4.9.12/NanmenDNS-4.9.12-official.apk) · [完整源码](https://github.com/nanmenyuze/nanmen/releases/download/v4.9.12/NanmenDNS-4.9.12-source.zip) · [mapping](https://github.com/nanmenyuze/nanmen/releases/download/v4.9.12/NanmenDNS-4.9.12-mapping.zip) · [Release 说明](https://github.com/nanmenyuze/nanmen/releases/tag/v4.9.12)
+> **历史版本**：[4.9.11](https://github.com/nanmenyuze/nanmen/releases/tag/v4.9.11) · [4.9.10](https://github.com/nanmenyuze/nanmen/releases/tag/v4.9.10) · [全部 Release](https://github.com/nanmenyuze/nanmen/releases)
+>
+> 2026-12-08 4.9.12 正式版。安卓上的证书绑定有三类：硬编码 CertificatePinner、独立 TLS 栈（cronet / mars / 自研 boringssl）、Android 7+ 不信任用户 CA。最常见也最隐蔽的是第二类——主栈照常解密，只有某条接口单独 pin。旧逻辑按域名整条放行，于是「服务详情一直转圈」的同时，同域名的普通接口也一起失去去广告能力。
+>
+> **放行粒度从域名下沉到通道**
+> ① **键改成 `(UID, 域名, 目的IP)`**（`core/src/mitm/rewrite.rs` 的 `BypassKey`）：哪条通道被 pin，就只放弃那条；同域名的其他目的地址、以及别的 App，继续解密改写。取不到目的 IP 时退回域名级（`None`），覆盖全部地址。
+> ② **判定链下沉**（`core/src/mitm/mod.rs`、`core/src/netstack.rs`）：TCP 嗅探等待、TCP MITM 判定、UDP/QUIC 迫降三处都带上了目的地址，握手失败只标记当次连接的目标 IP。
+> ③ **窗口按次数加长**：连续 3 次失败才放行，首次 1 分钟，同一通道再命中就翻倍，封顶 30 分钟。证书绑定是稳定属性，不再每分钟重试三遍。
+> ④ **诊断可读**：`host@1.2.3.4(uid=…,剩…s)` 表示只放行该通道，`host(*)` 表示整域；「MITM 放行历史」补上次数与通道说明，MITM 页文案同步改成通道级。
+>
+> 构建验证：内核 1.3.6（Rust 749 项全过，新增通道隔离 / 域名级覆盖 / 窗口翻倍 3 个测试）；Android 单元测试全过；assembleRelease 通过。
+
 # 南门 DNS 4.9.11（内核 1.3.5，versionCode 302）
 
 > **最新版下载**：[APK](https://github.com/nanmenyuze/nanmen/releases/download/v4.9.11/NanmenDNS-4.9.11-official.apk) · [完整源码](https://github.com/nanmenyuze/nanmen/releases/download/v4.9.11/NanmenDNS-4.9.11-source.zip) · [mapping](https://github.com/nanmenyuze/nanmen/releases/download/v4.9.11/NanmenDNS-4.9.11-mapping.zip) · [Release 说明](https://github.com/nanmenyuze/nanmen/releases/tag/v4.9.11)
