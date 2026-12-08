@@ -9,7 +9,7 @@ use std::net::{IpAddr, Ipv4Addr};
 use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 
 thread_local! {
     /// SCRIPT 规则专用 QuickJS 运行时：每线程一份，避免跨线程 Send 问题。
@@ -1748,6 +1748,13 @@ pub struct RuleEngine {
 
 impl RuleEngine {
     pub fn from_config(cfg: &Config) -> Self {
+        let expanded = expand_rule_sets(cfg, false).unwrap_or_default();
+        Self::from_expanded(cfg, &expanded)
+    }
+
+    /// 用已经展开好的规则构建分流引擎。启动时 `prepare_rules` 只展开一次，
+    /// DNS 过滤与分流各建自己的索引，避免同一份十万条规则集被解析两遍。
+    pub(crate) fn from_expanded(cfg: &Config, expanded: &[crate::config::RuleConf]) -> Self {
         let group_names: HashSet<String> = cfg
             .proxy_groups
             .iter()
@@ -1764,59 +1771,10 @@ impl RuleEngine {
         // 否则 final=proxy 或引用了不存在节点的规则会命中「无节点兜底拦截」直接断网。
         let filter_only = cfg.mode.eq_ignore_ascii_case("filter_only");
         let mut rules = Vec::new();
-        for rc in &cfg.rules {
+        for rc in expanded {
             // 回滚快照里包名无法重新解析时会写 enabled=false；Rust 端必须
             // 和壳层使用同一启用状态，否则旧 UID 规则仍会命中。
             if !rc.enabled {
-                continue;
-            }
-            let kind_upper = rc.kind.to_ascii_uppercase();
-            // 3.9.3：规则集直读。壳层只下发本地文件路径 + 类型 + 策略，不再把十万条
-            // 规则序列化成 JSON 推过来；这里就地展开，位置、顺序、归因 meta 都不变。
-            if (kind_upper == "RULE-SET" || kind_upper == "DOMAIN-SET") && rc.value.starts_with('/')
-            {
-                let t = std::time::Instant::now();
-                let slot = rc.meta.as_ref().map(|m| m.order).unwrap_or(0);
-                let report = crate::ruleset::load_shared(
-                    &rc.value,
-                    kind_upper == "DOMAIN-SET",
-                    &rc.action,
-                    rc.source.clone(),
-                    rc.meta.as_ref(),
-                    slot,
-                    rc.no_resolve,
-                );
-                let loaded = report.rules.len();
-                for erc in &report.rules {
-                    compile_rule(erc, &group_names, &node_names, filter_only, &mut rules);
-                }
-                let label = rc
-                    .meta
-                    .as_ref()
-                    .map(|m| m.source_name.clone())
-                    .filter(|n| !n.is_empty())
-                    .or_else(|| rc.source.clone())
-                    .unwrap_or_default();
-                if loaded == 0 {
-                    crate::logging::warn(
-                        "rule",
-                        format!(
-                            "规则集 {label} 未展开出可匹配规则（{} 条被跳过，格式 {}）",
-                            report.skipped, report.format
-                        ),
-                    );
-                }
-                crate::logging::info(
-                    "rule",
-                    format!(
-                        "分流规则集直读 {}：{} 条，跳过 {} 条（{}），耗时 {} ms",
-                        short_path(&rc.value),
-                        loaded,
-                        report.skipped,
-                        report.format,
-                        t.elapsed().as_millis()
-                    ),
-                );
                 continue;
             }
             compile_rule(rc, &group_names, &node_names, filter_only, &mut rules);
@@ -2827,6 +2785,11 @@ impl RuleEngine {
     /// GEOIP 三态：None=不可判定（IPv6 无库、库缺失、未知编码），
     /// Some(false)=明确不属于，Some(true)=明确属于。
     fn geo_verdict(&self, code: &str, ip: &IpAddr) -> Option<bool> {
+        match code.trim().to_ascii_uppercase().as_str() {
+            "LAN" => return Some(Self::is_lan_or_reserved(ip)),
+            "TELEGRAM" => return Some(is_telegram_ip(ip)),
+            _ => {}
+        }
         let IpAddr::V4(v4) = ip else {
             // 当前两库都只编 IPv4；IPv6 不能冒充「未命中」。
             return None;
@@ -2866,6 +2829,11 @@ impl RuleEngine {
     }
 
     fn geo_matches(&self, code: &str, ip: &IpAddr) -> bool {
+        match code.trim().to_ascii_uppercase().as_str() {
+            "LAN" => return Self::is_lan_or_reserved(ip),
+            "TELEGRAM" => return is_telegram_ip(ip),
+            _ => {}
+        }
         let IpAddr::V4(v4) = ip else {
             // 当前两库都只编 IPv4；IPv6 目标不能冒充命中。
             return false;
@@ -3117,15 +3085,23 @@ fn parse_leaf_kind(kind: &str, value: &str) -> Option<RuleKind> {
         }
         "GEOIP" => {
             let code = value.trim().to_ascii_uppercase();
-            // 支持两位国家码与 AS 号；CN 永远可用（无数据库时走内置 cnip）。
-            match crate::geoip::GeoDb::for_code(&code) {
-                Some(_) => RuleKind::GeoIp(code),
-                None => {
-                    logging::warn(
-                        "rule",
-                        format!("跳过非法 GEOIP 值 {code}（应为两位国家码或 AS+数字）"),
-                    );
-                    return None;
+            // 支持两位国家码、AS 号，以及 Clash/Meta 常用的 LAN / TELEGRAM
+            // 伪代码。LAN 按局域网/保留网段匹配，TELEGRAM 用内置官方 CIDR；
+            // 其他无法识别的值仍拒绝，不能把拼写错误静默变成“永不命中”。
+            if matches!(code.as_str(), "LAN" | "TELEGRAM") {
+                RuleKind::GeoIp(code)
+            } else {
+                match crate::geoip::GeoDb::for_code(&code) {
+                    Some(_) => RuleKind::GeoIp(code),
+                    None => {
+                        logging::warn(
+                            "rule",
+                            format!(
+                                "跳过非法 GEOIP 值 {code}（应为两位国家码、AS+数字、LAN 或 TELEGRAM）"
+                            ),
+                        );
+                        return None;
+                    }
                 }
             }
         }
@@ -3513,27 +3489,99 @@ fn dns_opaque_rule_valid(rc: &crate::config::RuleConf) -> bool {
     }
 }
 
-pub fn build_filter(cfg: &Config) -> FilterEngine {
-    let mut filter = FilterEngine::new();
-    filter.set_line_meta(cfg.rule_meta.clone());
-    // 分流里的 REJECT 域名规则先并入 DNS 过滤，且**不受 block_enabled 影响**：
-    // 它是分流语义（用户明确要求拦截），不是广告过滤。DNS-only 模式下连接层
-    // 对所有非 DNS 连接直接直连，route 层没有机会拦截，只有 DNS 层能兜住。
-    let mut route_blocked = 0usize;
-    // 分流规则按配置顺序求值：只对「仅凭域名即可判断」的 DOMAIN / DOMAIN-SUFFIX
-    // 保留 DIRECT 与 REJECT 的先后，同一个键先出现者生效。旧实现只抽 REJECT，
-    // 前面的精确 DIRECT 会被后面的后缀 REJECT 盖掉：分流返回 Direct，DNS 却 NXDOMAIN。
-    let mut decided: std::collections::HashMap<String, bool> = std::collections::HashMap::new();
-    // 规则集在「引用所在位置」展开：DNS-only 模式连接层直连，规则集里的
-    // REJECT 只有 DNS 层能兜住；跳过引用会让同一份规则集在全量模式能拦、
-    // 切 DNS-only 就放行。展开后仍按原顺序、原归因进入顺序表。
+/// Telegram 官方公布的 CIDR（静态快照，避免把 `GEOIP,TELEGRAM` 当成非法值丢弃）。
+/// 这些段只用于 GEOIP 伪代码匹配；不参与国家/ASN 库的正常查询。
+fn telegram_nets() -> &'static [IpNet] {
+    static NETS: OnceLock<Vec<IpNet>> = OnceLock::new();
+    NETS.get_or_init(|| {
+        [
+            "5.28.192.0/18",
+            "91.105.192.0/23",
+            "91.108.4.0/22",
+            "91.108.8.0/22",
+            "91.108.12.0/22",
+            "91.108.16.0/22",
+            "91.108.20.0/22",
+            "91.108.56.0/22",
+            "95.161.64.0/20",
+            "149.154.160.0/20",
+            "185.76.151.0/24",
+            "2001:67c:4e8::/48",
+            "2001:b28:f23c::/48",
+            "2001:b28:f23d::/48",
+            "2001:b28:f23f::/48",
+            "2a0a:f280::/32",
+        ]
+        .iter()
+        .filter_map(|s| s.parse().ok())
+        .collect()
+    })
+}
+
+fn is_telegram_ip(ip: &IpAddr) -> bool {
+    telegram_nets().iter().any(|net| net.contains(ip))
+}
+
+/// 规则集的“能否被内核实际装载”快速判定。
+/// `ruleset::load_text` 只保证语法可解析，PROTOCOL,QUIC / 非法 GEOIP 等仍会在
+/// `compile_rule` 被拒绝；这里按同一批构造条件预判，避免启动后整组变 0 条。
+fn rule_quick_compileable(rc: &crate::config::RuleConf) -> bool {
+    let kind = rc.kind.trim().to_ascii_uppercase();
+    let value = rc.value.trim();
+    match kind.as_str() {
+        "PROTOCOL" => matches!(value.to_ascii_uppercase().as_str(), "TCP" | "UDP"),
+        "GEOIP" => {
+            let code = value.to_ascii_uppercase();
+            matches!(code.as_str(), "LAN" | "TELEGRAM")
+                || crate::geoip::GeoDb::for_code(&code).is_some()
+        }
+        "IP-CIDR" | "IP-CIDR6" => value.parse::<IpNet>().is_ok(),
+        "PORT" | "DST-PORT" | "DEST-PORT" | "SRC-PORT" => parse_port_range(value).is_some(),
+        "UID" => value.parse::<u32>().is_ok(),
+        "DOMAIN-REGEX" => !value.is_empty() && Regex::new(value).is_ok(),
+        "DOMAIN-WILDCARD" => {
+            crate::ruleset::valid_domain_value("DOMAIN-WILDCARD", value)
+                && wildcard_regex(value).is_ok()
+        }
+        "PROCESS-NAME" | "PROCESS-PATH" | "APP" | "APP-NAME" => false,
+        _ => true,
+    }
+}
+
+fn report_error(path: &str, report: &crate::ruleset::LoadReport) -> Option<String> {
+    match report.format {
+        "missing" => return Some(format!("规则集 {path} 读取失败（文件缺失或无权限）")),
+        "empty" => return Some(format!("规则集 {path} 为空")),
+        "binary" => return Some(format!("规则集 {path} 是二进制格式，不能按文本规则加载")),
+        "json-invalid" => return Some(format!("规则集 {path} JSON 格式错误")),
+        _ => {}
+    }
+    if report.rules.is_empty() {
+        return Some(format!("规则集 {path} 解析不出可用规则"));
+    }
+    if !report.rules.iter().any(rule_quick_compileable) {
+        return Some(format!(
+            "规则集 {path} 解析出的规则均无法被内核装载（如 PROTOCOL,QUIC 等未实现类型）"
+        ));
+    }
+    None
+}
+
+/// 把配置里的 RULE-SET/DOMAIN-SET 引用按配置顺序展开成规则行。
+/// `strict=false` 保留旧的“坏规则集只告警”行为，供单测/兼容路径使用；
+/// 启动预检用 strict=true，坏文件必须在停旧内核前报错。
+pub(crate) fn expand_rule_sets(
+    cfg: &Config,
+    strict: bool,
+) -> Result<Vec<crate::config::RuleConf>, String> {
     let mut expanded: Vec<crate::config::RuleConf> = Vec::with_capacity(cfg.rules.len());
     for rc in &cfg.rules {
         if !rc.enabled {
             continue;
         }
-        let kind_upper = rc.kind.to_ascii_uppercase();
+        let kind_upper = rc.kind.trim().to_ascii_uppercase();
         if (kind_upper == "RULE-SET" || kind_upper == "DOMAIN-SET") && rc.value.starts_with('/') {
+            let t = std::time::Instant::now();
             let slot = rc.meta.as_ref().map(|m| m.order).unwrap_or(0);
             let report = crate::ruleset::load_shared(
                 &rc.value,
@@ -3544,22 +3592,111 @@ pub fn build_filter(cfg: &Config) -> FilterEngine {
                 slot,
                 rc.no_resolve,
             );
+            if let Some(err) = report_error(&rc.value, &report) {
+                if strict {
+                    return Err(err);
+                }
+                crate::logging::warn("rule", err);
+                continue;
+            }
+            let label = rc
+                .meta
+                .as_ref()
+                .map(|m| m.source_name.clone())
+                .filter(|n| !n.is_empty())
+                .or_else(|| rc.source.clone())
+                .unwrap_or_default();
+            let shown = if label.is_empty() {
+                short_path(&rc.value)
+            } else {
+                label
+            };
+            crate::logging::info(
+                "rule",
+                format!(
+                    "分流规则集展开 {}：{} 条，跳过 {} 条（{}），耗时 {} ms",
+                    shown,
+                    report.rules.len(),
+                    report.skipped,
+                    report.format,
+                    t.elapsed().as_millis()
+                ),
+            );
             expanded.extend(report.rules.iter().cloned());
             continue;
         }
         expanded.push(rc.clone());
     }
+    Ok(expanded)
+}
+
+/// 启动/热重载共用：规则集只展开一次，DNS 过滤与分流各自建索引。
+pub struct PreparedRules {
+    pub filter: FilterEngine,
+    pub rules: RuleEngine,
+}
+
+pub fn prepare_rules(cfg: &Config) -> Result<PreparedRules, String> {
+    let t = std::time::Instant::now();
+    let expanded = expand_rule_sets(cfg, true)?;
+    let expand_ms = t.elapsed().as_millis();
+    let t_filter = std::time::Instant::now();
+    let filter = build_filter_from_expanded(cfg, &expanded, true)?;
+    let filter_ms = t_filter.elapsed().as_millis();
+    let t_route = std::time::Instant::now();
+    let rules = RuleEngine::from_expanded(cfg, &expanded);
+    let route_ms = t_route.elapsed().as_millis();
+    crate::logging::info(
+        "core",
+        format!(
+            "规则编译 分流 {} 条 / 广告 {} 条，耗时 {} ms（展开 {} / DNS {} / 分流 {}，规则集只展开一次）",
+            rules.rule_count,
+            filter.rule_count(),
+            t.elapsed().as_millis(),
+            expand_ms,
+            filter_ms,
+            route_ms
+        ),
+    );
+    Ok(PreparedRules { filter, rules })
+}
+
+/// 兼容单测与旧热重载路径的包装：不校验广告源，坏规则集只告警。
+pub fn build_filter(cfg: &Config) -> FilterEngine {
+    let expanded = expand_rule_sets(cfg, false).unwrap_or_default();
+    build_filter_from_expanded(cfg, &expanded, false).unwrap_or_else(|_| FilterEngine::new())
+}
+
+/// 用已经展开好的规则构建 DNS 过滤索引。
+/// `validate_ads=true` 时广告源必须在停旧内核前校验成功；规则集展开由
+/// `prepare_rules` 统一完成，这里不再读第二遍规则集。
+pub(crate) fn build_filter_from_expanded(
+    cfg: &Config,
+    expanded: &[crate::config::RuleConf],
+    validate_ads: bool,
+) -> Result<FilterEngine, String> {
+    let mut filter = FilterEngine::new();
+    filter.set_line_meta(cfg.rule_meta.clone());
+    // 分流里的 REJECT 域名规则先并入 DNS 过滤，且**不受 block_enabled 影响**：
+    // 它是分流语义（用户明确要求拦截），不是广告过滤。DNS-only 模式下连接层
+    // 对所有非 DNS 连接直接直连，route 层没有机会拦截，只有 DNS 层能兜住。
+    let mut route_blocked = 0usize;
+    // 分流规则按配置顺序求值：只对「仅凭域名即可判断」的 DOMAIN / DOMAIN-SUFFIX
+    // 保留 DIRECT 与 REJECT 的先后，同一个键先出现者生效。旧实现只抽 REJECT，
+    // 前面的精确 DIRECT 会被后面的后缀 REJECT 盖掉：分流返回 Direct，DNS 却 NXDOMAIN。
+    let mut decided: std::collections::HashMap<String, bool> = std::collections::HashMap::new();
     // DNS 顺序表与连接层共用预匹配优先级：pre-matching 的 REJECT 必须先于
     // 普通 DOMAIN/SUFFIX DIRECT 判定，否则「预匹配拦截写在后面」会被前面的
     // 普通直连挡住。稳定排序保留同相位内的配置顺序。
-    expanded.sort_by_key(|rc| !action_is_pre_match_block(&rc.action));
+    let mut ordered: Vec<&crate::config::RuleConf> = expanded.iter().collect();
+    ordered.sort_by_key(|rc| !action_is_pre_match_block(&rc.action));
     let dns_only = cfg.mode.eq_ignore_ascii_case("dns_only");
     let rule_mode = cfg.mode.eq_ignore_ascii_case("rule");
     let mut dns_only_skipped: Vec<String> = Vec::new();
     // 连接层在 rule 模式把纯地址规则延后到域名规则之后；DNS 顺序表必须
     // 共用同一阶段，否则前面的 IP-CIDR 会占位挡住后面本应生效的域名拦截。
     let mut deferred_ip_unknown: Vec<(String, String)> = Vec::new();
-    for rc in &expanded {
+    for rc in ordered {
         let kind_upper = rc.kind.to_ascii_uppercase();
         let is_block = action_is_block(&rc.action);
         // PROXY / 策略组 / 节点同样是分流的「首条命中」：命中后结束本轮
@@ -3642,7 +3779,7 @@ pub fn build_filter(cfg: &Config) -> FilterEngine {
         );
     }
     if !cfg.block_enabled {
-        return filter;
+        return Ok(filter);
     }
     // 整表 REJECT：同一个文件既作为 DNS 过滤源，又保留 REJECT 分流引用时，
     // DNS 投影必须忽略表内 DIRECT/PROXY/组名，否则拦截列表会被白名单行放行。
@@ -3660,6 +3797,14 @@ pub fn build_filter(cfg: &Config) -> FilterEngine {
     for path in &cfg.ads_files {
         let label = cfg.ads_file_labels.get(path).map(|s| s.as_str());
         filter.load_file_labeled(path, label, forced.contains(path.as_str()));
+        if validate_ads {
+            let loaded = filter.loaded_by_file.get(path).copied().unwrap_or(0);
+            if loaded == 0 {
+                return Err(format!(
+                    "DNS 广告源 {path} 解析不出可用规则（JSON 格式错误或内容已损坏）"
+                ));
+            }
+        }
     }
     if filter.skipped > 0 || filter.rule_count() > 0 {
         logging::info(
@@ -3675,7 +3820,7 @@ pub fn build_filter(cfg: &Config) -> FilterEngine {
             ),
         );
     }
-    filter
+    Ok(filter)
 }
 
 #[cfg(test)]
@@ -3732,6 +3877,65 @@ mod tests {
             err.contains("无法被内核装载"),
             "错误必须指出编译后为空: {err}"
         );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn geoip_lan_and_telegram_are_known_codes() {
+        let mut cfg = crate::config::Config::default();
+        cfg.rules.push(crate::config::RuleConf {
+            kind: "GEOIP".into(),
+            value: "LAN".into(),
+            action: "DIRECT".into(),
+            source: None,
+            meta: None,
+            no_resolve: false,
+            enabled: true,
+        });
+        cfg.rules.push(crate::config::RuleConf {
+            kind: "GEOIP".into(),
+            value: "TELEGRAM".into(),
+            action: "PROXY".into(),
+            source: None,
+            meta: None,
+            no_resolve: false,
+            enabled: true,
+        });
+        let engine = RuleEngine::from_config(&cfg);
+        assert!(engine.geo_matches("LAN", &"192.168.1.10".parse().unwrap()));
+        assert!(!engine.geo_matches("LAN", &"1.1.1.1".parse().unwrap()));
+        assert!(engine.geo_matches("TELEGRAM", &"149.154.160.10".parse().unwrap()));
+        assert!(!engine.geo_matches("TELEGRAM", &"1.1.1.1".parse().unwrap()));
+    }
+
+    #[test]
+    fn prepare_rules_shares_one_expansion_for_dns_and_route() {
+        let dir = std::env::temp_dir().join(format!(
+            "namu-prepare-{}-{}",
+            std::process::id(),
+            crate::stats::now_ms()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let set = dir.join("route.txt");
+        std::fs::write(&set, "DOMAIN-SUFFIX,route.example\n").unwrap();
+        let ads = dir.join("ads.txt");
+        std::fs::write(&ads, "0.0.0.0 ads.example\n").unwrap();
+        let mut cfg = crate::config::Config::default();
+        cfg.block_enabled = true;
+        cfg.rules.push(crate::config::RuleConf {
+            kind: "RULE-SET".into(),
+            value: set.to_string_lossy().to_string(),
+            action: "REJECT".into(),
+            source: None,
+            meta: None,
+            no_resolve: false,
+            enabled: true,
+        });
+        cfg.ads_files.push(ads.to_string_lossy().to_string());
+        let prepared = prepare_rules(&cfg).unwrap();
+        assert!(prepared.rules.rule_count >= 1);
+        assert!(prepared.filter.is_blocked("route.example"));
+        assert!(prepared.filter.is_blocked("ads.example"));
         std::fs::remove_dir_all(&dir).ok();
     }
 

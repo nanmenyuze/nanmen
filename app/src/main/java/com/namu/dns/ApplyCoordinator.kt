@@ -127,10 +127,18 @@ object ApplyCoordinator {
             out.add("生效 hijack：${dns?.optBoolean("hijack", true)}，block_aaaa：${dns?.optBoolean("block_aaaa", false)}")
             out.add("生效 ipv6：${json.optBoolean("ipv6", true)}，prefer_ipv6：${json.optBoolean("prefer_ipv6", false)}")
             out.add("生效 Fake-IP 排除：${dns?.optJSONArray("fake_ip_filter")?.length() ?: 0} 条，按域名策略：${dns?.optJSONArray("policies")?.length() ?: 0} 条")
-            // 构建配置时已把规则集展开后写入顶层 rules；这里只数快照自己的数组，
-            // 不再为主线程的一次重绘去拿内核全局锁、序列化整份统计。
-            val rules = json.optJSONArray("rules")?.length() ?: 0
-            out.add("内核已加载分流规则：$rules 条（下发展开后，含规则集）")
+            // 规则集从 4.9.5 起是文件引用，顶层 rules 只是引用行；真实编译条数
+            // 必须取内核统计。否则十万级规则集只显示成几千条，排障会误判规模。
+            val snapshotRules = json.optJSONArray("rules")?.length() ?: 0
+            val kernelRules = App.container.stats.current().stats.routeRules
+            if (kernelRules > 0L) {
+                out.add(
+                    "内核已加载分流规则：$kernelRules 条" +
+                        "（快照下发 $snapshotRules 条，其余为规则集直读/内置 CN 域名）",
+                )
+            } else {
+                out.add("内核已加载分流规则：$snapshotRules 条（快照下发，规则集直读尚未上报）")
+            }
             val am = json.optJSONObject("applied_modules")
             if (am != null) {
                 am.optJSONArray("ids")?.let { a ->

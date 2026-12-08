@@ -1,3 +1,20 @@
+# 南门 DNS 4.9.7（内核 1.3.5，versionCode 298）
+
+> **最新版下载**：[APK](https://github.com/nanmenyuze/nanmen/releases/download/v4.9.7/NanmenDNS-4.9.7-official.apk) · [完整源码](https://github.com/nanmenyuze/nanmen/releases/download/v4.9.7/NanmenDNS-4.9.7-source.zip) · [mapping](https://github.com/nanmenyuze/nanmen/releases/download/v4.9.7/NanmenDNS-4.9.7-mapping.zip) · [Release 说明](https://github.com/nanmenyuze/nanmen/releases/tag/v4.9.7)
+> **历史版本**：[4.9.6](https://github.com/nanmenyuze/nanmen/releases/tag/v4.9.6) · [4.9.5](https://github.com/nanmenyuze/nanmen/releases/tag/v4.9.5) · [全部 Release](https://github.com/nanmenyuze/nanmen/releases)
+>
+> 2026-12-08 4.9.7 正式版。针对真机启动诊断的规则编译与计数修正：
+>
+> **启动链路**
+> ① **同一规则集只展开一次**（`core/src/engine.rs`、`core/src/lib.rs`）：预检、DNS 过滤和分流共用 `expand_rule_sets` 的结果，DNS 与分流各自建索引；十万级分流的单次读取不再重复，坏规则集仍在停旧内核前拒绝。广告表也只在构建 DNS 过滤时读取一次，不再预检、正式加载各读一遍。
+> ② **启动分段计时**（`NamuVpnService.kt`、`RuntimeRepository.kt`、`Diagnostics.kt`）：记录 TUN、buildNative（含回滚快照）、nativeStart 和总耗时，诊断报告输出分段与配置大小；内核日志同时给出展开 / DNS / 分流三段耗时，便于继续定位首条日志之前的约 1.4 秒。
+>
+> **诊断与规则语义**
+> ③ **分流规则数低报**（`core/src/stats.rs`、`ApplyCoordinator.kt`）：统计新增真实 `routeRules`，诊断显示内核实际编译条数，并注明其中快照下发多少、规则集直读和内置 CN 域名多少，不再把顶层 `rules` 引用行当成加载规模。
+> ④ **`GEOIP,LAN` / `GEOIP,TELEGRAM` 被丢弃**（`core/src/engine.rs`）：两者按 Clash/Meta 合法伪代码处理；`LAN` 覆盖 RFC1918、回环、链路本地、组播及 IPv6 ULA/LL，`TELEGRAM` 使用官方 IPv4/IPv6 段快照匹配；其他拼写错误仍告警拒绝。
+>
+> 构建验证：Rust 945、Android 497 全过；内核 1.3.5，JNI 40 符号 × 2 ABI；M0 清洁构建、assembleRelease 通过。
+
 # 南门 DNS 4.9.6（内核 1.3.4，versionCode 297）
 
 > **最新版下载**：[APK](https://github.com/nanmenyuze/nanmen/releases/download/v4.9.6/NanmenDNS-4.9.6-official.apk) · [完整源码](https://github.com/nanmenyuze/nanmen/releases/download/v4.9.6/NanmenDNS-4.9.6-source.zip) · [mapping](https://github.com/nanmenyuze/nanmen/releases/download/v4.9.6/NanmenDNS-4.9.6-mapping.zip) · [Release 说明](https://github.com/nanmenyuze/nanmen/releases/tag/v4.9.6)

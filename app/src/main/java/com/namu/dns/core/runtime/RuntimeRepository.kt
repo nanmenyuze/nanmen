@@ -5,11 +5,20 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 
+data class StartupTiming(
+    val tunMs: Long = 0L,
+    val buildNativeMs: Long = 0L,
+    val nativeStartMs: Long = 0L,
+    val totalMs: Long = 0L,
+    val configKb: Int = 0,
+)
+
 data class RuntimeState(
     val connected: Boolean = false,
     val starting: Boolean = false,
     val stopping: Boolean = false,
     val lastStartupMs: Long = 0L,
+    val lastStartupTiming: StartupTiming? = null,
 )
 
 interface RuntimeRepository {
@@ -18,6 +27,7 @@ interface RuntimeRepository {
     fun markStarting()
     fun markConnected(startupMs: Long)
     fun markStartFailed()
+    fun recordStartupTiming(timing: StartupTiming)
     fun markStopping()
     fun markStopped()
 }
@@ -45,6 +55,10 @@ class DefaultRuntimeRepository : RuntimeRepository {
 
     override fun markStartFailed() {
         _state.update { it.copy(connected = false, starting = false) }
+    }
+
+    override fun recordStartupTiming(timing: StartupTiming) {
+        _state.update { it.copy(lastStartupTiming = timing) }
     }
 
     override fun markStopping() {

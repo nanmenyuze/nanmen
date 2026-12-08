@@ -133,6 +133,14 @@ object Diagnostics {
         )
         sb.appendLine("当前配置：${cfg.mode} / ${cfg.selected?.ifBlank { "未选择节点" } ?: "未选择节点"}")
         sb.appendLine("最近一次启动耗时：${runtime.lastStartupMs} ms（点击连接到内核就绪）")
+        runtime.lastStartupTiming?.let { t ->
+            val other = (t.totalMs - t.tunMs - t.buildNativeMs - t.nativeStartMs).coerceAtLeast(0L)
+            sb.appendLine(
+                "启动分段：TUN ${t.tunMs} ms · buildNative ${t.buildNativeMs} ms" +
+                    "（含回滚快照）· nativeStart ${t.nativeStartMs} ms · 其他 $other ms" +
+                    " · 配置 ${t.configKb} KB",
+            )
+        }
         sb.appendLine(
             "规则：分流配置 ${cfg.rules.size} 条，手动拦截 ${cfg.customAds.size} 条；" +
                 "内核广告规则 ${snapshot.filterRules} 条（跳过 ${snapshot.filterSkipped} 条）。" +

@@ -564,6 +564,8 @@ data class StatsData(
     val activeConns: Long = 0,
     val totalConns: Long = 0,
     val filterRules: Long = 0,
+    /** 分流引擎实际编译条数（含规则集展开/内置 CN 域名），不是 JSON 引用行数。 */
+    val routeRules: Long = 0,
     val filterSkipped: Long = 0,
     /** 内核按来源实际加载条数：分流 sourceId → count；广告文件 path → count。 */
     val ruleSources: Map<String, Long> = emptyMap(),
@@ -654,6 +656,7 @@ data class StatsData(
                     activeConns = o.optLong("activeConns"),
                     totalConns = o.optLong("totalConns"),
                     filterRules = o.optLong("filterRules"),
+                    routeRules = o.optLong("routeRules"),
                     filterSkipped = o.optLong("filterSkipped"),
                     ruleSources = o.optJSONObject("ruleSources")?.let { jo ->
                         jo.keys().asSequence().associateWith { jo.optLong(it) }

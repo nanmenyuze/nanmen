@@ -841,6 +841,8 @@ class NamuVpnService : VpnService() {
                 // 同一方案上次成功落盘的配置。顺序不能反——先回退等于新配置永不生效。
                 var liveJson: String? = rollbackJson
                 var rolledBackAtBoot = false
+                var nativeStartMs = 0L
+                val nativeStartBegin = android.os.SystemClock.elapsedRealtime()
                 val ok = synchronized(nativeLock) {
                     // 内核加载的就是这次冻结的内容：实际生效规则 == 回滚快照。
                     if (!isCurrent(myGen)) return@synchronized false
@@ -900,6 +902,7 @@ class NamuVpnService : VpnService() {
                         }
                     }
                     if (!started) return@synchronized false
+                    nativeStartMs = android.os.SystemClock.elapsedRealtime() - nativeStartBegin
                     val commitJson = liveJson ?: return@synchronized false
                     synchronized(lifecycleLock) commit@{
                         if (!isCurrent(myGen)) return@commit false
@@ -955,12 +958,20 @@ class NamuVpnService : VpnService() {
                     }
                 }
                 val tNative1 = android.os.SystemClock.elapsedRealtime()
+                val startupTiming = com.namu.dns.core.runtime.StartupTiming(
+                    tunMs = tBuild0 - startedAt,
+                    buildNativeMs = tBuild1 - tBuild0,
+                    nativeStartMs = nativeStartMs,
+                    totalMs = tNative1 - startedAt,
+                    configKb = (json?.length ?: lastGoodJson?.length ?: 0) / 1024,
+                )
                 android.util.Log.i(
                     "NamuStart",
-                    "TUN=${tBuild0 - startedAt}ms buildNative=${tBuild1 - tBuild0}ms " +
-                        "json=${(json?.length ?: lastGoodJson?.length ?: 0) / 1024}KB nativeStart=${tNative1 - tBuild1}ms " +
-                        "total=${tNative1 - startedAt}ms",
+                    "TUN=${startupTiming.tunMs}ms buildNative=${startupTiming.buildNativeMs}ms " +
+                        "json=${startupTiming.configKb}KB nativeStart=${startupTiming.nativeStartMs}ms " +
+                        "total=${startupTiming.totalMs}ms",
                 )
+                if (ok) runtime.recordStartupTiming(startupTiming)
                 if (!ok) {
                     App.container.logs.poll()
                     val detail = runCatching { NativeCore.nativeStartError() }.getOrDefault("")

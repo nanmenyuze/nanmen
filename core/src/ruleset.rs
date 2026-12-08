@@ -262,7 +262,13 @@ pub(crate) fn inline_list_entries(line: &str) -> Option<Vec<String>> {
     Some(
         entries
             .into_iter()
-            .map(|e| e.trim().trim_matches('\'').trim_matches('"').trim().to_string())
+            .map(|e| {
+                e.trim()
+                    .trim_matches('\'')
+                    .trim_matches('"')
+                    .trim()
+                    .to_string()
+            })
             .filter(|e| !e.is_empty())
             .collect(),
     )
@@ -1054,8 +1060,14 @@ payload:
             inline_list_entries("payload: ['DOMAIN,a.com', 'DOMAIN,b.com']").unwrap(),
             vec!["DOMAIN,a.com", "DOMAIN,b.com"]
         );
-        assert_eq!(inline_list_entries("[DOMAIN,a.com]").unwrap(), vec!["DOMAIN,a.com"]);
-        assert_eq!(inline_list_entries("[DOMAIN,a.com,no-resolve]").unwrap(), vec!["DOMAIN,a.com,no-resolve"]);
+        assert_eq!(
+            inline_list_entries("[DOMAIN,a.com]").unwrap(),
+            vec!["DOMAIN,a.com"]
+        );
+        assert_eq!(
+            inline_list_entries("[DOMAIN,a.com,no-resolve]").unwrap(),
+            vec!["DOMAIN,a.com,no-resolve"]
+        );
         assert_eq!(inline_list_entries("[Rule]"), None);
         assert_eq!(inline_list_entries("[DOMAIN,a.com"), None);
     }

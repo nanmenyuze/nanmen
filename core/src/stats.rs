@@ -28,6 +28,9 @@ pub struct Stats {
     pub total_conns: AtomicU64,
     pub tcp_packets: AtomicU64,
     pub filter_rules: AtomicU64,
+    /// 分流引擎实际编译后的规则数（含规则集展开与内置 CN 域名）。
+    /// 不能再用配置 JSON 的 rules 数组长度代替：规则集直读后那只是引用行。
+    pub route_rules: AtomicU64,
     pub filter_skipped: AtomicU64,
     /// 分流规则按来源实际加载条数（sourceId → count），壳层 UI 绑内核真实条数用。
     pub rule_sources: Mutex<std::collections::HashMap<String, u64>>,
@@ -365,6 +368,7 @@ impl Stats {
             "activeConns": self.active_conns.load(Ordering::Relaxed),
             "totalConns": self.total_conns.load(Ordering::Relaxed),
             "filterRules": self.filter_rules.load(Ordering::Relaxed),
+            "routeRules": self.route_rules.load(Ordering::Relaxed),
             "filterSkipped": self.filter_skipped.load(Ordering::Relaxed),
             "ruleSources": self.rule_sources.lock().unwrap_or_else(|p| p.into_inner()).clone(),
             "adsSources": self.ads_sources.lock().unwrap_or_else(|p| p.into_inner()).clone(),

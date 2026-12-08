@@ -333,13 +333,16 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeStart<'local>(
             set_start_error(e);
             return false;
         }
-        // 规则集读取/UTF-8/格式在停旧内核之前校验：坏文件不能以「启动成功」
-        // 的姿态把整组规则加载成 0 条，更不能先停掉仍在工作的旧引擎。
-        if let Err(e) = crate::engine::validate_referenced_rule_sets(&cfg) {
-            logging::error("core", format!("规则集预检失败: {e}"));
-            set_start_error(e);
-            return false;
-        }
+        // 规则集/广告源预检与两套索引在这里一次完成：坏文件必须在停旧内核
+        // 之前拒绝；展开结果同时供 DNS 过滤与分流使用，不能再读第二遍。
+        let prepared = match crate::engine::prepare_rules(&cfg) {
+            Ok(p) => p,
+            Err(e) => {
+                logging::error("core", format!("规则集预检失败: {e}"));
+                set_start_error(e);
+                return false;
+            }
+        };
         if fd <= 0 {
             logging::error("core", "无效的 TUN fd");
             return false;
@@ -368,18 +371,8 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeStart<'local>(
         }
         stop_engine(false);
 
-        let t_build = std::time::Instant::now();
-        let filter: Arc<FilterEngine> = Arc::new(build_filter(&cfg));
-        let rules: Arc<RuleEngine> = Arc::new(RuleEngine::from_config(&cfg));
-        logging::info(
-            "core",
-            format!(
-                "规则编译 分流 {} 条 / 广告 {} 条，耗时 {} ms",
-                rules.rule_count,
-                filter.rule_count(),
-                t_build.elapsed().as_millis()
-            ),
-        );
+        let filter: Arc<FilterEngine> = Arc::new(prepared.filter);
+        let rules: Arc<RuleEngine> = Arc::new(prepared.rules);
         let strategy = Arc::new(strategy::StrategySet::from_config(&cfg));
         if strategy.has_errors() {
             for issue in strategy.issues() {
@@ -406,6 +399,9 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeStart<'local>(
         stats
             .filter_rules
             .store(filter.rule_count() as u64, Ordering::Relaxed);
+        stats
+            .route_rules
+            .store(rules.rule_count as u64, Ordering::Relaxed);
         stats
             .filter_skipped
             .store(filter.skipped as u64, Ordering::Relaxed);
@@ -1787,11 +1783,15 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeReloadRules<'local>(
         }
         // 规则集损坏必须在换引擎前拒绝：否则 reload 会返回成功，
         // 但该规则集实际装入 0 条，整组域名从拦截列表里静默消失。
-        if let Err(e) = crate::engine::validate_referenced_rule_sets(&cfg) {
-            logging::error("core", format!("热重载规则集预检失败: {e}"));
-            set_start_error(e);
-            return -2;
-        }
+        // 展开结果同时喂给 DNS 过滤与分流，热重载也不再读第二遍规则集。
+        let expanded = match crate::engine::expand_rule_sets(&cfg, true) {
+            Ok(expanded) => expanded,
+            Err(e) => {
+                logging::error("core", format!("热重载规则集预检失败: {e}"));
+                set_start_error(e);
+                return -2;
+            }
+        };
         // 去重同时绑定配置 JSON 与外部规则文件版本：CNIP/GEOIP 等替换后
         // 即便 2 秒内提交同一份 JSON，也必须真正重编译，不能直接返回成功。
         let digest = {
@@ -1894,7 +1894,7 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeReloadRules<'local>(
             }
             Arc::new(candidate)
         };
-        let rules = Arc::new(RuleEngine::from_config(&cfg));
+        let rules = Arc::new(RuleEngine::from_expanded(&cfg, &expanded));
         let old_strategy = engine
             .ctx
             .strategy
@@ -1922,7 +1922,14 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeReloadRules<'local>(
             // 应答缓存与在途查询都在同一实例里，不会出现旧查询写旧映射。
             old_dns.filter_snapshot()
         } else {
-            Arc::new(build_filter(&cfg))
+            match crate::engine::build_filter_from_expanded(&cfg, &expanded, true) {
+                Ok(filter) => Arc::new(filter),
+                Err(e) => {
+                    logging::error("core", format!("热重载过滤规则构建失败: {e}"));
+                    set_start_error(e);
+                    return -2;
+                }
+            }
         };
         let new_dns: Arc<DnsEngine> = if reuse_dns {
             old_dns.clone()
@@ -1985,6 +1992,10 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeReloadRules<'local>(
             .stats
             .filter_rules
             .store(filter.rule_count() as u64, Ordering::Relaxed);
+        engine
+            .stats
+            .route_rules
+            .store(rules.rule_count as u64, Ordering::Relaxed);
         engine
             .stats
             .filter_skipped
@@ -2512,13 +2523,13 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeVersion<'local>(
     mut env: JNIEnv<'local>,
     _class: JClass<'local>,
 ) -> jstring {
-    to_jstring(&mut env, "1.3.4".into())
+    to_jstring(&mut env, "1.3.5".into())
 }
 
 /// 给发布产物做独立校验用：即使 JNI 入口被裁剪，`llvm-strings` 仍能在
 /// libnanmen_core.so 里读到 `nanmen_core-1.20.25`，不必只信清单文件。
 #[no_mangle]
-pub static NAMU_CORE_VERSION: [u8; 17] = *b"nanmen_core-1.3.4";
+pub static NAMU_CORE_VERSION: [u8; 17] = *b"nanmen_core-1.3.5";
 
 #[cfg(test)]
 mod rule_test_transport_tests {
