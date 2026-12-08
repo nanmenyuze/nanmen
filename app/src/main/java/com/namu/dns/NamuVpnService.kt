@@ -834,7 +834,10 @@ class NamuVpnService : VpnService() {
                 }
                 // 回滚必须绑定「当时的规则内容」：只存路径时，规则文件被新版覆盖后
                 // 重放旧 JSON 实际加载的是新规则。快照写失败仍可尝试旧快照。
+                val tFreeze0 = android.os.SystemClock.elapsedRealtime()
                 val rollbackJson = json?.let { ConfigStore.freezeRollbackRules(this, it) }
+                val freezeMs = android.os.SystemClock.elapsedRealtime() - tFreeze0
+                val buildDetail = if (candidate != null) ConfigStore.lastBuildDetail else ""
                 val tBuild1 = android.os.SystemClock.elapsedRealtime()
 
                 // 冷启动恢复：先按用户当前配置起（上面已经试过），起不来才回退到
@@ -964,6 +967,8 @@ class NamuVpnService : VpnService() {
                     nativeStartMs = nativeStartMs,
                     totalMs = tNative1 - startedAt,
                     configKb = (json?.length ?: lastGoodJson?.length ?: 0) / 1024,
+                    buildDetail = buildDetail,
+                    freezeMs = freezeMs,
                 )
                 android.util.Log.i(
                     "NamuStart",

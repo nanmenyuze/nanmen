@@ -401,14 +401,19 @@ object ConfigStore {
                 ?.let { it.optString("ipv6").equals("true", true) || it.optString("ipv6") == "1" }
             ?: true
 
-    /** 规则集正文摘要；读取失败返回空串，诊断按「未记录」处理。 */
+    /**
+     * 规则集正文摘要；读取失败返回空串，诊断按「未记录」处理。
+     * 走 [RuleFileCache]：同一次启动里正文已为分流展开/回滚冻结读过，不再重读。
+     */
     internal fun ruleSetDigest(context: Context, url: String): String = runCatching {
         val f = globalRuleSetFile(context, url)
         if (!f.isFile) return@runCatching ""
-        java.security.MessageDigest.getInstance("SHA-256")
-            .digest(f.readBytes())
-            .joinToString("") { "%02x".format(it) }
+        RuleFileCache.digest(f).orEmpty()
     }.getOrDefault("")
+
+    /** 上一次 buildNative 的分项耗时（诊断用，毫秒）。 */
+    @Volatile
+    internal var lastBuildDetail: String = ""
 
     fun buildNative(
         context: Context,
@@ -488,7 +493,9 @@ object ConfigStore {
                 GlobalRuleStore.enabledModules().forEach { put(it.name) }
             })
         })
-        root.put("applied_rule_sets", JSONArray().apply {
+        // 分项计时：这三段是壳层启动的主要开销，诊断里要能看到各自多少。
+        val tDigest0 = android.os.SystemClock.elapsedRealtime()
+        val appliedRuleSets = JSONArray().apply {
             GlobalRuleStore.enabledRuleSets().forEach { src ->
                 put(JSONObject().apply {
                     put("id", src.id)
@@ -500,7 +507,9 @@ object ConfigStore {
                     put("digest", ruleSetDigest(context, src.url))
                 })
             }
-        })
+        }
+        val digestMs = android.os.SystemClock.elapsedRealtime() - tDigest0
+        root.put("applied_rule_sets", appliedRuleSets)
         // 仅过滤/DNS-only 全部直连，节点不参与转发：不下发节点表，
         // 节点表的问题（重名、坏字段、订阅残留）不再拖累这两种模式的启动。
         val nodelessMode = cfg.mode == "filter_only" || cfg.mode == "dns_only"
@@ -695,6 +704,7 @@ object ConfigStore {
         // ② 规则源展开条目自带归因 meta：否则 prepareRoutingRule 兜底归到 config，
         // 内核 per-source 计数拿不到规则源 id，UI 条数绑不上。
         var ruleSetMetaOrder = 0L
+        val tRules0 = android.os.SystemClock.elapsedRealtime()
         root.put("rules", JSONArray().apply {
             val modules = (0 until (moduleRules?.length() ?: 0)).mapNotNull { i ->
                 moduleRules?.optJSONObject(i)?.let(RuleItem::fromJson)
@@ -765,6 +775,7 @@ object ConfigStore {
                 expanded
             }.forEach { put(it.toJson()) }
         })
+        val rulesMs = android.os.SystemClock.elapsedRealtime() - tRules0
         // MITM 分区：active 配置 + 启用模块合并。内核 1.11 消费；
         // url_rewrites/header_rewrites 下发原始模块规则行，由内核统一解析成结构化规则。
         val mitmMeta = LinkedHashMap<String, RuleMeta>()
@@ -976,7 +987,11 @@ object ConfigStore {
         // 离线国家/ASN 段表；文件缺失时内核只保留 CN（cnip 兜底）并在日志说明。
         root.put("geoip_db_file", File(dir, "geoip_v4.bin").absolutePath)
         root.put("asn_db_file", File(dir, "asn_v4.bin").absolutePath)
-        return root.toString()
+        val tJson0 = android.os.SystemClock.elapsedRealtime()
+        val json = root.toString()
+        val jsonMs = android.os.SystemClock.elapsedRealtime() - tJson0
+        lastBuildDetail = "规则集摘要 ${digestMs} ms · 分流展开 ${rulesMs} ms · 序列化 ${jsonMs} ms"
+        return json
     }
 
     /**
@@ -1059,11 +1074,11 @@ object ConfigStore {
                     // 回放时按当前 UID 重新生成，避免应用重装后沿用旧 UID。
                     val original = File("$value.orig")
                     if (original.isFile) {
-                        val text = runCatching { original.readText() }.getOrNull() ?: return null
+                        val text = RuleFileCache.text(original) ?: return null
                         if (!writeAtomicPublic(File("$target.src"), text)) return null
                     } else if (
                         File("$value.uid").isFile ||
-                        runCatching { File(value).readText() }.getOrNull()?.let {
+                        RuleFileCache.text(File(value))?.let {
                             AppRuleSetRewriter.hasAppRule(it)
                         } == true
                     ) {
@@ -1090,7 +1105,12 @@ object ConfigStore {
     private fun freezeOneFile(snapshotDir: File, src: File): String? {
         if (!src.isFile) return null
         // 只读一次：同一批字节同时用于哈希与写临时文件。
-        val bytes = src.readBytes()
+        // 这次启动的构建已经读过同一份规则集，直接复用缓存正文；编码后的
+        // 长度与文件对不上（非法 UTF-8/含 BOM 之外的差异）才回落到读盘。
+        val cached = RuleFileCache.text(src)?.toByteArray()
+        val bytes = cached?.takeIf { it.size.toLong() == src.length() }
+            ?: runCatching { src.readBytes() }.getOrNull()
+            ?: return null
         val digest = java.security.MessageDigest.getInstance("SHA-256")
             .digest(bytes)
             .joinToString("") { "%02x".format(it) }
@@ -1136,10 +1156,10 @@ object ConfigStore {
             dir.mkdirs()
             val active = File(dir, "active.json")
             val current = JSONObject(json)
-            val old = if (active.isFile) {
-                val raw = active.readText()
-                runCatching { JSONObject(raw) }.getOrNull()
+            val existingText = if (active.isFile) {
+                runCatching { active.readText() }.getOrNull()
             } else null
+            val old = existingText?.let { runCatching { JSONObject(it) }.getOrNull() }
             val oldPrevious = old?.remove("_rollback_previous") as? JSONObject
             // 去重必须比较「规范化后的完整配置」：JSON 文本相等依赖键的插入顺序，
             // 同一次连接里 mtu 被回退改写、或壳层换了字段顺序，都会被当成新一代，
@@ -1167,9 +1187,15 @@ object ConfigStore {
             // 回滚目录是全局的：标上所属方案，冷启动恢复时不能把别的方案的
             // 规则/节点当成「上次成功配置」套用。
             if (profile.isNotBlank()) current.put("_profile", profile)
+            val text = current.toString()
+            // 内容与已落盘的完全一致时不再整份重写：一次启动要写两代约 1.9 MB×2，
+            // 切网重连时这份 JSON 经常一个字节都没变。
+            if (existingText == text) {
+                return@runCatching
+            }
             val tmp = File.createTempFile("active-", ".tmp", dir)
             try {
-                tmp.writeText(current.toString())
+                tmp.writeText(text)
                 if (!tmp.renameTo(active)) {
                     // 同目录 rename 就是原子替换。失败时**不能** delete 后再 rename：
                     // 中间失败会把现存的回滚点一起丢掉。保留旧文件并记录原因。

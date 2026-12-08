@@ -44,6 +44,25 @@ class RollbackSnapshotTest {
         )
     }
 
+    /** 配置一个字节都没变时不再整份重写 active.json（一次启动要写两代约 1.9 MB×2）。 */
+    @Test
+    fun commitSkipsRewriteWhenConfigUnchanged() {
+        val live = File(tmp.root, "ads.rules").apply { writeText("a.com\n") }
+        val dir = File(tmp.root, "rollback").apply { mkdirs() }
+        val json = nativeJson(live)
+        ConfigStore.commitRollback(dir, json)
+        val active = File(dir, "active.json")
+        val marker = 1_600_000_000_000L
+        assertTrue(active.setLastModified(marker))
+
+        ConfigStore.commitRollback(dir, json)
+        assertEquals("内容一致时不应重写快照", marker, active.lastModified())
+
+        // 内容真的变了仍然要落盘
+        ConfigStore.commitRollback(dir, JSONObject(json).put("mtu", 1400).toString())
+        assertTrue(active.lastModified() != marker)
+    }
+
     @Test
     fun freezingTwiceReusesSnapshotWithSameContent() {
         val live = File(tmp.root, "ads.rules").apply { writeText("a.com\n") }

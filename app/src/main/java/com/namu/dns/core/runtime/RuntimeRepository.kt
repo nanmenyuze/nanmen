@@ -11,6 +11,10 @@ data class StartupTiming(
     val nativeStartMs: Long = 0L,
     val totalMs: Long = 0L,
     val configKb: Int = 0,
+    /** buildNative 内部分项（规则集摘要/分流展开/序列化），空串表示未记录。 */
+    val buildDetail: String = "",
+    /** 其中回滚快照冻结耗时；0 表示未记录。 */
+    val freezeMs: Long = 0L,
 )
 
 data class RuntimeState(

@@ -140,6 +140,12 @@ object Diagnostics {
                     "（含回滚快照）· nativeStart ${t.nativeStartMs} ms · 其他 $other ms" +
                     " · 配置 ${t.configKb} KB",
             )
+            if (t.buildDetail.isNotBlank() || t.freezeMs > 0L) {
+                sb.appendLine(
+                    "buildNative 分项：" + t.buildDetail +
+                        (if (t.freezeMs > 0L) " · 回滚快照 ${t.freezeMs} ms" else ""),
+                )
+            }
         }
         sb.appendLine(
             "规则：分流配置 ${cfg.rules.size} 条，手动拦截 ${cfg.customAds.size} 条；" +

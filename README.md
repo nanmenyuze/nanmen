@@ -1,3 +1,18 @@
+# 南门 DNS 4.9.8（内核 1.3.5，versionCode 299）
+
+> **最新版下载**：[APK](https://github.com/nanmenyuze/nanmen/releases/download/v4.9.8/NanmenDNS-4.9.8-official.apk) · [完整源码](https://github.com/nanmenyuze/nanmen/releases/download/v4.9.8/NanmenDNS-4.9.8-source.zip) · [mapping](https://github.com/nanmenyuze/nanmen/releases/download/v4.9.8/NanmenDNS-4.9.8-mapping.zip) · [Release 说明](https://github.com/nanmenyuze/nanmen/releases/tag/v4.9.8)
+> **历史版本**：[4.9.7](https://github.com/nanmenyuze/nanmen/releases/tag/v4.9.7) · [4.9.6](https://github.com/nanmenyuze/nanmen/releases/tag/v4.9.6) · [全部 Release](https://github.com/nanmenyuze/nanmen/releases)
+>
+> 2026-12-08 4.9.8 正式版。启动耗时的大头已从内核转到壳层，这一版把壳层对规则集的重复读取合并成一趟：
+>
+> **壳层规则集读取**
+> ① **同一次启动只读一遍**（新增 `RuleFileCache.kt`）：内容摘要、分流展开前的包名展开、回滚冻结前的原文补齐、冻结副本的字节快照，过去各自整表读一遍。现在按「路径 + 长度 + mtime」复用正文、SHA-256 与「是否含包名规则」，文件被订阅更新覆盖或被我们回写后自动失效；缓存正文有总量上限，不会把几十 MB 常驻进程。
+> ② **包名规则预筛不再复制全文**（`AppRuleSetRewriter.kt`）：旧实现为了判断「有没有包名规则」会把十万行正文整份转小写，现在改用与落盘判定同口径的单遍扫描，省掉一次 3 MB 字符串分配与随之而来的 GC。
+> ③ **配置没变不再重写快照**（`ConfigStore.commitRollback`）：一次启动要写两代约 1.9 MB×2，切网重连时这份 JSON 常常一个字节都没变，现在内容一致直接跳过写盘。
+> ④ **buildNative 分项计时**（`ConfigStore.kt`、`NamuVpnService.kt`、`Diagnostics.kt`）：诊断报告新增「buildNative 分项：规则集摘要 / 分流展开 / 序列化 · 回滚快照」，上一版只能看到 buildNative 一个总数。
+>
+> 构建验证：Android 503 全过；内核沿用 1.3.5（未改 Rust）；M0 清洁构建、assembleRelease 通过。
+
 # 南门 DNS 4.9.7（内核 1.3.5，versionCode 298）
 
 > **最新版下载**：[APK](https://github.com/nanmenyuze/nanmen/releases/download/v4.9.7/NanmenDNS-4.9.7-official.apk) · [完整源码](https://github.com/nanmenyuze/nanmen/releases/download/v4.9.7/NanmenDNS-4.9.7-source.zip) · [mapping](https://github.com/nanmenyuze/nanmen/releases/download/v4.9.7/NanmenDNS-4.9.7-mapping.zip) · [Release 说明](https://github.com/nanmenyuze/nanmen/releases/tag/v4.9.7)

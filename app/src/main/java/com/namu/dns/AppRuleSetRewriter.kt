@@ -30,8 +30,9 @@ internal object AppRuleSetRewriter {
     /** 纯逻辑入口：测试可注入包名→UID 解析器。 */
     internal fun rewrite(text: String, resolve: (String) -> Int?): Result {
         if (text.isBlank()) return Result(text, changed = false, resolved = 0, unresolved = emptyList())
-        val lower = text.lowercase()
-        if (APP_TYPES.none { lower.contains(it.lowercase()) }) {
+        // 预筛与 [hasAppRule] 同口径：旧的 `text.lowercase()` 会为十万行正文复制
+        // 一份全小写副本（3 MB 表约 10 ms + 一次 GC 压力），而判定条件完全一样。
+        if (!hasAppRule(text)) {
             return Result(text, changed = false, resolved = 0, unresolved = emptyList())
         }
         val hadTrailingNewline = text.endsWith("\n")
@@ -146,23 +147,25 @@ internal object AppRuleSetRewriter {
      * 正常加载只在镜像损坏时独立修复，不阻断冷启动。
      */
     fun prepareFile(context: Context, file: File): String? {
-        val fileText = runCatching { file.readText() }.getOrNull() ?: return null
+        // 一次启动里这份文件还会被摘要、冻结各读一遍：正文按 stat 缓存复用。
+        val fileText = RuleFileCache.text(file) ?: return null
         val originalFile = File(file.parentFile, file.name + ".orig")
         val markerFile = File(file.parentFile, file.name + ".uid")
-        val marker = runCatching { markerFile.readText() }.getOrNull()
+        val marker = RuleFileCache.text(markerFile)
         val sourceText = if (marker != null && fileText == marker && originalFile.isFile) {
-            runCatching { originalFile.readText() }.getOrNull() ?: fileText
+            RuleFileCache.text(originalFile) ?: fileText
         } else {
             // 当前文件是刚下载的原文（或首轮缓存）：先把原文留档。
             // 必须先确认原文落盘成功，再发布 UID 副本；否则写失败后缓存只剩
             // 数字 UID，应用重装或 304 时没有包名可重新解析。
-            if (hasAppRule(fileText)) {
-                val existing = runCatching { originalFile.readText() }.getOrNull()
-                if (existing != fileText &&
-                    !ConfigStore.writeAtomicPublic(originalFile, fileText)
-                ) {
-                    Log.w("NamuRules", "${file.name} 原文落盘失败，暂不展开 UID")
-                    return fileText
+            if (RuleFileCache.hasAppRule(file)) {
+                val existing = RuleFileCache.text(originalFile)
+                if (existing != fileText) {
+                    if (!ConfigStore.writeAtomicPublic(originalFile, fileText)) {
+                        Log.w("NamuRules", "${file.name} 原文落盘失败，暂不展开 UID")
+                        return fileText
+                    }
+                    RuleFileCache.put(originalFile, fileText)
                 }
             }
             fileText
@@ -177,9 +180,11 @@ internal object AppRuleSetRewriter {
         }
         val needsWrite = result.changed || sourceText != fileText
         if (!needsWrite) {
-            if (!hasAppRule(fileText)) {
+            if (!RuleFileCache.hasAppRule(file)) {
                 runCatching { markerFile.delete() }
                 runCatching { originalFile.delete() }
+                RuleFileCache.drop(markerFile)
+                RuleFileCache.drop(originalFile)
             }
             return sourceText
         }
@@ -187,15 +192,25 @@ internal object AppRuleSetRewriter {
         // marker 是「当前文件已是 UID 副本」的提交标记。先写 marker 再替换
         // 正文：正文写失败时 marker 与旧正文不匹配，下次仍会从 `.orig` 重来；
         // 反过来先写正文，marker 写失败会让下一轮把 UID 副本当成原文。
-        if (result.changed && marker != target && !ConfigStore.writeAtomicPublic(markerFile, target)) {
-            Log.w("NamuRules", "${file.name} UID 副本标记写入失败，继续使用原文件")
-            return sourceText
+        if (result.changed && marker != target) {
+            if (!ConfigStore.writeAtomicPublic(markerFile, target)) {
+                Log.w("NamuRules", "${file.name} UID 副本标记写入失败，继续使用原文件")
+                return sourceText
+            }
+            RuleFileCache.put(markerFile, target)
         }
         return if (ConfigStore.writeAtomicPublic(file, target)) {
-            if (!result.changed) runCatching { markerFile.delete() }
+            RuleFileCache.put(file, target)
+            if (!result.changed) {
+                runCatching { markerFile.delete() }
+                RuleFileCache.drop(markerFile)
+            }
             target
         } else {
-            if (result.changed) runCatching { markerFile.delete() }
+            if (result.changed) {
+                runCatching { markerFile.delete() }
+                RuleFileCache.drop(markerFile)
+            }
             Log.w("NamuRules", "${file.name} 包名规则展开后写回失败，继续使用原文件")
             sourceText
         }
