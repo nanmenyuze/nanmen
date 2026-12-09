@@ -380,6 +380,8 @@ class NamuVpnService : VpnService() {
         if (nativeOwner !== this) return
         try {
             if (NativeCore.available) {
+                // 停止前再取一次：最后一次运行里确认的通道不能丢，否则下次冷启又要重来。
+                MitmPinnedStore.syncFromKernel(this)
                 if (transient) NativeCore.nativeStopForRebuild() else NativeCore.nativeStop()
             }
         } finally {
@@ -545,6 +547,8 @@ class NamuVpnService : VpnService() {
 
     // B1 通知刷新：前台 2s 带实时速率；退后台 30s 且只在正文变化时才 notify，
     // 避免息屏后反复重建通知与跨进程更新（纯耗电）。
+    private var lastPinnedSyncAt = 0L
+
     private val notifTick = object : Runnable {
         override fun run() {
             if (!running || stopping) return
@@ -557,6 +561,13 @@ class NamuVpnService : VpnService() {
                     announcedNotifContent = content
                 } catch (_: SecurityException) {
                 }
+            }
+            // 放行通道落盘：内核只知道本次运行的窗口，壳层负责把它带到下一次启动。
+            // 30s 一次足够，写盘只在集合变化时发生。
+            val nowMs = System.currentTimeMillis()
+            if (nowMs - lastPinnedSyncAt >= 30_000L) {
+                lastPinnedSyncAt = nowMs
+                MitmPinnedStore.syncFromKernel(this@NamuVpnService)
             }
             // 前台 2s 保速率实时；后台正文本身不含速率，30s 只为尽快反映节点/状态变化。
             mainHandler.postDelayed(this, if (fg) 2000 else 30_000)

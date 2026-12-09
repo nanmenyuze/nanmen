@@ -674,7 +674,8 @@ fn engine_stats_json(include_groups: bool) -> String {
         Some(engine) => {
             let snapshot = engine.ctx.mitm().engine.bypass_snapshot();
             let history = engine.ctx.mitm().engine.bypass_history_snapshot();
-            let stats_json = engine.stats.to_json_with(&snapshot, &history);
+            let pinned = engine.ctx.mitm().engine.pinned_snapshot();
+            let stats_json = engine.stats.to_json_full(&snapshot, &history, &pinned);
             let groups = if include_groups {
                 engine
                     .ctx
@@ -2497,6 +2498,26 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeValidateScript<'local>
     }
 }
 
+/// 已确认的证书绑定通道（`host|ip`），壳层定期落盘并在下次启动时通过
+/// `mitm.pinned_channels` 回传：证书绑定是 App 的稳定属性，不该每次冷启
+/// 都让用户先撞两次「请检查网络」再自己恢复。
+#[no_mangle]
+pub extern "system" fn Java_com_namu_dns_NativeCore_nativeMitmPinned<'local>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+) -> jstring {
+    let list = ENGINE
+        .lock()
+        .ok()
+        .and_then(|g| g.as_ref().map(|e| e.ctx.mitm().engine.pinned_snapshot()))
+        .unwrap_or_default();
+    let json = serde_json::to_string(&list).unwrap_or_else(|_| "[]".to_string());
+    match env.new_string(json) {
+        Ok(s) => s.into_raw(),
+        Err(_) => std::ptr::null_mut(),
+    }
+}
+
 #[no_mangle]
 pub extern "system" fn Java_com_namu_dns_NativeCore_nativeStackFailed<'local>(
     _env: JNIEnv<'local>,
@@ -2523,13 +2544,13 @@ pub extern "system" fn Java_com_namu_dns_NativeCore_nativeVersion<'local>(
     mut env: JNIEnv<'local>,
     _class: JClass<'local>,
 ) -> jstring {
-    to_jstring(&mut env, "1.3.8".into())
+    to_jstring(&mut env, "1.4.0".into())
 }
 
 /// 给发布产物做独立校验用：即使 JNI 入口被裁剪，`llvm-strings` 仍能在
 /// libnanmen_core.so 里读到 `nanmen_core-1.20.25`，不必只信清单文件。
 #[no_mangle]
-pub static NAMU_CORE_VERSION: [u8; 17] = *b"nanmen_core-1.3.8";
+pub static NAMU_CORE_VERSION: [u8; 17] = *b"nanmen_core-1.4.0";
 
 #[cfg(test)]
 mod rule_test_transport_tests {

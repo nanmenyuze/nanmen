@@ -890,13 +890,58 @@ async fn handle_stream(
 ) -> Result<(), String> {
     // 先校验本条流的 :authority：超出连接允许范围时按 RFC 9110 §15.5.20 回 421，
     // 让客户端换连接重试，绝不能让本条流的请求落到连接域名的规则里。
+    //
+    // 但如果这条越界的 authority 本身判定为拦截，就没必要让客户端再建一次连接：
+    // 直接按拦截应答（合成响应）。连接合并多见于广告域被塞进正常域名的连接，
+    // 回 421 只会白付一轮握手 + 弃连，然后客户端重连再被 BLOCK。
     if let Some(authority) = stream_authority(&req) {
         if !authority_within_connection(host, port, &authority) {
+            let authority_host = &authority.0;
+            let authority_url = url_for(authority_host, port, &req);
+            let blocked = state
+                .engine
+                .rules_for(&authority_url)
+                .into_iter()
+                .find(|r| {
+                    matches!(
+                        r.action,
+                        RewriteAction::Reject | RewriteAction::Reject200 | RewriteAction::RejectTinyGif
+                    )
+                })
+                .map(|r| r.action.clone());
+            if let Some(action) = blocked {
+                let grpc_kind = super::grpc::classify(
+                    req.headers()
+                        .get(http::header::CONTENT_TYPE)
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or(""),
+                );
+                match grpc_kind {
+                    Some(super::grpc::GrpcKind::Native) => send_grpc_reject(responder)?,
+                    Some(kind @ (super::grpc::GrpcKind::WebProto | super::grpc::GrpcKind::WebText)) => {
+                        send_grpc_web_reject(responder, kind)?
+                    }
+                    None => send_http_reject(responder, &action)?,
+                }
+                ctx.stats.mitm_rejected.fetch_add(1, Ordering::Relaxed);
+                logging::info(
+                    "mitm",
+                    format!(
+                        "#{} {} h2 :authority 越界（{}）→ 直接拦截，不再 421",
+                        conn_id, host, authority_host
+                    ),
+                );
+                let body = req.into_body();
+                tokio::spawn(async move {
+                    let _ = tokio::time::timeout(Duration::from_secs(5), drain(body)).await;
+                });
+                return Ok(());
+            }
             logging::warn(
                 "mitm",
                 format!(
                     "#{} {} h2 :authority 越界（{}），返回 421",
-                    conn_id, host, authority.0
+                    conn_id, host, authority_host
                 ),
             );
             let body = req.into_body();

@@ -1950,6 +1950,16 @@ fn note_handshake_success(uid: Option<u32>, host: &str, dst: Option<std::net::Ip
     let host_l = host.to_ascii_lowercase();
     let now = Instant::now();
     let mut g = streak_table();
+    // 成功路径也要清过期条目：只有失败路径清理时，长时间只成功不失败的运行
+    // 会让两表的过期键一直留到下一次失败才被回收（单条仅几十字节，但没必要）。
+    g.channel
+        .retain(|_, c| now.saturating_duration_since(c.last) < STREAK_WINDOW);
+    g.host.retain(|_, h| {
+        now.saturating_duration_since(h.last_fail) < STREAK_WINDOW
+            || h
+                .last_ok
+                .is_some_and(|t| now.saturating_duration_since(t) < HOST_OK_WINDOW)
+    });
     let hs = g.host.entry((key_uid, host_l.clone())).or_insert(HostStreak {
         fails: 0,
         last_fail: now,

@@ -126,6 +126,14 @@ pub struct MitmConfig {
     /// 握手失败域名的临时放行时长（秒）。
     #[serde(default = "default_fail_open_ttl")]
     pub fail_open_ttl: u64,
+    /// 冷启后仍生效的「已确认证书绑定通道」，形如 `host|1.2.3.4`、`host|::1`。
+    ///
+    /// 证书绑定是 App 的稳定属性，但放行窗口只活在本次运行的内存里：每次冷启、
+    /// 或隔几小时后第一次打开某个 App，都要先把同一个通道握手失败两次才收敛，
+    /// 用户侧看到的就是「请检查网络」然后自己又好了。壳层把上一轮观察到的通道
+    /// 回传，这里在启动时就当它已在放行期，第一条连接直接透明转发。
+    #[serde(default)]
+    pub pinned_channels: Vec<String>,
     /// 调试用：跳过对真实服务器的证书校验。正常使用必须为 false。
     #[serde(default)]
     pub upstream_insecure: bool,
@@ -172,6 +180,7 @@ impl Default for MitmConfig {
             environment: std::collections::HashMap::new(),
             body_limit: default_body_limit(),
             fail_open_ttl: default_fail_open_ttl(),
+            pinned_channels: Vec::new(),
             upstream_insecure: false,
             pool_enabled: false,
             pool_idle_secs: default_pool_idle(),
@@ -699,6 +708,10 @@ pub struct MitmEngine {
     /// 这里单独留一小时的历史环（UID + 域名 + 目的 IP + 次数 + 最近时间），
     /// 与「当前窗口」互补；次数也用来给重复命中的通道加长窗口。
     bypass_history: Mutex<HashMap<BypassKey, BypassRecord>>,
+    /// 冷启继承下来的已确认 pin 通道（来自 `pinned_channels`）+ 本次运行里确认过的
+    /// 通道。与 `bypass` 的区别是：这里不按次数翻倍，而是固定一段较长的有效期，
+    /// 每次这次运行里又观察到失败就顺延；到期后自动回到「先试探、再收敛」。
+    pinned: Mutex<HashMap<BypassKey, Instant>>,
 }
 
 /// 诊断文案里的通道后缀：`@1.2.3.4` 表示只放行这条地址，`*` 表示整个域名。
@@ -719,6 +732,39 @@ const UNKNOWN_UID: u32 = u32::MAX;
 
 /// 放行窗口上限：同一条通道反复命中说明它确实无法解密，不必每分钟重试三次。
 const BYPASS_TTL_CAP: Duration = Duration::from_secs(1800);
+
+/// 继承来的 pin 通道有效期：到期重新试探一次即可再续，代价是一条连接失败一次。
+const PINNED_TTL: Duration = Duration::from_secs(12 * 3600);
+
+/// 归属未知时的占位 UID 与域名级通道共用同一套键。
+fn channel_keys(uid: Option<u32>, host: &str, dst: Option<std::net::IpAddr>) -> Vec<BypassKey> {
+    let uid = uid.unwrap_or(UNKNOWN_UID);
+    let mut keys = vec![(uid, host.to_string(), dst), (uid, host.to_string(), None)];
+    if uid != UNKNOWN_UID {
+        keys.push((UNKNOWN_UID, host.to_string(), dst));
+    }
+    keys
+}
+
+/// `host|ip` → 放行键。解析不出来就整条丢弃：宁可不预置，也不能放错通道。
+fn seed_pinned(items: &[String]) -> HashMap<BypassKey, Instant> {
+    let until = Instant::now() + PINNED_TTL;
+    let mut out = HashMap::new();
+    for item in items {
+        let Some((host, ip)) = item.rsplit_once('|') else {
+            continue;
+        };
+        let host = host.trim().trim_end_matches('.').to_ascii_lowercase();
+        if host.is_empty() {
+            continue;
+        }
+        let Ok(ip) = ip.trim().parse::<std::net::IpAddr>() else {
+            continue;
+        };
+        out.insert((UNKNOWN_UID, host, Some(ip)), until);
+    }
+    out
+}
 
 /// 放行历史条目；`first` 只用于判断是否还在保留期内，对外只报次数与最近时间。
 #[derive(Clone, Copy)]
@@ -904,6 +950,7 @@ impl MitmEngine {
             finance: crate::finance::FinanceProtect::from_config(&cfg.finance),
             bypass: Mutex::new(HashMap::new()),
             bypass_history: Mutex::new(HashMap::new()),
+            pinned: Mutex::new(seed_pinned(&cfg.pinned_channels)),
         }
     }
 
@@ -983,17 +1030,28 @@ impl MitmEngine {
         // 先看这条通道，再看域名级：域名级是「整个域名都不行」时才会写入的。
         // 归属未知的连接用占位 UID 记账，所以这里也要查占位键，避免同一条通道
         // 换个「已知归属」的连接又重来一遍失败。
-        let uid = uid.unwrap_or(UNKNOWN_UID);
-        let mut keys: Vec<BypassKey> = vec![(uid, host.clone(), dst), (uid, host.clone(), None)];
-        if uid != UNKNOWN_UID {
-            keys.push((UNKNOWN_UID, host, dst));
-        }
-        for key in keys {
-            if let Some(until) = g.get(&key).copied() {
+        let keys = channel_keys(uid, &host, dst);
+        for key in &keys {
+            if let Some(until) = g.get(key).copied() {
                 if now < until {
                     return false;
                 }
-                g.remove(&key);
+                g.remove(key);
+            }
+        }
+        drop(g);
+        // 冷启继承 / 本次运行已确认的 pin 通道：第一条连接就不解密，
+        // 否则每次冷启都要先让客户端撞两次墙，表现是「第一次打开提示请检查网络」。
+        let mut pinned = match self.pinned.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        for key in &keys {
+            if let Some(until) = pinned.get(key).copied() {
+                if now < until {
+                    return false;
+                }
+                pinned.remove(key);
             }
         }
         true
@@ -1039,6 +1097,16 @@ impl MitmEngine {
             };
             g.retain(|_, until| *until > now);
             g.insert(key.clone(), now + ttl);
+        }
+        // 确认过的通道记进 pinned，供壳层在下次启动时回传：只记通道级（带目的 IP），
+        // 域名级放行依赖具体连接形状，不适合跨启动继承。
+        if dst.is_some() {
+            let mut p = match self.pinned.lock() {
+                Ok(p) => p,
+                Err(err) => err.into_inner(),
+            };
+            p.retain(|_, until| *until > now);
+            p.insert(key.clone(), now + PINNED_TTL);
         }
         // 历史环必须在窗口结束后仍然可用：bypass 表过期即删，这里只按 1h 保留期淘汰。
         let mut h = match self.bypass_history.lock() {
@@ -1153,6 +1221,29 @@ impl MitmEngine {
     }
 
     /// 当前处于临时放行窗口的 (UID, 域名) 快照。
+    /// 该表要交给壳层落盘（跨启动继承），所以只输出「通道级」条目：`host|ip`。
+    /// 域名级放行与具体连接形状有关，交给下一次运行自己重新收敛。
+    pub fn pinned_snapshot(&self) -> Vec<String> {
+        let mut p = match self.pinned.lock() {
+            Ok(p) => p,
+            Err(err) => err.into_inner(),
+        };
+        let now = Instant::now();
+        p.retain(|_, until| *until > now);
+        let mut items: Vec<(String, String)> = p
+            .iter()
+            .filter_map(|((_, host, dst), _)| {
+                dst.map(|ip| (host.clone(), ip.to_string()))
+            })
+            .collect();
+        items.sort();
+        items.dedup();
+        items
+            .into_iter()
+            .map(|(host, ip)| format!("{}|{}", host, ip))
+            .collect()
+    }
+
     pub fn bypass_snapshot(&self) -> String {
         let mut g = match self.bypass.lock() {
             Ok(g) => g,
@@ -2356,6 +2447,62 @@ mod bypass_snapshot_tests {
             );
             assert!(engine.scope_dropped.is_empty(), "pattern={}", pattern);
         }
+    }
+
+    /// 冷启继承：上一轮确认过的 pin 通道，第一条连接就不该再尝试解密。
+    #[test]
+    fn seeded_pinned_channel_skips_mitm_from_first_connection() {
+        let ip: std::net::IpAddr = "240e:83:204:b::21".parse().unwrap();
+        let engine = MitmEngine::from_config(&MitmConfig {
+            enabled: true,
+            hostnames: vec!["api.m.jd.com".into()],
+            pinned_channels: vec![format!("api.m.jd.com|{}", ip)],
+            ..Default::default()
+        });
+        assert!(!engine.should_mitm_host_uid("api.m.jd.com", None, Some(ip)));
+        // 同域名换一条地址：没有继承记录，仍然要试探。
+        let other: std::net::IpAddr = "203.0.113.7".parse().unwrap();
+        assert!(engine.should_mitm_host_uid("api.m.jd.com", None, Some(other)));
+        // 有明确归属 UID 的连接同样命中继承表。
+        assert!(!engine.should_mitm_host_uid("api.m.jd.com", Some(10234), Some(ip)));
+    }
+
+    /// 本次运行里确认过的通道要能被导出，否则下次冷启又回到「先失败两次」。
+    #[test]
+    fn confirmed_channel_is_exported_for_next_start() {
+        let ip: std::net::IpAddr = "203.0.113.9".parse().unwrap();
+        let engine = MitmEngine::from_config(&MitmConfig {
+            enabled: true,
+            hostnames: vec!["api.m.jd.com".into()],
+            ..Default::default()
+        });
+        assert!(engine.pinned_snapshot().is_empty());
+        engine.mark_bypass_ip(None, "api.m.jd.com", ip);
+        assert_eq!(
+            engine.pinned_snapshot(),
+            vec![format!("api.m.jd.com|{}", ip)],
+            "确认过的通道必须可导出"
+        );
+        // 导出后重新构造（模拟冷启）必须直接放行这条通道。
+        let restarted = MitmEngine::from_config(&MitmConfig {
+            enabled: true,
+            hostnames: vec!["api.m.jd.com".into()],
+            pinned_channels: engine.pinned_snapshot(),
+            ..Default::default()
+        });
+        assert!(!restarted.should_mitm_host_uid("api.m.jd.com", None, Some(ip)));
+    }
+
+    /// 域名级放行不导出：它依赖具体连接形状，跨启动继承会把整域错误地停掉。
+    #[test]
+    fn domain_level_bypass_is_not_exported() {
+        let engine = MitmEngine::from_config(&MitmConfig {
+            enabled: true,
+            hostnames: vec!["api.site.cn".into()],
+            ..Default::default()
+        });
+        engine.mark_bypass(Some(10111), "api.site.cn");
+        assert!(engine.pinned_snapshot().is_empty());
     }
 
     #[test]

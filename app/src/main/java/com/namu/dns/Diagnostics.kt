@@ -303,6 +303,12 @@ object Diagnostics {
             if (bypassHistory.isNotEmpty()) {
                 sb.appendLine("MITM 放行历史（最近 1h，含次数；@ip 表示只放行该通道）：$bypassHistory")
             }
+            // 跨启动继承的通道：这些 host@ip 在本次运行里第一条连接就不再解密。
+            val pinned = statsJson.optJSONArray("mitmPinnedChannels")
+            if (pinned != null && pinned.length() > 0) {
+                val list = (0 until pinned.length()).mapNotNull { pinned.optString(it).takeIf(String::isNotBlank) }
+                sb.appendLine("MITM 证书绑定通道（冷启继承，始终不解密）：${list.joinToString("、")}")
+            }
             val scopeDropped = statsJson.optString("mitmScopeDroppedHosts")
             if (scopeDropped.isNotEmpty()) {
                 sb.appendLine("MITM 规则驱动剔除域名（无规则命中，走透明转发）：$scopeDropped")

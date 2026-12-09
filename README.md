@@ -1,3 +1,20 @@
+# 南门 DNS 5.0（内核 1.4.0，versionCode 306）
+
+> **最新版下载**：[APK](https://github.com/nanmenyuze/nanmen/releases/download/v5.0/NanmenDNS-5.0-official.apk) · [完整源码](https://github.com/nanmenyuze/nanmen/releases/download/v5.0/NanmenDNS-5.0-source.zip) · [mapping](https://github.com/nanmenyuze/nanmen/releases/download/v5.0/NanmenDNS-5.0-mapping.zip) · [Release 说明](https://github.com/nanmenyuze/nanmen/releases/tag/v5.0)
+> **历史版本**：[4.9.14](https://github.com/nanmenyuze/nanmen/releases/tag/v4.9.14) · [4.9.13](https://github.com/nanmenyuze/nanmen/releases/tag/v4.9.13) · [全部 Release](https://github.com/nanmenyuze/nanmen/releases)
+>
+> 2026-12-09 5.0 正式版。4.9.14 已经把「通道级放行」跑通了（`mitmBypassed 9`，`api.m.jd.com` 失败从 23 次降到 2 次），但放行窗口只活在本次运行的内存里：冷启、或者隔几小时第一次打开京东国补，还是要先把同一条通道撞两次墙，用户看到的就是**「请检查网络」，然后页面自己又好了**。证书绑定是 App 的稳定属性，不该每次重来。
+>
+> **修法**
+> ① **通道跨启动继承**：内核新增 `mitm.pinned_channels`（`host|ip`），壳层 `MitmPinnedStore` 每 30 秒与停止前各取一次 `nativeMitmPinned()` 落盘（7 天保留、64 条上限），下次启动直接当它已在放行期——第一条连接就透明转发，不再先失败两次。
+> ② **该记的记**：只有「确认过的通道级」条目才导出，域名级放行依赖具体连接形状，跨启动继承会把整域错误停掉，所以不导出。
+> ③ **越界 authority 就地拦截**：h2 连接合并里，`:authority` 越界且本身判定为拦截的流直接按拦截应答（含 gRPC 三种形态），不再回 421 让客户端重连一次再被 BLOCK。4.9.14 报告里 21 次越界有 11 次是 `cm.bilibili.com`，这一轮全部省掉。
+> ④ **失败计数表成功路径也清过期**：只在失败路径清理时，长时间只成功不失败的运行会让过期键留到下一次失败才回收。
+>
+> 保持不变：「每 stream 按 :authority 重新决策」仍是硬约束（规则按流取 host，IP authority 才回退连接域名）；上游池键首段是域名而非 IP；`decisionCache` 的 key 含 domain + ip + port + kind + uid + sniffed；后缀规则按标签边界匹配；放行粒度仍是 `host@ip`。
+>
+> 构建验证：内核 1.4.0（Rust 755 单测 + 122 MITM 集成测试全过）；Android 单测/lint/assembleRelease 通过；M0 清洁构建通过。
+
 # 南门 DNS 4.9.14（内核 1.3.8，versionCode 305）
 
 > **最新版下载**：[APK](https://github.com/nanmenyuze/nanmen/releases/download/v4.9.14/NanmenDNS-4.9.14-official.apk) · [完整源码](https://github.com/nanmenyuze/nanmen/releases/download/v4.9.14/NanmenDNS-4.9.14-source.zip) · [mapping](https://github.com/nanmenyuze/nanmen/releases/download/v4.9.14/NanmenDNS-4.9.14-mapping.zip) · [Release 说明](https://github.com/nanmenyuze/nanmen/releases/tag/v4.9.14)

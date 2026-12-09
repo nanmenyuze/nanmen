@@ -1915,6 +1915,43 @@ async fn h2_second_authority_outside_connection_gets_421() {
     let _ = std::fs::remove_file(&ca_path);
 }
 
+/// 越界的 :authority 如果本身判定为拦截，就不再 421：直接按拦截应答，
+/// 省掉「客户端重连一次、再被 BLOCK」的那一轮握手。
+#[tokio::test]
+async fn h2_crossed_authority_that_is_blocked_answers_locally() {
+    let ca_path = tmp_ca("e2e_h2_crossed_authority_block.pem");
+    let (port, _, _) = spawn_h2_origin().await;
+    let config = MitmConfig {
+        enabled: true,
+        ca_file: ca_path.clone(),
+        hostnames: vec!["grpc.test.local".into(), "ad.test.local".into()],
+        rules: vec![rule(r"^https://ad\.test\.local/", "reject", "", "")],
+        upstream_insecure: true,
+        ..Default::default()
+    };
+    let (_state, _stats, tls) = start_h2_mitm(&ca_path, port, config).await;
+    let (mut send, connection) = h2::client::handshake(tls).await.unwrap();
+    tokio::spawn(connection);
+    // 连接域名是 grpc.test.local，流里换成被拦截的 ad.test.local：
+    // 必须就地拦截（204），不能 421。
+    let request = http::Request::get("https://ad.test.local/track")
+        .body(())
+        .unwrap();
+    let (response, _) = send.send_request(request, true).unwrap();
+    assert_eq!(
+        response.await.unwrap().status(),
+        204,
+        "越界的广告域应就地拦截，而不是让客户端重连"
+    );
+    // 未被拦截的越界域名仍然 421，防串闸不能因为这条改动失效。
+    let request = http::Request::get("https://ok.test.local/api")
+        .body(())
+        .unwrap();
+    let (response, _) = send.send_request(request, true).unwrap();
+    assert_eq!(response.await.unwrap().status(), 421);
+    let _ = std::fs::remove_file(&ca_path);
+}
+
 #[tokio::test]
 async fn h2_binary_response_runs_binary_script() {
     let ca_path = tmp_ca("e2e_h2_binary_script.pem");

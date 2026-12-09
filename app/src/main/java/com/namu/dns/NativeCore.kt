@@ -67,6 +67,8 @@ object NativeCore {
     @JvmStatic external fun nativeStats(): String
     /** 轻量统计：不生成策略组健康表（一次约 119 KiB）。常驻轮询用它。 */
     @JvmStatic external fun nativeStatsLight(): String
+    /** 已确认的证书绑定通道（JSON 数组，元素 `host|ip`），供壳层落盘做冷启继承。 */
+    @JvmStatic external fun nativeMitmPinned(): String
     /** D1-D3 命中摘要快照；`since` 为 ring 增量游标，首次传 0。 */
     @JvmStatic external fun nativeHits(since: Long): String
     /** 历史文件损坏后重建（保留可读部分，失败时返回 false）。 */

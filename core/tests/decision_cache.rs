@@ -120,3 +120,80 @@ fn decision_latency_report() {
         engine.decision_cache_snapshot(),
     );
 }
+
+/// 后缀规则必须按标签边界匹配：notjd.com / a.jd.com.evil.cn 不能吃掉 jd.com 的判定。
+#[test]
+fn suffix_rule_stops_at_label_boundary() {
+    let mut cfg = Config::default();
+    cfg.mode = "rule".into();
+    cfg.final_policy = "direct".into();
+    cfg.rules = vec![
+        rule("DOMAIN-SUFFIX", "jd.com", "reject"),
+        rule("DOMAIN-SUFFIX", "360buyimg.com", "reject"),
+    ];
+    let engine = RuleEngine::from_config(&cfg);
+    let ip = Ipv4Addr::new(1, 2, 3, 4);
+    for host in ["jd.com", "api.m.jd.com", "a.b.jd.com", "img10.360buyimg.com"] {
+        assert_eq!(
+            engine.decide_input(&input(Some(host), ip, 443)).0,
+            Action::Block,
+            "{host} 应命中后缀规则"
+        );
+    }
+    for host in [
+        "notjd.com",
+        "evil-jd.com",
+        "a.jd.com.evil.cn",
+        "jd.com.evil.cn",
+        "jdcom",
+        "X360buyimg.com",
+        "360buyimg.com.evil.cn",
+    ] {
+        assert_eq!(
+            engine.decide_input(&input(Some(host), ip, 443)).0,
+            Action::Direct,
+            "{host} 不应命中后缀规则"
+        );
+    }
+}
+
+/// 同一 IP 上的邻居域名不能继承别人的缓存判定：广告域不能用正常域的热缓存放过。
+#[test]
+fn shared_ip_neighbours_never_inherit_cached_decision() {
+    let mk = || {
+        let mut cfg = Config::default();
+        cfg.mode = "rule".into();
+        cfg.final_policy = "direct".into();
+        cfg.rules = vec![rule("DOMAIN", "ad.example.com", "reject")];
+        RuleEngine::from_config(&cfg)
+    };
+    let ip = Ipv4Addr::new(9, 9, 9, 9);
+    // 先把正常域名刷热，再查同 IP 的广告域。
+    let engine = mk();
+    assert_eq!(
+        engine.decide_input(&input(Some("img.example.com"), ip, 443)).0,
+        Action::Direct
+    );
+    assert_eq!(
+        engine.decide_input(&input(Some("ad.example.com"), ip, 443)).0,
+        Action::Block,
+        "广告域吃到了同 IP 邻居的缓存判定"
+    );
+    // 反向顺序同样不能串。
+    let engine = mk();
+    assert_eq!(
+        engine.decide_input(&input(Some("ad.example.com"), ip, 443)).0,
+        Action::Block
+    );
+    assert_eq!(
+        engine.decide_input(&input(Some("img.example.com"), ip, 443)).0,
+        Action::Direct
+    );
+    // 同域名换 IP 也必须重新判定（IP 参与 key，不会拿旧 IP 的结果）。
+    assert_eq!(
+        engine
+            .decide_input(&input(Some("ad.example.com"), Ipv4Addr::new(8, 8, 8, 8), 443))
+            .0,
+        Action::Block
+    );
+}

@@ -977,6 +977,9 @@ object ConfigStore {
             // 必须与内核 default_fail_open_ttl() 一致；这里每次下发都会覆盖内核默认值，
             // 只改内核不改这里等于没改。
             put("fail_open_ttl", 60)
+            // 上一轮确认过的证书绑定通道：证书绑定是 App 的稳定属性，回传后冷启
+            // 第一条连接就直接透明转发，不再先失败两次（用户看到的是「请检查网络」）。
+            put("pinned_channels", org.json.JSONArray(MitmPinnedStore.channels(context)))
             put("upstream_insecure", false)
             // 按 App MITM：配置里保留包名（可读、换机可重解析），下发前才展开成 UID。
             val (mitmUids, unresolved) = AppUidResolver.resolveUids(context, g.scope.apps)

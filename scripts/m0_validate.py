@@ -47,8 +47,9 @@ if not vc: fail("versionCode not found")
 version_name = vm.group(1) if vm else None
 version_code = vc.group(1) if vc else None
 # 版本号不再写死：写死 2.6.4 的校验在 4.x 包里永远 exit 1，连带 m0_clean_build.sh 开头即中止。
-if version_name and not re.fullmatch(r"\d+\.\d+\.\d+", version_name):
-    fail(f"versionName={version_name} is not x.y.z")
+# 允许 5.0 这类大版本写法（五段以内），只拦明显不是版本号的字符串。
+if version_name and not re.fullmatch(r"\d+(\.\d+){1,3}", version_name):
+    fail(f"versionName={version_name} is not x.y[.z]")
 if version_code and int(version_code) <= 0:
     fail(f"versionCode={version_code} must be positive")
 

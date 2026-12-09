@@ -839,6 +839,21 @@ mod tests {
         );
     }
 
+    /// 同一目的 IP 上的不同域名不能共用上游连接键：池子是按域名分的，
+    /// 不是按 IP 分的，否则 A 域的连接会被 B 域（可能是广告域）复用。
+    #[test]
+    fn pool_key_separates_hosts_on_shared_ip() {
+        let t = target();
+        let a = h1_key("api.example.com", &t, &Action::Direct, false, 0);
+        let b = h1_key("ad.example.com", &t, &Action::Direct, false, 0);
+        assert_ne!(a, b, "同 IP 不同域名共用了上游连接键");
+        assert!(a.starts_with("h1|api.example.com|"), "键首段必须是域名: {a}");
+        assert_ne!(
+            h2_key("api.example.com", &t, &Action::Direct, false, 0),
+            h2_key("ad.example.com", &t, &Action::Direct, false, 0)
+        );
+    }
+
     #[test]
     fn pool_keys_separate_proxy_route_generations() {
         let t = target();
