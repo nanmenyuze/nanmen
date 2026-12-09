@@ -1375,6 +1375,16 @@ object ModuleParser {
         return out
     }
 
+    /** [Script] 行里可以当 key=value 解析的键；表外的含等号 token 一律归 URL 正则。 */
+    private val SCRIPT_KV_KEYS = setOf(
+        "type", "phase", "pattern", "script-path", "scriptpath", "script_path",
+        "tag", "name", "requires-body", "requiresbody", "max-size", "maxsize",
+        "timeout", "argument", "arguments", "enable",
+        "binary-body-mode", "binarybodymode",
+        // 跨端常见但本内核不消费的参数：认出来只是为了不污染 pattern。
+        "engine", "debug",
+    )
+
     private fun parseScriptLine(raw: String, moduleArgs: Map<String, String>, moduleTypes: Map<String, String> = emptyMap()): Pair<ScriptConfig?, String?> {
         val line = raw.trim()
         if (line.isEmpty()) return null to "空脚本行"
@@ -1397,7 +1407,11 @@ object ModuleParser {
         for ((idx, token) in tokens.withIndex()) {
             if (namedTag != null && (token == namedTag || token == "=")) continue
             val eq = token.indexOf('=')
-            if (eq > 0) {
+            // 只有已知键名才当 key=value。URL 正则本身就常带等号
+            // （`...?type=hotSearch`、`...&functionId=welcomeHome`），把任意含 `=` 的
+            // token 都当参数会整条吞掉正则，pattern 为空 → 报「缺少 URL 匹配正则」。
+            val knownKv = eq > 0 && token.substring(0, eq).trim().lowercase() in SCRIPT_KV_KEYS
+            if (knownKv) {
                 val key = token.substring(0, eq).trim().lowercase()
                 val value = token.substring(eq + 1).trim().trim('"', '\'')
                 when (key) {
@@ -1421,6 +1435,8 @@ object ModuleParser {
                     }
                     "binary-body-mode", "binarybodymode" -> binaryBody =
                         value.lowercase() in setOf("1", "true", "yes", "on")
+                    // 已知但内核不用的跨端参数：认出来直接忽略，别让它掉进 pattern。
+                    else -> Unit
                 }
             } else if (idx == 0) {
                 when (token.lowercase()) {

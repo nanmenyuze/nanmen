@@ -305,6 +305,9 @@ class NamuVpnService : VpnService() {
     private val rebuildRunnable = Runnable { rebuildTunnel() }
     /** 协议栈非停机退出检测：TUN 已失效时界面不能继续显示「已连接」。 */
     @Volatile private var lastStackRecoveryAt = 0L
+    /** 亮屏才算「用户看得见」：息屏时没人盯着状态，没必要每秒醒主线程。 */
+    @Volatile private var screenOn = true
+    private var screenReceiver: BroadcastReceiver? = null
     private val stackWatch = object : Runnable {
         override fun run() {
             if (!running || stopping) return
@@ -319,17 +322,50 @@ class NamuVpnService : VpnService() {
                     rebuildTunnel()
                 }
             }
-            mainHandler.postDelayed(this, 1000)
+            mainHandler.postDelayed(this, stackWatchIntervalMs())
         }
     }
 
+    // 前台/亮屏 1s 保证状态与重建及时；息屏退到 10s。协议栈死了没人看，晚 9 秒发现不影响体验，
+    // 但省掉的是整天 8.6 万次主线程唤醒 + JNI 调用。
+    private fun stackWatchIntervalMs(): Long = if (screenOn) 1_000L else 10_000L
+
     private fun startStackWatch() {
         mainHandler.removeCallbacks(stackWatch)
-        if (running && !stopping) mainHandler.postDelayed(stackWatch, 1000)
+        registerScreenReceiver()
+        if (running && !stopping) mainHandler.postDelayed(stackWatch, stackWatchIntervalMs())
+    }
+
+    private fun registerScreenReceiver() {
+        if (screenReceiver != null) return
+        screenOn = (getSystemService(Context.POWER_SERVICE) as? android.os.PowerManager)
+            ?.isInteractive ?: true
+        val r = object : BroadcastReceiver() {
+            override fun onReceive(context: Context?, intent: Intent?) {
+                screenOn = intent?.action == Intent.ACTION_SCREEN_ON
+                // 状态切换立即按新档位重排，别等旧的 10s 到期。
+                if (running && !stopping) {
+                    mainHandler.removeCallbacks(stackWatch)
+                    mainHandler.postDelayed(stackWatch, stackWatchIntervalMs())
+                }
+            }
+        }
+        runCatching {
+            registerReceiver(
+                r,
+                IntentFilter().apply {
+                    addAction(Intent.ACTION_SCREEN_ON)
+                    addAction(Intent.ACTION_SCREEN_OFF)
+                },
+            )
+            screenReceiver = r
+        }
     }
 
     private fun stopStackWatch() {
         mainHandler.removeCallbacks(stackWatch)
+        screenReceiver?.let { runCatching { unregisterReceiver(it) } }
+        screenReceiver = null
     }
     private val confirmSwitchRunnable = Runnable { confirmNetworkSwitch(confirmSwitchGen) }
     /** 投递确认回调时的会话代际：停止后重启，旧回调不能去改新会话的网络选择。 */
@@ -577,24 +613,39 @@ class NamuVpnService : VpnService() {
     // 脚本通知投递独立于 VPN 状态通知：状态通知降到 30s 不能拖慢脚本 notify。
     // 4.5 仍按 5s 检查队列（与 4.4.8 持平），避免引入新的高频轮询。
     private val scriptDraining = java.util.concurrent.atomic.AtomicBoolean(false)
+    /** 单条常驻线程跑投递；不再每 5s new 一个线程（线程创建/销毁本身就是耗电项）。 */
+    @Volatile private var scriptExecutor: java.util.concurrent.ExecutorService? = null
+    /** 当前配置里有没有脚本。没有脚本时队列文件永远是空的，没必要 5s 去看一次。 */
+    @Volatile private var scriptNotifyActive = false
     private val scriptTick = object : Runnable {
         override fun run() {
             if (!running || stopping) return
-            if (scriptDraining.compareAndSet(false, true)) {
-                Thread({
-                    try {
-                        drainScriptNotifications()
-                    } finally {
-                        scriptDraining.set(false)
+            val exec = scriptExecutor
+            if (exec != null && scriptDraining.compareAndSet(false, true)) {
+                runCatching {
+                    exec.execute {
+                        try {
+                            drainScriptNotifications()
+                        } finally {
+                            scriptDraining.set(false)
+                        }
                     }
-                }, "namu-script-notif").start()
+                }.onFailure { scriptDraining.set(false) }
             }
-            mainHandler.postDelayed(this, 5000)
+            // 有脚本 5s 一轮（脚本 notify 要及时）；没有脚本 60s 兜底，
+            // 覆盖「脚本被删但队列里还有残留」的情况。
+            mainHandler.postDelayed(this, if (scriptNotifyActive) 5_000L else 60_000L)
         }
     }
 
-    private fun startNotifUpdates() {
+    private fun startNotifUpdates(hasScripts: Boolean) {
         if (!running || stopping) return
+        scriptNotifyActive = hasScripts
+        if (scriptExecutor == null) {
+            scriptExecutor = java.util.concurrent.Executors.newSingleThreadExecutor { r ->
+                Thread(r, "namu-script-notif").apply { isDaemon = true }
+            }
+        }
         mainHandler.removeCallbacks(notifTick)
         mainHandler.postDelayed(notifTick, 2000)
         mainHandler.removeCallbacks(scriptTick)
@@ -604,6 +655,8 @@ class NamuVpnService : VpnService() {
     private fun stopNotifUpdates() {
         mainHandler.removeCallbacks(notifTick)
         mainHandler.removeCallbacks(scriptTick)
+        scriptExecutor?.shutdownNow()
+        scriptExecutor = null
     }
 
     /** 读取内核脚本写出的 JSONL 队列，转成真实系统通知。
@@ -986,7 +1039,7 @@ class NamuVpnService : VpnService() {
                         runtime.markConnected(android.os.SystemClock.elapsedRealtime() - startedAt)
                         App.container.refreshRuntime()
                         startNetworkMonitor()
-                        startNotifUpdates()
+                        startNotifUpdates(cfg?.mitm?.scripts?.isNotEmpty() == true)
                         startStackWatch()
                         scheduleNetworkScript(appliedTun.network)
                         UidTablePublisher.setVpnRunning(true)
@@ -1152,6 +1205,8 @@ class NamuVpnService : VpnService() {
                         }
                         recordDnsApplied(rollbackJson)
                         UidTablePublisher.setServiceDemand(needsUidMap(cfg))
+                        // 规则里新加了脚本要回到 5s 档，删光了退到 60s 兜底。
+                        scriptNotifyActive = cfg.mitm.scripts.isNotEmpty()
                         // 热重载实际提交的是 rollbackJson（含规则快照后的路径），
                         // 诊断不能用未提交的候选 json。
                         ApplyCoordinator.onServiceResult(attempt.revision, true, "应用成功", rollbackJson)

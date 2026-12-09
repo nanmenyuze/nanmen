@@ -28,8 +28,10 @@ use tokio::sync::{mpsc, oneshot, watch, Notify, OwnedSemaphorePermit, Semaphore}
 
 /// 有活连接或有待发包时的轮询间隔。
 const BUSY_MS: u64 = 1;
-/// 完全空闲时的兜底轮询间隔；应用写入会用 Notify 立即唤醒，不靠这个 tick。
-const IDLE_MS: u64 = 250;
+/// 完全空闲时的兜底轮询间隔。应用写入靠 Notify 立即唤醒，收包靠 `sock.recv` 阻塞返回，
+/// 这个 tick 只用来跑保活与自毁计时，1s 足够；原来是 250ms，相当于挂一条长连接就每年
+/// 多 1.2 亿次空唤醒。
+const IDLE_MS: u64 = 1000;
 /// 连接级兜底回收：正常长连接（SSE / WS 心跳）远用不到，只防协程泄漏。
 const CONN_IDLE_SECS: u64 = 1800;
 const RX_QUEUE_PKTS: usize = 64;
