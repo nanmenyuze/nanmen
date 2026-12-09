@@ -1572,14 +1572,14 @@ async fn mitm_handshake_failure_marks_bypass() {
     let result = connector.connect(name.clone(), client_side).await;
     assert!(result.is_err());
     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-    // 只有这条通道被放行：同域名其他目的地址、其他 App 继续解密。
+    // 这个域名从头到尾一次都没握手成功，属于「整域确实无法解密」：
+    // 三次后整域放行（老行为），同域名的所有地址都不再解密。
     assert!(!state.should_mitm_uid_ip("pinned.test.local", Some(10001), tg_ip));
     assert!(
-        state.should_mitm_uid_ip("pinned.test.local", Some(10001), other_ip),
-        "同域名的其他通道不能被一起停掉"
+        !state.should_mitm_uid_ip("pinned.test.local", Some(10001), other_ip),
+        "冷域名放行是整域的"
     );
     assert!(state.should_mitm_uid_ip("pinned.test.local", Some(10002), tg_ip));
-    assert!(state.should_mitm_uid("pinned.test.local", Some(10001)), "域名级入口不应被通道级放行带偏");
     assert_eq!(stats.mitm_failed.load(Ordering::Relaxed), 3);
     let _ = std::fs::remove_file(&ca_path);
 }

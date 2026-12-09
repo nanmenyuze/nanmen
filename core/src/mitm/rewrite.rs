@@ -713,6 +713,10 @@ fn channel_suffix(dst: &str) -> String {
 /// 放行键：UID + 小写域名 + 目的 IP；None 表示该域名所有地址。
 type BypassKey = (u32, String, Option<std::net::IpAddr>);
 
+/// 归属未知时的占位 UID。放行键里已带域名与目的 IP，作用范围仍然只有一条通道；
+/// 若因为「查不到 UID」就完全不记账，表现为「每条连接都失败一次、永远不放行」。
+const UNKNOWN_UID: u32 = u32::MAX;
+
 /// 放行窗口上限：同一条通道反复命中说明它确实无法解密，不必每分钟重试三次。
 const BYPASS_TTL_CAP: Duration = Duration::from_secs(1800);
 
@@ -970,9 +974,6 @@ impl MitmEngine {
         if !self.hosts.matches(host) {
             return false;
         }
-        // 归属未知：只处理当前连接。没有 UID 就无法确认是谁的证书失败，
-        // 不能把同域名的其他 App 一起拉进 fail-open。
-        let Some(uid) = uid else { return true };
         let host = host.to_ascii_lowercase();
         let mut g = match self.bypass.lock() {
             Ok(g) => g,
@@ -980,9 +981,14 @@ impl MitmEngine {
         };
         let now = Instant::now();
         // 先看这条通道，再看域名级：域名级是「整个域名都不行」时才会写入的。
-        let channel: BypassKey = (uid, host.clone(), dst);
-        let domain: BypassKey = (uid, host, None);
-        for key in [channel, domain] {
+        // 归属未知的连接用占位 UID 记账，所以这里也要查占位键，避免同一条通道
+        // 换个「已知归属」的连接又重来一遍失败。
+        let uid = uid.unwrap_or(UNKNOWN_UID);
+        let mut keys: Vec<BypassKey> = vec![(uid, host.clone(), dst), (uid, host.clone(), None)];
+        if uid != UNKNOWN_UID {
+            keys.push((UNKNOWN_UID, host, dst));
+        }
+        for key in keys {
             if let Some(until) = g.get(&key).copied() {
                 if now < until {
                     return false;
@@ -1006,8 +1012,13 @@ impl MitmEngine {
     }
 
     fn mark_bypass_key(&self, uid: Option<u32>, host: &str, dst: Option<std::net::IpAddr>) {
-        // 未知归属不能落域名级放行：否则一个 App 的失败会扩大到整个域名。
-        let Some(uid) = uid else { return };
+        // 未知归属仍可做通道级放行（键里已经有域名 + 目的 IP）；
+        // 但绝不落域名级：那会把同域名的其他 App 一起拉进 fail-open。
+        let uid = match uid {
+            Some(u) => u,
+            None if dst.is_some() => UNKNOWN_UID,
+            None => return,
+        };
         let host = host.to_ascii_lowercase();
         let key: BypassKey = (uid, host, dst);
         let now = Instant::now();
@@ -1078,7 +1089,19 @@ impl MitmEngine {
         items
             .iter()
             .map(|(uid, host, dst, count, ago)| {
-                format!("{}{}(uid={},{}次，最近{}s前)", host, channel_suffix(dst), uid, count, ago)
+                let who = if *uid == UNKNOWN_UID {
+                    "?".to_string()
+                } else {
+                    uid.to_string()
+                };
+                format!(
+                    "{}{}(uid={},{}次，最近{}s前)",
+                    host,
+                    channel_suffix(dst),
+                    who,
+                    count,
+                    ago
+                )
             })
             .collect::<Vec<_>>()
             .join("、")
@@ -1097,7 +1120,7 @@ impl MitmEngine {
         uid: Option<u32>,
         dst: Option<std::net::IpAddr>,
     ) -> Option<u64> {
-        let uid = uid?;
+        let uid = uid.unwrap_or(UNKNOWN_UID);
         let host = host.to_ascii_lowercase();
         let g = match self.bypass.lock() {
             Ok(g) => g,
@@ -1105,7 +1128,11 @@ impl MitmEngine {
         };
         let now = Instant::now();
         let mut best: Option<u64> = None;
-        for key in [(uid, host.clone(), dst), (uid, host, None)] {
+        let mut keys = vec![(uid, host.clone(), dst), (uid, host.clone(), None)];
+        if uid != UNKNOWN_UID {
+            keys.push((UNKNOWN_UID, host, dst));
+        }
+        for key in keys {
             if let Some(until) = g.get(&key).copied() {
                 if until > now {
                     let left = (until - now).as_secs().max(1);
@@ -1147,7 +1174,14 @@ impl MitmEngine {
         items.sort();
         items
             .iter()
-            .map(|(uid, h, dst, s)| format!("{}{}(uid={},剩{}s)", h, channel_suffix(dst), uid, s))
+            .map(|(uid, h, dst, s)| {
+                let who = if *uid == UNKNOWN_UID {
+                    "?".to_string()
+                } else {
+                    uid.to_string()
+                };
+                format!("{}{}(uid={},剩{}s)", h, channel_suffix(dst), who, s)
+            })
             .collect::<Vec<_>>()
             .join("、")
     }

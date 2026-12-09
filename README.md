@@ -1,3 +1,19 @@
+# 南门 DNS 4.9.13（内核 1.3.7，versionCode 304）
+
+> **最新版下载**：[APK](https://github.com/nanmenyuze/nanmen/releases/download/v4.9.13/NanmenDNS-4.9.13-official.apk) · [完整源码](https://github.com/nanmenyuze/nanmen/releases/download/v4.9.13/NanmenDNS-4.9.13-source.zip) · [mapping](https://github.com/nanmenyuze/nanmen/releases/download/v4.9.13/NanmenDNS-4.9.13-mapping.zip) · [Release 说明](https://github.com/nanmenyuze/nanmen/releases/tag/v4.9.13)
+> **历史版本**：[4.9.12](https://github.com/nanmenyuze/nanmen/releases/tag/v4.9.12) · [4.9.11](https://github.com/nanmenyuze/nanmen/releases/tag/v4.9.11) · [全部 Release](https://github.com/nanmenyuze/nanmen/releases)
+>
+> 2026-12-09 4.9.13 正式版。4.9.12 的真机报告里，`api.m.jd.com` 23 次 CertificateUnknown、放行一次都没触发——判定要求「同一条通道连续失败 3 次」，而实际流量里 IPv6 连接常查不到归属 UID，计数在未知归属分支被丢掉了。
+>
+> **判定重做**
+> ① **归属未知也记账**：用占位 UID 作键（诊断显示 `uid=?`），键里仍带域名+目的 IP，范围只有一条通道；未知归属只允许通道级，绝不整域。
+> ② **有成功证据就快速收敛**：域名 5 分钟内成功过，说明它本来能解密，同一通道再失败一次即只放行这条通道。
+> ③ **没有成功证据退回老行为**：近期从未成功过才连败 3 次整域放行。
+> ④ **成功过的通道永不封**：通道自身成功过，之后的失败一律按偶发处理。
+> ⑤ **日志带证据**：`单条跳过` 打印 `uid/dst/通道 N 次/域名 N 次`，下次报告能直接看出哪一环没收敛。
+>
+> 构建验证：内核 1.3.7（Rust 751 单测 + 121 MITM 集成测试全过）；Android 502 全过；M0 清洁构建、assembleRelease 通过。
+
 # 南门 DNS 4.9.12（内核 1.3.6，versionCode 303）
 
 > **最新版下载**：[APK](https://github.com/nanmenyuze/nanmen/releases/download/v4.9.12/NanmenDNS-4.9.12-official.apk) · [完整源码](https://github.com/nanmenyuze/nanmen/releases/download/v4.9.12/NanmenDNS-4.9.12-source.zip) · [mapping](https://github.com/nanmenyuze/nanmen/releases/download/v4.9.12/NanmenDNS-4.9.12-mapping.zip) · [Release 说明](https://github.com/nanmenyuze/nanmen/releases/tag/v4.9.12)
