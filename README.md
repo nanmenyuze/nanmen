@@ -1,3 +1,17 @@
+# 南门 DNS 4.9.14（内核 1.3.8，versionCode 305）
+
+> **最新版下载**：[APK](https://github.com/nanmenyuze/nanmen/releases/download/v4.9.14/NanmenDNS-4.9.14-official.apk) · [完整源码](https://github.com/nanmenyuze/nanmen/releases/download/v4.9.14/NanmenDNS-4.9.14-source.zip) · [mapping](https://github.com/nanmenyuze/nanmen/releases/download/v4.9.14/NanmenDNS-4.9.14-mapping.zip) · [Release 说明](https://github.com/nanmenyuze/nanmen/releases/tag/v4.9.14)
+> **历史版本**：[4.9.13](https://github.com/nanmenyuze/nanmen/releases/tag/v4.9.13) · [4.9.12](https://github.com/nanmenyuze/nanmen/releases/tag/v4.9.12) · [全部 Release](https://github.com/nanmenyuze/nanmen/releases)
+>
+> 2026-12-09 4.9.14 正式版。4.9.13 的报告把每一环都打出来了：`api.m.jd.com` 15 次失败全是 `uid=None dst=240e:83:204:b::21 通道1…15次`，计数涨到 15 却一直「单条跳过」。病根是 4.9.13 里留的豁免——**通道成功过就永不封**。京东把主栈和 pinned 栈连到同一个 `(域名, IP)`，同一把键上成功与 CertificateUnknown 交替，有豁免就永远到不了阈值。
+>
+> **修法**
+> ① **去掉豁免**：成功只清零计数，之后的失败重新连续攒；偶发失败攒不满，能攒满的只可能是连续被拒。
+> ② 阈值不变：域名 5 分钟内成功过 → 同一通道连拒 2 次只放行该通道；从未成功 → 连拒 3 次。
+> ③ `uid=None` 只做通道级，不做整域。
+>
+> 构建验证：内核 1.3.8（Rust 751 单测 + 121 MITM 集成测试全过）；Android 502 全过；M0 清洁构建、assembleRelease 通过。
+
 # 南门 DNS 4.9.13（内核 1.3.7，versionCode 304）
 
 > **最新版下载**：[APK](https://github.com/nanmenyuze/nanmen/releases/download/v4.9.13/NanmenDNS-4.9.13-official.apk) · [完整源码](https://github.com/nanmenyuze/nanmen/releases/download/v4.9.13/NanmenDNS-4.9.13-source.zip) · [mapping](https://github.com/nanmenyuze/nanmen/releases/download/v4.9.13/NanmenDNS-4.9.13-mapping.zip) · [Release 说明](https://github.com/nanmenyuze/nanmen/releases/tag/v4.9.13)

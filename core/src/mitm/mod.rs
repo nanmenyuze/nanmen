@@ -1848,8 +1848,6 @@ struct StreakTable {
 struct ChannelStreak {
     fails: u32,
     last: Instant,
-    /// 这条通道曾经握手成功过：之后的失败按偶发处理，绝不封它。
-    had_ok: bool,
 }
 
 struct HostStreak {
@@ -1920,24 +1918,16 @@ fn note_handshake_failure(
     let cs = g
         .channel
         .entry((key_uid, host_l, dst))
-        .or_insert(ChannelStreak {
-            fails: 0,
-            last: now,
-            had_ok: false,
-        });
+        .or_insert(ChannelStreak { fails: 0, last: now });
     cs.fails = cs.fails.saturating_add(1);
     cs.last = now;
     let channel_fails = cs.fails;
-    let had_ok = cs.had_ok;
     drop(g);
 
-    // 这条通道自己成功过：偶发失败，不能封。
-    if had_ok {
-        return FailureVerdict::SkipOnly {
-            channel_fails,
-            host_fails,
-        };
-    }
+    // 注意：通道自己成功过也不能当成「永远不封」的豁免。京东这类 App 会把主栈
+    // 和独立的 pinned 栈连到同一个 (域名, IP)，同一把键上成功与 CertificateUnknown
+    // 交替出现；有了豁免就永远数不到阈值，表现就是「每条连接失败一次、页面一直转圈」。
+    // 成功已经把计数清零，所以偶发失败仍然攒不满；能攒满的只可能是连续被拒。
     if ok_recent && channel_fails >= CHANNEL_STRIKES_WITH_OK {
         return FailureVerdict::MarkChannel { channel_fails };
     }
@@ -1967,17 +1957,13 @@ fn note_handshake_success(uid: Option<u32>, host: &str, dst: Option<std::net::Ip
     });
     hs.last_ok = Some(now);
     hs.fails = 0;
-    // 通道条目不能删：留着 had_ok 才能在之后偶发失败时认出「这条通道本来能解密」。
+    // 通道条目留着并把计数清零：成功一次就说明「这条通道此刻能解密」，
+    // 之后的失败要重新连续攒，单次偶发失败不会触发放行。
     let cs = g
         .channel
         .entry((key_uid, host_l, dst))
-        .or_insert(ChannelStreak {
-            fails: 0,
-            last: now,
-            had_ok: false,
-        });
+        .or_insert(ChannelStreak { fails: 0, last: now });
     cs.fails = 0;
-    cs.had_ok = true;
     cs.last = now;
 }
 
@@ -4335,22 +4321,30 @@ fn channel_bypass_when_host_decrypts_elsewhere() {
     );
 }
 
-/// 通道自己成功过：之后的失败只按偶发处理，绝不封它。
+/// 同一把键上「成功 + 连续被拒」交替出现（京东式：主栈与 pinned 栈共用一个出口 IP）：
+/// 成功清零，只有连续被拒才攒得满，攒满后仍只放行这一条通道。
 #[test]
-fn channel_that_succeeded_is_never_bypassed() {
-    let host = "streak-ok-channel.test";
-    let uid = Some(10001);
-    let ip: std::net::IpAddr = [203, 0, 113, 20].into();
+fn mixed_channel_needs_consecutive_rejections() {
+    let host = "streak-mixed-channel.test";
+    let uid = None;
+    let ip: std::net::IpAddr = [203, 0, 113, 21].into();
     note_handshake_success(uid, host, Some(ip));
-    for i in 0..5 {
-        let v = note_handshake_failure(uid, host, Some(ip));
-        assert!(
-            matches!(v, FailureVerdict::SkipOnly { .. }),
-            "第 {} 次失败也不该封曾经成功的通道: {:?}",
-            i + 1,
-            v
-        );
-    }
+    // 成功之后被拒一次：只是跳过。
+    assert!(matches!(
+        note_handshake_failure(uid, host, Some(ip)),
+        FailureVerdict::SkipOnly { channel_fails: 1, .. }
+    ));
+    // 中间又成功一次：把刚才那次清零。
+    note_handshake_success(uid, host, Some(ip));
+    assert!(matches!(
+        note_handshake_failure(uid, host, Some(ip)),
+        FailureVerdict::SkipOnly { channel_fails: 1, .. }
+    ));
+    // 连续第二次被拒（中间没有成功）：放行这条通道。
+    assert!(matches!(
+        note_handshake_failure(uid, host, Some(ip)),
+        FailureVerdict::MarkChannel { channel_fails: 2 }
+    ));
 }
 
 /// 成功一次就把该域名的「从未成功」状态清掉，之后按通道判定；
