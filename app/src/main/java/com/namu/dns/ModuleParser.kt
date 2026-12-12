@@ -1531,17 +1531,40 @@ object ModuleParser {
         val out = mutableListOf<String>()
         val cur = StringBuilder()
         var quote = '\u0000'
-        for (ch in line) {
+        var escaped = false
+        // 正则量词 `{2,4}` 的逗号是语法的一部分，不能当参数分隔符。
+        // 只认「{ 后面紧跟数字」的写法：`{foo}` 之类不算量词，否则一旦遇到
+        // 不成对的花括号，整行逗号都不切，参数会全部并进正则。
+        var quantifier = 0
+        var i = 0
+        while (i < line.length) {
+            val ch = line[i]
             when {
+                escaped -> {
+                    cur.append(ch)
+                    escaped = false
+                }
                 quote != '\u0000' -> {
                     cur.append(ch)
                     if (ch == quote) quote = '\u0000'
+                }
+                ch == '\\' -> {
+                    cur.append(ch)
+                    escaped = true
                 }
                 ch == '"' || ch == '\'' -> {
                     quote = ch
                     cur.append(ch)
                 }
-                ch == ',' || ch.isWhitespace() -> {
+                ch == '{' && i + 1 < line.length && line[i + 1].isDigit() -> {
+                    quantifier++
+                    cur.append(ch)
+                }
+                ch == '}' && quantifier > 0 -> {
+                    quantifier--
+                    cur.append(ch)
+                }
+                (ch == ',' || ch.isWhitespace()) && quantifier == 0 -> {
                     if (cur.isNotBlank()) {
                         out.add(cur.toString().trim())
                         cur.clear()
@@ -1549,6 +1572,7 @@ object ModuleParser {
                 }
                 else -> cur.append(ch)
             }
+            i++
         }
         if (cur.isNotBlank()) out.add(cur.toString().trim())
         return out

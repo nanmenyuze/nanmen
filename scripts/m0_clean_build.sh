@@ -22,7 +22,9 @@ cargo --version
 python3 scripts/m0_validate.py | tee "$LOG_DIR/m0_validate.json"
 
 echo "== cargo test =="
-( cd core && cargo test ) 2>&1 | tee "$LOG_DIR/cargo-test.log"
+# 串行跑：4 核机器上并行执行 122 个 MITM 用例和多个 QUIC/UDP 回环用例会抢 CPU 与端口，
+# 表现为随机 e2e 超时或 connection reset，把真正的失败埋掉。
+( cd core && cargo test -- --test-threads=1 ) 2>&1 | tee "$LOG_DIR/cargo-test.log"
 
 echo "== gradle =="
 ./gradlew --no-daemon :app:testDebugUnitTest :app:lintDebug :app:verifyKernel :app:assembleDebug 2>&1 | tee "$LOG_DIR/gradle.log"

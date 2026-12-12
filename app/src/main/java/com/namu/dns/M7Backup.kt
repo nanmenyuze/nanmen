@@ -370,9 +370,10 @@ object M7Backup {
             // 把随后要写的持久状态也纳入同一份 journal：进程在 .conf/节点库/
             // 全局规则/方案/模块指针写了一半时退出，启动恢复能按同一清单回滚，
             // 不会留下「新配置配旧资源」。
-            (assetEntries + captureStateBackups(context, tx, active)).also {
-                writeJournal(tx, PHASE_ASSETS, it)
-            }
+            (assetEntries + captureStateBackups(context, tx, active, assetEntries.map { it.rel }.toSet()))
+                .also {
+                    writeJournal(tx, PHASE_ASSETS, it)
+                }
         } catch (t: Throwable) {
             val safe = rollbackAssets(context, tx, assetEntries)
             if (safe) tx.deleteRecursively()
@@ -586,9 +587,16 @@ object M7Backup {
      * 把恢复过程中随后会写的持久文件复制进事务备份，并返回 journal 条目。
      * 只复制不移动：这一阶段目标文件还没有被修改，崩溃时按备份还原即可。
      */
-    private fun captureStateBackups(context: Context, tx: File, active: String): List<TxEntry> {
+    private fun captureStateBackups(
+        context: Context,
+        tx: File,
+        active: String,
+        alreadyStaged: Set<String> = emptySet(),
+    ): List<TxEntry> {
         val root = context.filesDir
         val backup = File(tx, BACKUP_SUBDIR)
+        // 资产阶段已经换入并备份过的路径不能再复制一次：这一阶段目标文件已是新内容，
+        // 再 copy(overwrite) 会把唯一的旧副本覆盖成新文件，回滚就还原不回旧状态。
         val rels = listOf(
             ConfigFileStore.fileFor(context, active),
             File(root, "nodes/nodes.json"),
@@ -601,7 +609,7 @@ object M7Backup {
             // DataStore 设置同样属于恢复事务；崩溃发生在设置写入一半时，
             // 启动恢复要能把 preferences_pb 一起还原。
             File(root, DATASTORE_REL),
-        ).map { it.relativeTo(root).path }.distinct()
+        ).map { it.relativeTo(root).path }.filter { it !in alreadyStaged }.distinct()
         return rels.map { rel ->
             require(!rel.contains("..")) { "非法恢复路径 $rel" }
             val src = File(root, rel)

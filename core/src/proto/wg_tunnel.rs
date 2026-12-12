@@ -808,6 +808,10 @@ async fn request_open(t: &Tunnel, target: Target) -> io::Result<BoxStream> {
         .send(Cmd::Open(target, reply))
         .await
         .map_err(|_| io_err("WireGuard 隧道已关闭"))?;
+    // 命令队列不在 driver 的 select 里（只在轮首 try_recv），空闲时必须显式唤醒，
+    // 否则新连接要等一个兜底 tick（IDLE_MS）才被处理，表现为空闲后首连多几百毫秒。
+    // notify_one 会留 permit，driver 正忙时也不会丢。
+    t.wake.notify_one();
     let (r, w) = wait.await.map_err(|_| io_err("WireGuard 隧道未响应"))??;
     Ok(Box::new(tokio::io::join(r, w)))
 }

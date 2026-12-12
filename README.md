@@ -1,18 +1,21 @@
-# 南门 DNS 5.1（内核 1.4.1，versionCode 307）
+# 南门 DNS 5.2（内核 1.4.2，versionCode 308）
 
-> **最新版下载**：[APK](https://github.com/nanmenyuze/nanmen/releases/download/v5.1/NanmenDNS-5.1-official.apk) · [完整源码](https://github.com/nanmenyuze/nanmen/releases/download/v5.1/NanmenDNS-5.1-source.zip) · [mapping](https://github.com/nanmenyuze/nanmen/releases/download/v5.1/NanmenDNS-5.1-mapping.zip) · [Release 说明](https://github.com/nanmenyuze/nanmen/releases/tag/v5.1)
-> **历史版本**：[5.0](https://github.com/nanmenyuze/nanmen/releases/tag/v5.0) · [4.9.14](https://github.com/nanmenyuze/nanmen/releases/tag/v4.9.14) · [全部 Release](https://github.com/nanmenyuze/nanmen/releases)
+> **最新版下载**：[APK](https://github.com/nanmenyuze/nanmen/releases/download/v5.2/NanmenDNS-5.2-official.apk) · [完整源码](https://github.com/nanmenyuze/nanmen/releases/download/v5.2/NanmenDNS-5.2-source.zip) · [mapping](https://github.com/nanmenyuze/nanmen/releases/download/v5.2/NanmenDNS-5.2-mapping.zip) · [Release 说明](https://github.com/nanmenyuze/nanmen/releases/tag/v5.2)
+> **历史版本**：[5.1](https://github.com/nanmenyuze/nanmen/releases/tag/v5.1) · [5.0](https://github.com/nanmenyuze/nanmen/releases/tag/v5.0) · [4.9.14](https://github.com/nanmenyuze/nanmen/releases/tag/v4.9.14) · [全部 Release](https://github.com/nanmenyuze/nanmen/releases)
 >
-> 2026-12-09 5.1 正式版。这一版两块：把模块脚本规则的 `=` 解析缺陷从外壳根治，再按续航审查削掉几处常驻唤醒。
+> 2026-12-12 5.2 正式版。只修 5.1 审查里核实为真的五个问题，不加功能。其中①是 5.1 自己引入的回归。
 >
-> **外壳解析根治**：`parseScriptLine` 原先把任何含 `=` 的 token 都当 `key=value`，键名不在已知表里就静默丢弃。跨端改造后 URL 正则成了裸 token，酷安 `...?type=hotSearch`、京东 `...&functionId=welcomeHome` 整条被吞，`pattern` 为空 → 报「缺少 URL 匹配正则」→ 回退旧缓存。现在只有 `type/pattern/script-path/requires-body/max-size/timeout/argument/enable/binary-body-mode` 这类已知键名才按参数解析，其余含 `=` 的 token 一律归 URL 正则；`engine`/`debug` 这类跨端常见但不消费的参数认出来直接忽略。模块侧此前的 `\x3d` 转义仍然兼容，两种写法都能解析。
+> **① WireGuard 新连接不再等兜底 tick**（`wg_tunnel.rs`）：`request_open` 只把命令塞进队列，而 driver 的 `select!` 不监听命令队列、只在每轮开头 `try_recv`，空闲时新连接要等一个 `IDLE_MS` 才被处理。5.1 把 `IDLE_MS` 从 250ms 提到 1s，等于把这段延迟放大 4 倍。现在发命令后立刻 `notify_one()` 唤醒 driver，空闲唤醒留给保活和自毁计时。
 >
-> **续航**：
-> ① 协议栈存活检测从「无条件 1s 主线程 JNI」改为亮屏 1s / 息屏 10s，息屏一天省约 8.6 万次 Looper 唤醒；屏幕状态用 `ACTION_SCREEN_ON/OFF` 即时切换档位。
-> ② 脚本通知投递不再每 5s `new` 一条 OS 线程，改成单条常驻线程；配置里没有脚本时降到 60s 兜底（热重载会实时改回 5s）。
-> ③ WireGuard 隧道空闲兜底轮询 250ms → 1s：应用写入靠 `Notify` 即时唤醒、收包靠 `sock.recv` 阻塞返回，这个 tick 只跑保活与自毁计时，250ms 没有收益。
+> **② 脚本正则里的 `{m,n}` 不再被逗号切开**（`ModuleParser.kt`）：`splitScriptTokens` 原先在引号外遇逗号即切 token，`^https://x/v\d{2,4}/list` 会变成 `…{2` 和 `4}/list` 两段，pattern 残缺。现在跟踪花括号量词深度，量词内部逗号不参与分隔，`\{` 转义同样保留。
 >
-> 构建验证：内核 1.4.1（Rust 755 单测 + 122 MITM 集成测试全过，41 个 JNI 符号 × 2 ABI）；Android 502 单测、lint、assembleRelease 通过；M0 清洁构建通过。
+> **③ DoH 鉴权头只发给主上游**（`dns.rs`）：`build_upstream` 原先无条件注入 `[DNS] headers.*`，备用上游、域名策略上游、`[Host]` 指定的上游都会带上主上游的凭据。现在只有主上游链才注入（含「主上游为空、fallback 顶上」这一种），其余链路一律不带。
+>
+> **④ 备份不再自己覆盖自己**（`M7Backup.kt`）：资产阶段已备份并换入的 `scripts/store.json`，在状态备份阶段又被 `copy(overwrite = true)` 写回同一备份路径，于是回滚只能还原到新内容，旧 persistentStore 丢失。现在状态备份跳过资产阶段已处理的路径。
+>
+> **⑤ 重建失败一定回滚到上一版**（`NamuVpnService.kt`）：`rebuildTunnel` 里建 TUN 失败、内核启动失败两处都直接 `return@synchronized`，但旧 TUN 已经拆掉、`restorePreviousTunnel` 还没调用，结果留下 `running=true` 却没有 TUN 的半死状态。现在两处失败都落到统一的恢复分支，恢复不了才进重试/停止。
+>
+> 构建验证：内核 1.4.2（Rust 756 单测、122 MITM 集成测试、41 个 JNI 符号 × 2 ABI）；Android 510 单测、lint 0 error 0 warning、assembleRelease 通过；M0 清洁构建通过。
 
 ## 4.2.4 及前序版本
 

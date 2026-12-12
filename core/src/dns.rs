@@ -954,7 +954,8 @@ fn parse_host_value(
         if !allowed.contains(protocol) {
             return Err(format!("当前上游链没有 {} 客户端", protocol));
         }
-        let kind = build_upstream(cfg, server).ok_or_else(|| "上游地址无法解析".to_string())?;
+        let kind = build_upstream(cfg, server, false)
+            .ok_or_else(|| "上游地址无法解析".to_string())?;
         // 协议门已按上游链校验；这里只保留已存在的 UpstreamKind 变体，
         // 不为 Host 单独新建一套传输实现。
         return Ok(HostEntry::Server(kind));
@@ -1157,7 +1158,7 @@ impl DnsEngine {
                 .servers
                 .split([',', '\n'])
                 .filter_map(|raw| {
-                    build_upstream(cfg, raw).or_else(|| {
+                    build_upstream(cfg, raw, false).or_else(|| {
                         parse_host_port(raw.trim(), 53).map(|(h, port)| UpstreamKind::Udp(h, port))
                     })
                 })
@@ -4023,15 +4024,16 @@ fn parse_upstream(cfg: &DnsConfig) -> Vec<UpstreamKind> {
         .upstream
         .split([',', '\n'])
         .filter_map(|raw| {
-            build_upstream(cfg, raw)
+            build_upstream(cfg, raw, true)
                 .or_else(|| parse_host_port(raw.trim(), 53).map(|(h, p)| UpstreamKind::Udp(h, p)))
         })
         .collect();
     if values.is_empty() {
+        // 主上游为空时整条 fallback 顶上当主用，此时它才该带鉴权头。
         values = cfg
             .fallback
             .split([',', '\n'])
-            .filter_map(|raw| build_upstream(cfg, raw))
+            .filter_map(|raw| build_upstream(cfg, raw, true))
             .collect();
     }
     values
@@ -4044,13 +4046,13 @@ fn parse_fallback(cfg: &DnsConfig) -> Vec<UpstreamKind> {
     cfg.fallback
         .split([',', '\n'])
         .filter_map(|raw| {
-            build_upstream(cfg, raw)
+            build_upstream(cfg, raw, false)
                 .or_else(|| parse_host_port(raw.trim(), 53).map(|(h, p)| UpstreamKind::Udp(h, p)))
         })
         .collect()
 }
 
-fn build_upstream(cfg: &DnsConfig, raw: &str) -> Option<UpstreamKind> {
+fn build_upstream(cfg: &DnsConfig, raw: &str, auth: bool) -> Option<UpstreamKind> {
     let u = raw.trim();
     if u.is_empty() {
         return None;
@@ -4069,8 +4071,10 @@ fn build_upstream(cfg: &DnsConfig, raw: &str) -> Option<UpstreamKind> {
                 bootstrap: bootstrap.to_string(),
             }));
         }
+        // 自定义鉴权头只属于主上游链。备用、域名策略和 Host 指定的上游可能是
+        // 完全另一个服务商，把凭据发过去等于泄露；跨源的条件请求也由调用方自理。
         let mut headers = HeaderMap::new();
-        for (k, v) in cfg.headers.iter() {
+        for (k, v) in cfg.headers.iter().filter(|_| auth) {
             match (
                 HeaderName::from_bytes(k.as_bytes()),
                 HeaderValue::from_str(v),
@@ -4358,6 +4362,31 @@ fn root_store() -> rustls::RootCertStore {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn doh_auth_headers_stay_on_primary_chain() {
+        use super::{build_upstream, UpstreamKind};
+        use crate::config::DnsConfig;
+        let mut cfg = DnsConfig::default();
+        cfg.headers
+            .insert("Authorization".into(), "Bearer secret".into());
+        match build_upstream(&cfg, "https://dns.example.com/dns-query", true)
+            .expect("主上游应可解析")
+        {
+            UpstreamKind::Doh(_, _, h) => assert_eq!(
+                Some("Bearer secret"),
+                h.get("authorization").and_then(|v| v.to_str().ok())
+            ),
+            _ => panic!("主上游应为 DoH"),
+        }
+        // 备用、域名策略和 Host 指定的上游可能是另一家服务商，绝不能带主上游凭据。
+        match build_upstream(&cfg, "https://dns.other.net/dns-query", false)
+            .expect("备用应可解析")
+        {
+            UpstreamKind::Doh(_, _, h) => assert!(h.is_empty(), "备用上游带上了鉴权头"),
+            _ => panic!("备用应为 DoH"),
+        }
+    }
+
     #[test]
     fn scoped_ipv6_literal_keeps_interface_scope() {
         use super::scoped_literal;

@@ -1841,70 +1841,77 @@ class NamuVpnService : VpnService() {
                     val establishNetwork = target ?: currentNetwork
                     establishNetworkUsed = establishNetwork
                     val applied = establishTun(buildAttempt, establishNetwork, recoverySpec)
-                        ?: return@synchronized
-                    val pfd = applied.pfd
-                    var transferred = false
-                    try {
-                        val fallback =
-                            applied.spec.mtu != tunnelSpec(buildCfg, module = attempt.module).mtu
-                        val rebuiltJson = if (fallback) {
-                            JSONObject(candidate ?: frozen).put("mtu", applied.spec.mtu).toString()
-                        } else candidate ?: frozen
-                        // 只更新已冻结的 JSON，回退 MTU 时不再写入规则快照。
-                        val rollbackJson = if (fallback) {
-                            JSONObject(frozen).put("mtu", applied.spec.mtu).toString()
-                        } else frozen
-                        val ok = isCurrent(gen) && running && startNative(pfd, rollbackJson)
-                        // TUN 所有权与代际核对同处一个临界区。
-                        if (!ok) return@synchronized
-                        publishIfLive(gen) {
-                            tun = pfd
-                            transferred = true
-                            success = true
-                            activeTunnel = applied.spec
-                            ConfigStore.commitRollback(
-                                this,
-                                rollbackJson,
-                                buildProfile,
-                                applied.spec,
-                            )
-                            lastGoodJson = rollbackJson
-                            lastGoodConfig = buildCfg
-                            lastGoodProfile = buildProfile
-                            lastGoodTunnelSpec = applied.spec
-                            currentNetwork = applied.network
-                            recordDnsApplied(rollbackJson)
-                            if (pendingApplyAttempt?.revision == attempt.revision) {
-                                pendingApplyAttempt = null
-                            } else if (pendingApplyAttempt != null &&
-                                pendingApplyAttempt!!.revision < attempt.revision
-                            ) {
-                                // 旧离线待应用版本已被这次更新的成功提交覆盖。
-                                pendingApplyAttempt = null
-                            }
-                            scheduleNetworkScript(applied.network)
-                            if (targetNetwork != null && targetNetwork != applied.network) {
-                                pendingNetworkRebuild = true
-                            } else {
-                                targetNetwork = null
-                            }
-                            ApplyCoordinator.onServiceResult(
-                                attempt.revision,
-                                !recoveryFallback,
-                                if (recoveryFallback) {
-                                    "新配置启动失败，已用上一版配置恢复连接"
+                    if (applied == null) {
+                        // 旧 TUN 已在上面拆掉。这里不能直接 return：跳过后面的
+                        // restorePreviousTunnel 会留下 running=true 但没有 TUN 的半死态，
+                        // 界面显示已连接、实际流量无人接管，只能靠用户手动重连。
+                        android.util.Log.i("NamuVpn", "候选 TUN 建立失败，转入上一版恢复")
+                    } else {
+                        val pfd = applied.pfd
+                        var transferred = false
+                        try {
+                            val fallback =
+                                applied.spec.mtu != tunnelSpec(buildCfg, module = attempt.module).mtu
+                            val rebuiltJson = if (fallback) {
+                                JSONObject(candidate ?: frozen).put("mtu", applied.spec.mtu).toString()
+                            } else candidate ?: frozen
+                            // 只更新已冻结的 JSON，回退 MTU 时不再写入规则快照。
+                            val rollbackJson = if (fallback) {
+                                JSONObject(frozen).put("mtu", applied.spec.mtu).toString()
+                            } else frozen
+                            val ok = isCurrent(gen) && running && startNative(pfd, rollbackJson)
+                            // TUN 所有权与代际核对同处一个临界区。
+                            if (ok) {
+                            publishIfLive(gen) {
+                                tun = pfd
+                                transferred = true
+                                success = true
+                                activeTunnel = applied.spec
+                                ConfigStore.commitRollback(
+                                    this,
+                                    rollbackJson,
+                                    buildProfile,
+                                    applied.spec,
+                                )
+                                lastGoodJson = rollbackJson
+                                lastGoodConfig = buildCfg
+                                lastGoodProfile = buildProfile
+                                lastGoodTunnelSpec = applied.spec
+                                currentNetwork = applied.network
+                                recordDnsApplied(rollbackJson)
+                                if (pendingApplyAttempt?.revision == attempt.revision) {
+                                    pendingApplyAttempt = null
+                                } else if (pendingApplyAttempt != null &&
+                                    pendingApplyAttempt!!.revision < attempt.revision
+                                ) {
+                                    // 旧离线待应用版本已被这次更新的成功提交覆盖。
+                                    pendingApplyAttempt = null
+                                }
+                                scheduleNetworkScript(applied.network)
+                                if (targetNetwork != null && targetNetwork != applied.network) {
+                                    pendingNetworkRebuild = true
                                 } else {
-                                    "隧道重建成功"
-                                },
-                                rebuiltJson,
-                                appliedSnapshot = true,
-                            )
-                            UidTablePublisher.setServiceDemand(needsUidMap(buildCfg))
-                        }
-                    } finally {
-                        if (!transferred) {
-                            runCatching { stopNativeIfOwned(transient = true) }
-                            runCatching { pfd.close() }
+                                    targetNetwork = null
+                                }
+                                ApplyCoordinator.onServiceResult(
+                                    attempt.revision,
+                                    !recoveryFallback,
+                                    if (recoveryFallback) {
+                                        "新配置启动失败，已用上一版配置恢复连接"
+                                    } else {
+                                        "隧道重建成功"
+                                    },
+                                    rebuiltJson,
+                                    appliedSnapshot = true,
+                                )
+                                UidTablePublisher.setServiceDemand(needsUidMap(buildCfg))
+                            }
+                            }
+                        } finally {
+                            if (!transferred) {
+                                runCatching { stopNativeIfOwned(transient = true) }
+                                runCatching { pfd.close() }
+                            }
                         }
                     }
                     // 候选建 TUN 或内核启动失败：旧隧道已被拆掉，先恢复上一版

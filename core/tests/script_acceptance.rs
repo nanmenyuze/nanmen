@@ -71,6 +71,10 @@ fn async_await_http_client_fetches_and_completes() {
         &msg("https://api.example.com/", ""),
         &ScriptOptions {
             allow_private_network: true,
+            // ScriptOptions::default() 的 timeout_ms 是 0，会落到 50ms 下限；
+            // 满载并行跑集成测试时 QuickJS 线程调度就能吃掉这 50ms，
+            // 表现为「脚本执行超时」。这里给足预算，不测超时行为本身。
+            timeout_ms: 5_000,
             ..Default::default()
         },
     );
